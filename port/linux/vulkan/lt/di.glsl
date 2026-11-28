@@ -1,0 +1,615 @@
+// The unified direct light (HALO_LT_DI=unified; ~/dev/rt2-unified-design.md section 2A, plan step 5): ONE light
+// list, ONE light grid, ONE ReSTIR DI with ONE shadow ray a pixel, in place of the flashlight's own path, the hero
+// lights, the punctual RIS/ReSTIR, the level's light sources' RIS/ReSTIR and their visibility pre-pass, the objects'
+// lamps' RIS and the dynamic lights' clusters as a sampling grid. lt/e1.frag compiled with LT_DI (e1_di.frag); its
+// helpers (visibility, cones, the gel, reprojection, the suns' lightmap share) are lt/e1.frag's.
+//
+// The list (xgpu_vulkan_lt.c's lt_di_*): the light table's columns DI_COLUMN on, a row a record of 8 texels in the
+// table's own row layout (light_sample's: 0 middle and radius, 1 forward and 1 / range, 2 up and inner cosine, 3
+// left and outer cosine, 4 power and the kind, 5 owner, gel slot, gel width, unlit instance or a sun's angular
+// diameter, 6 the gel's origin (w 1: the flashlight's)), and for a triangle (DI_KIND_TRIANGLE): 0 its first corner,
+// 1 its first edge and area, 2 its second edge and owner x 4 + additive x 2 + two-sided (-1 a world emitter), 3 its
+// radiance and its share of its group up to and with it, 4 x its own share, w the kind. Texel 7: x the row this
+// light has the next frame (-1 none: the frame before's rows, written by the next frame).
+//   rows 0 to 8191        the level's light sources' triangles (once a set);
+//   rows 8192 + 1024 p    the frame's dynamic lights (p the frame's parity): the suns first (pass.di_counts.x of
+//                         them), then the dynamic lights' rows, the flashlight, the objects' lamps' triangles;
+//   rows 10240            the level's light sources' groups (once a set);
+//   rows 11264 + 512 p    the frame's dynamic groups: each dynamic light alone, each object's lamps together.
+// A group's record: 0 its first light's row, its lights, its intensity (power / pi for a triangle's, the candidates'
+// weight about a point: I / d^2), its share of its class (the level's or the frame's) up to and with it; 1 its box's
+// low corner and 1 where it is flat (one-sided toward texel 3's axis); 2 the box's high corner and 1 / its range (0
+// none); 3 its axis and w its own share of its class.
+//
+// The grid (DI_GRID: drawn by the GPU every frame, columns GRID_COLUMN on, rows 8192 p): a cell a row of 8 texels,
+// each 2 of its 16 groups (group, weight; -1 none): cells logarithmic about the camera (32 x 32 x 8, as the
+// dynamic lights' clusters are), each texel t the 2 groups of id = t mod 8 that light the cell most (intensity over
+// the distance squared from the cell's box, none past a range or behind a flat group). A candidate's group is drawn
+// from the cell's weights with chance 1 - DI_GLOBAL, else by the classes' power (pass.di_power): its density the
+// mixture's, exact, so RIS is unbiased whatever the grid holds; a light of the group by its share; a point of it
+// (a triangle's by area, a disk's by the concentric map, a sun's over its cone).
+//
+// Reservoirs (DI_RESERVOIR: the reservoirs' left half): x the sample's light row x 32 + its count M, y z its point's
+// two numbers (xi), w its weight W. RIS over DI_CANDIDATES mixture candidates and one per sun (disjoint techniques,
+// each counted once: GRIS's constant weights), merged with the frame before's at the same surface (the count capped
+// before the merge, M <= DI_M_CAP). A light is found the next frame by its row's texel 7 (its stable id's row now):
+// where it has none (it left the list, or its id is new) the history is dropped, never merged as a light gone dark,
+// so that a light entering or leaving the candidate set is never read as light changing. The targets are unshadowed
+// (the light at the pixel by its bump-mapped normal): the main draw reuses the reservoir and 3 neighbours' spatially
+// and traces ONE shadow ray to the chosen sample. The merges are weighted by M (Bitterli et al. 2020's biased
+// combination): unbiased where the neighbours' and the history's surfaces see the same lights, darker by the share of
+// M whose sample is 0 here otherwise (the reprojection's and the neighbours' surface tests keep that rare).
+//
+// The denoiser's gradient pixels (lt_gradient_pixel) and its re-shade (GRADIENT, the frame before's uniforms and so
+// its list's parity and grid) use RIS alone, from the seed of the pixel and frame: the same estimator, the same
+// candidates, on both sides of the gradient; only what the scene hides changes it.
+
+#define DI_COLUMN 8
+#define GRID_COLUMN 16
+#define DI_DYNAMIC_ROW 8192
+#define DI_STATIC_GROUP_ROW 10240
+#define DI_KIND_TRIANGLE 4
+#define DI_KIND_ENV 5
+#define DI_CELLS 8192
+#define DI_CELL_TEXELS 8
+#define DI_SLOTS 16
+#define DI_CANDIDATES 8
+#define DI_M_CAP 20.0
+#define DI_NEIGHBOURS 3
+// (a dynamic group's id: past the level's)
+#define DI_DYNAMIC_GROUP 1024
+// pass.di.x's
+#define DI_ON 1
+#define DI_EMITTERS 2
+#define DI_REUSE 4
+#define DI_SUNS 8
+// control.w's: the grid drawn
+#define DI_GRID 8192
+
+const ivec3 DI_DIMS = ivec3(32, 32, 8);
+const ivec3 DI_HALF = ivec3(16, 16, 4);
+// (cells a doubling of the distance from the camera: 16 cells to 1024 wu across, 4 to 256 wu up)
+const vec3 DI_ALPHA = vec3(1.6, 1.6, 0.5);
+
+vec4 di_texel(int row, int t)
+{
+    return texelFetch(light_table, ivec2(DI_COLUMN + t, row), 0);
+}
+
+int di_group_row(int group)
+{
+    return group >= DI_DYNAMIC_GROUP ? pass.di.z + (group - DI_DYNAMIC_GROUP) : DI_STATIC_GROUP_ROW + group;
+}
+
+// ---------- a light's sample
+
+// the shadow ray of the last di_light: where it goes, how far, whose instances it leaves out
+vec3 di_ray_origin, di_ray_d;
+float di_ray_t;
+int di_ray_receiver;
+uint di_ray_owner, di_ray_mask;
+
+// a row's light at p (n the geometric normal, shaded the bump-mapped one) for its point xi in [0, 1)^2, unshadowed:
+// its estimate where the point has density 1 over xi (a triangle's area-measure light by its area; a disk's light
+// from that point; a sun's power by the shaded cosine at its axis, the ray's direction on its cone). The shadow ray
+// in di_ray_*; 0 where it lights nothing here
+vec3 di_light(int row, vec3 p, vec3 n, vec3 shaded, vec2 xi, int receiver)
+{
+    vec4 t4 = di_texel(row, 4);
+    int kind = int(t4.w);
+    di_ray_t = 0.0;
+    di_ray_origin = p + n * ray_lift(p);
+    di_ray_receiver = receiver;
+    di_ray_owner = 0xffffffffu;
+    di_ray_mask = MASK_AO;
+    if (t4.w < 0.0 || kind == DI_KIND_ENV)
+        return vec3(0.0);
+    if (kind == DI_KIND_TRIANGLE)
+    {
+        vec4 t0 = di_texel(row, 0), t1 = di_texel(row, 1), t2 = di_texel(row, 2);
+        float s = sqrt(xi.x);
+        vec3 q = t0.xyz + t1.xyz * (s * (1.0 - xi.y)) + t2.xyz * (s * xi.y);
+        vec3 to = q - p;
+        float d2 = max(dot(to, to), 1.0e-6);
+        vec3 l = to * inversesqrt(d2);
+        float emitting = dot(normalize(cross(t1.xyz, t2.xyz)), -l), lit = max(dot(shaded, l), 0.0);
+        bool world = t2.w < 0.0;
+        if (!world && mod(t2.w, 2.0) > 0.5)
+            emitting = abs(emitting);
+        if (emitting <= 0.0 || dot(n, l) <= 0.0 || lit <= 0.0)
+            return vec3(0.0);
+        vec3 ray = q - di_ray_origin;
+        float length_to = length(ray);
+        // (ending short of the lamp's own surface: emitter_visible's)
+        di_ray_t = length_to - 0.02;
+        di_ray_d = ray / max(length_to, 1.0e-6);
+        // (a world emitter: the receiver's own object left out; an object's additive glow: its own object's surfaces
+        // do not shadow it; an object's self-illuminated lamp: every instance does, as object_lamp_sample has it)
+        if (!world)
+        {
+            di_ray_receiver = -1;
+            if (mod(t2.w, 4.0) >= 2.0)
+                di_ray_owner = uint(floor(t2.w * 0.25));
+        }
+        return di_texel(row, 3).rgb * (lit * emitting * t1.w / (max(d2, 0.01) * 3.14159265));
+    }
+    if (kind == DIRECTIONAL)
+    {
+        vec4 t1 = di_texel(row, 1), t5 = di_texel(row, 5);
+        vec3 f = t1.xyz, up = di_texel(row, 2).xyz, left = di_texel(row, 3).xyz;
+        float half_cos = cos(0.5 * t5.w);
+        if (dot(n, f) <= -sqrt(max(1.0 - half_cos * half_cos, 0.0)))
+            return vec3(0.0);
+        vec2 disk = concentric(xi);
+        float r2 = dot(disk, disk), c = 1.0 - r2 * (1.0 - half_cos), sine = sqrt(max(1.0 - c * c, 0.0));
+        vec2 around = r2 > 0.0 ? disk * inversesqrt(r2) : vec2(0.0);
+        vec3 d = normalize(f * c + (left * around.x + up * around.y) * sine);
+        float lit = max(dot(shaded, f), 0.0);
+        if (dot(n, d) <= 0.0 || lit <= 0.0)
+            return vec3(0.0);
+        di_ray_d = d;
+        di_ray_t = SUN_REACH;
+        di_ray_receiver = -1;
+        di_ray_mask = RT_MASK_SUN;
+        // (sun_real's estimate: the unblocked irradiance by the cone's seen share, one ray of it)
+        return t4.rgb * lit;
+    }
+    // (a point, a spot, a panel: light_sample's, from the record's row, its gel's origin texel 6's where it has one)
+    vec4 t0 = di_texel(row, 0), t1 = di_texel(row, 1), t5 = di_texel(row, 5);
+    if (receiver != 0 && int(t5.w) == receiver)
+        return vec3(0.0);
+    vec3 centre = t0.xyz, f = t1.xyz;
+    float radius = t0.w;
+    vec2 disk = concentric(xi) * radius;
+    vec4 t2 = di_texel(row, 2), t3 = di_texel(row, 3);
+    vec3 emitter;
+    if (kind == POINT)
+    {
+        vec3 w = normalize(p - centre);
+        vec3 a = normalize(abs(w.z) < 0.9 ? cross(w, vec3(0.0, 0.0, 1.0)) : cross(w, vec3(1.0, 0.0, 0.0)));
+        emitter = centre + a * disk.x + cross(w, a) * disk.y;
+    }
+    else
+        emitter = centre + t3.xyz * disk.x + t2.xyz * disk.y;
+    vec3 to = emitter - p;
+    float d2 = max(dot(to, to), 1.0e-8), d = sqrt(d2);
+    vec3 l = to / d;
+    float window = range_window(d, t1.w);
+    if (dot(n, l) <= 0.0 || window <= 0.0)
+        return vec3(0.0);
+    float r2 = radius * radius, e = dot(f, -l), profile;
+    if (kind == SPOT)
+    {
+        if (e <= 0.0)
+            return vec3(0.0);
+        profile = cone_ramp(e, t2.w, t3.w) * e / max(d2, 1.0e-4);
+        if (t5.y >= 0.0 && t5.z > 0.0)
+        {
+            vec4 t6 = di_texel(row, 6);
+            vec3 v = p - (t6.w > 0.5 ? t6.xyz : centre);
+            float z = dot(v, f);
+            if (z <= 1.0e-4)
+                return vec3(0.0);
+            float ga = dot(v, t3.xyz) / (z * t5.z), gb = dot(v, t2.xyz) / (z * t5.z);
+            if (abs(ga) >= 1.0 || abs(gb) >= 1.0)
+                return vec3(0.0);
+            profile *= pow(max(cookie(ga, gb), 0.0), 2.2);
+        }
+    }
+    else if (kind == PANEL)
+    {
+        if (e <= 0.0)
+            return vec3(0.0);
+        profile = e * r2 / (r2 + d2);
+    }
+    else
+        profile = 1.0 / max(d2, r2);
+    float lit = profile * max(dot(shaded, l), 0.0) * window;
+    if (lit <= 0.0)
+        return vec3(0.0);
+    vec3 ray = emitter - di_ray_origin;
+    float length_to = length(ray);
+    di_ray_t = length_to - emitter_body(radius);
+    di_ray_d = ray / max(length_to, 1.0e-6);
+    di_ray_owner = uint(t5.x);
+    return t4.rgb * lit;
+}
+
+// the last di_light's ray: 1 seen (or no ray: a light touching the receiver), 0 blocked
+float di_seen()
+{
+    if (di_ray_t <= 0.0)
+        return 1.0;
+    return visible_by(di_ray_origin, di_ray_d, di_ray_t, di_ray_receiver, di_ray_owner, di_ray_mask);
+}
+
+// ---------- the grid
+
+// a cell's edge k (from -half to half) along an axis, from the camera
+float di_edge(int k, int axis)
+{
+    if (k <= -DI_HALF[axis])
+        return -1.0e6;
+    if (k >= DI_HALF[axis])
+        return 1.0e6;
+    float a = abs(float(k));
+    return sign(float(k)) * pass.di_grid.w * (exp2(a / DI_ALPHA[axis]) - 1.0);
+}
+
+int di_cell(vec3 p)
+{
+    vec3 o = p - pass.di_grid.xyz;
+    vec3 k = sign(o) * DI_ALPHA * log2(1.0 + abs(o) / pass.di_grid.w);
+    ivec3 c = clamp(ivec3(floor(k)) + DI_HALF, ivec3(0), DI_DIMS - 1);
+    return c.x + DI_DIMS.x * (c.y + DI_DIMS.y * c.z);
+}
+
+// a group's weight in a cell's box (low, high)
+float di_group_weight(int group, vec3 low, vec3 high)
+{
+    int grow = di_group_row(group);
+    vec4 g0 = di_texel(grow, 0), g1 = di_texel(grow, 1), g2 = di_texel(grow, 2);
+    if (g0.z <= 0.0)
+        return 0.0;
+    vec3 gap = max(max(g1.xyz - high, low - g2.xyz), vec3(0.0));
+    float d2 = dot(gap, gap);
+    vec3 half_extent = 0.5 * (high - low), middle = 0.5 * (high + low);
+    if (g2.w > 0.0 && sqrt(d2) * g2.w >= 1.0)
+        return 0.0;
+    if (g1.w > 0.5)
+    {
+        vec3 axis = di_texel(grow, 3).xyz, centre = 0.5 * (g1.xyz + g2.xyz);
+        if (dot(middle - centre, axis) + dot(abs(axis), half_extent) < -0.05)
+            return 0.0;
+    }
+    return g0.z / max(d2, max(dot(half_extent, half_extent), 0.01));
+}
+
+// DI_GRID's texel (x from GRID_COLUMN, y the cell from the parity's first row): the 2 strongest of its groups
+vec4 di_grid_texel(ivec2 at)
+{
+    int t = at.x - GRID_COLUMN, cell = at.y - pass.di.w;
+    ivec3 c = ivec3(cell % DI_DIMS.x, (cell / DI_DIMS.x) % DI_DIMS.y, cell / (DI_DIMS.x * DI_DIMS.y));
+    vec3 low = pass.di_grid.xyz + vec3(di_edge(c.x - DI_HALF.x, 0), di_edge(c.y - DI_HALF.y, 1),
+        di_edge(c.z - DI_HALF.z, 2));
+    vec3 high = pass.di_grid.xyz + vec3(di_edge(c.x - DI_HALF.x + 1, 0), di_edge(c.y - DI_HALF.y + 1, 1),
+        di_edge(c.z - DI_HALF.z + 1, 2));
+    // (the outer cells reach far; their boxes kept finite for the weights)
+    low = max(low, pass.di_grid.xyz - 4096.0);
+    high = min(high, pass.di_grid.xyz + 4096.0);
+    vec4 best = vec4(-1.0, 0.0, -1.0, 0.0);
+    for (int pass_ = 0; pass_ < 2; pass_++)
+    {
+        int count = pass_ == 0 ? ((pass.di.x & DI_EMITTERS) != 0 ? pass.di_counts.z : 0) : pass.di_counts.w;
+        for (int g = t; g < count; g += DI_CELL_TEXELS)
+        {
+            int group = pass_ == 0 ? g : DI_DYNAMIC_GROUP + g;
+            float w = di_group_weight(group, low, high);
+            if (w > best.y)
+            {
+                best.zw = best.xy;
+                best.xy = vec2(float(group), w);
+            }
+            else if (w > best.w)
+                best.zw = vec2(float(group), w);
+        }
+    }
+    return best;
+}
+
+// the pixel's cell's groups and weights
+float di_cell_w[DI_SLOTS];
+int di_cell_g[DI_SLOTS];
+float di_cell_total;
+
+void di_cell_read(vec3 p)
+{
+    int row = pass.di.w + di_cell(p);
+    di_cell_total = 0.0;
+    for (int t = 0; t < DI_CELL_TEXELS; t++)
+    {
+        vec4 e = texelFetch(light_table, ivec2(GRID_COLUMN + t, row), 0);
+        di_cell_g[2 * t] = int(e.x);
+        di_cell_w[2 * t] = e.x >= 0.0 ? e.y : 0.0;
+        di_cell_g[2 * t + 1] = int(e.z);
+        di_cell_w[2 * t + 1] = e.z >= 0.0 ? e.w : 0.0;
+        di_cell_total += di_cell_w[2 * t] + di_cell_w[2 * t + 1];
+    }
+}
+
+// a group's density of being drawn (the mixture's) at the pixel's cell
+float di_group_chance(int group)
+{
+    float total = pass.di_power.x + pass.di_power.y;
+    float global_share = di_cell_total > 0.0 ? pass.di_power.z : 1.0;
+    float own = di_texel(di_group_row(group), 3).w;
+    float class_share = (group >= DI_DYNAMIC_GROUP ? pass.di_power.y : pass.di_power.x) / max(total, 1.0e-30);
+    float chance = global_share * class_share * own;
+    if (di_cell_total > 0.0)
+    {
+        float w = 0.0;
+        for (int k = 0; k < DI_SLOTS; k++)
+            w += di_cell_g[k] == group ? di_cell_w[k] : 0.0;
+        chance += (1.0 - global_share) * w / di_cell_total;
+    }
+    return chance;
+}
+
+// a class's group by its cumulative shares (texel 0's w): a binary search over count groups from first
+int di_class_pick(int first_group, int count, float u)
+{
+    int low = 0, high = count - 1;
+    while (low < high)
+    {
+        int middle = (low + high) >> 1;
+        if (di_texel(di_group_row(first_group + middle), 0).w > u)
+            high = middle;
+        else
+            low = middle + 1;
+    }
+    return first_group + low;
+}
+
+// one candidate group (-1 none) for u in [0, 1)
+int di_group_pick(float u)
+{
+    float total = pass.di_power.x + pass.di_power.y;
+    float global_share = di_cell_total > 0.0 ? pass.di_power.z : 1.0;
+    if (total <= 0.0)
+        return -1;
+    if (u < global_share)
+    {
+        float v = u / global_share * total;
+        int statics = (pass.di.x & DI_EMITTERS) != 0 ? pass.di_counts.z : 0;
+        if (v < pass.di_power.x && statics > 0)
+            return di_class_pick(0, statics, v / max(pass.di_power.x, 1.0e-30));
+        if (pass.di_counts.w <= 0)
+            return -1;
+        return di_class_pick(DI_DYNAMIC_GROUP, pass.di_counts.w,
+            clamp((v - pass.di_power.x) / max(pass.di_power.y, 1.0e-30), 0.0, 0.99999994));
+    }
+    float v = (u - global_share) / (1.0 - global_share) * di_cell_total, up_to = 0.0;
+    for (int k = 0; k < DI_SLOTS; k++)
+    {
+        up_to += di_cell_w[k];
+        if (di_cell_w[k] > 0.0 && v < up_to)
+            return di_cell_g[k];
+    }
+    for (int k = DI_SLOTS - 1; k >= 0; k--)
+        if (di_cell_w[k] > 0.0)
+            return di_cell_g[k];
+    return -1;
+}
+
+// a group's light (its row) for u, and its share of the group
+int di_light_pick(int group, float u, out float share)
+{
+    vec4 g0 = di_texel(di_group_row(group), 0);
+    int first = int(g0.x), count = int(g0.y);
+    share = 1.0;
+    if (count <= 1)
+        return first;
+    int low = 0, high = count - 1;
+    while (low < high)
+    {
+        int middle = (low + high) >> 1;
+        if (di_texel(first + middle, 3).w > u)
+            high = middle;
+        else
+            low = middle + 1;
+    }
+    share = di_texel(first + low, 4).x;
+    return first + low;
+}
+
+// ---------- the reservoirs
+
+struct DiReservoir
+{
+    int row;
+    vec2 xi;
+    float m, w;
+};
+
+DiReservoir di_read(vec4 t)
+{
+    if (t.x < 0.0)
+        return DiReservoir(-1, vec2(0.0), 0.0, 0.0);
+    int packed = int(t.x + 0.5);
+    return DiReservoir(packed >> 5, t.yz, float(packed & 31), max(t.w, 0.0));
+}
+
+vec4 di_write(DiReservoir r)
+{
+    return r.row >= 0 && r.w > 0.0 ? vec4(float(r.row * 32 + int(r.m)), r.xi, r.w) : vec4(-1.0, 0.0, 0.0, 0.0);
+}
+
+// RIS over the mixture's candidates and the suns at p: its sample, W, M = 1; target its unshadowed luminance
+DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, inout uint h, out float target)
+{
+    DiReservoir r = DiReservoir(-1, vec2(0.0), 1.0, 0.0);
+    float w_sum = 0.0;
+    target = 0.0;
+    if ((pass.di_power.x + pass.di_power.y) > 0.0)
+    {
+        di_cell_read(p + n * 0.02);
+        for (int k = 0; k < DI_CANDIDATES; k++)
+        {
+            float u = random(h), v = random(h);
+            vec2 xi = vec2(random(h), random(h));
+            int group = di_group_pick(u);
+            if (group < 0)
+                continue;
+            float share;
+            int row = di_light_pick(group, v, share);
+            float chance = di_group_chance(group) * share;
+            if (chance <= 0.0)
+                continue;
+            float t = luminance_of(di_light(row, p, n, shaded, xi, receiver));
+            if (t <= 0.0)
+                continue;
+            float w = t / (float(DI_CANDIDATES) * chance);
+            w_sum += w;
+            if (random(h) * w_sum < w)
+            {
+                r.row = row;
+                r.xi = xi;
+                target = t;
+            }
+        }
+    }
+    // (the suns: one candidate each, a technique of their own)
+    for (int s = 0; s < pass.di_counts.x; s++)
+    {
+        vec2 xi = vec2(random(h), random(h));
+        int row = pass.di.y + s;
+        float t = luminance_of(di_light(row, p, n, shaded, xi, receiver));
+        if (t <= 0.0)
+            continue;
+        w_sum += t;
+        if (random(h) * w_sum < t)
+        {
+            r.row = row;
+            r.xi = xi;
+            target = t;
+        }
+    }
+    r.w = target > 0.0 ? w_sum / target : 0.0;
+    if (target <= 0.0)
+        r.row = -1;
+    return r;
+}
+
+// other merged into r (w_sum its running sum, target its sample's at p), its count at most most
+void di_merge(inout DiReservoir r, inout float w_sum, inout float target, DiReservoir other, float most, vec3 p,
+    vec3 n, vec3 shaded, int receiver, inout uint h)
+{
+    float m = min(other.m, most);
+    if (other.row < 0 || m <= 0.0)
+        return;
+    r.m += m;
+    float t = luminance_of(di_light(other.row, p, n, shaded, other.xi, receiver));
+    float w = t * other.w * m;
+    if (w <= 0.0)
+        return;
+    w_sum += w;
+    if (random(h) * w_sum < w)
+    {
+        r.row = other.row;
+        r.xi = other.xi;
+        target = t;
+    }
+}
+
+// ---------- the kernel
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    if ((pass.control.w & DI_GRID) != 0)
+    {
+        result = di_grid_texel(pixel);
+        return;
+    }
+    if ((pass.control.w & GRADIENT) != 0)
+        pixel = lt_gradient_pixel_in(pixel, pass.history.y);
+    uvec4 words = texelFetch(inputs, pixel, 0);
+    vec3 n = unfold(unpackSnorm2x16(words.x));
+    vec3 shaded = unfold(unpackSnorm2x16(texelFetch(guides, pixel, 0).x));
+    if (dot(shaded, shaded) < 0.5 || dot(shaded, n) < 0.0)
+        shaded = n;
+    vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
+    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+    vec3 ray = normalize(pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y);
+    vec3 p = pass.camera[0].xyz + ray * uintBitsToFloat(words.z);
+    bool present = (words.y & INPUT_PRESENT) != 0u;
+    int receiver = int(words.w);
+    ivec2 q;
+    if ((pass.control.w & RESERVOIR) != 0)
+    {
+        // (RIS, merged with the frame before's at the same surface)
+        result = vec4(-1.0, 0.0, 0.0, 0.0);
+        if (!present)
+            return;
+        uint h = seed(pixel, 11u);
+        float target;
+        DiReservoir r = di_ris(p, n, shaded, receiver, h, target);
+        float w_sum = r.row >= 0 ? target * r.w : 0.0;
+        if ((pass.control.w & RESET) == 0 && reproject(p, n, words.w, q))
+        {
+            DiReservoir before = di_read(texelFetch(reservoirs, q, 0));
+            // (the light's row now, by its stable id: none, the history dropped, not merged as dark)
+            if (before.row >= DI_DYNAMIC_ROW)
+                before.row = int(di_texel(before.row, 7).x);
+            if (before.row >= 0)
+                di_merge(r, w_sum, target, before, max(DI_M_CAP - r.m, 0.0), p, n, shaded, receiver, h);
+        }
+        r.w = r.row >= 0 && target > 0.0 && r.m > 0.0 ? w_sum / (r.m * target) : 0.0;
+        result = di_write(r);
+        return;
+    }
+    result = vec4(0.0);
+    if (!present)
+        return;
+    vec3 lit = vec3(0.0);
+    {
+        uint h = seed(pixel, 12u);
+        DiReservoir r;
+        float target = 0.0, w_sum = 0.0;
+        // (the reservoirs reused spatially, but at the denoiser's gradient pixels and in its re-shade: RIS alone)
+        if ((pass.di.x & DI_REUSE) != 0 && (pass.control.w & GRADIENT) == 0 &&
+            !lt_gradient_pixel(pixel, pass.history.y))
+        {
+            r = DiReservoir(-1, vec2(0.0), 0.0, 0.0);
+            float distance = uintBitsToFloat(words.z);
+            for (int k = 0; k <= DI_NEIGHBOURS; k++)
+            {
+                ivec2 at = pixel;
+                if (k > 0)
+                {
+                    float angle = random(h) * 6.2831853, reach = 2.0 + random(h) * 12.0;
+                    at = pixel + ivec2(round(vec2(cos(angle), sin(angle)) * reach));
+                    if (any(lessThan(at, pass.corners.xy)) || any(greaterThanEqual(at, pass.corners.zw)))
+                        continue;
+                    uvec4 there = texelFetch(inputs, at, 0);
+                    if ((there.y & INPUT_PRESENT) == 0u || abs(uintBitsToFloat(there.z) - distance) > 0.1 * distance ||
+                        dot(unfold(unpackSnorm2x16(there.x)), n) < 0.9)
+                        continue;
+                }
+                di_merge(r, w_sum, target, di_read(texelFetch(reservoirs, at, 0)), DI_M_CAP, p, n, shaded, receiver,
+                    h);
+            }
+            r.w = r.row >= 0 && target > 0.0 && r.m > 0.0 ? w_sum / (r.m * target) : 0.0;
+        }
+        else
+        {
+            uint g = seed(pixel, 13u);
+            r = di_ris(p, n, shaded, receiver, g, target);
+        }
+        // (the one shadow ray)
+        if (r.row >= 0 && r.w > 0.0)
+        {
+            vec3 f = di_light(r.row, p, n, shaded, r.xi, receiver);
+            if (luminance_of(f) > 0.0)
+                lit += f * r.w * ((pass.control.w & VISIBILITY) != 0 ? di_seen() : 1.0);
+        }
+    }
+    // (a level the lightmap lights: the suns' lightmap share less what a dynamic object blocks, as before; lit live,
+    // the suns are the list's)
+    if ((pass.lights.z & LIGHTS_REAL) == 0 && receiver == 0 && pass.lights.y > 0)
+    {
+        bool fresh = (pass.control.w & (RESET | GRADIENT)) == RESET || !reproject(p, n, words.w, q);
+        lit += sun_cmax(n) - sun_share(p, n, pixel, fresh ? SUN_FIRST : 1);
+    }
+    vec3 mean = vec3(0.0);
+    float count = 0.0;
+    if (pass.control.x > 1 && (pass.control.w & RESET) == 0 && reproject(p, n, words.w, q))
+    {
+        vec4 old = texelFetch(history_image, q, 0);
+        mean = old.rgb;
+        count = old.a;
+    }
+    count = min(count + 1.0, float(pass.control.x));
+    mean += (lit - mean) / count;
+    result = vec4(mean, count);
+}
