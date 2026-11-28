@@ -43,7 +43,9 @@
 // or its id is new) the history is dropped, never merged as a light gone dark, so that a light entering or leaving
 // the candidate set is never read as light changing. The targets are unshadowed (the light at the pixel by its
 // bump-mapped normal): the main draw reuses the reservoir and 3 neighbours' on a like surface and traces the one
-// shadow ray of the final sample. Rays a pixel: 2 (the pick's visibility, the final sample's), against about 15 for
+// shadow ray of the final sample. One reservoir a kind of light (the reservoirs' left half: the level's light sources
+// and suns; the right: the dynamic lights), each its own sample. Rays a pixel: 4 (each kind's pick and its history's
+// validation; the main draw shades with the visibility found), against about 15 for
 // the samplers it replaces. The merges' MIS is the balance heuristic over the techniques merged, by their counts M
 // (Bitterli et al. 2020's unbiased weights; pairwise between the pixel and each neighbour): the history's targets on
 // the frame before's surface by the frame before's record of the light (texel 7's y), a neighbour's on its own
