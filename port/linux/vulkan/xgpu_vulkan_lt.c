@@ -115,6 +115,10 @@ struct lt_params
 	int32_t di_counts[4];
 	float di_grid[4];
 	float di_power[4];
+	/* (the grid's cells along each axis and all of them; the frame
+	before's grid's first row) */
+	int32_t di_dims[4];
+	int32_t di_before_grid;
 };
 _Static_assert(LT_PARAMS_OFFSET + sizeof(struct lt_params) <= 192 * 16, "the parameters within the uniforms");
 _Static_assert(LT_PARAMS_OFFSET + sizeof(struct lt_params) <= 1536, "the parameters before the indirect light's");
@@ -194,6 +198,7 @@ enum
 	LT_DI_EMITTERS = 2,
 	LT_DI_REUSE = 4,
 	LT_DI_SUNS = 8,
+	LT_DI_GRID_FRESH = 16,
 };
 /* the objects' own lamps this frame (xgpu_vulkan_lt_object_lamps) in the
 table's last rows, from LT_OBJECT_LAMP_ROW (lt/e1.frag's OBJECT_LAMP_ROW),
@@ -2205,8 +2210,14 @@ its row now (texel 7, -1 none), by which the reservoirs keep their light. */
 #define LT_DI_CELL_TEXELS 8
 /* the share of candidates drawn by the classes' power, not the cell's */
 #define LT_DI_GLOBAL 0.1f
-/* the grid's first cell (world units) */
-#define LT_DI_FIRST_CELL 1.0f
+/* the grid: over the level's light sources and LT_DI_MARGIN past them, its
+cells as small as LT_DI_CELLS of them let them be, no less than
+LT_DI_CELL_LEAST (without light sources: LT_DI_REACH about the camera,
+snapped to LT_DI_SNAP so that it seldom moves) */
+#define LT_DI_MARGIN 24.0f
+#define LT_DI_CELL_LEAST 2.0f
+#define LT_DI_REACH 256.0f
+#define LT_DI_SNAP 128.0f
 #define LT_DI_KIND_TRIANGLE 4
 #define LT_DI_KIND_ENV 5
 /* a row of a sun's angular diameter past this is the sky's dome: the
@@ -2234,7 +2245,56 @@ static struct
 	groups and power; whether it changed this frame */
 	int static_version, static_group_count, static_changed;
 	float static_power;
+	/* the level's light sources' box; the grid (its low corner, cell,
+	cells), whether it moved this frame */
+	float static_low[3], static_high[3];
+	float grid_low[3], grid_size;
+	int grid_dims[3];
 } lt_di;
+
+/* the grid's box: over the level's light sources, else about the camera;
+whether it is not the frame before's */
+static int lt_di_grid(const float eye[3], int emitters)
+{
+	float low[3], high[3], size;
+	int axis, dims[3], moved = 0;
+
+	for (axis = 0; axis < 3; axis++)
+	{
+		if (emitters)
+		{
+			low[axis] = lt_di.static_low[axis] - LT_DI_MARGIN;
+			high[axis] = lt_di.static_high[axis] + LT_DI_MARGIN;
+		}
+		else
+		{
+			low[axis] = floorf((eye[axis] - LT_DI_REACH) / LT_DI_SNAP) * LT_DI_SNAP;
+			high[axis] = low[axis] + 2.0f * LT_DI_REACH + LT_DI_SNAP;
+		}
+	}
+	for (size = LT_DI_CELL_LEAST;; size *= 1.125f)
+	{
+		long all = 1;
+
+		for (axis = 0; axis < 3; axis++)
+		{
+			dims[axis] = (int)ceilf((high[axis] - low[axis]) / size);
+			dims[axis] = dims[axis] < 1 ? 1 : dims[axis];
+			all *= dims[axis];
+		}
+		if (all <= LT_DI_CELLS)
+			break;
+	}
+	for (axis = 0; axis < 3; axis++)
+	{
+		moved |= low[axis] != lt_di.grid_low[axis] || dims[axis] != lt_di.grid_dims[axis];
+		lt_di.grid_low[axis] = low[axis];
+		lt_di.grid_dims[axis] = dims[axis];
+	}
+	moved |= size != lt_di.grid_size;
+	lt_di.grid_size = size;
+	return moved;
+}
 
 /* as at the start (a restart, a checkpoint put back): no frame before, the
 level's set uploaded again */
@@ -2246,6 +2306,7 @@ static void lt_di_reset(void)
 	lt_di.static_version = 0;
 	lt_di.static_group_count = 0;
 	lt_di.static_power = 0.0f;
+	lt_di.grid_size = 0.0f;
 	lt.di_reservoirs_valid = 0;
 }
 
@@ -2398,6 +2459,17 @@ static void lt_di_statics(void)
 	}
 	lt_di.static_group_count = groups;
 	lt_di.static_power = lt_di_shares(lt_di.static_groups, groups);
+	for (group = 0; group < 3; group++)
+	{
+		lt_di.static_low[group] = 1.0e30f;
+		lt_di.static_high[group] = -1.0e30f;
+	}
+	for (group = 0; group < groups; group++)
+		if (lt_di.static_groups[group][0][2] > 0.0f)
+		{
+			lt_di_box_add(lt_di.static_low, lt_di.static_high, lt_di.static_groups[group][1]);
+			lt_di_box_add(lt_di.static_low, lt_di.static_high, lt_di.static_groups[group][2]);
+		}
 	xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN, 0, 0, LT_TABLE_TEXELS, (uint32_t)count, 1, lt_di.statics,
 		LT_TABLE_TEXELS * 16, LT_TABLE_TEXELS * (uint32_t)count * 16);
 	xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN, LT_DI_STATIC_GROUP_ROW, 0, LT_TABLE_TEXELS, (uint32_t)groups, 1,
@@ -2566,9 +2638,14 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 		xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN + 7, (uint32_t)(LT_DI_DYNAMIC_ROW + before *
 			LT_DI_DYNAMIC_LIGHTS), 0, 1, (uint32_t)before_count, 1, now, 16, 16 * (uint32_t)before_count);
 	}
-	lt_di.had = 1;
 	emitters = params->emitter_counts[3] > 0 && lt_di.static_group_count > 0;
-	params->di[0] = LT_DI_ON | (emitters ? LT_DI_EMITTERS : 0) | (suns ? LT_DI_SUNS : 0);
+	{
+		int moved = lt_di_grid(pass->camera[0], emitters);
+
+		params->di[0] = LT_DI_ON | (emitters ? LT_DI_EMITTERS : 0) | (suns ? LT_DI_SUNS : 0) |
+			(moved || !lt_di.had || lt_di.static_changed ? LT_DI_GRID_FRESH : 0);
+	}
+	lt_di.had = 1;
 	params->di[1] = base;
 	params->di[2] = group_base;
 	params->di[3] = parity * LT_DI_CELLS;
@@ -2576,7 +2653,12 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	params->di_counts[1] = count;
 	params->di_counts[2] = emitters ? lt_di.static_group_count : 0;
 	params->di_counts[3] = groups;
-	lt_set(params->di_grid, pass->camera[0][0], pass->camera[0][1], pass->camera[0][2], LT_DI_FIRST_CELL);
+	lt_set(params->di_grid, lt_di.grid_low[0], lt_di.grid_low[1], lt_di.grid_low[2], 1.0f / lt_di.grid_size);
+	params->di_dims[0] = lt_di.grid_dims[0];
+	params->di_dims[1] = lt_di.grid_dims[1];
+	params->di_dims[2] = lt_di.grid_dims[2];
+	params->di_dims[3] = lt_di.grid_dims[0] * lt_di.grid_dims[1] * lt_di.grid_dims[2];
+	params->di_before_grid = before * LT_DI_CELLS;
 	lt_set(params->di_power, emitters ? lt_di.static_power : 0.0f, dynamic_power, LT_DI_GLOBAL, 0.0f);
 	/* (the grid: drawn, then copied into the table at the parity's rows) */
 	lt.di_grid_image = lt_image(lt.di_grid_image, XGPU_VULKAN_FORMAT_RGBA32F, LT_TABLE_WIDTH, LT_TABLE_HEIGHT);

@@ -146,12 +146,15 @@ layout(set = 0, binding = 1, std140) uniform Pass
 #ifdef LT_DI
     // the unified direct light (the default; HALO_LT_DI=old off, lt/di.glsl): x its DI_* flags, y the frame's dynamic lights' first
     // row, z its dynamic groups' first row, w its grid's first row; x the suns, y the dynamic lights, z the level's
-    // groups, w the dynamic groups; the grid's middle (the camera) and its first cell's size; the classes' power
+    // groups, w the dynamic groups; the grid's low corner and 1 / its cell's size; the classes' power
     // (the level's, the frame's), the share of candidates drawn by it
     ivec4 di;
     ivec4 di_counts;
     vec4 di_grid;
     vec4 di_power;
+    // (x, y, z the grid's cells along each axis, w all of them; and the frame before's grid's first row)
+    ivec4 di_dims;
+    int di_before_grid;
 #endif
 #ifdef LT_INDIRECT
     // (the indirect light's and reflections' kernel, lt/indirect.glsl: xgpu_vulkan_lt_indirect.c's struct

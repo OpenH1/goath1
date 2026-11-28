@@ -63,14 +63,12 @@
 #define DI_EMITTERS 2
 #define DI_REUSE 4
 #define DI_SUNS 8
+// (the grid begun again: a new level set, new bounds, no frame before)
+#define DI_GRID_FRESH 16
 // control.w's: the grid drawn
 #define DI_GRID 8192
 
-const ivec3 DI_DIMS = ivec3(32, 32, 8);
-const ivec3 DI_HALF = ivec3(16, 16, 4);
-// (cells a doubling of the distance from the camera: 16 cells to 1024 wu across, 4 to 256 wu up)
-const vec3 DI_ALPHA = vec3(1.6, 1.6, 0.5);
-
+// (the grid: pass.di_grid's low corner and 1 / its cell's size, pass.di_dims its cells along each axis)
 vec4 di_texel(int row, int t)
 {
     return texelFetch(light_table, ivec2(DI_COLUMN + t, row), 0);
@@ -225,23 +223,13 @@ float di_seen()
 
 // ---------- the grid
 
-// a cell's edge k (from -half to half) along an axis, from the camera
-float di_edge(int k, int axis)
-{
-    if (k <= -DI_HALF[axis])
-        return -1.0e6;
-    if (k >= DI_HALF[axis])
-        return 1.0e6;
-    float a = abs(float(k));
-    return sign(float(k)) * pass.di_grid.w * (exp2(a / DI_ALPHA[axis]) - 1.0);
-}
-
+// p's cell (-1 off the grid)
 int di_cell(vec3 p)
 {
-    vec3 o = p - pass.di_grid.xyz;
-    vec3 k = sign(o) * DI_ALPHA * log2(1.0 + abs(o) / pass.di_grid.w);
-    ivec3 c = clamp(ivec3(floor(k)) + DI_HALF, ivec3(0), DI_DIMS - 1);
-    return c.x + DI_DIMS.x * (c.y + DI_DIMS.y * c.z);
+    ivec3 c = ivec3(floor((p - pass.di_grid.xyz) * pass.di_grid.w));
+    if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, pass.di_dims.xyz)))
+        return -1;
+    return c.x + pass.di_dims.x * (c.y + pass.di_dims.y * c.z);
 }
 
 // a group's weight in a cell's box (low, high)
@@ -265,18 +253,49 @@ float di_group_weight(int group, vec3 low, vec3 high)
     return g0.z / max(d2, max(dot(half_extent, half_extent), 0.01));
 }
 
-// DI_GRID's texel (x from GRID_COLUMN, y the cell from the parity's first row): the 2 strongest of its groups
+// the share of DI_GRID_RAYS rays from points of a cell's box to points of a group's lights that the structure lets
+// through, no less than DI_GRID_FLOOR (a light behind a wall is seldom drawn for the room it does not light, never
+// never: the mixture's density stays exact), as the old pass's once-a-set visibility pre-pass, here every frame
+int di_light_pick(int group, float u, out float share);
+#define DI_GRID_RAYS 2
+#define DI_GRID_FLOOR 0.02
+#define DI_GRID_BLEND 0.125
+float di_group_seen(int group, vec3 low, vec3 high, inout uint h)
+{
+    vec4 g0 = di_texel(di_group_row(group), 0);
+    float seen = 0.0;
+    for (int k = 0; k < DI_GRID_RAYS; k++)
+    {
+        vec3 a = low + vec3(random(h), random(h), random(h)) * (high - low);
+        float share;
+        int row = di_light_pick(group, random(h), share);
+        vec4 t0 = di_texel(row, 0), t4 = di_texel(row, 4);
+        vec3 b = t0.xyz;
+        if (int(t4.w) == DI_KIND_TRIANGLE)
+        {
+            vec4 t1 = di_texel(row, 1), t2 = di_texel(row, 2);
+            float s = sqrt(random(h)), v = random(h);
+            b += t1.xyz * (s * (1.0 - v)) + t2.xyz * (s * v);
+        }
+        vec3 d = b - a;
+        float length_to = length(d);
+        seen += length_to <= 0.05 ? 1.0 :
+            visible_by(a, d / length_to, length_to - 0.02, -1, 0xffffffffu, RT_MASK_STRUCTURE);
+    }
+    return max(seen / float(DI_GRID_RAYS), DI_GRID_FLOOR);
+}
+
+// DI_GRID's texel (x from GRID_COLUMN, y the cell from the parity's first row): the 2 strongest of its groups, each
+// by the share of it the cell sees
 vec4 di_grid_texel(ivec2 at)
 {
     int t = at.x - GRID_COLUMN, cell = at.y - pass.di.w;
-    ivec3 c = ivec3(cell % DI_DIMS.x, (cell / DI_DIMS.x) % DI_DIMS.y, cell / (DI_DIMS.x * DI_DIMS.y));
-    vec3 low = pass.di_grid.xyz + vec3(di_edge(c.x - DI_HALF.x, 0), di_edge(c.y - DI_HALF.y, 1),
-        di_edge(c.z - DI_HALF.z, 2));
-    vec3 high = pass.di_grid.xyz + vec3(di_edge(c.x - DI_HALF.x + 1, 0), di_edge(c.y - DI_HALF.y + 1, 1),
-        di_edge(c.z - DI_HALF.z + 1, 2));
-    // (the outer cells reach far; their boxes kept finite for the weights)
-    low = max(low, pass.di_grid.xyz - 4096.0);
-    high = min(high, pass.di_grid.xyz + 4096.0);
+    if (cell >= pass.di_dims.w)
+        return vec4(-1.0, 0.0, -1.0, 0.0);
+    ivec3 c = ivec3(cell % pass.di_dims.x, (cell / pass.di_dims.x) % pass.di_dims.y,
+        cell / (pass.di_dims.x * pass.di_dims.y));
+    float size = 1.0 / pass.di_grid.w;
+    vec3 low = pass.di_grid.xyz + vec3(c) * size, high = low + size;
     vec4 best = vec4(-1.0, 0.0, -1.0, 0.0);
     for (int pass_ = 0; pass_ < 2; pass_++)
     {
@@ -294,6 +313,31 @@ vec4 di_grid_texel(ivec2 at)
                 best.zw = vec2(float(group), w);
         }
     }
+    uint h = uint(cell) * 9277u + uint(t) * 1973u + uint(pass.history.y) * 26699u + 0x2545u;
+    hash_next(h);
+    // (each group's seen share averaged over the frames where the frame before's texel had it: the grid's cells
+    // fixed in the world, the weights steady from frame to frame; begun again where the grid is new)
+    vec4 before = (pass.di.x & DI_GRID_FRESH) != 0 ? vec4(-1.0, 0.0, -1.0, 0.0) :
+        texelFetch(light_table, ivec2(at.x, pass.di_before_grid + cell), 0);
+    for (int k = 0; k < 2; k++)
+    {
+        float group = k == 0 ? best.x : best.z, w = k == 0 ? best.y : best.w;
+        if (group < 0.0 || w <= 0.0)
+            continue;
+        float seen = di_group_seen(int(group), low, high, h), kept = -1.0;
+        if (before.x == group && before.y > 0.0)
+            kept = before.y;
+        else if (before.z == group && before.w > 0.0)
+            kept = before.w;
+        // (the weight before is the same group's unseen weight by its seen share: the share back from it where the
+        // group's light is unchanged, the static's)
+        if (kept > 0.0 && group < float(DI_DYNAMIC_GROUP))
+            seen = mix(clamp(kept / w, DI_GRID_FLOOR, 1.0), seen, DI_GRID_BLEND);
+        if (k == 0)
+            best.y = w * seen;
+        else
+            best.w = w * seen;
+    }
     return best;
 }
 
@@ -304,8 +348,18 @@ float di_cell_total;
 
 void di_cell_read(vec3 p)
 {
-    int row = pass.di.w + di_cell(p);
+    int cell = di_cell(p);
     di_cell_total = 0.0;
+    if (cell < 0)
+    {
+        for (int k = 0; k < DI_SLOTS; k++)
+        {
+            di_cell_g[k] = -1;
+            di_cell_w[k] = 0.0;
+        }
+        return;
+    }
+    int row = pass.di.w + cell;
     for (int t = 0; t < DI_CELL_TEXELS; t++)
     {
         vec4 e = texelFetch(light_table, ivec2(GRID_COLUMN + t, row), 0);
