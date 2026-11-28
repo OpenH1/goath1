@@ -144,7 +144,7 @@ layout(set = 0, binding = 1, std140) uniform Pass
     ivec4 emitter_counts;
     ivec4 emitter_bases;
 #ifdef LT_DI
-    // the unified direct light (HALO_LT_DI=unified, lt/di.glsl): x its DI_* flags, y the frame's dynamic lights' first
+    // the unified direct light (the default; HALO_LT_DI=old off, lt/di.glsl): x its DI_* flags, y the frame's dynamic lights' first
     // row, z its dynamic groups' first row, w its grid's first row; x the suns, y the dynamic lights, z the level's
     // groups, w the dynamic groups; the grid's middle (the camera) and its first cell's size; the classes' power
     // (the level's, the frame's), the share of candidates drawn by it
@@ -1163,7 +1163,7 @@ vec4 emitter_visibility(ivec2 at)
 #ifdef LT_INDIRECT
 #include "indirect.glsl"
 #elif defined(LT_DI)
-// (HALO_LT_DI=unified: the unified direct light's kernel, its own main)
+// (the default; HALO_LT_DI=old off: the unified direct light's kernel, its own main)
 #include "di.glsl"
 #else
 void main()

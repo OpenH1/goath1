@@ -106,7 +106,7 @@ struct lt_params
 	float emitter_grid[4];
 	int32_t emitter_counts[4];
 	int32_t emitter_bases[4];
-	/* the unified direct light (HALO_LT_DI=unified, lt/di.glsl; lt_di_*):
+	/* the unified direct light (the default; HALO_LT_DI=old off, lt/di.glsl; lt_di_*):
 	its LT_DI_* flags, the frame's dynamic lights', dynamic groups' and
 	grid's first rows; the suns, dynamic lights, level's groups, dynamic
 	groups; the grid's middle and first cell; the classes' power and the
@@ -347,7 +347,7 @@ static struct
 	float emitter_grid[4];
 	int32_t emitter_counts[4], emitter_bases[4];
 	int emitter_solved;
-	/* the unified direct light (HALO_LT_DI=unified, lt_di_*): on, its
+	/* the unified direct light (the default; HALO_LT_DI=old off, lt_di_*): on, its
 	kernel and pipeline, the grid's image (drawn, then copied into the
 	table), whether its reservoirs are this one's */
 	int di_on, di_prepared, di_reservoirs_valid;
@@ -681,7 +681,7 @@ static int lt_shaders(void)
 	lt.pass.samples = 1;
 	lt.copy = lt.pass;
 	lt.copy.color_format = XGPU_VULKAN_FORMAT_RGBA16F;
-	/* (the unified direct light's kernel, HALO_LT_DI=unified) */
+	/* (the unified direct light's kernel, the default; HALO_LT_DI=old off) */
 	lt.di_fragment = xgpu_vulkan_lt_kernel("e1_di.frag");
 	lt.di_pass = lt.pass;
 	lt.di_pass.pixel_shader = lt.di_fragment;
@@ -840,14 +840,18 @@ static void lt_settings(void)
 	/* (HALO_LT_REUSE=0: RIS alone each frame, no reservoirs kept: unbiased,
 	the reuse's check) */
 	lt.reuse_on = !getenv("HALO_LT_REUSE") || strcmp(getenv("HALO_LT_REUSE"), "0");
-	/* (HALO_LT_DI=unified: the unified direct light, lt/di.glsl, in place of
-	the flashlight's path, the heroes, the punctual and the light sources'
-	ReSTIR and the object lamps' RIS) */
+	/* (the unified direct light, lt/di.glsl, in place of the flashlight's
+	path, the heroes, the punctual and the light sources' ReSTIR and the
+	object lamps' RIS: the pass's own; HALO_LT_DI=old, comparing: those) */
 	given = getenv("HALO_LT_DI");
-	if ((given && !strcmp(given, "unified")) != lt.di_on)
-		host_logf(HOST_LOG_INFO, "vulkan: light transport: the unified direct light %s", given &&
-			!strcmp(given, "unified") ? "on" : "off");
-	lt.di_on = given && !strcmp(given, "unified");
+	{
+		int on = !(given && !strcmp(given, "old"));
+
+		if (on != lt.di_on)
+			host_logf(on ? HOST_LOG_INFO : HOST_LOG_WARN, "vulkan: light transport: the unified direct light %s",
+				on ? "on" : "off (HALO_LT_DI=old, comparing)");
+		lt.di_on = on;
+	}
 	for (kind = 0; kind < LT_KINDS_SCALED; kind++)
 	{
 		lt.kind_scale[kind] = -1.0f;
@@ -1496,7 +1500,7 @@ static int lt_di_find(uint64_t key)
 	return -1;
 }
 
-/* (HALO_LT_DI=unified: each window's lamps the frame before as they were,
+/* (the default; HALO_LT_DI=old off: each window's lamps the frame before as they were,
 and their keys (owner, index in the world), for the halves matched by
 them: lt_object_lamp_halves) */
 static float lt_object_lamp_was[4][LT_OBJECT_LAMPS * 4][4];
@@ -1530,7 +1534,7 @@ static void lt_object_lamp_halves(int count)
 	if (count > 0)
 		memcpy(rows[1], lt_object_lamp_texels, sizeof(float) * 4 * 4 * (size_t)count);
 	rows[0][0][0] = (float)count;
-	/* (HALO_LT_DI=unified: the frame before's half matched to this frame's
+	/* (the default; HALO_LT_DI=old off: the frame before's half matched to this frame's
 	lamps by their keys, so that a lamp entering or leaving the list the
 	game sends (its 512 that matter most to the view) is not read as its
 	light changing (~/dev/rt2-unified-design.md's flicker addendum): each of
@@ -2176,7 +2180,7 @@ void xgpu_vulkan_lt_reshade(struct xgpu_vulkan_image *into, const struct xgpu_wo
 		&lt.pass, previous_inputs, lt.means[lt.current], previous_inputs, previous_guides, NULL);
 }
 
-/* ---------- the unified direct light (HALO_LT_DI=unified; lt/di.glsl, its
+/* ---------- the unified direct light (the default; HALO_LT_DI=old off; lt/di.glsl, its
 layout and estimator; ~/dev/rt2-unified-design.md section 2A, plan step 5).
 ONE list: every light a record of LT_TABLE_TEXELS texels in the table's
 columns from LT_DI_COLUMN (the level's light sources' triangles once a set;
@@ -2657,7 +2661,7 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	/* (W2: every other light, from the light table) */
 	lt.ids_frame = (unsigned long)pass->history[1];
 	lt_table(cells, block, light ? lt_flashlight_index(cells, block) : -1, &params);
-	/* (the unified direct light, HALO_LT_DI=unified: its kernel made the
+	/* (the unified direct light, the default; HALO_LT_DI=old off: its kernel made the
 	first time it is asked for; its list, groups and grid each frame) */
 	if (lt.di_on && !lt.di_prepared && lt.di_fragment)
 	{
@@ -2746,8 +2750,9 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 				with the frame before's by the lights' stable ids) */
 				if (unified)
 				{
-					reservoir_params.control[3] = LT_RESERVOIR | (start || !lt.di_reservoirs_valid ||
-						!lt.previous_valid || lt_di.static_changed ? LT_RESET : 0);
+					/* (its one shadow ray here: the frame's VISIBILITY) */
+					reservoir_params.control[3] = LT_RESERVOIR | (params.control[3] & LT_VISIBILITY) |
+						(start || !lt.di_reservoirs_valid || !lt.previous_valid || lt_di.static_changed ? LT_RESET : 0);
 					lt_pass_draw(reservoirs, rectangle, pass, &reservoir_params, &lt.di_pass, inputs, history,
 						lt.previous, lt.guides, before);
 					params.di[0] |= LT_DI_REUSE;
