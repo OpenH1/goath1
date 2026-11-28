@@ -2567,7 +2567,7 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	int parity, before, base, group_base, count = 0, groups = 0, suns = 0, row, index, statics, most;
 	int real = (params->lights[2] & LT_LIGHTS_REAL) != 0, emitters;
 	uint64_t *keys;
-	float importance;
+	float importance, dynamic_importance;
 	int32_t rectangle[4];
 
 	if (!lt.table || !xgpu_vulkan_pipeline_ready(&lt.di_pass))
@@ -2667,7 +2667,10 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 			lt_di_group(lt_di.groups[groups++], base + first, count - first, power, low, high, NULL, 0.0f);
 		}
 	}
-	importance = lt_di_shares(lt_di.groups, groups, pass->camera[0]);
+	/* (each kind its own shares: the level's light sources' and the
+	dynamic lights', each drawn by candidates of its own, lt/di.glsl) */
+	importance = lt_di_shares(lt_di.groups, statics, pass->camera[0]);
+	dynamic_importance = lt_di_shares(lt_di.groups + statics, groups - statics, pass->camera[0]);
 	/* (each row's row the frame before, texel 7's y, by its key: the
 	temporal merge's MIS weighs a sample by its light there too) */
 	lt_di_hash(lt_di.keys[before], lt_di.had ? lt_di.counts[before] : 0);
@@ -2720,7 +2723,7 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	params->di_dims[2] = lt_di.grid_dims[2];
 	params->di_dims[3] = lt_di.grid_dims[0] * lt_di.grid_dims[1] * lt_di.grid_dims[2];
 	params->di_before_grid = before * LT_DI_CELLS;
-	lt_set(params->di_power, importance, 0.0f, LT_DI_GLOBAL, 0.0f);
+	lt_set(params->di_power, importance, dynamic_importance, LT_DI_GLOBAL, 0.0f);
 	/* (the grid: drawn, then copied into the table at the parity's rows) */
 	lt.di_grid_image = lt_image(lt.di_grid_image, XGPU_VULKAN_FORMAT_RGBA32F, LT_TABLE_WIDTH, LT_TABLE_HEIGHT);
 	if (!lt.di_grid_image)
