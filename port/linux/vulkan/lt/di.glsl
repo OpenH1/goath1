@@ -651,6 +651,15 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
             di_take(merged, w_sum, chosen, r.row, r.xi, target, w_now, random(h));
             di_take(merged, w_sum, chosen, row_now, before.xi, t_now_before, w_before, random(h));
             merged.w = merged.row >= 0 && chosen > 0.0 ? w_sum / chosen : 0.0;
+            // (neither seen: a sample of weight 0 kept with the count, never the count dropped. A count that falls
+            // back to 1 whenever both samples are hidden depends on the visibility the weights depend on, and the
+            // M-weighted merge is unbiased only for counts that do not: a hidden sun's picks, frequent indoors, made
+            // a30's lamp-lit room 18% too bright)
+            if (merged.row < 0)
+            {
+                merged.row = r.row >= 0 ? r.row : row_now;
+                merged.xi = r.row >= 0 ? r.xi : before.xi;
+            }
             r = merged;
         }
     }
