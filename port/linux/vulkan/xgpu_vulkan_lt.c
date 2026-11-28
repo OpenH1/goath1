@@ -2770,6 +2770,14 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	if (!lt.prepared)
 	{
 		(void)xgpu_vulkan_pipeline_prepare(&lt.pass);
+		/* (the unified direct light's with it, so that the pass has it from
+		its first frames) */
+		lt_settings();
+		if (lt.di_on && lt.di_fragment)
+		{
+			(void)xgpu_vulkan_pipeline_prepare(&lt.di_pass);
+			lt.di_prepared = 1;
+		}
 		/* (the denoiser's made with it, so that both are there together) */
 		if (mode == XGPU_VULKAN_LT_DENOISE)
 			xgpu_vulkan_denoise_prepare();
