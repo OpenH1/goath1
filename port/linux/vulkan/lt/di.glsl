@@ -11,7 +11,8 @@
 // diameter, 6 the gel's origin (w 1: the flashlight's)), and for a triangle (DI_KIND_TRIANGLE): 0 its first corner,
 // 1 its first edge and area, 2 its second edge and owner x 4 + additive x 2 + two-sided (-1 a world emitter), 3 its
 // radiance and its share of its group up to and with it, 4 x its own share, w the kind. Texel 7: x the row this
-// light has the next frame (-1 none: the frame before's rows, written by the next frame).
+// light has the next frame (-1 none: the frame before's rows, written by the next frame), y its row the frame before
+// (-1 none).
 //   rows 0 to 8191        the level's light sources' triangles (once a set);
 //   rows 8192 + 1024 p    the frame's dynamic lights (p the frame's parity): the suns first (pass.di_counts.x of
 //                         them), then the dynamic lights' rows, the flashlight, the objects' lamps' triangles;
@@ -43,9 +44,11 @@
 // the candidate set is never read as light changing. The targets are unshadowed (the light at the pixel by its
 // bump-mapped normal): the main draw reuses the reservoir and 3 neighbours' on a like surface and traces the one
 // shadow ray of the final sample. Rays a pixel: 2 (the pick's visibility, the final sample's), against about 15 for
-// the samplers it replaces. The merges are weighted by M (Bitterli et al. 2020's biased combination): unbiased where
-// the neighbours' and the history's surfaces see the same lights, darker by the share of M whose sample is 0 here
-// otherwise (the surface tests keep that rare).
+// the samplers it replaces. The merges' MIS is the balance heuristic over the techniques merged, by their counts M
+// (Bitterli et al. 2020's unbiased weights; pairwise between the pixel and each neighbour): the history's targets on
+// the frame before's surface by the frame before's record of the light (texel 7's y), a neighbour's on its own
+// surface. Unbiased but for visibility reuse (a pick unseen where it was drawn weighs 0 where it is merged: the
+// light it would bring through a gap there is left out until the pixel's own RIS finds it).
 //
 // The denoiser's gradient pixels (lt_gradient_pixel) and its re-shade (GRADIENT; xgpu_vulkan_lt.c's lt_di_reshade
 // gives it the frame before's list parity and grid) use RIS alone, from the seed of the pixel and frame: the same
@@ -518,25 +521,57 @@ DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, inout uint h, out 
     return r;
 }
 
-// other merged into r (w_sum its running sum, target its sample's at p), its count at most most
-void di_merge(inout DiReservoir r, inout float w_sum, inout float target, DiReservoir other, float most, vec3 p,
-    vec3 n, vec3 shaded, int receiver, inout uint h)
+// a sample's target (its unshadowed light's luminance) at a point, by a row (-1: none, 0)
+float di_target(int row, vec2 xi, vec3 p, vec3 n, vec3 shaded, int receiver)
 {
-    float m = min(other.m, most);
-    if (other.row < 0 || m <= 0.0)
-        return;
-    r.m += m;
-    float t = luminance_of(di_light(other.row, p, n, shaded, other.xi, receiver));
-    float w = t * other.w * m;
+    return row >= 0 ? luminance_of(di_light(row, p, n, shaded, xi, receiver)) : 0.0;
+}
+
+// a row's row the frame before (the level's: the same; a dynamic light's by its stable id, texel 7's y; -1 none)
+int di_row_before(int row)
+{
+    return row < DI_DYNAMIC_ROW ? row : int(di_texel(row, 7).y);
+}
+
+// the balance heuristic's share of a technique with count m and target t against another's (m_other, t_other)
+float di_balance(float m, float t, float m_other, float t_other)
+{
+    float all = m * t + m_other * t_other;
+    return all > 0.0 ? m * t / all : 0.0;
+}
+
+// a candidate into the reservoir being built (w its GRIS weight: MIS share x target here x W)
+void di_take(inout DiReservoir r, inout float w_sum, inout float target, int row, vec2 xi, float t, float w, float u)
+{
     if (w <= 0.0)
         return;
     w_sum += w;
-    if (random(h) * w_sum < w)
+    if (u * w_sum < w)
     {
-        r.row = other.row;
-        r.xi = other.xi;
+        r.row = row;
+        r.xi = xi;
         target = t;
     }
+}
+
+// where pixel q was the frame before (the previous camera, its inputs' distance) and its geometric normal
+vec3 di_previous_point(ivec2 q, out vec3 normal)
+{
+    uvec4 before = texelFetch(previous_inputs, q, 0);
+    normal = unfold(unpackSnorm2x16(before.x));
+    vec2 plow = vec2(pass.previous_corners.xy), phigh = vec2(pass.previous_corners.zw);
+    vec2 screen = (vec2(q) + 0.5 - plow) * 2.0 / (phigh - plow) - 1.0;
+    vec3 d = normalize(pass.previous[1].xyz + pass.previous[2].xyz * screen.x + pass.previous[3].xyz * screen.y);
+    return pass.previous[0].xyz + d * uintBitsToFloat(before.z);
+}
+
+// this frame's point at a pixel (its inputs' words)
+vec3 di_point(ivec2 pixel, uvec4 words)
+{
+    vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
+    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+    vec3 ray = normalize(pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y);
+    return pass.camera[0].xyz + ray * uintBitsToFloat(words.z);
 }
 
 // ---------- the kernel
@@ -559,14 +594,29 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
     ivec2 q;
     if (reuse && (pass.control.w & RESET) == 0 && reproject(p, n, owner_word, q))
     {
-        float w_sum = r.row >= 0 ? target * r.w : 0.0;
         DiReservoir before = di_read(texelFetch(reservoirs, q, 0));
         // (the light's row now, by its stable id: none, the history dropped, not merged as dark)
-        if (before.row >= DI_DYNAMIC_ROW)
-            before.row = int(di_texel(before.row, 7).x);
-        if (before.row >= 0)
-            di_merge(r, w_sum, target, before, max(DI_M_CAP - r.m, 0.0), p, n, shaded, receiver, h);
-        r.w = r.row >= 0 && target > 0.0 && r.m > 0.0 ? w_sum / (r.m * target) : 0.0;
+        int row_now = before.row >= DI_DYNAMIC_ROW ? int(di_texel(before.row, 7).x) : before.row;
+        float m_before = min(before.m, max(DI_M_CAP - r.m, 0.0));
+        if (row_now >= 0 && m_before > 0.0)
+        {
+            // (the merge's MIS, the balance heuristic over the two techniques, this frame's RIS (count r.m) and the
+            // history (m_before): each sample's target at both, the history's on the frame before's surface by the
+            // frame before's record of its light; unbiased where the light moved (a lamp come nearer is not
+            // over-weighted, as the M-weighted merge did))
+            vec3 was_n, was_p = di_previous_point(q, was_n);
+            float t_now_before = di_target(row_now, before.xi, p, n, shaded, receiver);
+            float t_was_before = di_target(before.row, before.xi, was_p, was_n, shaded, receiver);
+            float t_was_now = r.row >= 0 ? di_target(di_row_before(r.row), r.xi, was_p, was_n, shaded, receiver) : 0.0;
+            float w_now = r.row >= 0 ? di_balance(r.m, target, m_before, t_was_now) * target * r.w : 0.0;
+            float w_before = di_balance(m_before, t_was_before, r.m, t_now_before) * t_now_before * before.w;
+            DiReservoir merged = DiReservoir(-1, vec2(0.0), r.m + m_before, 0.0);
+            float w_sum = 0.0, chosen = 0.0;
+            di_take(merged, w_sum, chosen, r.row, r.xi, target, w_now, random(h));
+            di_take(merged, w_sum, chosen, row_now, before.xi, t_now_before, w_before, random(h));
+            merged.w = merged.row >= 0 && chosen > 0.0 ? w_sum / chosen : 0.0;
+            r = merged;
+        }
     }
     return r;
 }
@@ -610,31 +660,57 @@ void main()
     {
         // (this frame's reservoir and, but at a gradient pixel, DI_NEIGHBOURS of its neighbours' on a like surface:
         // the same geometric normal within 25 degrees, the distance within 10%, the same owner, and the bump-mapped
-        // normal within 18 degrees (a groove's pixel and the flat floor beside it see different lights))
+        // normal within 18 degrees (a groove's pixel and the flat floor beside it see different lights)), merged by
+        // pairwise MIS (the balance heuristic between this pixel's and each neighbour's, each pair 1 / k)
         uint h = seed(pixel, 12u);
-        float target = 0.0, w_sum = 0.0, distance = uintBitsToFloat(words.z);
-        r = DiReservoir(-1, vec2(0.0), 0.0, 0.0);
-        for (int k = 0; k <= (reuse ? DI_NEIGHBOURS : 0); k++)
+        float distance = uintBitsToFloat(words.z);
+        DiReservoir own = di_read(texelFetch(reservoirs, pixel, 0));
+        float t_own = di_target(own.row, own.xi, p, n, shaded, receiver);
+        DiReservoir others[DI_NEIGHBOURS];
+        vec3 other_p[DI_NEIGHBOURS], other_n[DI_NEIGHBOURS], other_shaded[DI_NEIGHBOURS];
+        int found = 0;
+        for (int k = 0; k < (reuse ? DI_NEIGHBOURS : 0); k++)
         {
-            ivec2 at = pixel;
-            if (k > 0)
-            {
-                float angle = random(h) * 6.2831853, reach = 2.0 + random(h) * 12.0;
-                at = pixel + ivec2(round(vec2(cos(angle), sin(angle)) * reach));
-                if (any(lessThan(at, pass.corners.xy)) || any(greaterThanEqual(at, pass.corners.zw)))
-                    continue;
-                uvec4 there = texelFetch(inputs, at, 0);
-                if ((there.y & INPUT_PRESENT) == 0u || there.w != words.w ||
-                    abs(uintBitsToFloat(there.z) - distance) > 0.1 * distance ||
-                    dot(unfold(unpackSnorm2x16(there.x)), n) < 0.9)
-                    continue;
-                vec3 other_shaded = unfold(unpackSnorm2x16(texelFetch(guides, at, 0).x));
-                if (dot(other_shaded, other_shaded) < 0.5 || dot(other_shaded, shaded) < 0.95)
-                    continue;
-            }
-            di_merge(r, w_sum, target, di_read(texelFetch(reservoirs, at, 0)), DI_M_CAP, p, n, shaded, receiver, h);
+            float angle = random(h) * 6.2831853, reach = 2.0 + random(h) * 12.0;
+            ivec2 at = pixel + ivec2(round(vec2(cos(angle), sin(angle)) * reach));
+            if (any(lessThan(at, pass.corners.xy)) || any(greaterThanEqual(at, pass.corners.zw)))
+                continue;
+            uvec4 there = texelFetch(inputs, at, 0);
+            if ((there.y & INPUT_PRESENT) == 0u || there.w != words.w ||
+                abs(uintBitsToFloat(there.z) - distance) > 0.1 * distance)
+                continue;
+            vec3 geometric = unfold(unpackSnorm2x16(there.x));
+            vec3 bumped = unfold(unpackSnorm2x16(texelFetch(guides, at, 0).x));
+            if (dot(geometric, n) < 0.9 || dot(bumped, bumped) < 0.5 || dot(bumped, shaded) < 0.95)
+                continue;
+            DiReservoir other = di_read(texelFetch(reservoirs, at, 0));
+            if (other.row < 0 || other.m <= 0.0)
+                continue;
+            others[found] = other;
+            other_p[found] = di_point(at, there);
+            other_n[found] = geometric;
+            other_shaded[found] = dot(bumped, geometric) < 0.0 ? geometric : bumped;
+            found++;
         }
-        r.w = r.row >= 0 && target > 0.0 && r.m > 0.0 ? w_sum / (r.m * target) : 0.0;
+        float w_sum = 0.0, target = 0.0, m_own = 0.0, k_share = found > 0 ? 1.0 / float(found) : 1.0;
+        r = DiReservoir(-1, vec2(0.0), own.m, 0.0);
+        for (int k = 0; k < found; k++)
+        {
+            DiReservoir other = others[k];
+            float t_here = di_target(other.row, other.xi, p, n, shaded, receiver);
+            float t_there = di_target(other.row, other.xi, other_p[k], other_n[k], other_shaded[k], receiver);
+            float t_own_there = own.row >= 0 ? di_target(own.row, own.xi, other_p[k], other_n[k], other_shaded[k],
+                receiver) : 0.0;
+            m_own += k_share * di_balance(own.m, t_own, other.m, t_own_there);
+            di_take(r, w_sum, target, other.row, other.xi, t_here,
+                k_share * di_balance(other.m, t_there, own.m, t_here) * t_here * other.w, random(h));
+            r.m += other.m;
+        }
+        if (found == 0)
+            m_own = 1.0;
+        if (own.row >= 0)
+            di_take(r, w_sum, target, own.row, own.xi, t_own, m_own * t_own * own.w, random(h));
+        r.w = r.row >= 0 && target > 0.0 ? w_sum / target : 0.0;
     }
     else
         r = di_sample(pixel, p, n, shaded, receiver, words.w, false);

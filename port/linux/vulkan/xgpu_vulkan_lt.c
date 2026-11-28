@@ -2668,6 +2668,15 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 		}
 	}
 	importance = lt_di_shares(lt_di.groups, groups, pass->camera[0]);
+	/* (each row's row the frame before, texel 7's y, by its key: the
+	temporal merge's MIS weighs a sample by its light there too) */
+	lt_di_hash(lt_di.keys[before], lt_di.had ? lt_di.counts[before] : 0);
+	for (index = 0; index < count; index++)
+	{
+		int found = lt_di_find(keys[index]);
+
+		lt_di.rows[index][7][1] = found >= 0 ? (float)(LT_DI_DYNAMIC_ROW + before * LT_DI_DYNAMIC_LIGHTS + found) : -1.0f;
+	}
 	lt_di.counts[parity] = count;
 	if (count > 0)
 		xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN, (uint32_t)base, 0, LT_TABLE_TEXELS, (uint32_t)count, 1,
@@ -2686,7 +2695,7 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 		{
 			int found = lt_di_find(lt_di.keys[before][index]);
 
-			lt_set(now[index], found >= 0 ? (float)(base + found) : -1.0f, 0.0f, 0.0f, 0.0f);
+			lt_set(now[index], found >= 0 ? (float)(base + found) : -1.0f, -1.0f, 0.0f, 0.0f);
 		}
 		xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN + 7, (uint32_t)(LT_DI_DYNAMIC_ROW + before *
 			LT_DI_DYNAMIC_LIGHTS), 0, 1, (uint32_t)before_count, 1, now, 16, 16 * (uint32_t)before_count);
