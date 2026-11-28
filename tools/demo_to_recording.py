@@ -62,30 +62,50 @@ def ssh(host, script, check=True):
 
 
 def environment_names():
-    """each setting's HALO_* name and how it is read, from port_config.c's table"""
+    """each setting's HALO_* name, how it is read and its default (a GRAPHICS_* macro resolved to the desktop's:
+    its last #define), from port_config.c's table"""
     table = (ROOT / "port/linux/src/port_config.c").read_text()
+    macros = dict(re.findall(r'#define (GRAPHICS_\w+) "((?:[^"\\]|\\.)*)"', table))
     found = {}
-    for key, kind, env, style in re.findall(
-            r'\{\s*"([a-z_]+\.[a-z0-9_]+)",\s*_config_(\w+),\s*(?:"(?:[^"\\]|\\.)*"|\w+),\s*"(HALO_\w+)",'
+    for key, kind, default, env, style in re.findall(
+            r'\{\s*"([a-z_]+\.[a-z0-9_]+)",\s*_config_(\w+),\s*("(?:[^"\\]|\\.)*"|\w+),\s*"(HALO_\w+)",'
             r'\s*_environment_(\w+)', table):
-        found[key] = (env, kind, style)
+        default = macros.get(default, default.strip('"'))
+        found[key] = (env, kind, style, default.replace('\\"', '').strip('"'))
     return found
 
 
+def graphics_preset_names():
+    """the settings display.graphics chooses where the player set none (port_config.c's config_graphics)"""
+    table = (ROOT / "port/linux/src/port_config.c").read_text()
+    block = table[table.index("} config_graphics[] ="):]
+    block = block[:block.index("};")]
+    return re.findall(r'\{\s*"(display\.[a-z0-9_]+)"', block)
+
+
 def display_settings(settings_text):
-    """a report's settings.txt display.* lines as HALO_* settings"""
+    """a report's settings.txt display.* lines as HALO_* settings. The report lists the settings that differ from
+    their defaults; one display.graphics chooses that it does not list was at its default, set (display.graphics
+    "classic" would otherwise choose its classic value: a tester's display.dynamic_lights "enhanced", which the
+    ray-traced lighting needs, beside the classic preset)"""
     names = environment_names()
-    env, skipped = [], []
+    given = {}
     for line in settings_text.splitlines():
         match = re.match(r"\s*(display\.[a-z0-9_]+)\s*=\s*(.*?)\s*$", line)
-        if not match or match.group(1) in NOT_DRAWN:
+        if match:
+            given[match.group(1)] = match.group(2).strip('"')
+    if "display.graphics" in given:
+        for key in graphics_preset_names():
+            if key not in given and key in names:
+                given[key] = names[key][3]
+    env, skipped = [], []
+    for key, value in given.items():
+        if key in NOT_DRAWN:
             continue
-        key, value = match.groups()
-        value = value.strip('"')
         if key not in names:
             skipped.append(key)
             continue
-        name, kind, style = names[key]
+        name, kind, style, _ = names[key]
         truth = value.lower() not in ("false", "0", "off", "no", "")
         if style == "value":
             env.append(f"{name}={value}")
