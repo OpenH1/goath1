@@ -1505,6 +1505,81 @@ static int lt_di_find(uint64_t key)
 	return -1;
 }
 
+/* (HALO_LT_DI=unified: each window's lamps' stable keys this frame, and
+the frame before's lamps (owner, middle, key)). A lamp's index among the
+world's lamps is no identity: an object's count of lamps changes from frame
+to frame (a shield's stages, worked out on the CPU each frame), and every
+lamp after it moves. A lamp is the frame before's lamp of the same owner
+whose middle is nearest it, within its own size and LT_LAMP_REACH (an
+object moves a little in a frame), each taken once; else a new key. The
+reservoirs (lt_di_frame) and the deterministic gradients' halves
+(lt_object_lamp_halves) both go by these keys */
+#define LT_LAMP_REACH 0.25f
+static uint32_t lt_lamp_keys[4][LT_OBJECT_LAMPS];
+static int lt_lamp_key_count[4];
+static struct
+{
+	uint32_t owner, key;
+	float middle[3];
+} lt_lamp_was[4][LT_OBJECT_LAMPS];
+static int lt_lamp_was_count[4];
+static uint32_t lt_lamp_next_key;
+
+static void lt_lamp_keys_make(int window, const struct xgpu_vulkan_lt_object_lamp *lamps, int count)
+{
+	static unsigned char taken[LT_OBJECT_LAMPS];
+	static float middles[LT_OBJECT_LAMPS][3];
+	int lamp, was, axis;
+
+	memset(taken, 0, sizeof(taken));
+	for (lamp = 0; lamp < count; lamp++)
+	{
+		const float *c = lamps[lamp].corners;
+		float middle[3], reach = 0.0f, best;
+		int found = -1;
+
+		for (axis = 0; axis < 3; axis++)
+		{
+			float e1 = c[3 + axis] - c[axis], e2 = c[6 + axis] - c[axis];
+
+			middle[axis] = (c[axis] + c[3 + axis] + c[6 + axis]) / 3.0f;
+			reach += e1 * e1 + e2 * e2;
+		}
+		reach = sqrtf(reach) + LT_LAMP_REACH;
+		best = reach * reach;
+		for (was = 0; was < lt_lamp_was_count[window]; was++)
+		{
+			float d2 = 0.0f;
+
+			if (taken[was] || lt_lamp_was[window][was].owner != lamps[lamp].owner)
+				continue;
+			for (axis = 0; axis < 3; axis++)
+			{
+				float d = middle[axis] - lt_lamp_was[window][was].middle[axis];
+
+				d2 += d * d;
+			}
+			if (d2 < best)
+			{
+				best = d2;
+				found = was;
+			}
+		}
+		if (found >= 0)
+			taken[found] = 1;
+		lt_lamp_keys[window][lamp] = found >= 0 ? lt_lamp_was[window][found].key : ++lt_lamp_next_key;
+		memcpy(middles[lamp], middle, sizeof(middle));
+	}
+	for (lamp = 0; lamp < count; lamp++)
+	{
+		memcpy(lt_lamp_was[window][lamp].middle, middles[lamp], sizeof(middles[lamp]));
+		lt_lamp_was[window][lamp].owner = lamps[lamp].owner;
+		lt_lamp_was[window][lamp].key = lt_lamp_keys[window][lamp];
+	}
+	lt_lamp_key_count[window] = count;
+	lt_lamp_was_count[window] = count;
+}
+
 /* (the default; HALO_LT_DI=old off: each window's lamps the frame before as they were,
 and their keys (owner, index in the world), for the halves matched by
 them: lt_object_lamp_halves) */
@@ -1516,6 +1591,8 @@ static int lt_object_lamp_was_count[4];
 static void lt_object_lamps_restart(void)
 {
 	memset(lt_object_lamp_was_count, 0, sizeof(lt_object_lamp_was_count));
+	memset(lt_lamp_was_count, 0, sizeof(lt_lamp_was_count));
+	memset(lt_lamp_key_count, 0, sizeof(lt_lamp_key_count));
 	memset(lt_object_lamp_kept, 0, sizeof(lt_object_lamp_kept));
 	memset(lt_object_lamp_texels, 0, sizeof(lt_object_lamp_texels));
 	lt_object_lamps_before = 0;
@@ -1553,9 +1630,9 @@ static void lt_object_lamp_halves(int count)
 		int listed, lamp;
 
 		lamps = xgpu_vulkan_lt_object_lamps(window, &listed);
+		lt_lamp_keys_make(window, lamps, lamps && listed < count ? listed : count);
 		for (lamp = 0; lamp < count; lamp++)
-			keys[lamp] = lamps && lamp < listed ? (uint64_t)(lamps[lamp].owner & 0xFFFFFu) << 32 | lamps[lamp].id :
-				~(uint64_t)lamp;
+			keys[lamp] = lamp < lt_lamp_key_count[window] ? lt_lamp_keys[window][lamp] : ~(uint64_t)lamp;
 		lt_di_hash(lt_object_lamp_was_keys[window], lt_object_lamp_was_count[window]);
 		for (lamp = 0; lamp < count; lamp++)
 		{
@@ -2628,7 +2705,7 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	{
 		static int order[XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM];
 		static float intensity[XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM];
-		int lamps, at;
+		int lamps, at, window_now = xgpu_vulkan_lt_lights_window() & 3;
 		const struct xgpu_vulkan_lt_object_lamp *list = xgpu_vulkan_lt_object_lamps(xgpu_vulkan_lt_lights_window(),
 			&lamps);
 
@@ -2659,7 +2736,8 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 				power += intensity[count - first];
 				for (corner = 0; corner < 3; corner++)
 					lt_di_box_add(low, high, lamp->corners + 3 * corner);
-				keys[count++] = LT_DI_KEY_LAMP | ((uint64_t)(lamp->owner & 0xFFFFFu) << 32) | lamp->id;
+				keys[count++] = LT_DI_KEY_LAMP | (order[at - 1] < lt_lamp_key_count[window_now] ?
+					lt_lamp_keys[window_now][order[at - 1]] : 0xffffffffu - (uint32_t)order[at - 1]);
 			}
 			if (count == first)
 				break;
