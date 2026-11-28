@@ -2251,6 +2251,8 @@ static struct
 	float grid_low[3], grid_size;
 	int grid_dims[3];
 } lt_di;
+/* (the re-shade's frame before: lt_di_reshade) */
+static int lt_di_before_valid;
 
 /* the grid's box: over the level's light sources, else about the camera;
 whether it is not the frame before's */
@@ -2307,6 +2309,7 @@ static void lt_di_reset(void)
 	lt_di.static_group_count = 0;
 	lt_di.static_power = 0.0f;
 	lt_di.grid_size = 0.0f;
+	lt_di_before_valid = 0;
 	lt.di_reservoirs_valid = 0;
 }
 
@@ -2511,6 +2514,27 @@ static int lt_di_lamp_order(const void *a, const void *b)
 	if (x->owner != y->owner)
 		return x->owner < y->owner ? -1 : 1;
 	return x->id < y->id ? -1 : x->id > y->id ? 1 : 0;
+}
+
+/* the re-shade's unified light: the frame before's (its params' di
+fields, kept here), this frame's kept for the next; none the frame before:
+this frame's */
+static struct lt_params lt_di_before;
+
+static void lt_di_reshade(struct lt_params *reshade, const struct lt_params *now)
+{
+	if ((now->di[0] & LT_DI_ON) && lt_di_before_valid)
+	{
+		memcpy(reshade->di, lt_di_before.di, sizeof(reshade->di));
+		reshade->di[0] &= ~LT_DI_REUSE;
+		memcpy(reshade->di_counts, lt_di_before.di_counts, sizeof(reshade->di_counts));
+		memcpy(reshade->di_grid, lt_di_before.di_grid, sizeof(reshade->di_grid));
+		memcpy(reshade->di_power, lt_di_before.di_power, sizeof(reshade->di_power));
+		memcpy(reshade->di_dims, lt_di_before.di_dims, sizeof(reshade->di_dims));
+		reshade->di_before_grid = lt_di_before.di_before_grid;
+	}
+	lt_di_before = *now;
+	lt_di_before_valid = (now->di[0] & LT_DI_ON) != 0;
 }
 
 /* the frame's list, groups and grid (after lt_table, before the draws):
@@ -2886,6 +2910,11 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 		int had = lt.previous_valid;
 
 		lt.reshade_params = params;
+		/* (the unified light's: the frame before's list and grid, both still
+		in the table at its parity, so that the re-shade draws the very
+		candidates that frame drew; a change of light is the deterministic
+		gradients' to see, not a new draw of candidates) */
+		lt_di_reshade(&lt.reshade_params, &params);
 		/* (its object lamps the frame before's, as that frame's sample drew
 		them (lt/e1.frag's lamp_texel): a lamp's light changes only in the
 		deterministic gradients, by the sum of every lamp's (a shield's
