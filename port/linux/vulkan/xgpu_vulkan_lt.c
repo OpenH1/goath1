@@ -2985,7 +2985,17 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 					/* (its one shadow ray here: the frame's VISIBILITY) */
 					reservoir_params.control[3] = LT_RESERVOIR | (params.control[3] & LT_VISIBILITY) |
 						(start || !lt.di_reservoirs_valid || !lt.previous_valid || lt_di.static_changed ? LT_RESET : 0);
+					/* (a reservoir a kind: the left half the level's light
+					sources' and suns', the right the dynamic lights') */
+					int32_t right[4];
+
+					right[0] = rectangle[0] + (int32_t)size->width;
+					right[1] = rectangle[1];
+					right[2] = rectangle[2] + (int32_t)size->width;
+					right[3] = rectangle[3];
 					lt_pass_draw(reservoirs, rectangle, pass, &reservoir_params, &lt.di_pass, inputs, history,
+						lt.previous, lt.guides, before);
+					lt_pass_draw(reservoirs, right, pass, &reservoir_params, &lt.di_pass, inputs, history,
 						lt.previous, lt.guides, before);
 					params.di[0] |= LT_DI_REUSE;
 				}
