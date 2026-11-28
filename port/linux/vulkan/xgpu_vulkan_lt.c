@@ -2202,10 +2202,12 @@ its row now (texel 7, -1 none), by which the reservoirs keep their light. */
 #define LT_DI_GRID_COLUMN 16
 #define LT_DI_DYNAMIC_ROW 8192
 #define LT_DI_DYNAMIC_LIGHTS 1024
-#define LT_DI_STATIC_GROUP_ROW 10240
+/* the frame's groups at its parity's rows: the level's (their ids steady
+from frame to frame), then the dynamic lights' */
 #define LT_DI_STATIC_GROUPS 1024
-#define LT_DI_DYNAMIC_GROUP_ROW 11264
+#define LT_DI_GROUP_ROW 10240
 #define LT_DI_DYNAMIC_GROUPS 512
+#define LT_DI_GROUPS (LT_DI_STATIC_GROUPS + LT_DI_DYNAMIC_GROUPS)
 #define LT_DI_CELLS 8192
 #define LT_DI_CELL_TEXELS 8
 /* the share of candidates drawn by the classes' power, not the cell's */
@@ -2226,15 +2228,14 @@ bounce's (lt/e1.frag's DOME_DIAMETER) */
 _Static_assert(LT_DI_GRID_COLUMN + LT_DI_CELL_TEXELS <= LT_TABLE_WIDTH && LT_DI_COLUMN + LT_TABLE_TEXELS <=
 	LT_DI_GRID_COLUMN && 2 * LT_DI_CELLS <= LT_TABLE_HEIGHT, "the unified list's and grid's columns");
 _Static_assert(XGPU_VULKAN_LT_EMITTERS_MAXIMUM <= LT_DI_DYNAMIC_ROW && LT_DI_DYNAMIC_ROW + 2 * LT_DI_DYNAMIC_LIGHTS <=
-	LT_DI_STATIC_GROUP_ROW && LT_EMITTER_GROUPS_MAXIMUM <= LT_DI_STATIC_GROUPS && LT_DI_STATIC_GROUP_ROW +
-	LT_DI_STATIC_GROUPS <= LT_DI_DYNAMIC_GROUP_ROW && LT_DI_DYNAMIC_GROUP_ROW + 2 * LT_DI_DYNAMIC_GROUPS <=
-	LT_TABLE_HEIGHT && LT_DI_DYNAMIC_GROUPS <= 1024, "lt/di.glsl's rows");
+	LT_DI_GROUP_ROW && LT_EMITTER_GROUPS_MAXIMUM <= LT_DI_STATIC_GROUPS && LT_DI_GROUP_ROW + 2 * LT_DI_GROUPS <=
+	LT_TABLE_HEIGHT, "lt/di.glsl's rows");
 
 static struct
 {
 	/* the frame's dynamic records and groups, and the level's (once a set) */
 	float rows[LT_DI_DYNAMIC_LIGHTS][LT_TABLE_TEXELS][4];
-	float groups[LT_DI_DYNAMIC_GROUPS][LT_TABLE_TEXELS][4];
+	float groups[LT_DI_GROUPS][LT_TABLE_TEXELS][4];
 	float statics[XGPU_VULKAN_LT_EMITTERS_MAXIMUM][LT_TABLE_TEXELS][4];
 	float static_groups[LT_DI_STATIC_GROUPS][LT_TABLE_TEXELS][4];
 	/* each parity's dynamic rows' keys and count (the frame before's: the
@@ -2330,20 +2331,41 @@ static void lt_di_group(float (*g)[4], int first, int count, float intensity, co
 	lt_set(g[3], axis ? axis[0] : 0.0f, axis ? axis[1] : 0.0f, axis ? axis[2] : 1.0f, 0.0f);
 }
 
-/* the groups' class shares (texel 0's w up to and with each, 3's w its own):
-their power */
-static float lt_di_shares(float (*groups)[LT_TABLE_TEXELS][4], int count)
+/* the groups' global shares (texel 0's w up to and with each, 3's w its
+own): their importance to the view, intensity over the distance squared
+from the eye to the group's box, no nearer than its own size (the old
+object lamps' sampler's distribution: a small lamp by the player, which
+lights the ground about the player, is drawn as often as its light there
+asks, though a cell's weights, at its size, cannot see it); their sum */
+static float lt_di_shares(float (*groups)[LT_TABLE_TEXELS][4], int count, const float eye[3])
 {
+	static float importance[LT_DI_GROUPS];
 	float total = 0.0f, running = 0.0f;
-	int index;
+	int index, axis;
 
 	for (index = 0; index < count; index++)
-		total += groups[index][0][2];
+	{
+		float d2 = 0.0f, size2 = 0.0f;
+
+		for (axis = 0; axis < 3; axis++)
+		{
+			float low = groups[index][1][axis], high = groups[index][2][axis];
+			float out = eye[axis] < low ? low - eye[axis] : eye[axis] > high ? eye[axis] - high : 0.0f;
+
+			d2 += out * out;
+			size2 += 0.25f * (high - low) * (high - low);
+		}
+		size2 = size2 > 0.01f ? size2 : 0.01f;
+		importance[index] = groups[index][0][2] > 0.0f ? groups[index][0][2] / (d2 > size2 ? d2 : size2) : 0.0f;
+		if (!isfinite(importance[index]))
+			importance[index] = 0.0f;
+		total += importance[index];
+	}
 	for (index = 0; index < count; index++)
 	{
-		running += groups[index][0][2];
+		running += importance[index];
 		groups[index][0][3] = total > 0.0f ? (index == count - 1 ? 1.0f : running / total) : 0.0f;
-		groups[index][3][3] = total > 0.0f ? groups[index][0][2] / total : 0.0f;
+		groups[index][3][3] = total > 0.0f ? importance[index] / total : 0.0f;
 	}
 	return total;
 }
@@ -2461,7 +2483,9 @@ static void lt_di_statics(void)
 			length >= 0.95f * 2.0f * area ? normal : NULL, 0.0f);
 	}
 	lt_di.static_group_count = groups;
-	lt_di.static_power = lt_di_shares(lt_di.static_groups, groups);
+	lt_di.static_power = 0.0f;
+	for (group = 0; group < groups; group++)
+		lt_di.static_power += lt_di.static_groups[group][0][2];
 	for (group = 0; group < 3; group++)
 	{
 		lt_di.static_low[group] = 1.0e30f;
@@ -2475,8 +2499,6 @@ static void lt_di_statics(void)
 		}
 	xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN, 0, 0, LT_TABLE_TEXELS, (uint32_t)count, 1, lt_di.statics,
 		LT_TABLE_TEXELS * 16, LT_TABLE_TEXELS * (uint32_t)count * 16);
-	xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN, LT_DI_STATIC_GROUP_ROW, 0, LT_TABLE_TEXELS, (uint32_t)groups, 1,
-		lt_di.static_groups, LT_TABLE_TEXELS * 16, LT_TABLE_TEXELS * (uint32_t)groups * 16);
 	host_logf(HOST_LOG_INFO, "vulkan: light transport: the unified list's level lights: %d triangles, %d groups "
 		"(intensity %.3g)", count, groups, (double)lt_di.static_power);
 }
@@ -2542,10 +2564,10 @@ params' di fields; 0 where it cannot be drawn this frame */
 static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_world_ao_pass *pass,
 	struct xgpu_vulkan_image *inputs)
 {
-	int parity, before, base, group_base, count = 0, groups = 0, suns = 0, row, index;
+	int parity, before, base, group_base, count = 0, groups = 0, suns = 0, row, index, statics, most;
 	int real = (params->lights[2] & LT_LIGHTS_REAL) != 0, emitters;
 	uint64_t *keys;
-	float dynamic_power;
+	float importance;
 	int32_t rectangle[4];
 
 	if (!lt.table || !xgpu_vulkan_pipeline_ready(&lt.di_pass))
@@ -2554,8 +2576,15 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	parity = lt_di.parity ^= 1;
 	before = parity ^ 1;
 	base = LT_DI_DYNAMIC_ROW + parity * LT_DI_DYNAMIC_LIGHTS;
-	group_base = LT_DI_DYNAMIC_GROUP_ROW + parity * LT_DI_DYNAMIC_GROUPS;
+	group_base = LT_DI_GROUP_ROW + parity * LT_DI_GROUPS;
 	keys = lt_di.keys[parity];
+	/* (the level's groups first, where the level's light sources are lit) */
+	emitters = params->emitter_counts[3] > 0 && lt_di.static_group_count > 0;
+	statics = emitters ? lt_di.static_group_count : 0;
+	if (statics > 0)
+		memcpy(lt_di.groups, lt_di.static_groups, sizeof(lt_di.groups[0]) * (size_t)statics);
+	groups = statics;
+	most = statics + LT_DI_DYNAMIC_GROUPS;
 	/* (the suns of a level lit live, the dome left to the bounce) */
 	for (index = 0; real && index < params->lights[1] && index < LT_SUNS; index++)
 	{
@@ -2570,7 +2599,7 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	}
 	/* (the dynamic lights: the block's rows the pass lights) */
 	for (row = 0; row < params->lights[0] && row < XGPU_DYNAMIC_LIGHTS_MAXIMUM && count < LT_DI_DYNAMIC_LIGHTS &&
-		groups < LT_DI_DYNAMIC_GROUPS; row++)
+		groups < most; row++)
 	{
 		const float (*t)[4] = lt.texels[row];
 		const uint32_t *id = lt.ids[lt.ids_current][row];
@@ -2586,7 +2615,7 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	}
 	/* (the view's shadowed flashlight: its own row, a spot with the gel) */
 	if (light && (params->lights[2] & LT_LIGHTS_FLASHLIGHT) && (int)lt.texels[LT_FLASHLIGHT_ROW][4][3] == LT_KIND_SPOT &&
-		count < LT_DI_DYNAMIC_LIGHTS && groups < LT_DI_DYNAMIC_GROUPS)
+		count < LT_DI_DYNAMIC_LIGHTS && groups < most)
 	{
 		memcpy(lt_di.rows[count], lt.texels[LT_FLASHLIGHT_ROW], sizeof(lt_di.rows[count]));
 		lt_set(lt_di.rows[count][7], -1.0f, 0.0f, 0.0f, 0.0f);
@@ -2612,7 +2641,7 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 		lt_di_lamps_sorting = list;
 		if (list && lamps > 1)
 			qsort(order, (size_t)lamps, sizeof(order[0]), lt_di_lamp_order);
-		for (at = 0; list && at < lamps && groups < LT_DI_DYNAMIC_GROUPS;)
+		for (at = 0; list && at < lamps && groups < most;)
 		{
 			int first = count, corner;
 			float low[3] = { 1.0e30f, 1.0e30f, 1.0e30f }, high[3] = { -1.0e30f, -1.0e30f, -1.0e30f }, power = 0.0f;
@@ -2638,7 +2667,7 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 			lt_di_group(lt_di.groups[groups++], base + first, count - first, power, low, high, NULL, 0.0f);
 		}
 	}
-	dynamic_power = lt_di_shares(lt_di.groups, groups);
+	importance = lt_di_shares(lt_di.groups, groups, pass->camera[0]);
 	lt_di.counts[parity] = count;
 	if (count > 0)
 		xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN, (uint32_t)base, 0, LT_TABLE_TEXELS, (uint32_t)count, 1,
@@ -2662,7 +2691,6 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 		xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN + 7, (uint32_t)(LT_DI_DYNAMIC_ROW + before *
 			LT_DI_DYNAMIC_LIGHTS), 0, 1, (uint32_t)before_count, 1, now, 16, 16 * (uint32_t)before_count);
 	}
-	emitters = params->emitter_counts[3] > 0 && lt_di.static_group_count > 0;
 	{
 		int moved = lt_di_grid(pass->camera[0], emitters);
 
@@ -2675,7 +2703,7 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	params->di[3] = parity * LT_DI_CELLS;
 	params->di_counts[0] = suns;
 	params->di_counts[1] = count;
-	params->di_counts[2] = emitters ? lt_di.static_group_count : 0;
+	params->di_counts[2] = statics;
 	params->di_counts[3] = groups;
 	lt_set(params->di_grid, lt_di.grid_low[0], lt_di.grid_low[1], lt_di.grid_low[2], 1.0f / lt_di.grid_size);
 	params->di_dims[0] = lt_di.grid_dims[0];
@@ -2683,7 +2711,7 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	params->di_dims[2] = lt_di.grid_dims[2];
 	params->di_dims[3] = lt_di.grid_dims[0] * lt_di.grid_dims[1] * lt_di.grid_dims[2];
 	params->di_before_grid = before * LT_DI_CELLS;
-	lt_set(params->di_power, emitters ? lt_di.static_power : 0.0f, dynamic_power, LT_DI_GLOBAL, 0.0f);
+	lt_set(params->di_power, importance, 0.0f, LT_DI_GLOBAL, 0.0f);
 	/* (the grid: drawn, then copied into the table at the parity's rows) */
 	lt.di_grid_image = lt_image(lt.di_grid_image, XGPU_VULKAN_FORMAT_RGBA32F, LT_TABLE_WIDTH, LT_TABLE_HEIGHT);
 	if (!lt.di_grid_image)

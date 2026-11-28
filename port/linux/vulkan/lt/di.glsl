@@ -1,8 +1,9 @@
-// The unified direct light (the default; HALO_LT_DI=old off; ~/dev/rt2-unified-design.md section 2A, plan step 5): ONE light
-// list, ONE light grid, ONE ReSTIR DI with ONE shadow ray a pixel, in place of the flashlight's own path, the hero
-// lights, the punctual RIS/ReSTIR, the level's light sources' RIS/ReSTIR and their visibility pre-pass, the objects'
-// lamps' RIS and the dynamic lights' clusters as a sampling grid. lt/e1.frag compiled with LT_DI (e1_di.frag); its
-// helpers (visibility, cones, the gel, reprojection, the suns' lightmap share) are lt/e1.frag's.
+// The unified direct light (the pass's own with ray-traced lighting on; HALO_LT_DI=old the old samplers, comparing;
+// ~/dev/rt2-unified-design.md section 2A, plan step 5): ONE light list, ONE light grid, ONE ReSTIR DI, in place of
+// the flashlight's own path, the hero lights, the punctual RIS/ReSTIR, the level's light sources' RIS/ReSTIR and their
+// once-a-set visibility pre-pass, the objects' lamps' RIS and the dynamic lights' clusters as a sampling grid.
+// lt/e1.frag compiled with LT_DI (e1_di.frag); its helpers (visibility, cones, the gel, reprojection, the suns'
+// lightmap share) are lt/e1.frag's.
 //
 // The list (xgpu_vulkan_lt.c's lt_di_*): the light table's columns DI_COLUMN on, a row a record of 8 texels in the
 // table's own row layout (light_sample's: 0 middle and radius, 1 forward and 1 / range, 2 up and inner cosine, 3
@@ -14,40 +15,45 @@
 //   rows 0 to 8191        the level's light sources' triangles (once a set);
 //   rows 8192 + 1024 p    the frame's dynamic lights (p the frame's parity): the suns first (pass.di_counts.x of
 //                         them), then the dynamic lights' rows, the flashlight, the objects' lamps' triangles;
-//   rows 10240            the level's light sources' groups (once a set);
-//   rows 11264 + 512 p    the frame's dynamic groups: each dynamic light alone, each object's lamps together.
-// A group's record: 0 its first light's row, its lights, its intensity (power / pi for a triangle's, the candidates'
-// weight about a point: I / d^2), its share of its class (the level's or the frame's) up to and with it; 1 its box's
-// low corner and 1 where it is flat (one-sided toward texel 3's axis); 2 the box's high corner and 1 / its range (0
-// none); 3 its axis and w its own share of its class.
+//   rows 10240 + 1536 p   the frame's groups (pass.di_counts.w): the level's light sources' groups first (their ids
+//                         the same every frame, pass.di_counts.z of them), then each dynamic light alone and each
+//                         object's lamps together.
+// A group's record: 0 its first light's row, its lights, its intensity (L A / pi for a triangle's: the light about it
+// I / d^2), its global share up to and with it; 1 its box's low corner and 1 where it is flat (one-sided toward
+// texel 3's axis); 2 the box's high corner and 1 / its range (0 none); 3 its axis and w its own global share. The
+// global shares are the groups' importance to the view (I over the distance squared from the eye to the box, no
+// nearer than its size: the old object lamps' sampler's distribution).
 //
-// The grid (DI_GRID: drawn by the GPU every frame, columns GRID_COLUMN on, rows 8192 p): a cell a row of 8 texels,
-// each 2 of its 16 groups (group, weight; -1 none): cells logarithmic about the camera (32 x 32 x 8, as the
-// dynamic lights' clusters are), each texel t the 2 groups of id = t mod 8 that light the cell most (intensity over
-// the distance squared from the cell's box, none past a range or behind a flat group). A candidate's group is drawn
-// from the cell's weights with chance 1 - DI_GLOBAL, else by the classes' power (pass.di_power): its density the
-// mixture's, exact, so RIS is unbiased whatever the grid holds; a light of the group by its share; a point of it
-// (a triangle's by area, a disk's by the concentric map, a sun's over its cone).
+// The grid (DI_GRID: drawn by the GPU every frame, columns GRID_COLUMN on, rows 8192 p): cells fixed in the world
+// (over the level's light sources; without them about the camera, seldom moving), a cell a row of 8 texels, each 2
+// of its 16 groups (group, weight; -1 none): texel t the 2 groups of id = t mod 8 that light the cell most
+// (intensity over the distance squared from the cell's box, none past a range or behind a flat group), by the share
+// of rays from the cell that reach them (2 a frame, averaged over the frames for the level's groups: the old pre-pass's
+// visibility, kept current). A candidate's group is drawn from the cell's weights with chance 1 - DI_GLOBAL (the
+// host's LT_DI_GLOBAL), else by the global shares: its density the mixture's, exact, so RIS is unbiased whatever the
+// grid holds; a light of the group by its share; a point of it (a triangle's by area, a disk's by the concentric
+// map, a sun's over its cone).
 //
 // Reservoirs (DI_RESERVOIR: the reservoirs' left half): x the sample's light row x 32 + its count M, y z its point's
 // two numbers (xi), w its weight W. RIS over DI_CANDIDATES mixture candidates and one per sun (disjoint techniques,
-// each counted once: GRIS's constant weights), merged with the frame before's at the same surface (the count capped
-// before the merge, M <= DI_M_CAP). A light is found the next frame by its row's texel 7 (its stable id's row now):
-// where it has none (it left the list, or its id is new) the history is dropped, never merged as a light gone dark,
-// so that a light entering or leaving the candidate set is never read as light changing. The targets are unshadowed
-// (the light at the pixel by its bump-mapped normal): the main draw reuses the reservoir and 3 neighbours' spatially
-// and traces ONE shadow ray to the chosen sample. The merges are weighted by M (Bitterli et al. 2020's biased
-// combination): unbiased where the neighbours' and the history's surfaces see the same lights, darker by the share of
-// M whose sample is 0 here otherwise (the reprojection's and the neighbours' surface tests keep that rare).
+// each counted once: GRIS's constant weights); the pick's visibility traced (an unseen pick weighs 0: visibility
+// reuse); merged with the frame before's at the same surface (the count capped before the merge, M <= DI_M_CAP). A
+// light is found the next frame by its row's texel 7 (its stable id's row now): where it has none (it left the list,
+// or its id is new) the history is dropped, never merged as a light gone dark, so that a light entering or leaving
+// the candidate set is never read as light changing. The targets are unshadowed (the light at the pixel by its
+// bump-mapped normal): the main draw reuses the reservoir and 3 neighbours' on a like surface and traces the one
+// shadow ray of the final sample. Rays a pixel: 2 (the pick's visibility, the final sample's), against about 15 for
+// the samplers it replaces. The merges are weighted by M (Bitterli et al. 2020's biased combination): unbiased where
+// the neighbours' and the history's surfaces see the same lights, darker by the share of M whose sample is 0 here
+// otherwise (the surface tests keep that rare).
 //
-// The denoiser's gradient pixels (lt_gradient_pixel) and its re-shade (GRADIENT, the frame before's uniforms and so
-// its list's parity and grid) use RIS alone, from the seed of the pixel and frame: the same estimator, the same
-// candidates, on both sides of the gradient; only what the scene hides changes it.
+// The denoiser's gradient pixels (lt_gradient_pixel) and its re-shade (GRADIENT; xgpu_vulkan_lt.c's lt_di_reshade
+// gives it the frame before's list parity and grid) use RIS alone, from the seed of the pixel and frame: the same
+// estimator, the same candidates, on both sides of the gradient; only what the scene hides changes it.
 
 #define DI_COLUMN 8
 #define GRID_COLUMN 16
 #define DI_DYNAMIC_ROW 8192
-#define DI_STATIC_GROUP_ROW 10240
 #define DI_KIND_TRIANGLE 4
 #define DI_KIND_ENV 5
 #define DI_CELLS 8192
@@ -56,8 +62,6 @@
 #define DI_CANDIDATES 8
 #define DI_M_CAP 20.0
 #define DI_NEIGHBOURS 3
-// (a dynamic group's id: past the level's)
-#define DI_DYNAMIC_GROUP 1024
 // pass.di.x's
 #define DI_ON 1
 #define DI_EMITTERS 2
@@ -76,7 +80,7 @@ vec4 di_texel(int row, int t)
 
 int di_group_row(int group)
 {
-    return group >= DI_DYNAMIC_GROUP ? pass.di.z + (group - DI_DYNAMIC_GROUP) : DI_STATIC_GROUP_ROW + group;
+    return pass.di.z + group;
 }
 
 // ---------- a light's sample
@@ -297,21 +301,16 @@ vec4 di_grid_texel(ivec2 at)
     float size = 1.0 / pass.di_grid.w;
     vec3 low = pass.di_grid.xyz + vec3(c) * size, high = low + size;
     vec4 best = vec4(-1.0, 0.0, -1.0, 0.0);
-    for (int pass_ = 0; pass_ < 2; pass_++)
+    for (int group = t; group < pass.di_counts.w; group += DI_CELL_TEXELS)
     {
-        int count = pass_ == 0 ? ((pass.di.x & DI_EMITTERS) != 0 ? pass.di_counts.z : 0) : pass.di_counts.w;
-        for (int g = t; g < count; g += DI_CELL_TEXELS)
+        float w = di_group_weight(group, low, high);
+        if (w > best.y)
         {
-            int group = pass_ == 0 ? g : DI_DYNAMIC_GROUP + g;
-            float w = di_group_weight(group, low, high);
-            if (w > best.y)
-            {
-                best.zw = best.xy;
-                best.xy = vec2(float(group), w);
-            }
-            else if (w > best.w)
-                best.zw = vec2(float(group), w);
+            best.zw = best.xy;
+            best.xy = vec2(float(group), w);
         }
+        else if (w > best.w)
+            best.zw = vec2(float(group), w);
     }
     uint h = uint(cell) * 9277u + uint(t) * 1973u + uint(pass.history.y) * 26699u + 0x2545u;
     hash_next(h);
@@ -331,7 +330,7 @@ vec4 di_grid_texel(ivec2 at)
             kept = before.w;
         // (the weight before is the same group's unseen weight by its seen share: the share back from it where the
         // group's light is unchanged, the static's)
-        if (kept > 0.0 && group < float(DI_DYNAMIC_GROUP))
+        if (kept > 0.0 && group < float(pass.di_counts.z))
             seen = mix(clamp(kept / w, DI_GRID_FLOOR, 1.0), seen, DI_GRID_BLEND);
         if (k == 0)
             best.y = w * seen;
@@ -374,11 +373,8 @@ void di_cell_read(vec3 p)
 // a group's density of being drawn (the mixture's) at the pixel's cell
 float di_group_chance(int group)
 {
-    float total = pass.di_power.x + pass.di_power.y;
     float global_share = di_cell_total > 0.0 ? pass.di_power.z : 1.0;
-    float own = di_texel(di_group_row(group), 3).w;
-    float class_share = (group >= DI_DYNAMIC_GROUP ? pass.di_power.y : pass.di_power.x) / max(total, 1.0e-30);
-    float chance = global_share * class_share * own;
+    float chance = global_share * di_texel(di_group_row(group), 3).w;
     if (di_cell_total > 0.0)
     {
         float w = 0.0;
@@ -389,38 +385,26 @@ float di_group_chance(int group)
     return chance;
 }
 
-// a class's group by its cumulative shares (texel 0's w): a binary search over count groups from first
-int di_class_pick(int first_group, int count, float u)
-{
-    int low = 0, high = count - 1;
-    while (low < high)
-    {
-        int middle = (low + high) >> 1;
-        if (di_texel(di_group_row(first_group + middle), 0).w > u)
-            high = middle;
-        else
-            low = middle + 1;
-    }
-    return first_group + low;
-}
-
-// one candidate group (-1 none) for u in [0, 1)
+// one candidate group (-1 none) for u in [0, 1): by the groups' importance to the view (a binary search of their
+// shares up to each, texel 0's w), else by the cell's weights
 int di_group_pick(float u)
 {
-    float total = pass.di_power.x + pass.di_power.y;
     float global_share = di_cell_total > 0.0 ? pass.di_power.z : 1.0;
-    if (total <= 0.0)
+    if (pass.di_counts.w <= 0 || pass.di_power.x <= 0.0)
         return -1;
     if (u < global_share)
     {
-        float v = u / global_share * total;
-        int statics = (pass.di.x & DI_EMITTERS) != 0 ? pass.di_counts.z : 0;
-        if (v < pass.di_power.x && statics > 0)
-            return di_class_pick(0, statics, v / max(pass.di_power.x, 1.0e-30));
-        if (pass.di_counts.w <= 0)
-            return -1;
-        return di_class_pick(DI_DYNAMIC_GROUP, pass.di_counts.w,
-            clamp((v - pass.di_power.x) / max(pass.di_power.y, 1.0e-30), 0.0, 0.99999994));
+        float v = u / global_share;
+        int low = 0, high = pass.di_counts.w - 1;
+        while (low < high)
+        {
+            int middle = (low + high) >> 1;
+            if (di_texel(di_group_row(middle), 0).w > v)
+                high = middle;
+            else
+                low = middle + 1;
+        }
+        return low;
     }
     float v = (u - global_share) / (1.0 - global_share) * di_cell_total, up_to = 0.0;
     for (int k = 0; k < DI_SLOTS; k++)
@@ -484,7 +468,7 @@ DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, inout uint h, out 
     DiReservoir r = DiReservoir(-1, vec2(0.0), 1.0, 0.0);
     float w_sum = 0.0;
     target = 0.0;
-    if ((pass.di_power.x + pass.di_power.y) > 0.0)
+    if (pass.di_power.x > 0.0)
     {
         di_cell_read(p + n * 0.02);
         for (int k = 0; k < DI_CANDIDATES; k++)
