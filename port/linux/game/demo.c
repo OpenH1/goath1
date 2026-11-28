@@ -4094,6 +4094,14 @@ void demo_frame(
 				demo_playback_seek(by);
 			}
 		}
+		/* (debug.demo_stop: the game quits at that second of the demo, so a
+		recording made of a playback, HALO_RENDER_RECORD, ends there) */
+		if (config_real("debug.demo_stop") > 0.0 &&
+			demo_player.ticks >= (long)(config_real("debug.demo_stop") * TICKS_PER_SECOND))
+		{
+			platform_log("demos: stopping at %.2f s (debug.demo_stop)", (double)demo_player.ticks / TICKS_PER_SECOND);
+			demo_playback_end(TRUE);
+		}
 	}
 	if (demo_clip_requests)
 	{
