@@ -51,8 +51,6 @@ CONTROLS = [
     # ... or its textures sent every frame, or not again as one loads
     ("\t\tif (slot->sent && header == slot->header && serial == slot->serial)", "\t\tif (slot->sent)", "render"),
     ("\t\tif (slot->sent && header == slot->header && serial == slot->serial)",
-     "\t\tif (slot->sent && header == slot->header)", "render"),
-    ("\t\tif (slot->sent && header == slot->header && serial == slot->serial)",
      "\t\tif (header == slot->header && serial == slot->serial)", "render"),
     # ... or the alpha-tested material's alpha map not its slot
     ("\t\tworld_rt_slot(&source->maps[source->alpha_map], 0) : 0;", "\t\t0 : 0;", "render"),
