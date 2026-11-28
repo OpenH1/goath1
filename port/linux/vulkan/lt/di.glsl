@@ -557,60 +557,32 @@ void di_merge(inout DiReservoir r, inout float w_sum, inout float target, DiRese
 
 // ---------- the kernel
 
-// the pixel's one sample of the unified light: RIS (at the denoiser's gradient pixels, in its re-shade and without
-// reuse), else RIS merged with the frame before's reservoir at the same surface and DI_NEIGHBOURS of its neighbours
-// there (spatiotemporal reuse, the frame before's samples); then the ONE shadow ray, to the chosen sample: an unseen
-// sample keeps its count and weighs 0 (visibility reuse: an occluded light, a sun behind a canyon wall, stops
-// winning the merges)
-DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, uint owner_word, float distance,
-    bool reuse)
+// the pixel's reservoir (DI_RESERVOIR): RIS, its pick's visibility traced (an unseen pick keeps its count and weighs 0:
+// visibility reuse, so that an occluded light, a lamp behind the wall, never wins the merges after it), merged with
+// the frame before's reservoir at the same surface (not at the denoiser's gradient pixels nor in its re-shade, which
+// draw RIS alone, the same on both sides)
+DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, uint owner_word, bool reuse)
 {
     uint h = seed(pixel, 11u);
     float target;
     DiReservoir r = di_ris(p, n, shaded, receiver, h, target);
-    ivec2 q;
-    if (reuse && (pass.control.w & RESET) == 0 && reproject(p, n, owner_word, q))
-    {
-        float w_sum = r.row >= 0 ? target * r.w : 0.0;
-        float was_distance = uintBitsToFloat(texelFetch(previous_inputs, q, 0).z);
-        for (int k = 0; k <= DI_NEIGHBOURS; k++)
-        {
-            ivec2 at = q;
-            if (k > 0)
-            {
-                float angle = random(h) * 6.2831853, reach = 2.0 + random(h) * 12.0;
-                at = q + ivec2(round(vec2(cos(angle), sin(angle)) * reach));
-                if (any(lessThan(at, pass.previous_corners.xy)) || any(greaterThanEqual(at, pass.previous_corners.zw)))
-                    continue;
-                uvec4 there = texelFetch(previous_inputs, at, 0);
-                if ((there.y & INPUT_PRESENT) == 0u || there.w != owner_word ||
-                    abs(uintBitsToFloat(there.z) - was_distance) > 0.1 * was_distance ||
-                    dot(unfold(unpackSnorm2x16(there.x)), n) < 0.9)
-                    continue;
-                // (and its bump-mapped normal like this one's, by this frame's guides at the same offset: a groove's
-                // pixel and the flat floor beside it see different lights, and the M-weighted merge of the two
-                // speckles the bump detail)
-                ivec2 here = pixel + (at - q);
-                if (any(lessThan(here, pass.corners.xy)) || any(greaterThanEqual(here, pass.corners.zw)))
-                    continue;
-                vec3 other_shaded = unfold(unpackSnorm2x16(texelFetch(guides, here, 0).x));
-                if (dot(other_shaded, other_shaded) < 0.5 || dot(other_shaded, shaded) < 0.95)
-                    continue;
-            }
-            DiReservoir before = di_read(texelFetch(reservoirs, at, 0));
-            // (the light's row now, by its stable id: none, the history dropped, not merged as dark)
-            if (before.row >= DI_DYNAMIC_ROW)
-                before.row = int(di_texel(before.row, 7).x);
-            if (before.row >= 0)
-                di_merge(r, w_sum, target, before, max(DI_M_CAP - r.m, 0.0), p, n, shaded, receiver, h);
-        }
-        r.w = r.row >= 0 && target > 0.0 && r.m > 0.0 ? w_sum / (r.m * target) : 0.0;
-    }
     if (r.row >= 0 && r.w > 0.0 && (pass.control.w & VISIBILITY) != 0)
     {
         di_light(r.row, p, n, shaded, r.xi, receiver);
         if (di_seen() <= 0.0)
             r.w = 0.0;
+    }
+    ivec2 q;
+    if (reuse && (pass.control.w & RESET) == 0 && reproject(p, n, owner_word, q))
+    {
+        float w_sum = r.row >= 0 ? target * r.w : 0.0;
+        DiReservoir before = di_read(texelFetch(reservoirs, q, 0));
+        // (the light's row now, by its stable id: none, the history dropped, not merged as dark)
+        if (before.row >= DI_DYNAMIC_ROW)
+            before.row = int(di_texel(before.row, 7).x);
+        if (before.row >= 0)
+            di_merge(r, w_sum, target, before, max(DI_M_CAP - r.m, 0.0), p, n, shaded, receiver, h);
+        r.w = r.row >= 0 && target > 0.0 && r.m > 0.0 ? w_sum / (r.m * target) : 0.0;
     }
     return r;
 }
@@ -641,20 +613,54 @@ void main()
     ivec2 q;
     if ((pass.control.w & RESERVOIR) != 0)
     {
-        result = present ? di_write(di_sample(pixel, p, n, shaded, receiver, words.w, uintBitsToFloat(words.z),
-            reuse)) : vec4(-1.0, 0.0, 0.0, 0.0);
+        result = present ? di_write(di_sample(pixel, p, n, shaded, receiver, words.w, reuse)) :
+            vec4(-1.0, 0.0, 0.0, 0.0);
         return;
     }
     result = vec4(0.0);
     if (!present)
         return;
     vec3 lit = vec3(0.0);
-    // (the reservoir drawn this frame, its ray traced; else (the re-shade, no reservoirs) drawn here)
-    DiReservoir r = (pass.di.x & DI_REUSE) != 0 && (pass.control.w & GRADIENT) == 0 ?
-        di_read(texelFetch(reservoirs, pixel, 0)) :
-        di_sample(pixel, p, n, shaded, receiver, words.w, uintBitsToFloat(words.z), false);
+    DiReservoir r;
+    if ((pass.di.x & DI_REUSE) != 0 && (pass.control.w & GRADIENT) == 0)
+    {
+        // (this frame's reservoir and, but at a gradient pixel, DI_NEIGHBOURS of its neighbours' on a like surface:
+        // the same geometric normal within 25 degrees, the distance within 10%, the same owner, and the bump-mapped
+        // normal within 18 degrees (a groove's pixel and the flat floor beside it see different lights))
+        uint h = seed(pixel, 12u);
+        float target = 0.0, w_sum = 0.0, distance = uintBitsToFloat(words.z);
+        r = DiReservoir(-1, vec2(0.0), 0.0, 0.0);
+        for (int k = 0; k <= (reuse ? DI_NEIGHBOURS : 0); k++)
+        {
+            ivec2 at = pixel;
+            if (k > 0)
+            {
+                float angle = random(h) * 6.2831853, reach = 2.0 + random(h) * 12.0;
+                at = pixel + ivec2(round(vec2(cos(angle), sin(angle)) * reach));
+                if (any(lessThan(at, pass.corners.xy)) || any(greaterThanEqual(at, pass.corners.zw)))
+                    continue;
+                uvec4 there = texelFetch(inputs, at, 0);
+                if ((there.y & INPUT_PRESENT) == 0u || there.w != words.w ||
+                    abs(uintBitsToFloat(there.z) - distance) > 0.1 * distance ||
+                    dot(unfold(unpackSnorm2x16(there.x)), n) < 0.9)
+                    continue;
+                vec3 other_shaded = unfold(unpackSnorm2x16(texelFetch(guides, at, 0).x));
+                if (dot(other_shaded, other_shaded) < 0.5 || dot(other_shaded, shaded) < 0.95)
+                    continue;
+            }
+            di_merge(r, w_sum, target, di_read(texelFetch(reservoirs, at, 0)), DI_M_CAP, p, n, shaded, receiver, h);
+        }
+        r.w = r.row >= 0 && target > 0.0 && r.m > 0.0 ? w_sum / (r.m * target) : 0.0;
+    }
+    else
+        r = di_sample(pixel, p, n, shaded, receiver, words.w, false);
+    // (the final sample's shadow ray)
     if (r.row >= 0 && r.w > 0.0)
-        lit += di_light(r.row, p, n, shaded, r.xi, receiver) * r.w;
+    {
+        vec3 f = di_light(r.row, p, n, shaded, r.xi, receiver);
+        if (luminance_of(f) > 0.0)
+            lit += f * r.w * ((pass.control.w & VISIBILITY) != 0 ? di_seen() : 1.0);
+    }
     // (a level the lightmap lights: the suns' lightmap share less what a dynamic object blocks, as before; lit live,
     // the suns are the list's)
     if ((pass.lights.z & LIGHTS_REAL) == 0 && receiver == 0 && pass.lights.y > 0)
