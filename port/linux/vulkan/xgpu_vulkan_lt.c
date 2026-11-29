@@ -109,8 +109,9 @@ struct lt_params
 	/* the unified direct light (the default; HALO_LT_DI=old off, lt/di.glsl; lt_di_*):
 	its LT_DI_* flags, the frame's dynamic lights', dynamic groups' and
 	grid's first rows; the suns, dynamic lights, level's groups, dynamic
-	groups; the grid's middle and first cell; the classes' power and the
-	share of candidates drawn by it */
+	groups; the grid's middle and first cell; the classes' power, the
+	share of candidates drawn by it and the block's rows with a dynamic group
+	each (the first) */
 	int32_t di[4];
 	int32_t di_counts[4];
 	float di_grid[4];
@@ -2642,7 +2643,7 @@ params' di fields; 0 where it cannot be drawn this frame */
 static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_world_ao_pass *pass,
 	struct xgpu_vulkan_image *inputs)
 {
-	int parity, before, base, group_base, count = 0, groups = 0, row, index, statics, most;
+	int parity, before, base, group_base, count = 0, groups = 0, row, index, statics, most, block_rows = 0;
 	int emitters;
 	uint64_t *keys;
 	float importance, dynamic_importance;
@@ -2665,15 +2666,24 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	most = statics + LT_DI_DYNAMIC_GROUPS;
 	/* (no suns: they keep their own estimator, lt/e1.frag's sun_real, in
 	the main draw; a sun is one known, dominant light, not one of many) */
-	/* (the dynamic lights: the block's rows the pass lights) */
+	/* (the dynamic lights: the block's rows the pass lights, row r's group
+	the dynamic groups' r-th, an empty one where the pass does not light the
+	row, so that lt/di.glsl finds a row of the game's dynamic-lights grid's
+	cell (cell_lights) by its group; block_rows of them) */
 	for (row = 0; row < params->lights[0] && row < XGPU_DYNAMIC_LIGHTS_MAXIMUM && count < LT_DI_DYNAMIC_LIGHTS &&
 		groups < most; row++)
 	{
 		const float (*t)[4] = lt.texels[row];
 		const uint32_t *id = lt.ids[lt.ids_current][row];
 
+		block_rows = row + 1;
 		if (t[4][3] < 0.0f || t[4][3] > 2.5f)
+		{
+			static const float none[3] = { 0.0f, 0.0f, 0.0f };
+
+			lt_di_group(lt_di.groups[groups++], base, 0, 0.0f, none, none, NULL, 0.0f);
 			continue;
+		}
 		memcpy(lt_di.rows[count], t, sizeof(lt_di.rows[count]));
 		lt_set(lt_di.rows[count][7], -1.0f, 0.0f, 0.0f, 0.0f);
 		keys[count] = id[1] ? LT_DI_KEY_LIGHT | ((uint64_t)(id[1] & 0xffffffu) << 32) | id[0] : LT_DI_KEY_ROW |
@@ -2792,7 +2802,7 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	params->di_dims[2] = lt_di.grid_dims[2];
 	params->di_dims[3] = lt_di.grid_dims[0] * lt_di.grid_dims[1] * lt_di.grid_dims[2];
 	params->di_before_grid = before * LT_DI_CELLS;
-	lt_set(params->di_power, importance, dynamic_importance, LT_DI_GLOBAL, 0.0f);
+	lt_set(params->di_power, importance, dynamic_importance, LT_DI_GLOBAL, (float)block_rows);
 	/* (the grid: drawn, then copied into the table at the parity's rows) */
 	lt.di_grid_image = lt_image(lt.di_grid_image, XGPU_VULKAN_FORMAT_RGBA32F, LT_TABLE_WIDTH, LT_TABLE_HEIGHT);
 	if (!lt.di_grid_image)

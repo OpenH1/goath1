@@ -67,7 +67,9 @@
 #define DI_CELL_TEXELS 8
 // (a cell's texels for the level's light sources' groups; the rest, 2, the dynamic lights')
 #define DI_STATIC_TEXELS 6
-#define DI_SLOTS 16
+// (the level's: 2 groups a texel; the dynamic lights' list: 4 group ids a texel)
+#define DI_SLOTS (2 * DI_STATIC_TEXELS)
+#define DI_DYNAMIC_SLOTS (4 * (DI_CELL_TEXELS - DI_STATIC_TEXELS))
 #define DI_CANDIDATES 8
 #define DI_M_CAP 20.0
 #define DI_NEIGHBOURS 3
@@ -278,6 +280,44 @@ float di_group_seen(int group, vec3 low, vec3 high, inout uint h)
     return max(seen / float(DI_GRID_RAYS), DI_GRID_FLOOR);
 }
 
+// the dynamic lights' groups that are not the block's lights (each object's lamps, the flashlight): the first group
+// after the block's (whose groups are the block's rows in order, pass.di_power.w of them: the game's own grid lists
+// those, di_dynamic_read)
+int di_others_first()
+{
+    return pass.di_counts.z + int(pass.di_power.w);
+}
+
+// a cell's list of those (its texel part: 4 of DI_DYNAMIC_SLOTS group ids, -1 none): the groups that light the cell's
+// box most (di_group_weight; no seen share: a dynamic group's id is the frame's, and its occlusion is the pick's
+// own ray's)
+vec4 di_grid_dynamic(int part, vec3 low, vec3 high)
+{
+    int ids[DI_DYNAMIC_SLOTS];
+    float ws[DI_DYNAMIC_SLOTS];
+    for (int k = 0; k < DI_DYNAMIC_SLOTS; k++)
+    {
+        ids[k] = -1;
+        ws[k] = 0.0;
+    }
+    for (int group = di_others_first(); group < pass.di_counts.w; group++)
+    {
+        float w = di_group_weight(group, low, high);
+        if (!(w > ws[DI_DYNAMIC_SLOTS - 1]))
+            continue;
+        int at = DI_DYNAMIC_SLOTS - 1;
+        while (at > 0 && ws[at - 1] < w)
+        {
+            ws[at] = ws[at - 1];
+            ids[at] = ids[at - 1];
+            at--;
+        }
+        ws[at] = w;
+        ids[at] = group;
+    }
+    return vec4(float(ids[4 * part]), float(ids[4 * part + 1]), float(ids[4 * part + 2]), float(ids[4 * part + 3]));
+}
+
 // DI_GRID's texel (x from GRID_COLUMN, y the cell from the parity's first row): the 2 strongest of its groups, each
 // by the share of it the cell sees
 vec4 di_grid_texel(ivec2 at)
@@ -290,13 +330,11 @@ vec4 di_grid_texel(ivec2 at)
     float size = 1.0 / pass.di_grid.w;
     vec3 low = pass.di_grid.xyz + vec3(c) * size, high = low + size;
     vec4 best = vec4(-1.0, 0.0, -1.0, 0.0);
-    // (texels 0 to DI_STATIC_TEXELS - 1 the level's light sources' groups, the rest the dynamic lights': each kind
-    // its own slots, as its own candidates)
-    bool dynamic = t >= DI_STATIC_TEXELS;
-    int first = dynamic ? pass.di_counts.z + t - DI_STATIC_TEXELS : t;
-    int step = dynamic ? DI_CELL_TEXELS - DI_STATIC_TEXELS : DI_STATIC_TEXELS;
-    int last = dynamic ? pass.di_counts.w : pass.di_counts.z;
-    for (int group = first; group < last; group += step)
+    // (texels 0 to DI_STATIC_TEXELS - 1 the level's light sources' groups, 2 a texel; the rest the cell's list of the
+    // dynamic lights' groups the game's grid does not hold, di_grid_dynamic's)
+    if (t >= DI_STATIC_TEXELS)
+        return di_grid_dynamic(t - DI_STATIC_TEXELS, low, high);
+    for (int group = t; group < pass.di_counts.z; group += DI_STATIC_TEXELS)
     {
         float w = di_group_weight(group, low, high);
         if (w > best.y)
@@ -318,12 +356,6 @@ vec4 di_grid_texel(ivec2 at)
         float group = k == 0 ? best.x : best.z, w = k == 0 ? best.y : best.w;
         if (group < 0.0 || w <= 0.0)
             continue;
-        // (a dynamic light's group: its unshadowed weight. Its seen share cannot be averaged over frames (it
-        // moves, its group's id is the frame's), and 2 fresh rays a frame made its chance in a cell jump by up to
-        // 1 / DI_GRID_FLOOR from frame to frame: a lamp that lights the pixel drawn rarely, with a large weight,
-        // which the reuse then kept: the plasma's and the lamps' specks. Its occlusion is the pick's own ray's)
-        if (int(group) >= pass.di_counts.z)
-            continue;
         float seen = di_group_seen(int(group), low, high, h), kept = -1.0;
         if (before.x == group && before.y > 0.0)
             kept = before.y;
@@ -331,7 +363,7 @@ vec4 di_grid_texel(ivec2 at)
             kept = before.w;
         // (the weight before is the same group's unseen weight by its seen share: the share back from it where the
         // group's light is unchanged, the static's)
-        if (kept > 0.0 && group < float(pass.di_counts.z))
+        if (kept > 0.0)
             seen = mix(clamp(kept / w, DI_GRID_FLOOR, 1.0), seen, DI_GRID_BLEND);
         if (k == 0)
             best.y = w * seen;
@@ -341,16 +373,15 @@ vec4 di_grid_texel(ivec2 at)
     return best;
 }
 
-// the pixel's cell's groups and weights
+// the pixel's cell's groups and weights (the level's light sources')
 float di_cell_w[DI_SLOTS];
 int di_cell_g[DI_SLOTS];
-// (each kind's: the level's slots 0 to 2 DI_STATIC_TEXELS - 1, the dynamic lights' the rest)
-float di_cell_totals[2];
+float di_cell_total;
 
 void di_cell_read(vec3 p)
 {
     int cell = di_cell(p);
-    di_cell_totals = float[2](0.0, 0.0);
+    di_cell_total = 0.0;
     if (cell < 0)
     {
         for (int k = 0; k < DI_SLOTS; k++)
@@ -361,57 +392,61 @@ void di_cell_read(vec3 p)
         return;
     }
     int row = pass.di.w + cell;
-    for (int t = 0; t < DI_CELL_TEXELS; t++)
+    for (int t = 0; t < DI_STATIC_TEXELS; t++)
     {
         vec4 e = texelFetch(light_table, ivec2(GRID_COLUMN + t, row), 0);
         di_cell_g[2 * t] = int(e.x);
         di_cell_w[2 * t] = e.x >= 0.0 ? e.y : 0.0;
         di_cell_g[2 * t + 1] = int(e.z);
         di_cell_w[2 * t + 1] = e.z >= 0.0 ? e.w : 0.0;
-        di_cell_totals[t >= DI_STATIC_TEXELS ? 1 : 0] += di_cell_w[2 * t] + di_cell_w[2 * t + 1];
+        di_cell_total += di_cell_w[2 * t] + di_cell_w[2 * t + 1];
     }
 }
 
-// a group's density of being drawn by its kind's candidates (k: 0 the level's light sources, 1 the dynamic lights): the
-// mixture of the kind's importance to the view (DI_GLOBAL of it) and the pixel's cell's weights
-float di_group_chance(int group, int k)
+// a group of kind k (0 the level's light sources, 1 the dynamic lights) by the kind's importance to the view (its
+// global shares) for v in [0, 1)
+int di_global_pick(float v, int k)
 {
-    float global_share = di_cell_totals[k] > 0.0 ? pass.di_power.z : 1.0;
+    int first = k == 0 ? 0 : pass.di_counts.z, count = k == 0 ? pass.di_counts.z : pass.di_counts.w - pass.di_counts.z;
+    int low = 0, high = count - 1;
+    while (low < high)
+    {
+        int middle = (low + high) >> 1;
+        if (di_texel(di_group_row(first + middle), 0).w > v)
+            high = middle;
+        else
+            low = middle + 1;
+    }
+    return first + low;
+}
+
+// a level's group's density of being drawn by its candidates: the mixture of the level's importance to the view
+// (DI_GLOBAL of it) and the pixel's cell's weights
+float di_group_chance(int group)
+{
+    float global_share = di_cell_total > 0.0 ? pass.di_power.z : 1.0;
     float chance = global_share * di_texel(di_group_row(group), 3).w;
-    if (di_cell_totals[k] > 0.0)
+    if (di_cell_total > 0.0)
     {
         float w = 0.0;
-        for (int slot = k * 2 * DI_STATIC_TEXELS; slot < (k == 0 ? 2 * DI_STATIC_TEXELS : DI_SLOTS); slot++)
+        for (int slot = 0; slot < DI_SLOTS; slot++)
             w += di_cell_g[slot] == group ? di_cell_w[slot] : 0.0;
-        chance += (1.0 - global_share) * w / di_cell_totals[k];
+        chance += (1.0 - global_share) * w / di_cell_total;
     }
     return chance;
 }
 
-// one candidate group of kind k (-1 none) for u in [0, 1)
-int di_group_pick(float u, int k)
+// one candidate level group (-1 none) for u in [0, 1)
+int di_group_pick(float u)
 {
-    int first = k == 0 ? 0 : pass.di_counts.z, count = k == 0 ? pass.di_counts.z : pass.di_counts.w - pass.di_counts.z;
-    float global_share = di_cell_totals[k] > 0.0 ? pass.di_power.z : 1.0;
-    if (count <= 0 || (k == 0 ? pass.di_power.x : pass.di_power.y) <= 0.0)
+    float global_share = di_cell_total > 0.0 ? pass.di_power.z : 1.0;
+    if (pass.di_counts.z <= 0 || pass.di_power.x <= 0.0)
         return -1;
     if (u < global_share)
-    {
-        float v = u / global_share;
-        int low = 0, high = count - 1;
-        while (low < high)
-        {
-            int middle = (low + high) >> 1;
-            if (di_texel(di_group_row(first + middle), 0).w > v)
-                high = middle;
-            else
-                low = middle + 1;
-        }
-        return first + low;
-    }
-    float v = (u - global_share) / (1.0 - global_share) * di_cell_totals[k], up_to = 0.0;
-    int from = k * 2 * DI_STATIC_TEXELS, to = k == 0 ? 2 * DI_STATIC_TEXELS : DI_SLOTS, last = -1;
-    for (int slot = from; slot < to; slot++)
+        return di_global_pick(u / global_share, 0);
+    float v = (u - global_share) / (1.0 - global_share) * di_cell_total, up_to = 0.0;
+    int last = -1;
+    for (int slot = 0; slot < DI_SLOTS; slot++)
     {
         up_to += di_cell_w[slot];
         if (di_cell_w[slot] > 0.0)
@@ -550,47 +585,189 @@ float di_triangle_draw(int row, vec3 p, inout vec2 xi)
     return t1.w * cos_light / (omega * d2);
 }
 
-// RIS over the mixture's candidates at p: its sample, W, M = 1; target its unshadowed luminance
-DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout uint h, out float target)
+// one candidate of a group drawn with density chance (the group's; v picks its light, xi its point) into the RIS of
+// count candidates (GRIS's constant weights)
+void di_candidate(int group, float chance, float v, vec2 xi, float count, vec3 p, vec3 n, vec3 shaded, int receiver,
+    inout DiReservoir r, inout float w_sum, inout float target, inout uint h)
+{
+    float share;
+    int row = di_light_pick(group, v, share);
+    chance *= share;
+    if (int(di_texel(row, 4).w) == DI_KIND_TRIANGLE)
+        chance *= di_triangle_draw(row, p, xi);
+    if (chance <= 0.0)
+        return;
+    float t = luminance_of(di_light(row, p, n, shaded, xi, receiver));
+    if (t <= 0.0)
+        return;
+    float w = t / (count * chance);
+    w_sum += w;
+    if (random(h) * w_sum < w)
+    {
+        r.row = row;
+        r.xi = xi;
+        target = t;
+    }
+}
+
+// ---------- the dynamic lights' candidates
+//
+// Drawn by their light at the pixel itself, over every dynamic light that can reach it: the block's lights in the
+// game's own grid's cell about the pixel (cell_lights: each light whose sphere meets the cell, as the old samplers
+// enumerated them), each weighed by its unshadowed light at the pixel's point (light_estimate, from its middle), and
+// the other dynamic groups (each object's lamps, the flashlight: no range) the unified grid lists for the cell
+// (di_grid_dynamic), each by its bound at the point (di_group_weight). The pixel's own weights, not the cell's: a
+// cell is metres across, and among the dozens of lights a firefight brings into one (a50's play-test: 117 dynamic
+// groups, cells 7.5 world units), the cell's ranking (intensity over the distance to the cell's box) kept 4 groups
+// that were not the ones lighting the ground there: a Jackal's shield light at its feet came only from the view's
+// share, a candidate in some frames with a large weight, which the reuse held: the flicker about the shields
+// (#1433); a lamp right by the ground, the specks (#1406).
+//
+// The candidates: DI_DYNAMIC_GLOBAL by the view's importance (the global shares: every dynamic light that lights
+// anything can be drawn), the rest by the pixel's weights, stratified over them; each candidate's density the
+// mixture of the two by their counts (the balance heuristic's: Veach's multi-sample model, unbiased for any counts).
+// Where none of the pixel's lights reach it: all by the view's.
+#define DI_DYNAMIC_GLOBAL 1
+
+int di_dynamic_rows;
+uvec4 di_dynamic_mask;
+int di_dynamic_list[DI_DYNAMIC_SLOTS];
+float di_dynamic_total;
+
+// the pixel's lights (the block's in its cell, the list's): read, and their weights' sum
+void di_dynamic_read(vec3 p, vec3 n, vec3 shaded)
+{
+    vec3 at = p + n * 0.02;
+    di_dynamic_rows = int(pass.di_power.w);
+    di_dynamic_mask = di_dynamic_rows > 0 ? cell_lights(at) : uvec4(0u);
+    int cell = di_cell(at);
+    for (int t = 0; t < DI_DYNAMIC_SLOTS / 4; t++)
+    {
+        vec4 e = cell >= 0 ? texelFetch(light_table, ivec2(GRID_COLUMN + DI_STATIC_TEXELS + t, pass.di.w + cell), 0) :
+            vec4(-1.0);
+        for (int j = 0; j < 4; j++)
+            di_dynamic_list[4 * t + j] = int(e[j]);
+    }
+    di_dynamic_total = 0.0;
+    for (int word = 0; word < 4; word++)
+    {
+        uint bits = di_dynamic_mask[word];
+        while (bits != 0u)
+        {
+            int bit = findLSB(bits);
+            bits &= bits - 1u;
+            int row = 32 * word + bit;
+            if (row < di_dynamic_rows)
+                di_dynamic_total += light_estimate(row, p, shaded);
+        }
+    }
+    for (int k = 0; k < DI_DYNAMIC_SLOTS; k++)
+        if (di_dynamic_list[k] >= 0)
+            di_dynamic_total += di_group_weight(di_dynamic_list[k], at, at);
+}
+
+// a dynamic group's weight at the pixel (0: not one of the pixel's lights)
+float di_dynamic_weight(int group, vec3 p, vec3 n, vec3 shaded)
+{
+    int row = group - pass.di_counts.z;
+    if (row < di_dynamic_rows)
+        return (di_dynamic_mask[row >> 5] & (1u << (row & 31))) != 0u ? light_estimate(row, p, shaded) : 0.0;
+    for (int k = 0; k < DI_DYNAMIC_SLOTS; k++)
+        if (di_dynamic_list[k] == group)
+            return di_group_weight(group, p + n * 0.02, p + n * 0.02);
+    return 0.0;
+}
+
+// RIS over the dynamic lights' candidates at p
+DiReservoir di_ris_dynamic(vec3 p, vec3 n, vec3 shaded, int receiver, inout uint h, out float target)
 {
     DiReservoir r = DiReservoir(-1, vec2(0.0), 1.0, 0.0);
     float w_sum = 0.0;
     target = 0.0;
-    // (each kind of light its own candidates, a technique of its own: the level's light sources and the dynamic
-    // lights (lamps, punctual lights, the flashlight) never crowd each other out, as their own samplers did not;
-    // DI_CANDIDATES between the kinds there are)
-    if ((kind == 0 ? pass.di_power.x : pass.di_power.y) > 0.0)
+    if (pass.di_power.y <= 0.0 || pass.di_counts.w <= pass.di_counts.z)
+        return r;
+    di_dynamic_read(p, n, shaded);
+    float count = float(DI_CANDIDATES);
+    int global_count = di_dynamic_total > 0.0 ? DI_DYNAMIC_GLOBAL : DI_CANDIDATES;
+    float global_share = float(global_count) / count, local_share = 1.0 - global_share;
+    for (int c = 0; c < global_count; c++)
     {
-        di_cell_read(p + n * 0.02);
-        int each = DI_CANDIDATES;
-        for (int k = kind; k == kind; k++)
+        float u = random(h), v = random(h);
+        vec2 xi = vec2(random(h), random(h));
+        int group = di_global_pick(u, 1);
+        float chance = global_share * di_texel(di_group_row(group), 3).w;
+        if (local_share > 0.0)
+            chance += local_share * di_dynamic_weight(group, p, n, shaded) / di_dynamic_total;
+        di_candidate(group, chance, v, xi, count, p, n, shaded, receiver, r, w_sum, target, h);
+    }
+    int local_count = DI_CANDIDATES - global_count;
+    if (local_count > 0)
+    {
+        // (the pixel's candidates stratified over its weights: one walk of its lights, candidate j at
+        // (j + u) / local_count of their sum)
+        float step = di_dynamic_total / float(local_count), next = random(h) * step, up_to = 0.0;
+        int drawn = 0;
+        vec3 at = p + n * 0.02;
+        for (int k = 0; k < 4 * 32 + DI_DYNAMIC_SLOTS && drawn < local_count; k++)
         {
-            for (int c = 0; c < each; c++)
+            int group;
+            float w;
+            if (k < 4 * 32)
             {
-                float u = random(h), v = random(h);
-                vec2 xi = vec2(random(h), random(h));
-                int group = di_group_pick(u, k);
+                if (k >= di_dynamic_rows || (di_dynamic_mask[k >> 5] & (1u << (k & 31))) == 0u)
+                    continue;
+                group = pass.di_counts.z + k;
+                w = light_estimate(k, p, shaded);
+            }
+            else
+            {
+                group = di_dynamic_list[k - 4 * 32];
                 if (group < 0)
                     continue;
-                float share;
-                int row = di_light_pick(group, v, share);
-                float chance = di_group_chance(group, k) * share;
-                if (int(di_texel(row, 4).w) == DI_KIND_TRIANGLE)
-                    chance *= di_triangle_draw(row, p, xi);
-                if (chance <= 0.0)
-                    continue;
-                float t = luminance_of(di_light(row, p, n, shaded, xi, receiver));
-                if (t <= 0.0)
-                    continue;
-                float w = t / (float(each) * chance);
-                w_sum += w;
-                if (random(h) * w_sum < w)
-                {
-                    r.row = row;
-                    r.xi = xi;
-                    target = t;
-                }
+                w = di_group_weight(group, at, at);
             }
+            if (w <= 0.0)
+                continue;
+            up_to += w;
+            float chance = global_share * di_texel(di_group_row(group), 3).w + local_share * w / di_dynamic_total;
+            while (drawn < local_count && next < up_to)
+            {
+                float v = random(h);
+                vec2 xi = vec2(random(h), random(h));
+                di_candidate(group, chance, v, xi, count, p, n, shaded, receiver, r, w_sum, target, h);
+                drawn++;
+                next += step;
+            }
+        }
+    }
+    r.w = target > 0.0 ? w_sum / target : 0.0;
+    if (target <= 0.0)
+        r.row = -1;
+    return r;
+}
+
+// RIS over the mixture's candidates at p: its sample, W, M = 1; target its unshadowed luminance
+DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout uint h, out float target)
+{
+    if (kind == 1)
+        return di_ris_dynamic(p, n, shaded, receiver, h, target);
+    DiReservoir r = DiReservoir(-1, vec2(0.0), 1.0, 0.0);
+    float w_sum = 0.0;
+    target = 0.0;
+    // (each kind of light its own candidates, a technique of its own: the level's light sources and the dynamic
+    // lights (lamps, punctual lights, the flashlight) never crowd each other out, as their own samplers did not)
+    if (pass.di_power.x > 0.0)
+    {
+        di_cell_read(p + n * 0.02);
+        for (int c = 0; c < DI_CANDIDATES; c++)
+        {
+            float u = random(h), v = random(h);
+            vec2 xi = vec2(random(h), random(h));
+            int group = di_group_pick(u);
+            if (group < 0)
+                continue;
+            di_candidate(group, di_group_chance(group), v, xi, float(DI_CANDIDATES), p, n, shaded, receiver, r, w_sum,
+                target, h);
         }
     }
     r.w = target > 0.0 ? w_sum / target : 0.0;
