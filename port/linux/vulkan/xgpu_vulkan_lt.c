@@ -201,6 +201,9 @@ enum
 	/* (the re-shade: the frame before's reservoirs bound, their samples
 	shaded at its gradient pixels) */
 	LT_DI_KEPT = 32,
+	/* (each pixel's strongest dynamic lights estimated on their own, a
+	shadow ray each; the reservoirs the rest: HALO_LT_HEROES=0 off) */
+	LT_DI_HEROES = 64,
 };
 /* the objects' own lamps this frame (xgpu_vulkan_lt_object_lamps) in the
 table's last rows, from LT_OBJECT_LAMP_ROW (lt/e1.frag's OBJECT_LAMP_ROW),
@@ -2293,6 +2296,8 @@ from frame to frame), then the dynamic lights' */
 #define LT_DI_CELL_TEXELS 8
 /* the share of candidates drawn by the classes' power, not the cell's */
 #define LT_DI_GLOBAL 0.1f
+/* (the heroes' view list's length, lt/di.glsl's DI_VIEW_HEROES) */
+#define LT_DI_VIEW_HEROES 8
 /* the grid: over the level's light sources and LT_DI_MARGIN past them, its
 cells as small as LT_DI_CELLS of them let them be, no less than
 LT_DI_CELL_LEAST (without light sources: LT_DI_REACH about the camera,
@@ -2740,6 +2745,35 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	dynamic lights', each drawn by candidates of its own, lt/di.glsl) */
 	importance = lt_di_shares(lt_di.groups, statics, pass->camera[0]);
 	dynamic_importance = lt_di_shares(lt_di.groups + statics, groups - statics, pass->camera[0]);
+	/* (the heroes' view list, lt/di.glsl's: the LT_DI_VIEW_HEROES dynamic
+	groups most important to the view, by their global shares, in the first
+	group row's texels 4 and 5 (-1 none); that row uploaded even without
+	groups, so the next frame's merge finds this frame's list) */
+	{
+		int best[LT_DI_VIEW_HEROES], slot, at;
+
+		for (slot = 0; slot < LT_DI_VIEW_HEROES; slot++)
+			best[slot] = -1;
+		for (index = statics; index < groups; index++)
+		{
+			float share = lt_di.groups[index][3][3];
+
+			if (!(share > 0.0f))
+				continue;
+			for (slot = 0; slot < LT_DI_VIEW_HEROES && best[slot] >= 0 && lt_di.groups[best[slot]][3][3] >= share;
+				slot++)
+				;
+			if (slot == LT_DI_VIEW_HEROES)
+				continue;
+			for (at = LT_DI_VIEW_HEROES - 1; at > slot; at--)
+				best[at] = best[at - 1];
+			best[slot] = index;
+		}
+		if (groups == 0)
+			memset(lt_di.groups[0], 0, sizeof(lt_di.groups[0]));
+		lt_set(lt_di.groups[0][4], (float)best[0], (float)best[1], (float)best[2], (float)best[3]);
+		lt_set(lt_di.groups[0][5], (float)best[4], (float)best[5], (float)best[6], (float)best[7]);
+	}
 	/* (each row's row the frame before, texel 7's y, by its key: the
 	temporal merge's MIS weighs a sample by its light there too) */
 	lt_di_hash(lt_di.keys[before], lt_di.had ? lt_di.counts[before] : 0);
@@ -2753,9 +2787,9 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	if (count > 0)
 		xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN, (uint32_t)base, 0, LT_TABLE_TEXELS, (uint32_t)count, 1,
 			lt_di.rows, LT_TABLE_TEXELS * 16, LT_TABLE_TEXELS * (uint32_t)count * 16);
-	if (groups > 0)
-		xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN, (uint32_t)group_base, 0, LT_TABLE_TEXELS,
-			(uint32_t)groups, 1, lt_di.groups, LT_TABLE_TEXELS * 16, LT_TABLE_TEXELS * (uint32_t)groups * 16);
+	xgpu_vulkan_image_upload(lt.table, 0, 0, LT_DI_COLUMN, (uint32_t)group_base, 0, LT_TABLE_TEXELS,
+		(uint32_t)(groups > 0 ? groups : 1), 1, lt_di.groups, LT_TABLE_TEXELS * 16, LT_TABLE_TEXELS *
+		(uint32_t)(groups > 0 ? groups : 1) * 16);
 	/* (the frame before's rows told their row now, by their keys) */
 	if (lt_di.had && lt_di.counts[before] > 0)
 	{
@@ -2775,7 +2809,7 @@ static int lt_di_frame(struct lt_params *params, int light, const struct xgpu_wo
 	{
 		int moved = lt_di_grid(pass->camera[0], emitters);
 
-		params->di[0] = LT_DI_ON | (emitters ? LT_DI_EMITTERS : 0) |
+		params->di[0] = LT_DI_ON | (emitters ? LT_DI_EMITTERS : 0) | (lt.heroes_on ? LT_DI_HEROES : 0) |
 			(moved || !lt_di.had || lt_di.static_changed ? LT_DI_GRID_FRESH : 0);
 	}
 	lt_di.had = 1;
