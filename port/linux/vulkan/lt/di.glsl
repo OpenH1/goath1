@@ -512,6 +512,70 @@ vec4 di_write(DiReservoir r)
     return r.row >= 0 ? vec4(float(r.row * 32 + int(r.m)), r.xi, max(r.w, 0.0)) : vec4(-1.0 - r.m, 0.0, 0.0, 0.0);
 }
 
+// xi for a point of the unit disk (concentric's inverse)
+vec2 di_concentric_inverse(vec2 d)
+{
+    float rho = length(d);
+    vec2 o;
+    if (rho <= 0.0)
+        o = vec2(0.0);
+    else if (abs(d.x) > abs(d.y))
+    {
+        o.x = sign(d.x) * rho;
+        o.y = o.x * atan(d.y / d.x) * 1.27323954;
+    }
+    else
+    {
+        o.y = sign(d.y) * rho;
+        o.x = o.y * atan(d.x / d.y) * 1.27323954;
+    }
+    return clamp(o * 0.5 + 0.5, vec2(0.0), vec2(0.99999994));
+}
+
+// a spot's or a panel's candidate point for p drawn by the solid angle its disk's sphere fills seen from p (a direction
+// uniform in that cone, onto the disk's plane; none where it passes beside the disk): xi, given as two numbers in
+// [0, 1), made the point's own (the same xi di_light reads: the disk by the concentric map), and its density over
+// xi returned (0: no point; 1: drawn by area, xi as given, where p is within the sphere). A spot's or a panel's light
+// from a point of its disk falls as 1 / d^2, and drawn by area a point beside a receiver right by the disk (a spot
+// held at a Jackal's feet, the ground under it) has a candidate weight many times the others' and is drawn rarely: a
+// grain of white specks in its light however the light is chosen. By solid angle each candidate's estimate is the
+// light's intensity by its profile and the cone's solid angle: bounded however near (di_triangle_draw's, for disks)
+float di_disk_draw(int row, vec3 p, inout vec2 xi)
+{
+    vec4 t0 = di_texel(row, 0), t1 = di_texel(row, 1), t2 = di_texel(row, 2), t3 = di_texel(row, 3);
+    vec3 centre = t0.xyz, f = t1.xyz;
+    float radius = t0.w;
+    vec3 to = centre - p;
+    float dc2 = dot(to, to), r2 = radius * radius;
+    if (!(radius > 0.0) || dc2 <= r2 * 1.0001)
+        return 1.0;
+    float dc = sqrt(dc2);
+    vec3 w = to / dc;
+    // (the cone: cos of its half angle, its solid angle)
+    float cos_max = sqrt(max(1.0 - r2 / dc2, 0.0)), omega = 6.2831853 * (1.0 - cos_max);
+    if (!(omega > 0.0))
+        return 1.0;
+    float cos_t = 1.0 - xi.x * (1.0 - cos_max), sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
+    float phi = 6.2831853 * xi.y;
+    vec3 a = normalize(abs(w.z) < 0.9 ? cross(w, vec3(0.0, 0.0, 1.0)) : cross(w, vec3(1.0, 0.0, 0.0)));
+    vec3 d = w * cos_t + (a * cos(phi) + cross(w, a) * sin(phi)) * sin_t;
+    // (onto the disk's plane: through its middle, its normal forward)
+    float along = dot(d, f);
+    if (abs(along) < 1.0e-8)
+        return 0.0;
+    float hit = dot(to, f) / along;
+    if (!(hit > 0.0))
+        return 0.0;
+    vec3 q = p + d * hit - centre;
+    vec2 local = vec2(dot(q, t3.xyz), dot(q, t2.xyz)) / radius;
+    if (dot(local, local) >= 1.0)
+        return 0.0;
+    xi = di_concentric_inverse(local);
+    // (the density over xi: 1 / omega over directions as one over the disk's area (|cos| at the disk / d^2), by its
+    // area, the concentric map's Jacobian: the disk's area over xi's unit square)
+    return abs(along) * 3.14159265 * r2 / (omega * hit * hit);
+}
+
 // a triangle's candidate point for p drawn by the solid angle it fills seen from p (Arvo 1995's spherical triangle
 // sampling) where it fills one (DI_SOLID_ANGLE_MIN sr): xi, given as two numbers in [0, 1), made the point's own
 // (the same xi di_light reads, uniform over the triangle's area), and its density over xi returned (1: drawn by
@@ -596,8 +660,11 @@ void di_candidate(int group, float chance, float v, vec2 xi, float count, vec3 p
     float share;
     int row = di_light_pick(group, v, share);
     chance *= share;
-    if (int(di_texel(row, 4).w) == DI_KIND_TRIANGLE)
+    int light_kind = int(di_texel(row, 4).w);
+    if (light_kind == DI_KIND_TRIANGLE)
         chance *= di_triangle_draw(row, p, xi);
+    else if (light_kind == SPOT || light_kind == PANEL)
+        chance *= di_disk_draw(row, p, xi);
     if (chance <= 0.0)
         return;
     float t = luminance_of(di_light(row, p, n, shaded, xi, receiver));
@@ -872,8 +939,11 @@ vec3 di_heroes_light(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ive
         float share;
         int row = di_light_pick(group, more.x, share);
         float density = share;
-        if (int(di_texel(row, 4).w) == DI_KIND_TRIANGLE)
+        int light_kind = int(di_texel(row, 4).w);
+        if (light_kind == DI_KIND_TRIANGLE)
             density *= di_triangle_draw(row, p, xi);
+        else if (light_kind == SPOT || light_kind == PANEL)
+            density *= di_disk_draw(row, p, xi);
         if (!(density > 0.0))
             continue;
         vec3 f = di_light(row, p, n, shaded, xi, receiver);
