@@ -699,16 +699,28 @@ void di_candidate(int group, float chance, float v, vec2 xi, float count, vec3 p
 // Where none of the pixel's lights reach it: all by the view's.
 #define DI_DYNAMIC_GLOBAL 1
 
-int di_dynamic_rows;
-uvec4 di_dynamic_mask;
-int di_dynamic_list[DI_DYNAMIC_SLOTS];
+// the pixel's lights: their groups and weights (the first DI_LOCAL found: the block's lights in the cell's mask
+// order, then the list's; any past them can be drawn by the view's share alone, the mixture's density exact all the
+// same), the others' sum (the heroes left out) and its heroes
+#define DI_LOCAL 16
+int di_local_g[DI_LOCAL];
+float di_local_w[DI_LOCAL];
+int di_local_count;
 float di_dynamic_total;
-// the pixel's heroes (di_dynamic_read's: its DI_HEROES strongest dynamic groups, -1 none)
+// the pixel's heroes (di_dynamic_read's: its 2 strongest dynamic groups, -1 none)
 ivec2 di_heroes;
 
-// a hero into the pixel's 2 strongest (by weight)
-void di_hero_rank(int group, float w, inout vec2 best)
+// a light of the pixel's, its weight w: kept, and ranked among the heroes
+void di_local_add(int group, float w, inout vec2 best)
 {
+    if (!(w > 0.0))
+        return;
+    if (di_local_count < DI_LOCAL)
+    {
+        di_local_g[di_local_count] = group;
+        di_local_w[di_local_count] = w;
+        di_local_count++;
+    }
     if (w > best.x)
     {
         best.y = best.x;
@@ -723,62 +735,50 @@ void di_hero_rank(int group, float w, inout vec2 best)
     }
 }
 
-// the pixel's lights (the block's in its cell, the list's): read, its heroes found (the 2 strongest), and the
-// others' weights' sum (the reservoir's candidates are the others)
+// the pixel's lights (the block's in the game's grid's cell, the unified grid's list): read, its heroes found (the
+// 2 strongest), and the others' weights' sum (the reservoir's candidates are the others)
 void di_dynamic_read(vec3 p, vec3 n, vec3 shaded)
 {
     vec3 at = p + n * 0.02;
-    di_dynamic_rows = int(pass.di_power.w);
-    di_dynamic_mask = di_dynamic_rows > 0 ? cell_lights(at) : uvec4(0u);
+    int rows = int(pass.di_power.w);
+    uvec4 mask = rows > 0 ? cell_lights(at) : uvec4(0u);
     int cell = di_cell(at);
-    for (int t = 0; t < DI_DYNAMIC_SLOTS / 4; t++)
-    {
-        vec4 e = cell >= 0 ? texelFetch(light_table, ivec2(GRID_COLUMN + DI_STATIC_TEXELS + t, pass.di.w + cell), 0) :
-            vec4(-1.0);
-        for (int j = 0; j < 4; j++)
-            di_dynamic_list[4 * t + j] = int(e[j]);
-    }
-    di_dynamic_total = 0.0;
+    di_local_count = 0;
     di_heroes = ivec2(-1);
     vec2 best = vec2(0.0);
     for (int word = 0; word < 4; word++)
     {
-        uint bits = di_dynamic_mask[word];
+        uint bits = mask[word];
         while (bits != 0u)
         {
             int bit = findLSB(bits);
             bits &= bits - 1u;
             int row = 32 * word + bit;
-            if (row < di_dynamic_rows)
-            {
-                float w = light_estimate(row, p, shaded);
-                di_dynamic_total += w;
-                di_hero_rank(pass.di_counts.z + row, w, best);
-            }
+            if (row < rows)
+                di_local_add(pass.di_counts.z + row, light_estimate(row, p, shaded), best);
         }
     }
-    for (int k = 0; k < DI_DYNAMIC_SLOTS; k++)
-        if (di_dynamic_list[k] >= 0)
-        {
-            float w = di_group_weight(di_dynamic_list[k], at, at);
-            di_dynamic_total += w;
-            di_hero_rank(di_dynamic_list[k], w, best);
-        }
-    // (what the heroes leave: the others' sum)
-    di_dynamic_total = max(di_dynamic_total - best.x - best.y, 0.0);
+    for (int t = 0; cell >= 0 && t < DI_DYNAMIC_SLOTS / 4; t++)
+    {
+        vec4 e = texelFetch(light_table, ivec2(GRID_COLUMN + DI_STATIC_TEXELS + t, pass.di.w + cell), 0);
+        for (int j = 0; j < 4; j++)
+            if (e[j] >= 0.0)
+                di_local_add(int(e[j]), di_group_weight(int(e[j]), at, at), best);
+    }
+    di_dynamic_total = 0.0;
+    for (int k = 0; k < di_local_count; k++)
+        if (di_local_g[k] != di_heroes.x && di_local_g[k] != di_heroes.y)
+            di_dynamic_total += di_local_w[k];
 }
 
-// a dynamic group's weight at the pixel (0: not one of the pixel's lights)
-float di_dynamic_weight(int group, vec3 p, vec3 n, vec3 shaded)
+// a dynamic group's weight at the pixel (0: not one of the pixel's kept lights, or a hero)
+float di_dynamic_weight(int group)
 {
-    if (group == di_heroes.x || group == di_heroes.y || di_dynamic_total <= 0.0)
+    if (group == di_heroes.x || group == di_heroes.y)
         return 0.0;
-    int row = group - pass.di_counts.z;
-    if (row < di_dynamic_rows)
-        return (di_dynamic_mask[row >> 5] & (1u << (row & 31))) != 0u ? light_estimate(row, p, shaded) : 0.0;
-    for (int k = 0; k < DI_DYNAMIC_SLOTS; k++)
-        if (di_dynamic_list[k] == group)
-            return di_group_weight(group, p + n * 0.02, p + n * 0.02);
+    for (int k = 0; k < di_local_count; k++)
+        if (di_local_g[k] == group)
+            return di_local_w[k];
     return 0.0;
 }
 
@@ -804,7 +804,7 @@ DiReservoir di_ris_dynamic(vec3 p, vec3 n, vec3 shaded, int receiver, inout uint
             continue;
         float chance = global_share * di_texel(di_group_row(group), 3).w;
         if (local_share > 0.0)
-            chance += local_share * di_dynamic_weight(group, p, n, shaded) / di_dynamic_total;
+            chance += local_share * di_dynamic_weight(group) / di_dynamic_total;
         di_candidate(group, chance, v, xi, count, p, n, shaded, receiver, r, w_sum, target, h);
     }
     int local_count = DI_CANDIDATES - global_count;
@@ -813,31 +813,20 @@ DiReservoir di_ris_dynamic(vec3 p, vec3 n, vec3 shaded, int receiver, inout uint
         // (the pixel's candidates stratified over its weights: one walk of its lights, candidate j at
         // (j + u) / local_count of their sum)
         float step = di_dynamic_total / float(local_count), next = random(h) * step, up_to = 0.0;
-        int drawn = 0;
-        vec3 at = p + n * 0.02;
-        for (int k = 0; k < 4 * 32 + DI_DYNAMIC_SLOTS && drawn < local_count; k++)
+        int drawn = 0, last = -1;
+        for (int k = 0; k < di_local_count; k++)
+            if (di_local_g[k] != di_heroes.x && di_local_g[k] != di_heroes.y)
+                last = k;
+        for (int k = 0; k <= last && drawn < local_count; k++)
         {
-            int group;
-            float w;
-            if (k < 4 * 32)
-            {
-                if (k >= di_dynamic_rows || (di_dynamic_mask[k >> 5] & (1u << (k & 31))) == 0u)
-                    continue;
-                group = pass.di_counts.z + k;
-                w = light_estimate(k, p, shaded);
-            }
-            else
-            {
-                group = di_dynamic_list[k - 4 * 32];
-                if (group < 0)
-                    continue;
-                w = di_group_weight(group, at, at);
-            }
-            if (w <= 0.0 || group == di_heroes.x || group == di_heroes.y)
+            int group = di_local_g[k];
+            if (group == di_heroes.x || group == di_heroes.y)
                 continue;
+            float w = di_local_w[k];
             up_to += w;
             float chance = global_share * di_texel(di_group_row(group), 3).w + local_share * w / di_dynamic_total;
-            while (drawn < local_count && next < up_to)
+            // (the last light takes what the sum's rounding leaves)
+            while (drawn < local_count && (next < up_to || k == last))
             {
                 float v = random(h);
                 vec2 xi = vec2(random(h), random(h));
