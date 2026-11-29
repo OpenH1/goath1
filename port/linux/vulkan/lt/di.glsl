@@ -454,17 +454,24 @@ struct DiReservoir
     float m, w;
 };
 
+// (a reservoir without a sample keeps its count: x -1 - M. Its candidates found no light here, but they are
+// candidates all the same, and the merges' MIS weighs each technique by its count whatever it drew: a count that
+// fell to 0 whenever a pixel's RIS came up empty (at the reach of a lamp's range, beside its shadow, where few of
+// its candidates light the pixel) gave the merges' other samples the weight that pixel's candidates should have
+// had, so lamp-lit ground was lit brighter where it was reused (a Jackal's shield glow 44% over the reference),
+// and brighter than the denoiser's gradient pixels, which show their own reservoir: a new 1 pixel in 9 each frame,
+// the sparkle about a shield's light on a still world)
 DiReservoir di_read(vec4 t)
 {
     if (t.x < 0.0)
-        return DiReservoir(-1, vec2(0.0), 0.0, 0.0);
+        return DiReservoir(-1, vec2(0.0), max(-1.0 - t.x, 0.0), 0.0);
     int packed = int(t.x + 0.5);
     return DiReservoir(packed >> 5, t.yz, float(packed & 31), max(t.w, 0.0));
 }
 
 vec4 di_write(DiReservoir r)
 {
-    return r.row >= 0 ? vec4(float(r.row * 32 + int(r.m)), r.xi, max(r.w, 0.0)) : vec4(-1.0, 0.0, 0.0, 0.0);
+    return r.row >= 0 ? vec4(float(r.row * 32 + int(r.m)), r.xi, max(r.w, 0.0)) : vec4(-1.0 - r.m, 0.0, 0.0, 0.0);
 }
 
 // a triangle's candidate point for p drawn by the solid angle it fills seen from p (Arvo 1995's spherical triangle
@@ -710,6 +717,18 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
                 merged.xi = r.row >= 0 ? r.xi : before.xi;
             }
             r = merged;
+        }
+        // (a history without a sample: its count merged all the same, this frame's sample weighed against it by
+        // the balance heuristic, as above with the history's weight 0)
+        else if (before.row < 0 && m_before > 0.0)
+        {
+            if (r.row >= 0 && r.w > 0.0)
+            {
+                vec3 was_n, was_p = di_previous_point(q, was_n);
+                float t_was_now = di_target(di_row_before(r.row), r.xi, was_p, was_n, shaded, receiver);
+                r.w *= di_balance(r.m, target, m_before, t_was_now);
+            }
+            r.m += m_before;
         }
     }
     return r;
