@@ -61,9 +61,6 @@
 #define DI_COLUMN 8
 #define GRID_COLUMN 16
 #define DI_DYNAMIC_ROW 8192
-// (the groups' rows: DI_GROUP_ROW + DI_GROUPS p, p the frame's parity; xgpu_vulkan_lt.c's)
-#define DI_GROUP_ROW 10240
-#define DI_GROUPS 1536
 #define DI_KIND_TRIANGLE 4
 #define DI_KIND_ENV 5
 #define DI_CELLS 8192
@@ -878,55 +875,70 @@ float di_target(int row, vec2 xi, vec3 p, vec3 n, vec3 shaded, int receiver)
     return row >= 0 ? luminance_of(di_light(row, p, n, shaded, xi, receiver)) : 0.0;
 }
 
-// whether a row is one of a domain's heroes (its groups, in the group rows from group_base: the frame's or the
-// frame before's)
-bool di_hero_row(int row, ivec2 heroes, int group_base)
+// a domain's heroes as their rows (first, count; first -1 none): rows of that domain's frame
+ivec4 di_hero_rows(ivec2 heroes)
 {
+    ivec4 rows = ivec4(-1, 0, -1, 0);
     for (int k = 0; k < 2; k++)
-    {
-        int group = heroes[k];
-        if (group < 0)
-            continue;
-        vec4 g0 = texelFetch(light_table, ivec2(DI_COLUMN, group_base + group), 0);
-        if (row >= int(g0.x) && row < int(g0.x) + int(g0.y))
-            return true;
-    }
-    return false;
+        if (heroes[k] >= 0)
+        {
+            vec4 g0 = di_texel(di_group_row(heroes[k]), 0);
+            rows[2 * k] = int(g0.x);
+            rows[2 * k + 1] = int(g0.y);
+        }
+    return rows;
+}
+
+// whether a row is one of a domain's heroes'
+bool di_hero_row(int row, ivec4 heroes)
+{
+    return (row >= heroes.x && row < heroes.x + heroes.y) || (row >= heroes.z && row < heroes.z + heroes.w);
 }
 
 // the dynamic lights' reservoir's target at a domain: the light less the domain's heroes' (the heroes' estimate's)
-float di_target_of(int row, vec2 xi, vec3 p, vec3 n, vec3 shaded, int receiver, ivec2 heroes, int group_base)
+float di_target_of(int row, vec2 xi, vec3 p, vec3 n, vec3 shaded, int receiver, ivec4 heroes)
 {
-    return row >= 0 && !di_hero_row(row, heroes, group_base) ? di_target(row, xi, p, n, shaded, receiver) : 0.0;
+    return row >= 0 && !di_hero_row(row, heroes) ? di_target(row, xi, p, n, shaded, receiver) : 0.0;
 }
 
-// the frame before's groups' first row
-int di_group_base_before()
+// the heroes kept at a pixel (the reservoirs' third part, xgpu_vulkan_lt.c's: kind 2), of the image's frame
+ivec4 di_heroes_at(ivec2 at)
 {
-    return 2 * DI_GROUP_ROW + DI_GROUPS - pass.di.z;
+    return ivec4(texelFetch(reservoirs, at + ivec2(2 * textureSize(inputs, 0).x, 0), 0));
 }
 
-// the heroes kept at a pixel (the reservoirs' third part, xgpu_vulkan_lt.c's: kind 2), of image's frame
-ivec2 di_heroes_at(ivec2 at)
+// a light of a range of rows (a group's) for u, and its share of them (di_light_pick's)
+int di_light_pick_rows(int first, int count, float u, out float share)
 {
-    vec4 t = texelFetch(reservoirs, at + ivec2(2 * textureSize(inputs, 0).x, 0), 0);
-    return ivec2(int(t.x), int(t.y));
+    share = 1.0;
+    if (count <= 1)
+        return first;
+    int low = 0, high = count - 1;
+    while (low < high)
+    {
+        int middle = (low + high) >> 1;
+        if (di_texel(first + middle, 3).w > u)
+            high = middle;
+        else
+            low = middle + 1;
+    }
+    share = di_texel(first + low, 4).x;
+    return first + low;
 }
 
 // the heroes' estimate at the pixel: each hero group one point (its light by its share, a point of it as the
 // reservoirs draw one), at the frame's stratified numbers (R2 by the frame: a hero lit by the same points in the
 // re-shade as in the main draw), with its shadow ray
-vec3 di_heroes_light(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ivec2 heroes)
+vec3 di_heroes_light(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ivec4 heroes)
 {
     vec3 lit = vec3(0.0);
     for (int k = 0; k < 2; k++)
     {
-        int group = heroes[k];
-        if (group < 0)
+        if (heroes[2 * k] < 0 || heroes[2 * k + 1] <= 0)
             continue;
         vec2 xi = stratified(pixel, 5.0 + float(k)), more = stratified(pixel, 7.0 + float(k));
         float share;
-        int row = di_light_pick(group, more.x, share);
+        int row = di_light_pick_rows(heroes[2 * k], heroes[2 * k + 1], more.x, share);
         float density = share;
         int light_kind = int(di_texel(row, 4).w);
         if (light_kind == DI_KIND_TRIANGLE)
@@ -1003,8 +1015,7 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
     di_heroes = ivec2(-1);
     DiReservoir r = di_ris(p, n, shaded, receiver, kind, h, target);
     // (the dynamic lights' heroes: this pixel's, found by its RIS; the frame before's pixel's, kept)
-    ivec2 heroes_now = kind == 1 ? di_heroes : ivec2(-1), heroes_before = ivec2(-1);
-    int base_now = pass.di.z, base_before = di_group_base_before();
+    ivec4 heroes_now = kind == 1 ? di_hero_rows(di_heroes) : ivec4(-1, 0, -1, 0), heroes_before = ivec4(-1, 0, -1, 0);
     if (r.row >= 0 && r.w > 0.0 && (pass.control.w & VISIBILITY) != 0)
     {
         di_light(r.row, p, n, shaded, r.xi, receiver);
@@ -1027,7 +1038,7 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
             vec3 was_n, was_p = di_previous_point(q, was_n);
             if (kind == 1)
                 heroes_before = di_heroes_at(q);
-            float t_now_before = di_target_of(row_now, before.xi, p, n, shaded, receiver, heroes_now, base_now);
+            float t_now_before = di_target_of(row_now, before.xi, p, n, shaded, receiver, heroes_now);
             // (the history's sample seen from here now: the validation ray. Both samples' targets here then carry
             // this frame's visibility, the fresh pick's (traced above) and the history's: a history kept from when
             // its light was seen, never tested again, outweighed the fresh picks that a wall hides (they weigh 0)
@@ -1041,10 +1052,10 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
             t_now_before *= seen_before;
             target *= seen_now;
             // (the frame before's targets with the visibility found here: the light seen then as now)
-            float t_was_before = di_target_of(before.row, before.xi, was_p, was_n, shaded, receiver, heroes_before,
-                base_before) * seen_before;
+            float t_was_before = di_target_of(before.row, before.xi, was_p, was_n, shaded, receiver, heroes_before) *
+                seen_before;
             float t_was_now = r.row >= 0 ? di_target_of(di_row_before(r.row), r.xi, was_p, was_n, shaded, receiver,
-                heroes_before, base_before) * seen_now : 0.0;
+                heroes_before) * seen_now : 0.0;
             float w_now = r.row >= 0 ? di_balance(r.m, target, m_before, t_was_now) * target * r.w : 0.0;
             float w_before = di_balance(m_before, t_was_before, r.m, t_now_before) * t_now_before * before.w;
             DiReservoir merged = DiReservoir(-1, vec2(0.0), r.m + m_before, 0.0);
@@ -1073,7 +1084,7 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
                 if (kind == 1)
                     heroes_before = di_heroes_at(q);
                 float t_was_now = di_target_of(di_row_before(r.row), r.xi, was_p, was_n, shaded, receiver,
-                    heroes_before, base_before);
+                    heroes_before);
                 r.w *= di_balance(r.m, target, m_before, t_was_now);
             }
             r.m += m_before;
@@ -1100,8 +1111,8 @@ vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float di
     int receivers[DI_NEIGHBOURS + 1];
     DiReservoir rs[DI_NEIGHBOURS + 1];
     // (each domain's heroes, the dynamic lights': a target there is the light less its heroes')
-    ivec2 hs[DI_NEIGHBOURS + 1];
-    hs[0] = k == 1 ? di_heroes_at(pixel) : ivec2(-1);
+    ivec4 hs[DI_NEIGHBOURS + 1];
+    hs[0] = k == 1 ? di_heroes_at(pixel) : ivec4(-1, 0, -1, 0);
     ps[0] = p;
     ns[0] = n;
     ss[0] = shaded;
@@ -1126,7 +1137,7 @@ vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float di
         ns[count] = there_n;
         ss[count] = there_shaded;
         receivers[count] = int(there.w);
-        hs[count] = k == 1 ? di_heroes_at(at) : ivec2(-1);
+        hs[count] = k == 1 ? di_heroes_at(at) : ivec4(-1, 0, -1, 0);
         rs[count] = di_read(texelFetch(reservoirs, at + ivec2(k * half_width, 0), 0));
         count++;
     }
@@ -1136,14 +1147,13 @@ vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float di
     {
         if (rs[i].row < 0 || rs[i].w <= 0.0)
             continue;
-        float here = di_target_of(rs[i].row, rs[i].xi, p, n, shaded, receiver, hs[0], pass.di.z);
+        float here = di_target_of(rs[i].row, rs[i].xi, p, n, shaded, receiver, hs[0]);
         if (here <= 0.0)
             continue;
         float own = 0.0, all = 0.0;
         for (int j = 0; j < count; j++)
         {
-            float t = j == 0 ? here : di_target_of(rs[i].row, rs[i].xi, ps[j], ns[j], ss[j], receivers[j], hs[j],
-                pass.di.z);
+            float t = j == 0 ? here : di_target_of(rs[i].row, rs[i].xi, ps[j], ns[j], ss[j], receivers[j], hs[j]);
             all += rs[j].m * t;
             if (j == i)
                 own = rs[j].m * t;
@@ -1210,7 +1220,7 @@ void main()
             di_heroes = ivec2(-1);
             if (present && pass.di_power.y > 0.0 && pass.di_counts.w > pass.di_counts.z)
                 di_dynamic_read(p, n, shaded);
-            result = vec4(vec2(di_heroes), -1.0, -1.0);
+            result = vec4(di_hero_rows(di_heroes));
             return;
         }
         result = present ? di_write(di_sample(pixel, p, n, shaded, receiver, words.w, reuse, kind)) :
@@ -1256,7 +1266,7 @@ void main()
         if (r.row >= 0 && r.w > 0.0)
             lit += di_light(r.row, p, n, shaded, r.xi, receiver) * r.w;
         if (k == 1)
-            lit += di_heroes_light(pixel, p, n, shaded, receiver, di_heroes);
+            lit += di_heroes_light(pixel, p, n, shaded, receiver, di_hero_rows(di_heroes));
     }
     // (the suns: their own estimator, not the reservoirs'. A sun is one known light that dominates where it
     // reaches: every pixel takes every sun, its seen share over stratified rays of its cone (sun_real: 2 a frame for
