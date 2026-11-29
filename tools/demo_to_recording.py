@@ -3,7 +3,7 @@
 before the report's tick, recorded (HALO_RENDER_RECORD, with marks) and stopped just after it, so the Inspector and
 tools/rt2_bench.py replay what the player saw, frame by frame.
 
-    python3 tools/demo_to_recording.py --host 5900x --demo 5900x:~/Applications/OpenH1-Beta/demos/<session>.demo \\
+    python3 tools/demo_to_recording.py --host 5900x --demo 5900x:<install>/demos/<session>.demo \\
         --report <the report's folder> --name playtest-a50-1756 [--build master] [--before 4] [--after 1]
 
 The report (F8: report.md and settings.txt) gives the tick (its "Time: N ticks" line) and the player's display
