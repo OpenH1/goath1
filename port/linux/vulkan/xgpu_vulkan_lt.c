@@ -2309,6 +2309,7 @@ _Static_assert(LT_DI_GRID_COLUMN + LT_DI_CELL_TEXELS <= LT_TABLE_WIDTH && LT_DI_
 _Static_assert(XGPU_VULKAN_LT_EMITTERS_MAXIMUM <= LT_DI_DYNAMIC_ROW && LT_DI_DYNAMIC_ROW + 2 * LT_DI_DYNAMIC_LIGHTS <=
 	LT_DI_GROUP_ROW && LT_EMITTER_GROUPS_MAXIMUM <= LT_DI_STATIC_GROUPS && LT_DI_GROUP_ROW + 2 * LT_DI_GROUPS <=
 	LT_TABLE_HEIGHT, "lt/di.glsl's rows");
+_Static_assert(LT_DI_GROUP_ROW == 10240 && LT_DI_GROUPS == 1536, "lt/di.glsl's DI_GROUP_ROW and DI_GROUPS");
 
 static struct
 {
@@ -2954,8 +2955,10 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 			struct lt_params reservoir_params = params;
 			struct xgpu_vulkan_image *before;
 
-			lt.reservoirs[0] = lt_image(lt.reservoirs[0], XGPU_VULKAN_FORMAT_RGBA32F, 2 * size->width, size->height);
-			lt.reservoirs[1] = lt_image(lt.reservoirs[1], XGPU_VULKAN_FORMAT_RGBA32F, 2 * size->width, size->height);
+			/* (three windows wide: the unified light's third part each
+			pixel's dynamic heroes, lt/di.glsl's kind 2) */
+			lt.reservoirs[0] = lt_image(lt.reservoirs[0], XGPU_VULKAN_FORMAT_RGBA32F, 3 * size->width, size->height);
+			lt.reservoirs[1] = lt_image(lt.reservoirs[1], XGPU_VULKAN_FORMAT_RGBA32F, 3 * size->width, size->height);
 			if (lt.reservoirs[0] && lt.reservoirs[1])
 			{
 				before = lt.reservoirs[lt.reservoir_current];
@@ -2990,17 +2993,24 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 					/* (its one shadow ray here: the frame's VISIBILITY) */
 					reservoir_params.control[3] = LT_RESERVOIR | (params.control[3] & LT_VISIBILITY) |
 						(start || !lt.di_reservoirs_valid || !lt.previous_valid || lt_di.static_changed ? LT_RESET : 0);
-					/* (a reservoir a kind: the left half the level's light
-					sources' and suns', the right the dynamic lights') */
-					int32_t right[4];
+					/* (a reservoir a kind: the left part the level's light
+					sources', the middle the dynamic lights', the right each
+					pixel's dynamic heroes) */
+					int32_t right[4], third[4];
 
 					right[0] = rectangle[0] + (int32_t)size->width;
 					right[1] = rectangle[1];
 					right[2] = rectangle[2] + (int32_t)size->width;
 					right[3] = rectangle[3];
+					third[0] = rectangle[0] + 2 * (int32_t)size->width;
+					third[1] = rectangle[1];
+					third[2] = rectangle[2] + 2 * (int32_t)size->width;
+					third[3] = rectangle[3];
 					lt_pass_draw(reservoirs, rectangle, pass, &reservoir_params, &lt.di_pass, inputs, history,
 						lt.previous, lt.guides, before);
 					lt_pass_draw(reservoirs, right, pass, &reservoir_params, &lt.di_pass, inputs, history,
+						lt.previous, lt.guides, before);
+					lt_pass_draw(reservoirs, third, pass, &reservoir_params, &lt.di_pass, inputs, history,
 						lt.previous, lt.guides, before);
 					params.di[0] |= LT_DI_REUSE;
 				}
