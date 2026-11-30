@@ -1016,9 +1016,9 @@ static void rt_textures_find(void)
 				continue;
 			found++;
 		}
-		if (stage->source == XGPU_STREAM_SOURCE_TEXTURE)
-			image = xgpu_vulkan_textures_header(stage->resource);
-		else if (stage->source == XGPU_STREAM_SOURCE_IMAGE)
+		/* (as a draw's stage: an Xbox texture with its palette, a P8 bump
+		map's vector palette, not its indices as grey) */
+		if (stage->source == XGPU_STREAM_SOURCE_TEXTURE || stage->source == XGPU_STREAM_SOURCE_IMAGE)
 			image = xgpu_vulkan_textures_get(stage);
 		/* (a 2D one alone: the array is of 2D images) */
 		view = image && xgpu_vulkan_image_description(image)->type == XGPU_VULKAN_IMAGE_2D ?
