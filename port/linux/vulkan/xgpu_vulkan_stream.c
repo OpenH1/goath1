@@ -1876,10 +1876,27 @@ its constant's), one view, and its vertex shader can hand the pixel its
 world position: its lighting's, or (the level's surfaces, their vertices in
 the world) its position as it is (world_position_input); else 0, the cube
 map */
+/* DIAG (not for merge): an untagged glass reflection pass (a recording made
+before object glass was tagged) taken as GLASS */
+static const struct xgpu_stream_pipeline_define *diag_current;
+static unsigned long diag_class(const struct xgpu_stream_pipeline_define *definition)
+{
+	const struct xgpu_stream_pipeline_key *key = &definition->key;
+	unsigned long reflection = XGPU_RT_REFLECTION_OF(key->pixel.texture_modes);
+	unsigned long stage3 = (key->pixel.texture_modes >> 15) & 0x1f;
+
+	if (!reflection && (stage3 == 0x03 || stage3 == 0x0c || stage3 == 0x12) &&
+		definition->pixel_program.combiner_count == 5 && key->blend && key->blend_destination == 1 &&
+		!key->depth_write)
+		return XGPU_RT_REFLECTION_GLASS;
+	return reflection;
+}
+
 static uint8_t rt_reflection_of(const struct xgpu_stream_pipeline_key *key,
 	const struct nv2a_vertex_lighting *lighting, BOOL *world_position_input, BOOL *world_position_projected)
 {
-	unsigned long reflection = XGPU_RT_REFLECTION_OF(key->pixel.texture_modes);
+	unsigned long reflection = diag_current && &diag_current->key == key ? diag_class(diag_current) :
+		XGPU_RT_REFLECTION_OF(key->pixel.texture_modes);
 	unsigned long stage3 = (key->pixel.texture_modes >> 15) & 0x1f;
 
 	*world_position_input = *world_position_projected = FALSE;
@@ -2013,6 +2030,7 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	/* (the light-transport pass: its surfaces and twins, its light model) */
 	options.light_transport = variant->light_transport;
 	/* (display.rt_reflections: rt_reflection_of) */
+	diag_current = definition;
 	entry->rt_reflection = rt_reflection_of(key, lighting, &options.world_position_input,
 		&options.world_position_projected);
 	/* (forward glass's layer's variant: glass_trace) */
@@ -3659,7 +3677,7 @@ static int glass_draw(void)
 	if (!xgpu_vulkan_lt_mode() || !stream.definition || !stream.capabilities.ray_queries ||
 		stream.definition->key.views != XGPU_MULTIVIEW_NONE)
 		return 0;
-	reflection = XGPU_RT_REFLECTION_OF(stream.definition->key.pixel.texture_modes);
+	reflection = diag_class(stream.definition);
 	return reflection == XGPU_RT_REFLECTION_GLASS || reflection == XGPU_RT_REFLECTION_MIRROR;
 }
 
