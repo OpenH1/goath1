@@ -1286,6 +1286,8 @@ struct shader_entry
 	size_t count;
 	uint32_t *words;
 	VkShaderModule module;
+	/* (its source's name, where the maker gave one: xgpu_vulkan_shader_name) */
+	const char *name;
 };
 
 /* the rectangles a pass kept to the part of its target it covers remembers
@@ -6357,6 +6359,36 @@ static void *pipeline_compile_worker(void *unused)
 	return NULL;
 }
 
+void xgpu_vulkan_shader_name(VkShaderModule module, const char *name)
+{
+	struct shader_entry *entry;
+	size_t bucket;
+
+	for (bucket = 0; module && bucket < SHADER_BUCKETS; bucket++)
+		for (entry = vk.shaders[bucket]; entry; entry = entry->next)
+			if (entry->module == module)
+				entry->name = name;
+}
+
+/* a shader module's name (xgpu_vulkan_shader_name), else "game" (a
+translated program's) */
+static const char *shader_name(VkShaderModule module)
+{
+	struct shader_entry *entry;
+	size_t bucket;
+
+	for (bucket = 0; module && bucket < SHADER_BUCKETS; bucket++)
+		for (entry = vk.shaders[bucket]; entry; entry = entry->next)
+			if (entry->module == module)
+				return entry->name ? entry->name : "game";
+	return "none";
+}
+
+/* a pipeline whose driver compile took this long or longer is named in the
+log: the cold compile's cost, pipeline by pipeline (a new build's first
+load has no pipeline cache) */
+#define PIPELINE_SLOW_SECONDS 0.25
+
 static void pipeline_publish(struct pipeline_entry *entry, VkPipeline pipeline, VkResult result, double elapsed)
 {
 	entry->pipeline = check(result, "vkCreateGraphicsPipelines") ? pipeline : VK_NULL_HANDLE;
@@ -6367,6 +6399,11 @@ static void pipeline_publish(struct pipeline_entry *entry, VkPipeline pipeline, 
 	overlaps enumeration, so adding it to enumeration time double counts. */
 	vk.statistics.pipeline_seconds += elapsed;
 	host_load_trace("vulkan.pipeline.published", "hash=%08x driver_seconds=%.6f", entry->hash, elapsed);
+	if (elapsed >= PIPELINE_SLOW_SECONDS)
+		host_logf(HOST_LOG_INFO, "vulkan: pipeline %08x compiled in %.2f s (%s, %s; color format %d, motion %d)",
+			entry->hash, elapsed, shader_name(entry->description.vertex_shader),
+			shader_name(entry->description.pixel_shader), (int)entry->description.color_format,
+			(int)entry->description.motion_format);
 }
 
 /* Called with the mutex held, only by the render owner. */

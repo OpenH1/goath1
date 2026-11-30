@@ -521,6 +521,7 @@ static VkShaderModule lt_shader(const char *source, const uint32_t *words, size_
 	if (file)
 		fclose(file);
 	module = xgpu_vulkan_shader(words, count);
+	xgpu_vulkan_shader_name(module, source);
 	free(read);
 	return module;
 }
@@ -580,7 +581,7 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 
 	for (index = 0; index < sizeof(kernels) / sizeof(kernels[0]); index++)
 		if (!strcmp(kernels[index].source, source))
-			return lt_shader(source, kernels[index].words, kernels[index].count);
+			return lt_shader(kernels[index].source, kernels[index].words, kernels[index].count);
 	return VK_NULL_HANDLE;
 }
 

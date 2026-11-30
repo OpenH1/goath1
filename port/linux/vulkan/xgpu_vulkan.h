@@ -518,6 +518,8 @@ programs built into it, xgpu_vulkan_vr_shaders.c): found again by their
 address, without reading the words again, as a composition draw each frame
 asks for them */
 VkShaderModule xgpu_vulkan_shader_constant(const uint32_t *words, size_t count);
+/* a shader module named (a static string) for the log's slow pipelines */
+void xgpu_vulkan_shader_name(VkShaderModule module, const char *name);
 
 /* the vertex inputs' bindings: the 16 streams', and the one of the inputs
 no stream feeds (a vec4 each, every vertex the same) */
