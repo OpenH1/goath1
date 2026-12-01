@@ -657,6 +657,111 @@ vec3 hit_direct(Hit hit, ivec2 pixel, float salt, inout uint h)
     return lit + dynamic + narrow;
 }
 
+// a point's whole direct light with ONE shadow ray (the light grid's point in the air: hit_path's given vertex): the
+// same lights hit_direct samples, each part by its own technique (the level's light sources' RIS and the dynamic
+// lights', lt/di.glsl's di_ris; the 2 heroes' points, di_hero_draw; each sun a direction of its disk as suns_rows
+// draws it), each part's unshadowed estimate F_i (its light over its density: unbiased for the part's light before
+// visibility); then ONE part picked with chance q_i = lum(F_i) / sum lum(F_j) and only its shadow ray traced:
+// F_i V_i / q_i, whose expectation over the pick is sum_i F_i V_i, hit_direct's (the parts' lights are disjoint: the
+// dynamic RIS leaves the heroes out, the suns are in no list). The one-sample model over the parts (Veach 1997), the
+// pick by each part's own unshadowed estimate: one shadow ray a point, not one a part. The rays as each part's were
+// (di_light's own; a sun's suns_rows', RT_MASK_SUN to SUN_REACH). With the unified light off (HALO_LT_DI=old),
+// hit_direct
+vec3 point_direct(Hit hit, ivec2 pixel, float salt, inout uint h)
+{
+    if (!di_hit_on())
+        return hit_direct(hit, pixel, salt, h);
+    vec3 p = hit.p, n = hit.n, shaded = hit.shaded;
+    int receiver = hit.owner;
+    di_hit_wide = hit.wide;
+    di_heroes = ivec2(-1);
+    ivec4 heroes = ivec4(-1, 0, -1, 0);
+    float w_sum = 0.0, w_pick = 0.0;
+    vec3 f_pick = vec3(0.0), origin_pick = vec3(0.0), d_pick = vec3(0.0);
+    float t_pick = 0.0;
+    int receiver_pick = -1;
+    uint owner_pick = 0xffffffffu, carrier_pick = 0xffffffffu, mask_pick = 0u;
+    // (parts 0, 1 the two RIS kinds, 2, 3 the heroes, then one a sun)
+    int parts = 4 + pass.lights.y;
+    for (int k = 0; k < parts; k++)
+    {
+        vec3 f = vec3(0.0);
+        if (k < 4)
+        {
+            int row;
+            vec2 xi;
+            float w = 0.0, density = 0.0;
+            if (k < 2)
+            {
+                float target;
+                DiReservoir r = di_ris(p, n, shaded, receiver, k, h, target);
+                if (r.row < 0 || !(r.w > 0.0) || di_within_body(r.row, p))
+                    continue;
+                row = r.row;
+                xi = r.xi;
+                w = r.w;
+            }
+            else
+            {
+                if (k == 2)
+                    heroes = di_hero_rows(di_heroes);
+                int first = heroes[2 * (k - 2)], count = heroes[2 * (k - 2) + 1];
+                xi = vec2(random(h), random(h));
+                row = di_hero_draw(first, count, xi, random(h), p, true, density);
+                if (row < 0)
+                    continue;
+            }
+            f = di_light(row, p, n, shaded, xi, receiver) * di_footprint(row, p, n, hit.wide);
+            f *= k >= 2 ? 1.0 / density : w;
+        }
+        else
+        {
+            // (a sun: suns_rows' estimate, its light at the axis by the shaded cosine, its direction in the disk drawn
+            // by the same salt; the dome's row and a sun behind the shaded normal give none)
+            int s = k - 4, row = SUN_ROW + s;
+            vec4 t1 = row_texel(row, 1), t4 = row_texel(row, 4), t5 = row_texel(row, 5);
+            float half_cos = cos(0.5 * t5.w), axis = max(dot(shaded, t1.xyz), 0.0);
+            if (t4.w < 0.0 || t5.w > DOME_DIAMETER || axis <= 0.0)
+                continue;
+            vec3 up = row_texel(row, 2).xyz, left = row_texel(row, 3).xyz;
+            vec2 disk = concentric(stratified(pixel, salt + 1.0 + 0.5 + 0.37 * float(s)));
+            float r2 = dot(disk, disk), c = 1.0 - r2 * (1.0 - half_cos), sine = sqrt(max(1.0 - c * c, 0.0));
+            vec2 around = r2 > 0.0 ? disk * inversesqrt(r2) : vec2(0.0);
+            vec3 d = normalize(t1.xyz * c + (left * around.x + up * around.y) * sine);
+            if (dot(n, d) <= 0.0)
+                continue;
+            f = t4.rgb * axis;
+            di_ray_origin = p + n * ray_lift(p);
+            di_ray_d = d;
+            di_ray_t = SUN_REACH;
+            di_ray_receiver = -1;
+            di_ray_owner = di_ray_carrier = 0xffffffffu;
+            di_ray_mask = RT_MASK_SUN;
+        }
+        float w = luminance_of(f);
+        if (!(w > 0.0) || isinf(w))
+            continue;
+        w_sum += w;
+        if (random(h) * w_sum < w)
+        {
+            w_pick = w;
+            f_pick = f;
+            origin_pick = di_ray_origin;
+            d_pick = di_ray_d;
+            t_pick = di_ray_t;
+            receiver_pick = di_ray_receiver;
+            owner_pick = di_ray_owner;
+            carrier_pick = di_ray_carrier;
+            mask_pick = di_ray_mask;
+        }
+    }
+    if (!(w_pick > 0.0))
+        return vec3(0.0);
+    vec3 seen = t_pick > 0.0 ? through_from(origin_pick, d_pick, t_pick, receiver_pick, owner_pick, carrier_pick,
+        mask_pick) : vec3(1.0);
+    return f_pick * seen * (w_sum / w_pick);
+}
+
 // the cache's light at a traced hit, all of it (lt/indirect_cache.glsl's cache_query_all): its indirect irradiance
 // over pi returned (coverage its share known, held any found), its direct irradiance over pi from every light but the narrow suns in
 // lit (lit_coverage its share known, lit_held any found)
@@ -700,7 +805,7 @@ vec3 hit_path(vec3 origin, vec3 d, float t_max, int skip, uint mask, vec2 cone, 
     inout uint h, inout Hit first)
 {
     if (given)
-        return first.attributes ? hit_direct(first, pixel, salt, h) : vec3(0.0);
+        return first.attributes ? point_direct(first, pixel, salt, h) : vec3(0.0);
     Hit hit = trace(origin, d, t_max, skip, false, mask, cone);
     first = hit;
     if (!hit.attributes)
