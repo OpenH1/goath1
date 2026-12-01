@@ -28,12 +28,15 @@ only reads campaign_score.h and draws). Arcade style but quiet:
 - The score corner (display.score_corner, each player profile's own): at
   the HUD's bottom right, as a multiplayer HUD shows the scores, the view's
   player's score (YOU) and, under it, the other player's that matters (the
-  leader, or the next when the view's player leads; none solo), each over a
-  thin bar, the leader's full and the other's its share. Drawn with the
-  HUD's own parts: the HUD's digits (the ammo counter's and the campaign
-  timer's) in the timer's colour, the HUD's font for the labels, placed by
-  the HUD's bottom right anchor (the safe area, a wide screen and each
-  split-screen view's window), over the mission's timer when it shows. A
+  leader, or the next when the view's player leads; none solo), each in a
+  panel as the grenade count's, with a meter of the shield's segments, the
+  leader's full and the other's its share. Drawn with the HUD's own parts:
+  the grenade panel's fill and outline, the split screen's health meter,
+  the HUD's digits (the ammo counter's and the campaign timer's) in the
+  timer's colour, the HUD's font for the labels in its blue, placed by the
+  HUD's bottom right anchor at the shield frame's inset (the safe area, a
+  wide screen and each split-screen view's window), over the mission's
+  timer when it shows. A
   score that rises counts up, brighter until it gets there. hud.c draws it
   with the HUD (none with it hidden, in a cutscene, or under the scoreboard).
 - For the scoreboard (game_engine.c) and the Spartan link (spartan_link.c):
@@ -49,9 +52,13 @@ touched.
 */
 
 #include "cseries.h"
+#include "cache/texture_cache.h"
 #include "cutscene/cinematics.h"
 #include "game/game.h"
 #include "game/game_engine.h"
+#include "game/game_globals.h"
+#include "interface/unit_hud_interface_definition.h"
+#include "tag_files/tag_groups.h"
 #include "game/players.h"
 #include "interface/hud.h"
 #include "interface/hud_definitions.h"
@@ -1061,19 +1068,58 @@ enum
 	SCORE_CORNER_COUNT_MILLISECONDS = 700,
 };
 
-/* the corner's layout, in the HUD's units from the window's bottom right
-(the match clock's, hud.c's hud_draw_match_timer: the corner sits over it
-when it shows): the right margin and the bottom, the gap over the clock,
-the bar's length, height and gap under the digits, the rows' gap, and the
-label's gap from the digits */
-#define SCORE_CORNER_RIGHT 8
-#define SCORE_CORNER_BOTTOM 14
-#define SCORE_CORNER_CLOCK_GAP 6
-#define SCORE_CORNER_BAR_LENGTH 96.0f
-#define SCORE_CORNER_BAR_HEIGHT 2.0f
-#define SCORE_CORNER_BAR_GAP 2.0f
-#define SCORE_CORNER_ROW_GAP 5.0f
-#define SCORE_CORNER_LABEL_GAP 6.0f
+/* the corner's layout, in the HUD's units from the window's bottom right.
+Each row is a panel as the grenade count's (the HUD's own picture of it,
+its fill and its outline, cut at its slanted ends and its middle drawn as
+long as the row needs): its right end at the shield frame's inset from the
+window's right (the split screen's cyborg_mp: its picture's right edge 20
+units in, placed 7 out) and its bottom at the window's, as the motion
+sensor's at the other corner; over the match clock (hud.c's
+hud_draw_match_timer, 14 up) when it shows. In it, right to left: the
+digits, a gap, and a column of the label over the meter (the HUD's
+health meter, the shield's segments). The digits are a little under the
+ammo counter's size */
+#define SCORE_CORNER_RIGHT 13
+#define SCORE_CORNER_BOTTOM 1
+#define SCORE_CORNER_CLOCK_BOTTOM 14
+#define SCORE_CORNER_CLOCK_GAP 3
+#define SCORE_CORNER_ROW_GAP 2.0f
+#define SCORE_CORNER_DIGIT_SCALE 0.85f
+/* (the panel's inner margins from its ends, past their slant and outline,
+the gap between the column and the digits, and the column's width) */
+#define SCORE_CORNER_PAD_LEFT 7.0f
+#define SCORE_CORNER_PAD_RIGHT 6.0f
+#define SCORE_CORNER_GAP 3.0f
+#define SCORE_CORNER_COLUMN 34.0f
+/* (the label's line height, its top under the panel's, and the meter's
+height, its bottom over the panel's) */
+#define SCORE_CORNER_LABEL_HEIGHT 6.5f
+#define SCORE_CORNER_LABEL_TOP 2.0f
+#define SCORE_CORNER_METER_HEIGHT 6.0f
+#define SCORE_CORNER_METER_BOTTOM 1.0f
+
+/* the grenade count's panel (the stock HUD's 128 x 32 pictures: its fill,
+hud_weapon_backgrounds' first, and its outline, hud_ammo_outlines' fourth,
+in the panel's top left 38 x 16, each end slanted over its last 12; another
+size is not cut) */
+#define SCORE_CORNER_PANEL_BITMAP_WIDTH 128
+#define SCORE_CORNER_PANEL_BITMAP_HEIGHT 32
+#define SCORE_CORNER_PANEL_WIDTH 38.0f
+#define SCORE_CORNER_PANEL_HEIGHT 16.0f
+#define SCORE_CORNER_PANEL_END 12.0f
+
+/* (hud_draw.c's _bitmap_group_type_interface_bitmaps: its clips in
+texels, others' in the bitmap's 0 to 1) */
+#define SCORE_CORNER_INTERFACE_BITMAPS 4
+
+/* (hud_weapon.c's grenade HUD, as far as its count panel's background: the
+grenade panel's fill and outline) */
+struct score_corner_grenade_hud
+{
+	struct hud_absolute_placement_definition absolute_placement;
+	struct static_hud_element_definition background;
+	struct static_hud_element_definition count_background;
+};
 
 /* each player slot's number as the corner counts it: from, to, since */
 static struct
@@ -1150,7 +1196,8 @@ static void score_corner_number(
 	short y,
 	long value,
 	pixel32 color,
-	real digit_width)
+	real digit_width,
+	real scale)
 {
 	struct hud_absolute_placement_definition placement;
 	struct score_corner_number_element number;
@@ -1171,17 +1218,17 @@ static void score_corner_number(
 
 		number.digits = 3;
 		hud_draw_numbers(local_player_index, &placement, (struct number_hud_element_definition const *)&number,
-			(short)(magnitude % 1000), NONE, 0, 0, 1.0f);
+			(short)(magnitude % 1000), NONE, 0, 0, scale);
 		number.placement.offset.x = (short)(x + 3 * digit_width + 0.5f);
 		number.digits = (char)score_corner_digit_count(thousands);
 		hud_draw_numbers(local_player_index, &placement, (struct number_hud_element_definition const *)&number,
-			(short)(value < 0 ? -thousands : thousands), NONE, 0, 0, 1.0f);
+			(short)(value < 0 ? -thousands : thousands), NONE, 0, 0, scale);
 	}
 	else
 	{
 		number.digits = (char)score_corner_digit_count(magnitude);
 		hud_draw_numbers(local_player_index, &placement, (struct number_hud_element_definition const *)&number,
-			(short)value, NONE, 0, 0, 1.0f);
+			(short)value, NONE, 0, 0, scale);
 	}
 }
 
@@ -1228,73 +1275,231 @@ static pixel32 score_corner_color(
 		(pixel32)channel[2];
 }
 
-/* the labels' size: the HUD's font made about the digits' height */
-static real score_corner_label_scale(
-	real digit_height)
+/* the grenade count's panel (the HUD's picture of it: the game's first
+grenade's HUD), NULL for none or another size than the stock's (which is
+not cut where it should be) */
+static struct score_corner_grenade_hud const *score_corner_panel(
+	void)
 {
-	real line = score_line_height();
+	struct game_globals *globals = scenario_get_game_globals();
+	struct game_globals_grenade const *grenade;
+	struct score_corner_grenade_hud const *panel;
+	short element;
 
-	return line > 0.0f ? PIN(digit_height * 1.2f / line, 0.4f, 1.0f) : 1.0f;
+	if (!globals || globals->grenades.count <= 0)
+		return NULL;
+	grenade = TAG_BLOCK_GET_ELEMENT(&globals->grenades, 0, struct game_globals_grenade);
+	if (grenade->hud_interface.index == NONE)
+		return NULL;
+	panel = (struct score_corner_grenade_hud const *)tag_get('grhi', grenade->hud_interface.index);
+	for (element = 0; element < 2; element++)
+	{
+		struct static_hud_element_definition const *picture = element ? &panel->count_background : &panel->background;
+		struct bitmap_data const *bitmap;
+
+		if (picture->interface_bitmap.index == NONE)
+			return NULL;
+		bitmap = bitmap_group_get_bitmap_from_sequence(picture->interface_bitmap.index, picture->sequence_index, 0);
+		if (!bitmap || bitmap->width != SCORE_CORNER_PANEL_BITMAP_WIDTH ||
+			bitmap->height != SCORE_CORNER_PANEL_BITMAP_HEIGHT)
+		{
+			return NULL;
+		}
+	}
+	return panel;
 }
 
-/* a row: the number (the HUD's digits, in the campaign timer's colour), its
-label left of it (the HUD's font), and under them the bar, fill of its
-length filled; the bar's bottom at the anchor's y */
+/* the meter: the health meter's segments of the split screen's cyborg HUD
+(cyborg_mp, the boxes under its shield; else the cyborg's), NULL for none */
+static struct meter_hud_element_definition const *score_corner_meter(
+	void)
+{
+	static char const *const names[] = { "ui\\hud\\cyborg_mp", "ui\\hud\\cyborg" };
+	short index;
+
+	for (index = 0; index < (short)NUMBEROF(names); index++)
+	{
+		long hud_index = tag_loaded('unhi', names[index]);
+
+		if (hud_index != NONE)
+		{
+			struct unit_hud_interface_definition const *hud = unit_hud_interface_definition_get(hud_index);
+
+			if (hud->health_meter.meter.meter_bitmap.index != NONE)
+				return &hud->health_meter.meter;
+		}
+	}
+	return NULL;
+}
+
+/* a piece of one of the panel's pictures: its texels x0 to x1 (and its
+top SCORE_CORNER_PANEL_HEIGHT), drawn width wide, its bottom right at the
+bottom right anchor's x, y. (The texels over the stock's 128 x 32 are
+whole binary fractions, so the pieces meet with no seam) */
+static void score_corner_piece(
+	struct static_hud_element_definition const *picture,
+	real texel_x0,
+	real texel_x1,
+	short x,
+	short y,
+	short width,
+	real alpha)
+{
+	struct bitmap_group const *group = bitmap_group_get(picture->interface_bitmap.index);
+	struct bitmap_data *bitmap =
+		bitmap_group_get_bitmap_from_sequence(picture->interface_bitmap.index, picture->sequence_index, 0);
+	struct hud_absolute_placement_definition absolute_placement;
+	struct hud_placement_definition placement;
+	real_rectangle2d clip;
+	boolean interface_bitmap;
+
+	if (!bitmap || width <= 0 || !_texture_cache_bitmap_get_hardware_format(bitmap, FALSE, TRUE))
+		return;
+	interface_bitmap = group->type == SCORE_CORNER_INTERFACE_BITMAPS;
+	clip.x0 = interface_bitmap ? texel_x0 : texel_x0 / bitmap->width;
+	clip.x1 = interface_bitmap ? texel_x1 : texel_x1 / bitmap->width;
+	clip.y0 = 0.0f;
+	clip.y1 = interface_bitmap ? SCORE_CORNER_PANEL_HEIGHT : SCORE_CORNER_PANEL_HEIGHT / bitmap->height;
+	csmemset(&absolute_placement, 0, sizeof(absolute_placement));
+	csmemset(&placement, 0, sizeof(placement));
+	absolute_placement.corner = _hud_anchor_bottom_right;
+	placement.offset.x = x;
+	placement.offset.y = y;
+	placement.scale.i = (real)width / (texel_x1 - texel_x0);
+	placement.scale.j = 1.0f;
+	hud_draw_bitmap(bitmap, &absolute_placement, &placement, &clip, 1.0f, 0.0f,
+		score_corner_color(picture->colors.color, 0.0f, alpha), FALSE, interface_bitmap, FALSE);
+}
+
+/* a row's panel, width wide, its right end at x and its bottom at y: the
+fill, then the outline, each its two slanted ends and (the fill) its
+middle, one texel's column drawn as long as the row needs */
+static void score_corner_panel_draw(
+	struct score_corner_grenade_hud const *panel,
+	short x,
+	short y,
+	short width,
+	real alpha)
+{
+	short end = (short)SCORE_CORNER_PANEL_END;
+	short middle = (short)MAX(width - 2 * end, 0);
+	real middle_x0 = floorf(SCORE_CORNER_PANEL_WIDTH * 0.5f);
+	short element;
+
+	for (element = 0; element < 2; element++)
+	{
+		struct static_hud_element_definition const *picture = element ? &panel->count_background : &panel->background;
+
+		score_corner_piece(picture, SCORE_CORNER_PANEL_WIDTH - SCORE_CORNER_PANEL_END, SCORE_CORNER_PANEL_WIDTH,
+			x, y, end, alpha);
+		if (!element)
+			score_corner_piece(picture, middle_x0, middle_x0 + 1.0f, (short)(x + end), y, middle, alpha);
+		score_corner_piece(picture, 0.0f, SCORE_CORNER_PANEL_END, (short)(x + end + middle), y, end, alpha);
+	}
+}
+
+/* the meter, fill of its segments lit (as the HUD's health), its sprite
+fitted to SCORE_CORNER_COLUMN by SCORE_CORNER_METER_HEIGHT, its bottom
+right at the bottom right anchor's x, y; in the meter's full colour, not
+the colours of the health's state */
+static void score_corner_meter_draw(
+	short local_player_index,
+	struct meter_hud_element_definition const *source,
+	short x,
+	short y,
+	real fill)
+{
+	struct meter_hud_element_definition meter = *source;
+	struct hud_absolute_placement_definition absolute_placement;
+	struct bitmap_data const *bitmap = NULL;
+	real_rectangle2d const *clip = NULL;
+	/* (hud_unit.c's for a health meter with none) */
+	short value_scale = meter.value_scale ? meter.value_scale : 8;
+	byte value;
+
+	hud_retrieve_bitmap_and_bounding_rect(meter.meter_bitmap.index, meter.sequence_index, 0, &bitmap, &clip);
+	if (!bitmap || !clip || clip->x1 <= clip->x0 || clip->y1 <= clip->y0)
+		return;
+	csmemset(&absolute_placement, 0, sizeof(absolute_placement));
+	absolute_placement.corner = _hud_anchor_bottom_right;
+	meter.placement.offset.x = x;
+	meter.placement.offset.y = y;
+	meter.placement.scale.i = SCORE_CORNER_COLUMN / ((clip->x1 - clip->x0) * bitmap->width);
+	meter.placement.scale.j = SCORE_CORNER_METER_HEIGHT / ((clip->y1 - clip->y0) * bitmap->height);
+	meter.placement.multiplayer_scaling_flags = 0;
+	meter.min_color = meter.max_color;
+	value = (byte)PIN((long)(value_scale * PIN(fill, 0.0f, 1.0f) + 0.5f), 0, UNSIGNED_CHAR_MAX);
+	hud_draw_meter(local_player_index, &absolute_placement, &meter, value, value, 0, -1.0f, fill);
+}
+
+/* a row, its panel's bottom at the anchor's y: the panel, the number at
+its right (the HUD's digits, in the campaign timer's colour), and left of
+it the label (the HUD's font, small, in the digits' blue) over the meter,
+fill of it lit */
 static void score_corner_row(
 	short local_player_index,
+	struct score_corner_grenade_hud const *panel,
+	struct meter_hud_element_definition const *meter,
 	short y,
+	short width,
 	wchar_t const *label,
 	long value,
 	boolean counting,
 	real fill,
+	real digits_width,
 	real digit_width,
 	real digit_height,
 	real alpha)
 {
 	pixel32 digits = hud_globals ? hud_globals->timer_definition.color.color : 0xFFFFFFFFUL;
-	short digits_y = (short)(y + SCORE_CORNER_BAR_HEIGHT + SCORE_CORNER_BAR_GAP);
-	point2d right = score_corner_point(local_player_index, SCORE_CORNER_RIGHT, y);
-	point2d number_right = score_corner_point(local_player_index, SCORE_CORNER_RIGHT, digits_y);
+	short digits_right = (short)(SCORE_CORNER_RIGHT + SCORE_CORNER_PAD_RIGHT);
+	short column_right = (short)(digits_right + digits_width + SCORE_CORNER_GAP + 0.5f);
+	short column_left = (short)(column_right + SCORE_CORNER_COLUMN);
 	real line = score_line_height();
 	long font_index = hud_get_font_index();
-	rectangle2d bar;
-	short filled;
 
-	/* (brighter while it counts up, as the points land) */
-	score_corner_number(local_player_index, SCORE_CORNER_RIGHT, digits_y, value,
-		score_corner_color(digits, counting ? 0.55f : 0.0f, alpha), digit_width);
+	if (panel)
+		score_corner_panel_draw(panel, SCORE_CORNER_RIGHT, y, width, alpha);
+	/* (brighter while it counts up, as the points land; centred in the
+	panel) */
+	score_corner_number(local_player_index, digits_right,
+		(short)(y + (SCORE_CORNER_PANEL_HEIGHT - digit_height) * 0.5f + 0.5f), value,
+		score_corner_color(digits, counting ? 0.55f : 0.0f, alpha), digit_width, SCORE_CORNER_DIGIT_SCALE);
+	if (meter && alpha >= 0.5f)
+	{
+		score_corner_meter_draw(local_player_index, meter, column_right,
+			(short)(y + SCORE_CORNER_METER_BOTTOM), fill);
+	}
 	if (label[0] && font_index != NONE && line > 0.0f)
 	{
+		real label_scale = PIN(SCORE_CORNER_LABEL_HEIGHT / line, 0.25f, 1.0f);
+		point2d top_left = score_corner_point(local_player_index, column_left,
+			(short)(y + SCORE_CORNER_PANEL_HEIGHT - SCORE_CORNER_LABEL_TOP));
+		pixel32 color = score_corner_color(digits, 0.3f, 0.9f * alpha);
 		real_argb_color text_color;
-		real label_scale = score_corner_label_scale(digit_height);
-
-		/* (small beside the digits, centred on them, ending a gap left of
-		them) */
+		wchar_t text[16];
+		short length;
 		rectangle2d bounds;
 
-		score_color(&text_color, 0.35f, 0.8f * alpha);
-		bounds.x1 = (short)(number_right.x - score_corner_digit_count(value) * digit_width - SCORE_CORNER_LABEL_GAP);
-		bounds.x0 = (short)(bounds.x1 - 400);
-		bounds.y0 = (short)(number_right.y - digit_height + (digit_height - line * label_scale) * 0.5f);
+		/* (cut to the column) */
+		for (length = 0; length < (short)NUMBEROF(text) - 1 && label[length]; length++)
+			text[length] = label[length];
+		text[length] = 0;
+		for (; length > 1 && score_text_width(text) * label_scale > SCORE_CORNER_COLUMN; length--)
+			text[length - 1] = 0;
+		text_color.alpha = (real)((color >> 24) & 0xFF) / 255.0f;
+		text_color.red = (real)((color >> 16) & 0xFF) / 255.0f;
+		text_color.green = (real)((color >> 8) & 0xFF) / 255.0f;
+		text_color.blue = (real)(color & 0xFF) / 255.0f;
+		bounds.x0 = top_left.x;
+		bounds.y0 = top_left.y;
+		bounds.x1 = (short)(bounds.x0 + 400);
 		bounds.y1 = (short)(bounds.y0 + line + 1.0f);
-		/* (right justified, 1, and scaled about its right end, so that it
-		ends where it is put) */
-		draw_string_set_draw_mode(font_index, NONE, 1, 0, &text_color);
-		rasterizer_text_set_scale(label_scale, (real)bounds.x1, (real)bounds.y0);
-		rasterizer_draw_unicode_string(&bounds, NULL, NULL, 0, label);
+		/* (left justified, 0, scaled about its top left) */
+		draw_string_set_draw_mode(font_index, NONE, 0, 0, &text_color);
+		rasterizer_text_set_scale(label_scale, (real)bounds.x0, (real)bounds.y0);
+		rasterizer_draw_unicode_string(&bounds, NULL, NULL, 0, text);
 		rasterizer_text_set_scale(1.0f, 0.0f, 0.0f);
-	}
-	/* (the bar: its track faint, its fill in the digits' colour) */
-	bar.x1 = right.x;
-	bar.x0 = (short)(right.x - SCORE_CORNER_BAR_LENGTH);
-	bar.y1 = right.y;
-	bar.y0 = (short)(right.y - SCORE_CORNER_BAR_HEIGHT);
-	draw_quad(&bar, score_corner_color(digits, 0.0f, 0.2f * alpha));
-	filled = (short)(SCORE_CORNER_BAR_LENGTH * PIN(fill, 0.0f, 1.0f) + 0.5f);
-	if (filled > 0)
-	{
-		bar.x0 = (short)(bar.x1 - filled);
-		draw_quad(&bar, score_corner_color(digits, 0.0f, 0.9f * alpha));
 	}
 }
 
@@ -1452,7 +1657,11 @@ void campaign_score_hud_draw_corner(
 	real digit_height = 12.0f;
 	real alpha;
 	real row_height;
+	real digits_width;
+	short width;
 	short bottom;
+	struct score_corner_grenade_hud const *panel;
+	struct meter_hud_element_definition const *meter;
 	unsigned long now = score_hud_now();
 
 	if (local_player_index < 0 || local_player_index >= MAXIMUM_LOCAL_PLAYERS || !campaign_score_hud_active() ||
@@ -1490,12 +1699,23 @@ void campaign_score_hud_draw_corner(
 		if (bitmap && clip)
 			digit_height = MAX(bitmap->height * (clip->y1 - clip->y0), 6.0f);
 	}
-	row_height = SCORE_CORNER_BAR_HEIGHT + SCORE_CORNER_BAR_GAP +
-		MAX(digit_height, score_line_height() * score_corner_label_scale(digit_height)) +
-		SCORE_CORNER_ROW_GAP;
+	/* (the digits a little under the ammo counter's size; the rows' width
+	for their longer number, four digits at least, so that it holds still
+	as scores count up) */
+	digit_width *= SCORE_CORNER_DIGIT_SCALE;
+	digit_height *= SCORE_CORNER_DIGIT_SCALE;
+	digits_width = 4.0f;
+	for (row = 0; row < row_count; row++)
+		digits_width = MAX(digits_width, (real)score_corner_digit_count(shown[row]));
+	digits_width *= digit_width;
+	width = (short)ceilf(SCORE_CORNER_PAD_LEFT + SCORE_CORNER_COLUMN + SCORE_CORNER_GAP + digits_width +
+		SCORE_CORNER_PAD_RIGHT);
+	panel = score_corner_panel();
+	meter = score_corner_meter();
+	row_height = SCORE_CORNER_PANEL_HEIGHT + SCORE_CORNER_ROW_GAP;
 	bottom = SCORE_CORNER_BOTTOM;
 	if (over_clock)
-		bottom = (short)(bottom + score_line_height() + SCORE_CORNER_CLOCK_GAP);
+		bottom = (short)(SCORE_CORNER_CLOCK_BOTTOM + score_line_height() + SCORE_CORNER_CLOCK_GAP);
 	for (row = 0; row < row_count; row++)
 	{
 		wchar_t label[16];
@@ -1515,8 +1735,8 @@ void campaign_score_hud_draw_corner(
 			}
 			label[index] = 0;
 		}
-		/* (the leader's bar full, the other's its share of the leader's) */
-		score_corner_row(local_player_index, y, label, shown[row], counting[row],
-			leader > 0 ? (real)shown[row] / (real)leader : 0.0f, digit_width, digit_height, alpha);
+		/* (the leader's meter full, the other's its share of the leader's) */
+		score_corner_row(local_player_index, panel, meter, y, width, label, shown[row], counting[row],
+			leader > 0 ? (real)shown[row] / (real)leader : 0.0f, digits_width, digit_width, digit_height, alpha);
 	}
 }
