@@ -20,8 +20,10 @@ The indirect light and reflections (xgpu_vulkan_lt_indirect.c): lt/e1.frag again
 lt/indirect.glsl's main, lt/indirect_cache.glsl's cells), and with LT_PART_GRID, _BOUNCE, _SPECULAR, _CACHE each of
 its modes that light hits alone (e1_indirect_<part>.frag).
 The unified direct light (the default; HALO_LT_DI=old off): lt/e1.frag again with LT_DI (lt/di.glsl's main).
-The lean light transport (HALO_LT_LEAN=1): the indirect light's kernels again with LT_LEAN.
-The alpha-tested triangles' opacity micromaps (xgpu_vulkan_rt.c): lt/omm.comp, a compute kernel.
+The alpha-tested triangles' opacity micromaps (xgpu_vulkan_rt.c): lt/omm.comp and its windows' lt/omm_windows.comp,
+compute kernels.
+The ray-traced scene's instances written on the GPU (xgpu_vulkan_rt.c): lt/instances.comp, a compute kernel.
+The light tree's emitters' list (xgpu_vulkan_rt.c's rt_emitters_gpu_make): lt/emitters.comp, a compute kernel.
 """
 
 from __future__ import annotations
@@ -64,13 +66,58 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            ("lt_indirect_grid_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID"]),
            ("lt_indirect_bounce_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE"]),
            # (the bounce as a ray-tracing pipeline's raygen shader, its threads reordered by their hits where the device
-           # has VK_NV_ray_tracing_invocation_reorder: lt/indirect.glsl's LT_RAYGEN, xgpu_vulkan.c's xgpu_vulkan_trace)
-           ("lt_indirect_bounce_raygen_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE", "LT_RAYGEN"]),
+           # has VK_NV_ray_tracing_invocation_reorder: lt/indirect.glsl's LT_RAYGEN and LT_REORDER, xgpu_vulkan.c's
+           # xgpu_vulkan_trace)
+           ("lt_indirect_bounce_raygen_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE", "LT_RAYGEN", "LT_REORDER"]),
            ("lt_indirect_specular_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR"]),
            ("lt_indirect_cache_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE"]),
+           # (the light store's samples, its clearing and its checkpoint's copies: lt/store.glsl, lt/store_bake.glsl;
+           # xgpu_vulkan_lt_indirect.c's indirect_store_frame)
+           ("lt_indirect_store_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_STORE"]),
+           # (the grid and the reflections as raygen kernels too, without the reorder, which slows them:
+           # xgpu_vulkan_lt_indirect.c's indirect_launch)
+           ("lt_indirect_grid_raygen_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID", "LT_RAYGEN"]),
+           ("lt_indirect_specular_raygen_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR", "LT_RAYGEN"]),
+           # (the grid's cells sorted into work lists, then each list lit in full waves by launches whose counts the
+           # GPU writes: lt/indirect.glsl's LT_GRID_MARK and LT_GRID_LIST, xgpu_vulkan_lt_indirect.c's
+           # indirect_grid_listed)
+           ("lt_indirect_grid_mark_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID", "LT_RAYGEN", "LT_GRID_MARK"]),
+           ("lt_indirect_grid_list_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID", "LT_RAYGEN", "LT_GRID_LIST"]),
+           # (the same parts reading the light store where it is on (HALO_LT_STORE=1): their hits tagged with its
+           # triangle, lt/indirect.glsl's STORE_READ; off, the kernels above, as before it)
+           ("lt_indirect_grid_store_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID", "STORE_READ"]),
+           ("lt_indirect_bounce_store_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE", "STORE_READ"]),
+           ("lt_indirect_specular_store_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR", "STORE_READ"]),
+           ("lt_indirect_grid_store_raygen_spirv", "e1.frag",
+            ["LT_INDIRECT", "LT_PART_GRID", "STORE_READ", "LT_RAYGEN"]),
+           ("lt_indirect_grid_store_list_spirv", "e1.frag",
+            ["LT_INDIRECT", "LT_PART_GRID", "STORE_READ", "LT_RAYGEN", "LT_GRID_LIST"]),
+           ("lt_indirect_bounce_store_raygen_spirv", "e1.frag",
+            ["LT_INDIRECT", "LT_PART_BOUNCE", "STORE_READ", "LT_RAYGEN", "LT_REORDER"]),
+           ("lt_indirect_specular_store_raygen_spirv", "e1.frag",
+            ["LT_INDIRECT", "LT_PART_SPECULAR", "STORE_READ", "LT_RAYGEN"]),
+           # (the ReSTIR GI combine where the store is on: the pixels its gather layer lights as the bounce wrote them,
+           # lt/indirect.glsl's STORE_COMBINE; off, e1_indirect.frag's, as before it)
+           ("lt_indirect_combine_store_spirv", "e1.frag", ["LT_INDIRECT", "STORE_COMBINE"]),
            # (the same where the device adds floats atomically: xgpu_vulkan_lt_indirect.c's, lt/indirect_cache.glsl's
            # cache_add)
            ("lt_indirect_cache_atomic_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE", "CACHE_FLOAT_ATOMICS"]),
+           # (the radiance cache's update for the light store's paths, the dynamic lights alone at its hits:
+           # lt/indirect.glsl's STORE_PATHS, xgpu_vulkan_lt_indirect.c's indirect_cache_frame)
+           ("lt_indirect_cache_paths_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE", "STORE_PATHS"]),
+           # (the others' update where the store is on, the still world's surface paths left to the above:
+           # STORE_SPLIT; off, the update is the plain kernel's, as before the store)
+           ("lt_indirect_cache_split_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE", "STORE_SPLIT"]),
+           ("lt_indirect_cache_split_atomic_spirv", "e1.frag",
+            ["LT_INDIRECT", "LT_PART_CACHE", "STORE_SPLIT", "CACHE_FLOAT_ATOMICS"]),
+           ("lt_indirect_cache_paths_atomic_spirv", "e1.frag",
+            ["LT_INDIRECT", "LT_PART_CACHE", "STORE_PATHS", "CACHE_FLOAT_ATOMICS"]),
+           # (the parts with the old samplers at their hits, HALO_LT_DI=old's (comparing): lt/di.glsl's di_hit_on is
+           # known when a part is built, LT_HIT_OLD; drawn, never launched: xgpu_vulkan_lt_indirect.c's indirect_kernel)
+           ("lt_indirect_grid_old_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID", "LT_HIT_OLD"]),
+           ("lt_indirect_bounce_old_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE", "LT_HIT_OLD"]),
+           ("lt_indirect_specular_old_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR", "LT_HIT_OLD"]),
+           ("lt_indirect_cache_old_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE", "LT_HIT_OLD"]),
            # (the unified direct light, the default; HALO_LT_DI=old off: lt/di.glsl's main)
            ("lt_e1_di_spirv", "e1.frag", ["LT_DI"]),
            # (its reservoirs' draws: lt/di.glsl's LT_DI_RESERVOIR)
@@ -78,6 +125,10 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            # (the level's light sources' reservoirs alone; the main draw with RIS: lt/di.glsl's LT_DI_LEVEL, LT_DI_RIS)
            ("lt_e1_di_reservoir_level_spirv", "e1.frag", ["LT_DI", "LT_DI_RESERVOIR", "LT_DI_LEVEL"]),
            ("lt_e1_di_ris_spirv", "e1.frag", ["LT_DI", "LT_DI_RIS"]),
+           # (the reservoirs' draws launched as raygen kernels where the device has them: lt/di.glsl's LT_DI_LAUNCH,
+           # xgpu_vulkan_lt.c's lt_reservoir_draw)
+           ("lt_e1_di_reservoir_raygen_spirv", "e1.frag", ["LT_DI", "LT_DI_RESERVOIR", "LT_DI_LAUNCH"]),
+           ("lt_e1_di_reservoir_level_raygen_spirv", "e1.frag", ["LT_DI", "LT_DI_RESERVOIR", "LT_DI_LEVEL", "LT_DI_LAUNCH"]),
            # (its main draw as two raygen kernels where the device has them, the shading and its rays: lt/di.glsl's
            # LT_DI_SHADE, LT_DI_TRACE, xgpu_vulkan_lt.c's lt_di_wave)
            ("lt_e1_di_shade_spirv", "e1.frag", ["LT_DI", "LT_DI_SHADE"]),
@@ -88,15 +139,13 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            ("lt_e1_di_reservoir_level_shade_spirv", "e1.frag", ["LT_DI", "LT_DI_RESERVOIR", "LT_DI_LEVEL", "LT_DI_SHADE"]),
            ("lt_e1_di_reservoir_shade_spirv", "e1.frag", ["LT_DI", "LT_DI_RESERVOIR", "LT_DI_SHADE"]),
            ("lt_e1_di_reservoir_trace_spirv", "e1.frag", ["LT_DI", "LT_DI_RESERVOIR", "LT_DI_TRACE"]),
-           # (the lean light transport, HALO_LT_LEAN=1: the kernels whose light it changes, LT_LEAN, a set of their own
-           # (xgpu_vulkan_lt.c's xgpu_vulkan_lt_kernel takes <name>_lean.frag in <name>.frag's place))
-           ("lt_indirect_lean_spirv", "e1.frag", ["LT_INDIRECT", "LT_LEAN"]),
-           ("lt_indirect_grid_lean_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID", "LT_LEAN"]),
-           ("lt_indirect_bounce_lean_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE", "LT_LEAN"]),
-           ("lt_indirect_specular_lean_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR", "LT_LEAN"]),
-           ("lt_indirect_cache_lean_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE", "LT_LEAN"]),
-           ("lt_indirect_cache_atomic_lean_spirv", "e1.frag",
-            ["LT_INDIRECT", "LT_PART_CACHE", "CACHE_FLOAT_ATOMICS", "LT_LEAN"]),
+           # (the same where the light store is on (HALO_LT_STORE=1): the structure's pixels' level light its direct
+           # layer, lt/di.glsl's STORE_DIRECT; off, the kernels above, as before it)
+           ("lt_e1_di_store_spirv", "e1.frag", ["LT_DI", "STORE_DIRECT"]),
+           ("lt_e1_di_reservoir_level_store_spirv", "e1.frag", ["LT_DI", "LT_DI_RESERVOIR", "LT_DI_LEVEL", "STORE_DIRECT"]),
+           ("lt_e1_di_reservoir_level_store_raygen_spirv", "e1.frag",
+            ["LT_DI", "LT_DI_RESERVOIR", "LT_DI_LEVEL", "LT_DI_LAUNCH", "STORE_DIRECT"]),
+           ("lt_e1_di_shade_store_spirv", "e1.frag", ["LT_DI", "LT_DI_SHADE", "STORE_DIRECT"]),
            # (the lighting at a reduced resolution: xgpu_vulkan_lt.c's lt_scaled)
            ("lt_scale_down_spirv", "scale.frag", ["DOWN"]), ("lt_scale_up_spirv", "scale.frag", ["UP"]),
            # (the material pass's targets at the lighting's pixels: lt_scaled)
@@ -109,31 +158,48 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            # (the sky map: xgpu_vulkan_lt_sky.c)
            ("lt_sky_spirv", "sky.frag", []),
            # (the alpha-tested triangles' opacity micromaps: xgpu_vulkan_rt.c's rt_omm_*)
-           ("lt_omm_spirv", "omm.comp", [])]
+           ("lt_omm_spirv", "omm.comp", []),
+           # (its windows, found once for each map and alpha reference: lt/omm_windows.comp)
+           ("lt_omm_windows_spirv", "omm_windows.comp", []),
+           # (the ray-traced scene's instances written on the GPU: xgpu_vulkan_rt.c's rt_instances_*)
+           ("lt_instances_spirv", "instances.comp", []),
+           # (the light tree's emitters' list: xgpu_vulkan_rt.c's rt_emitters_gpu_make)
+           ("lt_emitters_spirv", "emitters.comp", [])]
+# (the ray-query kernels' RADV set, <name>_radv: lt/e1.frag's RAY_WALK written with its proceed ahead of its
+# initialize (LT_RQ_PROCEED_FIRST), as RADV's lowering of ray queries reads a freed initialize otherwise (Mesa 26.3.1's
+# radv_nir_lower_ray_queries.c, lower_rq_proceed); xgpu_vulkan_lt.c's xgpu_vulkan_lt_kernel takes them on RADV alone.
+# Not KERNELS' (the workbench's reloads and their names are the plain set's)
+RADV_KERNELS = [(f"{name}_radv", source, [*defines, "LT_RQ_PROCEED_FIRST"]) for name, source, defines in KERNELS
+                if source == "e1.frag"]
 
 
 def kernel_name(source: str, defines=()) -> str:
     """the kernel's name in the backend (xgpu_vulkan_lt_kernel's; a reload's <name>.spv): its source's, a variant's
-    with its define (e1.frag's LT_INDIRECT: e1_indirect.frag; LT_LEAN's set: e1_indirect_lean.frag)"""
-    if "LT_LEAN" in defines:
-        return kernel_name(source, [d for d in defines if d != "LT_LEAN"]).replace(".frag", "_lean.frag")
+    with its define (e1.frag's LT_INDIRECT: e1_indirect.frag)"""
     if "LT_INDIRECT" in defines:
         for define in defines:
             if define.startswith("LT_PART_"):
                 atomic = "_atomic" if "CACHE_FLOAT_ATOMICS" in defines else ""
+                listed = "_mark" if "LT_GRID_MARK" in defines else "_list" if "LT_GRID_LIST" in defines else ""
+                paths = "_paths" if "STORE_PATHS" in defines else "_store" if "STORE_READ" in defines else \
+                    "_split" if "STORE_SPLIT" in defines else ""
+                old = "_old" if "LT_HIT_OLD" in defines else ""
                 stage = ".rgen" if "LT_RAYGEN" in defines else ".frag"
-                return source.replace(".frag", f"_indirect_{define[8:].lower()}{atomic}{stage}")
-        return source.replace(".frag", "_indirect.frag")
+                return source.replace(".frag", f"_indirect_{define[8:].lower()}{paths}{atomic}{listed}{old}{stage}")
+        return source.replace(".frag", "_indirect_combine_store.frag" if "STORE_COMBINE" in defines else
+                              "_indirect.frag")
     if "LT_DI" in defines:
+        store = "_store" if "STORE_DIRECT" in defines else ""
         for define in ("LT_DI_SHADE", "LT_DI_TRACE"):
             if define in defines:
                 reservoir = ("_reservoir_level" if "LT_DI_LEVEL" in defines else "_reservoir") if \
                     "LT_DI_RESERVOIR" in defines else ""
-                return source.replace(".frag", f"_di{reservoir}_{define[6:].lower()}.rgen")
+                return source.replace(".frag", f"_di{reservoir}_{define[6:].lower()}{store}.rgen")
         if "LT_DI_RESERVOIR" in defines:
-            return source.replace(".frag", "_di_reservoir_level.frag" if "LT_DI_LEVEL" in defines else
-                                  "_di_reservoir.frag")
-        return source.replace(".frag", "_di_ris.frag" if "LT_DI_RIS" in defines else "_di.frag")
+            stage = ".rgen" if "LT_DI_LAUNCH" in defines else ".frag"
+            return source.replace(".frag", ("_di_reservoir_level" if "LT_DI_LEVEL" in defines else "_di_reservoir") +
+                                  store + stage)
+        return source.replace(".frag", "_di_ris.frag" if "LT_DI_RIS" in defines else f"_di{store}.frag")
     if "MODEL" in defines:
         return source.replace(".frag", "_model.frag")
     if "MATERIAL" in defines:
@@ -151,7 +217,7 @@ def spirv(source: Path, defines=(), glslang=None, validate=True) -> bytes:
         output = Path(folder) / "out.spv"
         # (Vulkan 1.2's SPIR-V 1.5: ray queries; the backend asks for Vulkan 1.3)
         # (a raygen kernel from a .frag source: its stage named, lt/indirect.glsl's LT_RAYGEN)
-        stage = ["-S", "rgen"] if {"LT_RAYGEN", "LT_DI_SHADE", "LT_DI_TRACE"} & set(defines) else []
+        stage = ["-S", "rgen"] if {"LT_RAYGEN", "LT_DI_SHADE", "LT_DI_TRACE", "LT_DI_LAUNCH"} & set(defines) else []
         made = subprocess.run([glslang or GLSLANG, "-V", *stage, "--target-env", "vulkan1.2", *[f"-D{d}" for d in defines],
                                "-o", str(output), str(source)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True)
@@ -174,8 +240,9 @@ def text(glslang=None, validate=True) -> str:
         "",
     ]
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        made = list(pool.map(lambda kernel: spirv(FOLDER / kernel[1], kernel[2], glslang, validate), KERNELS))
-    for (name, _, _), words in zip(KERNELS, made):
+        made = list(pool.map(lambda kernel: spirv(FOLDER / kernel[1], kernel[2], glslang, validate),
+                             KERNELS + RADV_KERNELS))
+    for (name, _, _), words in zip(KERNELS + RADV_KERNELS, made):
         values = struct.unpack(f"<{len(words) // 4}I", words)
         lines.append(f"static const uint32_t {name}[{len(values)}] = {{")
         for start in range(0, len(values), 8):
@@ -224,7 +291,7 @@ def main() -> int:
     except subprocess.CalledProcessError:
         return 1
     if args.check:
-        print(f"{len(KERNELS)} light-transport kernels compile")
+        print(f"{len(KERNELS)} light-transport kernels compile, and {len(RADV_KERNELS)} of their RADV set")
         return 0
     args.out.parent.mkdir(parents=True, exist_ok=True)
     # (written only when it changed: with the rule's restat, an edit that leaves the SPIR-V the same rebuilds

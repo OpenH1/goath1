@@ -80,6 +80,14 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 	return VK_NULL_HANDLE;
 }
 
+/* a kernel's source's name (xgpu_vulkan_lt.c, HALO_VK_PIPELINE_STATS'
+lines): none made here */
+const char *xgpu_vulkan_lt_kernel_name(VkShaderModule module)
+{
+	(void)module;
+	return NULL;
+}
+
 /* the ray-traced scene's skinning's shader (xgpu_vulkan_stream.c): none
 here, no skinned object traced */
 int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count)
@@ -143,6 +151,22 @@ void xgpu_vulkan_dlss_destroy(void)
 void xgpu_vulkan_dlss_gpu(uint32_t vendor)
 {
 	(void)vendor;
+}
+
+/* display.frame_generation (xgpu_vulkan_framegen.c): its generator, DLSS's,
+never available over the fake device */
+#include "../xgpu_vulkan_framegen.c"
+
+int xgpu_vulkan_dlss_fg_available(void)
+{
+	return 0;
+}
+
+int xgpu_vulkan_dlss_fg_generate(const struct xgpu_vulkan_framegen_inputs *inputs, struct xgpu_vulkan_image *output)
+{
+	(void)inputs;
+	(void)output;
+	return 0;
 }
 
 void host_render_stream_variable_latency(int least)
@@ -1941,7 +1965,7 @@ static struct xgpu_vulkan_image *window_rotate(struct xgpu_vulkan_image *image, 
 static uint64_t window_present_frame(void)
 {
 	window_blit_source = VK_NULL_HANDLE;
-	return present(&window_frame, 1);
+	return present(&window_frame, 1, 0);
 }
 
 static void window_reset(void)
