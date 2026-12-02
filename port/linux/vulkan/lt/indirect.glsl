@@ -823,21 +823,35 @@ vec3 cache_whole(Hit hit, out float coverage, out bool held, out vec3 lit, out f
     return e + dynamic;
 }
 
+// ... one entry of each drawn (lt/indirect_cache.glsl's cache_sample_all: one probe a lookup where cache_whole's makes
+// up to 48; its means cache_whole's, held and lit_held exactly its, no coverage), for a reader whose sum averages it
+vec3 cache_drawn(Hit hit, inout uint h, out bool held, out vec3 lit, out bool lit_held)
+{
+    lit = vec3(0.0);
+    held = lit_held = false;
+    if ((pass.control.w & CACHE_ON) == 0 || !hit.hit || !hit.attributes)
+        return vec3(0.0);
+    vec3 dynamic;
+    vec3 e = cache_sample_all(hit.p, hit.n, h, dynamic, held, lit, lit_held);
+    return e + dynamic;
+}
+
 // a traced hit's whole light from the radiance cache (the pass's units: the irradiance over pi its albedo reflects),
 // no light sampled there (~/dev/rt2-speed-architecture.md: a secondary hit never samples the lights; the cache's own
 // update does, once a cell, lt/indirect_cache.glsl): its lit layers (every light but the narrow suns), the narrow
 // suns' (one ray a sun: their sharp shadows each reader traces, suns_rows), and its indirect layers, interpolated
-// about the hit (cache_query_all: structure and objects alike, the update writes both). The path ends at the cache as
+// about the hit (structure and objects alike, the update writes both), one entry of each drawn by its interpolation
+// weight (cache_drawn: the interpolation's mean, one probe; every reader here sums it into a Monte Carlo estimate
+// that RR or the grid's history averages). The path ends at the cache as
 // SHaRC's do. Where the cache holds nothing about the hit yet (a cell no update path has met: it fills as the update
 // meets it), no lit layer, and for the indirect the sky's dome unblocked by the share of it the normal faces where
 // the level is lit live (sky_light_facing, no ray). The hit's own emission is not here (a bounce's receiver samples
 // the emitters itself; a reflection adds it, reflection_radiance)
-vec3 hit_cached(Hit hit, ivec2 pixel, float salt)
+vec3 hit_cached(Hit hit, ivec2 pixel, float salt, inout uint h)
 {
-    float coverage, lit_coverage;
     vec3 lit;
     bool held, lit_held;
-    vec3 indirect = cache_whole(hit, coverage, held, lit, lit_coverage, lit_held);
+    vec3 indirect = cache_drawn(hit, h, held, lit, lit_held);
     if (!held && real_sky())
         indirect = sky_light_facing(hit.shaded);
 #ifdef LEAN_NARROW
@@ -862,7 +876,7 @@ vec3 hit_path(vec3 origin, vec3 d, float t_max, int skip, uint mask, vec2 cone, 
     first = hit;
     if (!hit.attributes)
         return !hit.hit && real_sky() ? hit.through * sky_light_along(d) : vec3(0.0);
-    return hit.through * hit.albedo * hit_cached(hit, pixel, salt);
+    return hit.through * hit.albedo * hit_cached(hit, pixel, salt, h);
 }
 
 // where p is in this frame's pixels (continuous); false off its view
@@ -1197,7 +1211,7 @@ vec3 direct_specular(vec3 p, vec3 n, vec3 normal, vec3 v, float alpha, int recei
 // compose's miss, xgpu_spirv.c's lt_reflection_texel)
 vec3 reflection_radiance(Hit hit, ivec2 pixel, float salt, inout uint h)
 {
-    vec3 radiance = hit.emission + hit.glow + hit.albedo * hit_cached(hit, pixel, salt);
+    vec3 radiance = hit.emission + hit.glow + hit.albedo * hit_cached(hit, pixel, salt, h);
     return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
 }
 
@@ -2413,9 +2427,10 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     vec3 side = (int(pass.history.y) & 1) != 0 ? -n : n;
     // (the face's direct light, its lights sampled once (hit_path's given vertex: hit_direct), then the indirect
     // light: the radiance cache's open-air entries' at the point where the cache holds the point's own cell (its
-    // coverage, the cache's own rule: lt/indirect_cache.glsl's cache_volume), their e0, e1 and dome share exact, no
-    // ray; else the side's, one cosine ray from the point (a point's cone: no width where it leaves, one cosine
-    // sample's share of the hemisphere), which ends at what it meets: its albedo times its whole light from the cache
+    // coverage, the cache's own rule: lt/indirect_cache.glsl's cache_volume), their e0, e1 and dome share, one entry
+    // drawn by its interpolation weight (their mean the interpolation's; the history averages it), no ray; else the
+    // side's, one cosine ray from the point (a point's cone: no width where it leaves, one cosine sample's share of
+    // the hemisphere), which ends at what it meets: its albedo times its whole light from the cache
     // (hit_path's hit_cached), the dome where it leaves the scene. No path beyond that hit and no light sampled there:
     // the cache holds them (~/dev/rt2-speed-architecture.md). The lightmap is no light here (an offline reference
     // only). The two through hit_path's one call)
@@ -2423,7 +2438,7 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     bool escaped = false;
     float coverage = 0.0;
     vec3 air_e0 = vec3(0.0), air_e1 = vec3(0.0), air_sky = vec3(0.0);
-    bool held = (pass.control.w & CACHE_ON) != 0 && cache_volume(p, air_e0, air_e1, air_sky, coverage);
+    bool held = (pass.control.w & CACHE_ON) != 0 && cache_volume(p, h, air_e0, air_e1, air_sky, coverage);
     bool known = held && (coverage >= 1.0 || random(h) < coverage);
     // (the frame before's cell of this point: the previous camera's)
     vec3 mean0 = vec3(0.0), mean1 = vec3(0.0);

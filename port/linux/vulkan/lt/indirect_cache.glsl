@@ -56,7 +56,11 @@
 // entry weighted by how near its samples' centroid is to the point's plane (a tent of the cell's side: a table top
 // and the floor below it are not mixed), entries with no samples left out and the weights normalized over the rest;
 // coverage the share known (the cell holding the point has samples, by the levels' weights). Where a path ends (the
-// update's last vertex) the estimate is taken whole: an entry not yet known is unknown, not dark.
+// update's last vertex) the estimate is taken whole: an entry not yet known is unknown, not dark. The readers that sum
+// it into a Monte Carlo estimate (the bounce's, the reflections' and the light grid's hits) read one entry instead,
+// drawn by its weight in that interpolation (cache_sample_all, cache_volume: the same mean, one probe where the
+// interpolation makes up to 48; the one-probe lookups, below); the update and the glass's mirror hit (drawn after
+// the denoiser) read it whole.
 //
 // Open-air entries (CACHE_VOLUME, the face no surface has: the light grid's cells, the fog's and the transparents'
 // light, read with no ray of their own, as SHaRC's volume does): a cell of the air in view. What a point in the air
@@ -429,67 +433,292 @@ vec3 cache_query(vec3 p, vec3 n, out float coverage, out bool held)
     return e + dynamic;
 }
 
+// ---------- the one-probe lookups (the bounce's, the reflections' and the light grid's hits; the update's own reads
+// and the glass's noise-free mirror hit keep the whole interpolation above, cache_query_all)
+//
+// cache_query_all reads every candidate entry about p (2 levels x 8 corner cells x up to 3 faces: up to 48 probes,
+// each a bucket's keys then the entry's words, plus the own cell's) to return one weighted mean, B = sum_i w_i v_i /
+// Z over the candidates, w_i = prior_i a_i: prior_i = w_level x w_corner (trilinear) x n_a^2 (the face), a_i the
+// samples' tent on p's plane (0 where the entry is missing, empty or off the plane), Z = sum_i w_i. A reader that
+// only adds the value into a Monte Carlo sum (a path's vertex, a reflection's hit, the grid's mean) needs B in
+// expectation, not B itself: one entry i drawn with probability w_i / Z returns v_i, and its mean is exactly B
+// (SHaRC's and similar caches' stochastic lookup: one entry a lookup, the interpolation done by the frames' and
+// pixels' own averaging; each sample a cached mean, smooth, not a rare spike).
+//
+// Drawing i with probability w_i / Z, exactly, with no Z known beforehand: rejection sampling. A candidate k is drawn
+// by its prior alone (analytic, no read; with none ruled out, by its factors: the level by f, each axis's corner by
+// t, the face by n_a^2, their product the prior), its entry read, and accepted with probability a_k (a fresh
+// uniform). Conditioned on acceptance at any step the drawn i has probability prior_i a_i / sum_j prior_j a_j = w_i
+// / Z, the target. A candidate read and found with a = 0 (missing, empty, off the plane) is ruled out of later draws
+// (its proposal weight set to 0): every candidate's proposal weight times its acceptance stays prior_k a_k (0 x
+// anything = prior x 0), so each later step's accepted draw still has w_i / Z, and the mixture over the steps of the
+// same distribution is that distribution. A candidate read with 0 < a < 1 and rejected stays drawable (memoryless,
+// the same product). So the result is exact for any number of steps, and:
+// - held (Z > 0) is exact: the draws end with nothing only when every candidate of non-zero prior has been ruled
+//   out, i.e. every one has a = 0, i.e. Z = 0, where cache_query_all finds nothing too;
+// - the steps' bound: each step rules a candidate out, accepts (ending its target), or rejects with 0 < a < 1. With
+//   no such rejection a lookup ends within its candidates + 2 steps (each candidate ruled out once for each target,
+//   the two targets below each accepted once). Past it (a run of partial rejections: p's plane far from its
+//   entries' samples) the rest is one pass over the candidates not ruled out, drawing one by weighted reservoir
+//   sampling (each read, kept with probability w / the running sum): again exactly w_i / Z. The bound only splits
+//   the work; neither part changes the distribution.
+// The lit layers have their own mean (B_lit = sum over the candidates that hold lit samples of w_i lit_i / Z_lit):
+// their own target, drawn the same way, its candidates those also holding lit samples (ruled out where they hold
+// none). The surface's accepted draw i serves it where i holds lit samples: conditioned on that, i has probability
+// w_i / Z_lit, so P(lit = j) = w_j / Z + (1 - Z_lit / Z) w_j / Z_lit = w_j / Z_lit, exact. The open-air entries'
+// lit (their dome share) is weighted by Z, not Z_lit (cache_volume's sky: 0 from an entry with no lit samples), so
+// there the accepted draw's own value is it.
+// Each layer is linear in the entry's values, with its max(., 0) per entry as cache_query_all's, so every output's
+// mean is cache_query_all's (the open-air e0's max on the mean of non-negative m0 is a no-op either way).
+
+// a lookup's candidates (cache_query_all's loops): its two levels' cells about p and the faces' weights
+struct CacheStencil
+{
+    int level;
+    // (the second level's weight; the first's 1 - f)
+    float f;
+    // (p's place among each level's cell middles: the trilinear weights' t; each level's lowest corner cell)
+    vec3 t0, t1, base0, base1;
+    // (each face's weight: n_a^2; the open-air entries' one face (1, 0, 0))
+    vec3 wa;
+    int axes;
+    bool volume;
+};
+
+CacheStencil cache_stencil(vec3 p, vec3 n, bool volume)
+{
+    CacheStencil st;
+    float s = volume ? cache_volume_level(p) : cache_level(p), whole = floor(s);
+    st.level = int(whole);
+    st.f = s - whole;
+    vec3 q0 = p / exp2(float(st.level)) - 0.5, q1 = p / exp2(float(st.level + 1)) - 0.5;
+    st.base0 = floor(q0);
+    st.base1 = floor(q1);
+    st.t0 = q0 - st.base0;
+    st.t1 = q1 - st.base1;
+    st.wa = volume ? vec3(1.0, 0.0, 0.0) : n * n;
+    st.axes = volume ? 1 : 3;
+    st.volume = volume;
+    return st;
+}
+
+// candidate k's prior (k = (8 l + corner) axes + a): cache_query_all's wl x tri x wa
+float cache_prior(CacheStencil st, int k)
+{
+    int a = k % st.axes, c = k / st.axes, corner = c & 7;
+    bool second = c >= 8;
+    vec3 t = second ? st.t1 : st.t0;
+    vec3 tri = mix(1.0 - t, t, vec3(float(corner & 1), float((corner >> 1) & 1), float(corner >> 2)));
+    return (second ? st.f : 1.0 - st.f) * tri.x * tri.y * tri.z * st.wa[a];
+}
+
+bool cache_ruled_out(uvec2 mask, int k)
+{
+    return (((k < 32 ? mask.x : mask.y) >> uint(k & 31)) & 1u) != 0u;
+}
+
+uvec2 cache_rule_out(uvec2 mask, int k)
+{
+    return k < 32 ? uvec2(mask.x | (1u << uint(k)), mask.y) : uvec2(mask.x, mask.y | (1u << uint(k - 32)));
+}
+
+// one candidate drawn by its prior among those not ruled out (-1: none of non-zero prior left). None ruled out: by
+// the prior's factors (each drawn with a factor > 0 only, so never a candidate of prior 0); else a walk over them,
+// their sum first (exact: no running difference of sums, whose rounding would skew the draw where the rest is small)
+int cache_draw(CacheStencil st, uvec2 out_mask, inout uint h)
+{
+    if (out_mask == uvec2(0u))
+    {
+        int l = random(h) < st.f ? 1 : 0;
+        vec3 t = l == 0 ? st.t0 : st.t1;
+        int corner = (random(h) < t.x ? 1 : 0) | (random(h) < t.y ? 2 : 0) | (random(h) < t.z ? 4 : 0), a = 0;
+        if (st.axes > 1)
+        {
+            float u = random(h) * (st.wa.x + st.wa.y + st.wa.z);
+            a = u < st.wa.x || st.wa.y + st.wa.z <= 0.0 ? 0 : u < st.wa.x + st.wa.y || st.wa.z <= 0.0 ? 1 : 2;
+        }
+        return (8 * l + corner) * st.axes + a;
+    }
+    int count = 16 * st.axes, last = -1;
+    float total = 0.0;
+    for (int k = 0; k < count; k++)
+        if (!cache_ruled_out(out_mask, k))
+            total += cache_prior(st, k);
+    float target = random(h) * total, sum = 0.0;
+    for (int k = 0; k < count; k++)
+    {
+        float w = cache_ruled_out(out_mask, k) ? 0.0 : cache_prior(st, k);
+        if (w <= 0.0)
+            continue;
+        last = k;
+        sum += w;
+        if (sum > target)
+            return k;
+    }
+    // (none past the target: its rounding; the last of non-zero prior)
+    return last;
+}
+
+// candidate k's entry where it holds samples on p's plane (-1 otherwise), its tent (cache_query_all's a: 1 an
+// open-air entry's, which has none) and whether it holds lit samples
+int cache_probe(CacheStencil st, vec3 p, vec3 n, int k, out float tent, out bool lit)
+{
+    tent = 0.0;
+    lit = false;
+    int a = k % st.axes, c = k / st.axes, corner = c & 7, level = st.level + (c >> 3);
+    ivec3 cell = ivec3(c >= 8 ? st.base1 : st.base0) + ivec3(corner & 1, (corner >> 1) & 1, corner >> 2);
+    int entry = cache_entry(cell, level, st.volume ? CACHE_VOLUME : cache_face(n, a));
+    if (entry < 0 || uintBitsToFloat(rcache.words[cache_word(entry, E_STATIC_COUNT)]) <= 0.0)
+        return -1;
+    tent = 1.0;
+    if (!st.volume)
+    {
+        vec3 middle_of_samples = vec3(uintBitsToFloat(rcache.words[cache_word(entry, E_CENTROID)]),
+            uintBitsToFloat(rcache.words[cache_word(entry, E_CENTROID + 1u)]),
+            uintBitsToFloat(rcache.words[cache_word(entry, E_CENTROID + 2u)]));
+        tent = max(1.0 - abs(dot(middle_of_samples - p, n)) / exp2(float(level)), 0.0);
+    }
+    lit = uintBitsToFloat(rcache.words[cache_word(entry, E_LIT_STATIC_COUNT)]) > 0.0;
+    return tent > 0.0 ? entry : -1;
+}
+
+// the draws (above): pick the entry drawn with probability w_i / Z (-1 where Z = 0), lit_pick (want_lit) the one
+// drawn with probability w_i / Z_lit among those holding lit samples (-1 where Z_lit = 0)
+void cache_pick(vec3 p, vec3 n, bool volume, bool want_lit, inout uint h, out int pick, out int lit_pick)
+{
+    CacheStencil st = cache_stencil(p, n, volume);
+    pick = lit_pick = -1;
+    bool need = true, need_lit = want_lit;
+    // (ruled out: for the entry's target (out_mask), for the lit one's (lit_out: out_mask's too))
+    uvec2 out_mask = uvec2(0u), lit_out = uvec2(0u);
+    int count = 16 * st.axes;
+    for (int step = 0; step < count + 2 && (need || need_lit); step++)
+    {
+        bool for_lit = !need;
+        int k = cache_draw(st, for_lit ? lit_out : out_mask, h);
+        if (k < 0)
+        {
+            // (none left: its target's Z is 0, and so Z_lit, never more than Z; the lit target's draws come after
+            // the entry's: either way both are done)
+            need = need_lit = false;
+            continue;
+        }
+        float tent;
+        bool lit;
+        int entry = cache_probe(st, p, n, k, tent, lit);
+        if (entry < 0)
+        {
+            out_mask = cache_rule_out(out_mask, k);
+            lit_out = cache_rule_out(lit_out, k);
+            continue;
+        }
+        if (!lit)
+            lit_out = cache_rule_out(lit_out, k);
+        if ((for_lit && !lit) || random(h) >= tent)
+            continue;
+        if (for_lit)
+        {
+            lit_pick = entry;
+            need_lit = false;
+            continue;
+        }
+        pick = entry;
+        need = false;
+        if (lit && need_lit)
+        {
+            lit_pick = entry;
+            need_lit = false;
+        }
+    }
+    if (!need && !need_lit)
+        return;
+    // (past the bound: one weighted reservoir pass over the candidates not ruled out, each target its own)
+    float sum = 0.0, lit_sum = 0.0;
+    for (int k = 0; k < count; k++)
+    {
+        float prior = cache_ruled_out(need ? out_mask : lit_out, k) ? 0.0 : cache_prior(st, k);
+        if (prior <= 0.0)
+            continue;
+        float tent;
+        bool lit;
+        int entry = cache_probe(st, p, n, k, tent, lit);
+        if (entry < 0)
+            continue;
+        float w = prior * tent;
+        if (need)
+        {
+            sum += w;
+            if (random(h) * sum < w)
+                pick = entry;
+        }
+        if (need_lit && lit)
+        {
+            lit_sum += w;
+            if (random(h) * lit_sum < w)
+                lit_pick = entry;
+        }
+    }
+}
+
+// cache_query_all's indirect (static returned, dynamic) and lit layers at p for normal n, one entry each drawn
+// (cache_pick): each output's mean is cache_query_all's, held and lit_held exactly its (Z > 0, Z_lit > 0). No
+// coverage: its readers (the bounce's, the reflections' and the grid's hits: hit_cached) use none
+vec3 cache_sample_all(vec3 p, vec3 n, inout uint h, out vec3 dynamic, out bool held, out vec3 lit, out bool lit_held)
+{
+    int pick, lit_pick;
+    cache_pick(p, n, false, true, h, pick, lit_pick);
+    held = pick >= 0;
+    lit_held = lit_pick >= 0;
+    dynamic = lit = vec3(0.0);
+    if (lit_held)
+        lit = cache_lit_layer(lit_pick, E_LIT_STATIC) + cache_lit_layer(lit_pick, E_LIT_DYNAMIC);
+    if (!held)
+        return vec3(0.0);
+    dynamic = cache_layer(pick, E_DYNAMIC, n);
+    return cache_layer(pick, E_STATIC, n);
+}
+
 // the open-air light at p (the light grid's lookup): the indirect light's e0 (the mean over every normal of its
-// irradiance over pi: m0 / (4 pi)) and e1 (lum(m1) / (2 pi)), and the dome's share of e0 (sky), interpolated over the
-// open-air entries about p (trilinear, the two levels blended) whose samples are known; coverage the share known (the
-// cell holding p has samples, by the levels' weights); false where no entry about p holds any
-bool cache_volume(vec3 p, out vec3 e0, out vec3 e1, out vec3 sky, out float coverage)
+// irradiance over pi: m0 / (4 pi)) and e1 (lum(m1) / (2 pi)), and the dome's share of e0 (sky), of one open-air
+// entry about p drawn by its trilinear weight among those whose samples are known (cache_pick: their means the
+// interpolation's, trilinear, the two levels blended); coverage the share known, exact (the cell holding p has
+// samples, by the levels' weights: its two reads independent of the draw's); false where no entry about p holds any
+bool cache_volume(vec3 p, inout uint h, out vec3 e0, out vec3 e1, out vec3 sky, out float coverage)
 {
     e0 = e1 = sky = vec3(0.0);
     coverage = 0.0;
-    float s = cache_volume_level(p), whole = floor(s), f = s - whole, weights = 0.0;
-    const vec3 lum = vec3(0.2126, 0.7152, 0.0722);
+    float s = cache_volume_level(p), whole = floor(s), f = s - whole;
     for (int l = 0; l < 2; l++)
     {
         float wl = l == 0 ? 1.0 - f : f;
         if (wl <= 0.0)
             continue;
         int level = int(whole) + l;
-        float size = exp2(float(level));
-        vec3 q = p / size - 0.5, base = floor(q), t = q - base;
-        // (the cell holding p's entry: the corner loop's probe of it where it makes one, else its own; -2 not yet)
-        ivec3 own_cell = ivec3(floor(p / size));
-        int own = -2;
-        for (int corner = 0; corner < 8; corner++)
-        {
-            ivec3 o = ivec3(corner & 1, (corner >> 1) & 1, corner >> 2);
-            vec3 tri = mix(1.0 - t, t, vec3(o));
-            float w = wl * tri.x * tri.y * tri.z;
-            if (w <= 0.0)
-                continue;
-            int entry = cache_entry(ivec3(base) + o, level, CACHE_VOLUME);
-            if (all(equal(ivec3(base) + o, own_cell)))
-                own = entry;
-            if (entry < 0 || uintBitsToFloat(rcache.words[cache_word(entry, E_STATIC_COUNT)]) <= 0.0)
-                continue;
-            vec3 m0, m1 = vec3(0.0);
-            for (int c = 0; c < 3; c++)
-            {
-                uint at = cache_word(entry, E_STATIC + 2u * uint(c)), dt = cache_word(entry, E_DYNAMIC + 2u * uint(c));
-                vec2 a = unpackHalf2x16(rcache.words[at]) + unpackHalf2x16(rcache.words[dt]);
-                vec2 b = unpackHalf2x16(rcache.words[at + 1u]) + unpackHalf2x16(rcache.words[dt + 1u]);
-                m0[c] = a.x;
-                m1 += lum[c] * vec3(a.y, b.x, b.y);
-            }
-            e0 += w * m0 / (4.0 * 3.14159265);
-            e1 += w * m1 / (2.0 * 3.14159265);
-            if (uintBitsToFloat(rcache.words[cache_word(entry, E_LIT_STATIC_COUNT)]) > 0.0)
-                sky += w * cache_lit_layer(entry, E_LIT_STATIC);
-            weights += w;
-        }
-        if (own == -2)
-            own = cache_entry(own_cell, level, CACHE_VOLUME);
+        int own = cache_entry(ivec3(floor(p / exp2(float(level)))), level, CACHE_VOLUME);
         if (own >= 0 && uintBitsToFloat(rcache.words[cache_word(own, E_STATIC_COUNT)]) > 0.0)
             coverage += wl;
     }
-    if (weights <= 0.0)
+    int entry, lit_entry;
+    cache_pick(p, vec3(0.0, 0.0, 1.0), true, false, h, entry, lit_entry);
+    if (entry < 0)
     {
         coverage = 0.0;
         return false;
     }
-    e0 = max(e0 / weights, vec3(0.0));
-    e1 /= weights;
-    sky /= weights;
+    const vec3 lum = vec3(0.2126, 0.7152, 0.0722);
+    vec3 m0, m1 = vec3(0.0);
+    for (int c = 0; c < 3; c++)
+    {
+        uint at = cache_word(entry, E_STATIC + 2u * uint(c)), dt = cache_word(entry, E_DYNAMIC + 2u * uint(c));
+        vec2 a = unpackHalf2x16(rcache.words[at]) + unpackHalf2x16(rcache.words[dt]);
+        vec2 b = unpackHalf2x16(rcache.words[at + 1u]) + unpackHalf2x16(rcache.words[dt + 1u]);
+        m0[c] = a.x;
+        m1 += lum[c] * vec3(a.y, b.x, b.y);
+    }
+    e0 = max(m0 / (4.0 * 3.14159265), vec3(0.0));
+    e1 = m1 / (2.0 * 3.14159265);
+    if (uintBitsToFloat(rcache.words[cache_word(entry, E_LIT_STATIC_COUNT)]) > 0.0)
+        sky = cache_lit_layer(entry, E_LIT_STATIC);
     return true;
 }
 
