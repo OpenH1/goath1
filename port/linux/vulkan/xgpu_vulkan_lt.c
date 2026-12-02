@@ -2617,15 +2617,35 @@ static int lt_storage(struct xgpu_vulkan_image *image)
 	return image && (xgpu_vulkan_image_description(image)->usage & XGPU_VULKAN_USAGE_STORAGE);
 }
 
-/* the main draw's records (and the reservoirs' draws', in turn: lt/di.glsl's
-di_pending_keep), lt.di_records, made for inputs of size: a pixel's 9
-texels (lt/di.glsl's di_wave_at: 3 windows wide, 3 high); FALSE where it
-cannot be made */
+/* the main draw's records (and the reservoirs' draws', and the indirect
+parts', in turn: lt/di.glsl's di_pending_keep, lt/indirect.glsl's wave_*),
+lt.di_records, for inputs of size: a pixel's 9 texels (lt/di.glsl's
+di_wave_at: 3 windows wide, 3 high). Each user writes the texels it reads
+before it reads them, one after the other, so one image serves all; made
+only larger (to the largest inputs asked), so that users at two sizes (the
+direct light at a reduced resolution, the reflections at the lighting's)
+never make it again each frame. FALSE where it cannot be made */
 static int lt_di_records(const struct xgpu_vulkan_image_description *size)
 {
-	lt.di_records = lt_image_with(lt.di_records, XGPU_VULKAN_FORMAT_RGBA32_UINT, 3 * size->width, 3 * size->height,
+	uint32_t width = 3 * size->width, height = 3 * size->height;
+
+	if (lt.di_records)
+	{
+		const struct xgpu_vulkan_image_description *has = xgpu_vulkan_image_description(lt.di_records);
+
+		if (has->width >= width && has->height >= height)
+			return 1;
+		width = has->width > width ? has->width : width;
+		height = has->height > height ? has->height : height;
+	}
+	lt.di_records = lt_image_with(lt.di_records, XGPU_VULKAN_FORMAT_RGBA32_UINT, width, height,
 		XGPU_VULKAN_USAGE_STORAGE);
 	return lt.di_records != NULL;
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_lt_records(const struct xgpu_vulkan_image *inputs)
+{
+	return inputs && lt_di_records(xgpu_vulkan_image_description(inputs)) ? lt.di_records : NULL;
 }
 
 /* the unified light's main draw over rectangle of into (lt/di.glsl's main;
