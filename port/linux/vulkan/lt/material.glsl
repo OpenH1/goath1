@@ -441,16 +441,22 @@ Material material_model_at(uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 cube, vec4
 // scene's copy, xgpu_vulkan_rt_instances_at), by the built instance's id its entries' first and count, then from
 // HIT_INSTANCE_ENTRIES the entries (material, self-illumination colour, change colour))
 #define HIT_INSTANCE_ENTRIES (2u * 4096u)
+// (then by the built instance a cluster's first copy among the scene's, and by a copy's place among them its own
+// instance's first and count: xgpu_spirv.h's XGPU_SPIRV_RT_HIT_INSTANCE_CLUSTERS, xgpu_vulkan_rt.c's rt_scene_copies)
+#define HIT_INSTANCE_CLUSTERS (2u * 4096u + 3u * 4096u * 4u)
+#define HIT_INSTANCE_COPIES (HIT_INSTANCE_CLUSTERS + 4096u)
 
 // the self-illumination and change colours an instance's object's draw of the material takes now (D3DCOLOR's rgb,
 // as the combiners read them); false where it has none (si 0, cc white: an object with no such shader, or none given)
-bool instance_colours(uint instances_at, uint instance, uint material, out vec3 si, out vec3 cc)
+// (pair: the word of its entries' first and count, instances_at's by the built instance's id, or a cluster's copy's
+// record's: lt/e1.frag's hit_copy)
+bool instance_colours_of(uint instances_at, uint pair, uint material, out vec3 si, out vec3 cc)
 {
     si = vec3(0.0);
     cc = vec3(1.0);
-    if (instances_at == 0u || instance >= 4096u)
+    if (instances_at == 0u)
         return false;
-    uint first = table.words[instances_at + 2u * instance], count = table.words[instances_at + 2u * instance + 1u];
+    uint first = table.words[pair], count = table.words[pair + 1u];
     for (uint k = 0u; k < count; k++)
     {
         uint entry = instances_at + HIT_INSTANCE_ENTRIES + 3u * (first + k);
@@ -462,6 +468,15 @@ bool instance_colours(uint instances_at, uint instance, uint material, out vec3 
         }
     }
     return false;
+}
+
+bool instance_colours(uint instances_at, uint instance, uint material, out vec3 si, out vec3 cc)
+{
+    si = vec3(0.0);
+    cc = vec3(1.0);
+    if (instances_at == 0u || instance >= 4096u)
+        return false;
+    return instance_colours_of(instances_at, instances_at + 2u * instance, material, si, cc);
 }
 
 // a model material at base map coordinates st (the mesh's, as the draw's vertex program takes them) with their
@@ -514,6 +529,8 @@ struct Committed
     mat4x3 to_world;
 };
 
+// A cluster's copy's hit (lt/e1.frag's hit_copy) is read out as its own instance's would be: its triangle as its
+// mesh numbers it, and its copy's transform
 Committed hit_committed(rayQueryEXT q)
 {
     Committed c;
@@ -523,7 +540,8 @@ Committed hit_committed(rayQueryEXT q)
     c.sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true));
     c.primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
     c.barycentrics = rayQueryGetIntersectionBarycentricsEXT(q, true);
-    c.to_world = rayQueryGetIntersectionObjectToWorldEXT(q, true);
+    uint copy = hit_copy(c.sbt, c.primitive);
+    c.to_world = copy != 0u ? copy_to_world(c.sbt, copy) : rayQueryGetIntersectionObjectToWorldEXT(q, true);
     return c;
 }
 
@@ -672,8 +690,17 @@ Material material_hit_cone_any(rayQueryEXT q, vec3 d, float wide, vec3 view_axis
     cone_footprint(d, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
     if ((table.words[HIT_EVALS + material * 32u + 1u] & 15u) == EVAL_CLASS_MODEL)
     {
-        vec3 si, cc;
-        instance_colours(instances_at, uint(rayQueryGetIntersectionInstanceIdEXT(q, true)), material, si, cc);
+        vec3 si = vec3(0.0), cc = vec3(1.0);
+        // (a cluster's copy's: its own instance's colours, by its cluster's first copy among the scene's and its place,
+        // xgpu_vulkan_rt.c's rt_scene_copies)
+        uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
+        uint copy = hit_copy(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)), primitive);
+        uint instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
+        if (copy == 0u)
+            instance_colours(instances_at, instance, material, si, cc);
+        else if (instance < 4096u)
+            instance_colours_of(instances_at, instances_at + HIT_INSTANCE_COPIES +
+                2u * (table.words[instances_at + HIT_INSTANCE_CLUSTERS + instance] + copy - 1u), material, si, cc);
         return material_model(material, st, dx, dy, tbn, d, si, cc);
     }
     return material_environment(material, st, dx, dy, tbn, view_axis, frame_at);

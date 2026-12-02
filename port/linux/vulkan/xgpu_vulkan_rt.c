@@ -114,9 +114,14 @@ scenes are: the GPU may still read a frame before's) */
 #define RT_EVAL_FRAMES 3u
 /* (the instances' colours, a copy for each scene, RT_SCENES: by the
 scene's built instance, its entries' first word and count, then the
-entries: xgpu_stream.h's XGPU_WORLD_AO_MESH_INSTANCE_COLOURS, rt_scene_colours) */
+entries: xgpu_stream.h's XGPU_WORLD_AO_MESH_INSTANCE_COLOURS, rt_scene_colours; then by
+the built instance a cluster's first copy among the scene's, and by a
+copy's place among them its given instance's entries' first and count:
+rt_scene_copies) */
 #define RT_HIT_INSTANCES (RT_HIT_EVAL_FRAME + RT_EVAL_FRAMES * XGPU_WORLD_RT_MATERIALS * 8u)
-#define RT_INSTANCE_WORDS (2u * XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM + 3u * XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES)
+#define RT_INSTANCE_CLUSTERS (2u * XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM + 3u * XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES)
+#define RT_INSTANCE_COPIES (RT_INSTANCE_CLUSTERS + XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM)
+#define RT_INSTANCE_WORDS (RT_INSTANCE_COPIES + 2u * XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM)
 /* (the light tree's model emitters' instances this frame, a copy for each
 scene: RT_EMITTER_SLOT_WORDS a slot of the emitters' list, its instance's
 transform (row-major 3x4), its built instance's id, a skinned one's
@@ -133,7 +138,14 @@ words 14 and 15 its glows' first word and count, lt/light_tree.glsl's
 tree_glow, xgpu_vulkan_rt_emitter_slots_at) */
 #define RT_GLOW_COPY (XGPU_WORLD_RT_GLOWS * XGPU_WORLD_RT_GLOW_WORDS)
 #define RT_HIT_GLOWS (RT_HIT_EMITTER_SLOTS + RT_SCENES * RT_EMITTER_SLOTS * RT_EMITTER_SLOT_WORDS)
-#define RT_HIT_DATA (RT_HIT_GLOWS + RT_EVAL_FRAMES * RT_GLOW_COPY)
+/* (each mesh's clusters' slots, the word of the copies' transforms of the
+cluster each holds: rt_cluster) */
+#define RT_HIT_CLUSTERS (RT_HIT_GLOWS + RT_EVAL_FRAMES * RT_GLOW_COPY)
+#define RT_HIT_DATA (RT_HIT_CLUSTERS + XGPU_STREAM_WORLD_AO_MESHES * XGPU_VULKAN_RT_CLUSTER_SLOTS)
+/* (a mesh's slot is taken again only once no scene the GPU may read, nor
+the current one, names it: one more than the scenes) */
+_Static_assert(RT_HIT_CLUSTERS == XGPU_VULKAN_RT_HIT_CLUSTERS && XGPU_VULKAN_RT_CLUSTER_SLOTS == RT_SCENES + 1 &&
+	XGPU_STREAM_WORLD_AO_MESHES == 1u << XGPU_VULKAN_RT_COPY_SHIFT, "the clusters' words as lt/e1.frag reads them");
 /* (the emitters' lists made in turn: one is made again only once the GPU
 is done with every frame that read it) */
 #define RT_EMITTER_LISTS 4
@@ -277,6 +289,23 @@ struct rt_scene
 	/* (built: its instances' count, which a refit of it keeps) */
 	int built;
 	uint32_t count;
+};
+
+/* a cluster (rt_clusters_update): the static copies of one mesh, the
+structure's, merged into one instance of a structure of its own (built in
+the world: every copy's triangles, copy after copy); its structure, its
+storage and bytes, its copies' transforms (count of them, in the given
+instances' order), its slot (its transforms' in the hit table) and its
+bounding sphere in the world */
+struct rt_cluster
+{
+	VkAccelerationStructureKHR structure;
+	VkDeviceAddress address;
+	struct rt_buffer own;
+	VkDeviceSize bytes;
+	float (*transforms)[3][4];
+	uint32_t count, slot;
+	float centre[3], radius;
 };
 
 struct rt_garbage
@@ -465,6 +494,21 @@ static struct
 	/* the meshes (by id) and those not yet built */
 	struct rt_mesh *meshes[XGPU_STREAM_WORLD_AO_MESHES];
 	uint32_t pending;
+	/* the clusters (by their mesh's id); each mesh's slots' room in the
+	hit table (its word and its copies' most) and each scene's slot of
+	each mesh (plus 1, 0 none); this build's copies (the given instances
+	merged into them: by mesh, then in the given order; their count) and
+	whether each given instance is one; each given instance moved since
+	the list was given whole (never a copy); the clusters built since
+	logged */
+	struct rt_cluster *clusters[XGPU_STREAM_WORLD_AO_MESHES];
+	struct { uint32_t at, room; } cluster_rooms[XGPU_STREAM_WORLD_AO_MESHES][XGPU_VULKAN_RT_CLUSTER_SLOTS];
+	unsigned char scene_slots[RT_SCENES][XGPU_STREAM_WORLD_AO_MESHES];
+	uint32_t *copies;
+	uint32_t copy_count;
+	unsigned char copied[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM];
+	unsigned char moved[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM];
+	uint32_t cluster_builds;
 	/* the meshes' storage: its buffers, and what of the last is taken */
 	struct rt_buffer chunks[RT_CHUNKS];
 	uint32_t chunk_count;
@@ -511,6 +555,7 @@ static struct
 static void rt_skinned_release(uint32_t index);
 static struct rt_skinned *rt_skinned_find(uint32_t key);
 static void rt_omm_free(struct rt_mesh *mesh);
+static void rt_cluster_release(uint32_t mesh);
 static int rt_skinned_mesh_keep(struct rt_mesh *mesh, const float *positions, const uint32_t *skin,
 	const float *inverses, uint32_t node_count);
 
@@ -728,6 +773,7 @@ static void rt_meshes_release(void)
 	{
 		struct rt_mesh *mesh = rt.meshes[id];
 
+		rt_cluster_release(id);
 		if (!mesh)
 			continue;
 		if (mesh->structure)
@@ -768,6 +814,9 @@ static void rt_meshes_release(void)
 	rt.hit_words = NULL;
 	rt.hit_used = rt.hit_capacity = 0;
 	memset(rt.hit_materials, 0, sizeof(rt.hit_materials));
+	/* (the clusters' rooms were in it; no scene names a slot: a new tree) */
+	memset(rt.cluster_rooms, 0, sizeof(rt.cluster_rooms));
+	memset(rt.scene_slots, 0, sizeof(rt.scene_slots));
 	rt.hit_version++;
 	/* (the emitters' list was in it: made again, a new generation, from the
 	next map's) */
@@ -836,6 +885,8 @@ void xgpu_vulkan_rt_mesh_release(uint32_t id)
 		if (rt.compacted_ids[index] == id)
 			rt.compacted_ids[index] = 0;
 	}
+	/* (its cluster with it: its structure names its micromap) */
+	rt_cluster_release(id);
 	host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene's mesh %u let go of (%.2f MB); %.2f MB of meshes now", id,
 		(double)mesh->bytes / 1048576.0, (double)rt.live_bytes / 1048576.0);
 	rt_omm_free(mesh);
@@ -850,9 +901,9 @@ void xgpu_vulkan_rt_mesh_release(uint32_t id)
 	rt.refit_scene = 0;
 }
 
-/* a mesh's bounding sphere, of its points: its box's centre, and the
-farthest point from it */
-static void rt_mesh_bounds(struct rt_mesh *mesh, const float *points, uint32_t count)
+/* a bounding sphere of points: their box's centre, and the farthest point
+from it */
+static void rt_bounds(const float *points, uint32_t count, float centre[3], float *radius)
 {
 	float low[3], high[3], most = 0.0f;
 	uint32_t index, axis;
@@ -868,15 +919,21 @@ static void rt_mesh_bounds(struct rt_mesh *mesh, const float *points, uint32_t c
 		}
 	}
 	for (axis = 0; axis < 3; axis++)
-		mesh->centre[axis] = 0.5f * (low[axis] + high[axis]);
+		centre[axis] = 0.5f * (low[axis] + high[axis]);
 	for (index = 0; index < count; index++)
 	{
-		float x = points[index * 3u] - mesh->centre[0], y = points[index * 3u + 1u] - mesh->centre[1],
-			z = points[index * 3u + 2u] - mesh->centre[2];
+		float x = points[index * 3u] - centre[0], y = points[index * 3u + 1u] - centre[1],
+			z = points[index * 3u + 2u] - centre[2];
 
 		most = fmaxf(most, x * x + y * y + z * z);
 	}
-	mesh->radius = sqrtf(most);
+	*radius = sqrtf(most);
+}
+
+/* a mesh's (rt_bounds) */
+static void rt_mesh_bounds(struct rt_mesh *mesh, const float *points, uint32_t count)
+{
+	rt_bounds(points, count, mesh->centre, &mesh->radius);
 }
 
 void xgpu_vulkan_rt_mesh(uint32_t id, uint32_t count, const float *triangles)
@@ -3887,6 +3944,7 @@ void xgpu_vulkan_rt_instances(const struct xgpu_world_ao_instance *instances, ui
 		memcpy(rt.given, instances, count * sizeof(*instances));
 	rt.given_count = count;
 	rt.given_new = 1;
+	memset(rt.moved, 0, sizeof(rt.moved));
 	/* (the skinned objects the list no longer names let go of: the game
 	sends an object's pose again as it is named again) */
 	for (index = 0; index < rt.skinned_count; index++)
@@ -3922,6 +3980,9 @@ void xgpu_vulkan_rt_instance_moves(const struct xgpu_world_ao_instance_move *mov
 		{
 			memcpy(rt.given[moves[index].index].transform, moves[index].transform, sizeof(moves[index].transform));
 			rt.given_new = 1;
+			/* (no copy of a cluster from now on: rt_copy_is) */
+			if (moves[index].index < XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM)
+				rt.moved[moves[index].index] = 1;
 		}
 	}
 }
@@ -4052,6 +4113,420 @@ static int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelera
 	return 1;
 }
 
+/* ---------- the clusters
+
+The structure's static scenery placed again and again (a bush, a tuft of
+grass: the level's copies of one mesh) is an instance a copy, and a ray
+through a field of it walks the scene's tree into one copy's tree after
+another's. Where a mesh's every triangle is alpha-tested (its opaque count
+0: foliage cards, every one a candidate to the micromap's unknown states),
+its copies are merged while the light-transport pass is on into one
+instance of a structure of their own, its cluster: every copy's triangles
+in the world, copy after copy, each copy's numbered as its mesh's (copy k's
+triangle t its primitive k * n + t, n the mesh's triangles), in an
+alpha-tested geometry (geometry 1, after an empty opaque one, as its
+mesh's), whose micromap is its mesh's (each copy's triangles its mesh's
+indices into it). A hit reads it as it read the copy's own instance
+(lt/e1.frag's hit_copy, xgpu_spirv.c's rt_hit_primitive): its mesh's record
+(the instance's shader binding table offset's low bits, its mesh's id),
+its triangle (the primitive modulo n), and the copy's transform in place
+of the instance's: the cluster's copies' transforms, written in the hit
+table as it is built, at the word its slot (the offset's bits from
+XGPU_VULKAN_RT_COPY_SHIFT, plus 1) names among its mesh's at
+RT_HIT_CLUSTERS. No uniform of a pass's says where (the light-transport
+pass's grid and visibility draws have no scene's instances' word), and a
+slot is written again only once no scene the GPU may still read, nor the
+current one, names it (RT_SCENES + 1 slots a mesh: one is free). A copy's
+colours (lt/material.glsl's material_hit_cone_any) are the scene's, by its
+cluster's first copy and its place (rt_scene_copies). The same
+triangles, materials, maps, micromap states, transforms, custom index (0,
+the structure's), mask and flags, so the same hits and the same surfaces:
+only the trees the hardware walks differ, and a triangle's corners, put in
+the world once on the CPU rather than the ray into the copy's space at
+each test, by a rounding.
+A copy: a given instance of the structure (owner 0) that the scene takes
+(rt_instance_of), of an indexed mesh, not skinned, built, all its triangles
+alpha-tested and its micromap made or never to be, not moved since the
+list was given whole. A mesh's copies make a cluster where they are two or
+more. Its structure is built again where its copies change (their
+transforms in the given order: one gone, one more), and let go of with its
+mesh, at the map's end, or once the pass is off: the other passes' kernels
+read a cluster's triangles as the pass does, but not its copies'
+transforms (xgpu_spirv.c's rt_bounce_hit's normal, a pass drawn with the
+light-transport pass off). */
+
+static void rt_cluster_release(uint32_t mesh)
+{
+	struct rt_cluster *cluster = mesh < XGPU_STREAM_WORLD_AO_MESHES ? rt.clusters[mesh] : NULL;
+
+	if (!cluster)
+		return;
+	if (cluster->structure)
+	{
+		rt_garbage_add(&cluster->own, cluster->structure);
+		rt_live_bytes(0, cluster->bytes);
+	}
+	free(cluster->transforms);
+	free(cluster);
+	rt.clusters[mesh] = NULL;
+}
+
+/* whether a given instance is a copy (rt.given's index) */
+static int rt_copy_is(uint32_t index)
+{
+	const struct xgpu_world_ao_instance *given = &rt.given[index];
+	const struct rt_mesh *mesh = given->mesh && given->mesh < XGPU_STREAM_WORLD_AO_MESHES ? rt.meshes[given->mesh] : NULL;
+	VkAccelerationStructureInstanceKHR instance;
+
+	return mesh && given->kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE && !given->owner && !rt.moved[index] &&
+		mesh->indexed && !mesh->skinned && mesh->count && !mesh->opaque_count && mesh->structure &&
+		mesh->omm != RT_OMM_WANTED && rt.hit_words && rt_instance_of(given, &instance);
+}
+
+/* (the copies by mesh, then in the given order) */
+static int rt_copies_order(const void *a, const void *b)
+{
+	uint32_t left = *(const uint32_t *)a, right = *(const uint32_t *)b;
+
+	if (rt.given[left].mesh != rt.given[right].mesh)
+		return rt.given[left].mesh < rt.given[right].mesh ? -1 : 1;
+	return left < right ? -1 : left > right;
+}
+
+/* whether a mesh's cluster is built of these copies (count of them:
+rt.copies's), each at its transform as given */
+static int rt_cluster_holds(const struct rt_cluster *cluster, const uint32_t *copies, uint32_t count)
+{
+	uint32_t index;
+
+	if (!cluster || !cluster->structure || cluster->count != count)
+		return 0;
+	for (index = 0; index < count; index++)
+	{
+		if (memcmp(cluster->transforms[index], rt.given[copies[index]].transform, sizeof(cluster->transforms[index])))
+			return 0;
+	}
+	return 1;
+}
+
+/* a slot of a mesh's that no scene the GPU may still read names, nor the
+current scene (-1: none, every one named: a slot more than the scenes, so
+never) */
+static int rt_cluster_slot(uint32_t id)
+{
+	uint64_t done = xgpu_vulkan_completed();
+	uint32_t slot;
+	int which, named;
+
+	for (slot = 0; slot < XGPU_VULKAN_RT_CLUSTER_SLOTS; slot++)
+	{
+		for (which = 0, named = 0; which < RT_SCENES && !named; which++)
+			named = rt.scene_slots[which][id] == slot + 1u && (which == rt.current || rt.scenes[which].used > done ||
+				rt.candidates[which].used > done);
+		if (!named)
+			return (int)slot;
+	}
+	return -1;
+}
+
+/* a mesh's cluster of these copies (count of them: rt.copies's), built in
+the commands (NULL: it cannot be, the copies then their own instances) */
+static struct rt_cluster *rt_cluster_build(VkCommandBuffer commands, uint32_t id, const uint32_t *copies, uint32_t count)
+{
+	const struct rt_mesh *mesh = rt.meshes[id];
+	/* (its mesh's corners and positions as the hit table has them, the
+	mesh's own space: xgpu_vulkan_rt_mesh_indexed's layout) */
+	const uint32_t *record = rt.hit_words + RT_HIT_MESH + id * 4u;
+	uint32_t triangles = (record[1] - record[0]) / 3u, vertices = (record[2] - record[1]) / 6u;
+	const uint32_t *corners = rt.hit_words + record[0];
+	const float *positions = (const float *)(rt.hit_words + record[2] + (triangles + 1u) / 2u);
+	int micromap = mesh->omm == RT_OMM_MADE;
+	VkDeviceSize position_bytes, corner_bytes;
+	struct rt_cluster *cluster;
+	struct rt_buffer input, scratch;
+	float *world;
+	uint32_t *indices, copy, index, row, level;
+	VkAccelerationStructureGeometryKHR geometries[2];
+	VkAccelerationStructureBuildGeometryInfoKHR info;
+	VkAccelerationStructureBuildRangeInfoKHR ranges[2];
+	const VkAccelerationStructureBuildRangeInfoKHR *range_pointer = ranges;
+	VkAccelerationStructureBuildSizesInfoKHR sizes;
+	VkAccelerationStructureCreateInfoKHR create;
+	VkAccelerationStructureDeviceAddressInfoKHR address;
+	VkAccelerationStructureTrianglesOpacityMicromapEXT link;
+	VkMicromapUsageEXT usages[RT_OMM_LEVELS];
+	uint32_t primitives[2];
+	int slot = rt_cluster_slot(id);
+
+	/* (no more triangles than a mesh may have: its build's limit) */
+	if (count < 2 || slot < 0 || triangles != mesh->count || vertices != mesh->vertex_count ||
+		(uint64_t)triangles * count > XGPU_STREAM_WORLD_AO_MESH_TRIANGLES ||
+		(uint64_t)vertices * count > XGPU_WORLD_RT_VERTICES)
+		return NULL;
+	/* (its slot's room for its copies' transforms: made larger where it is
+	not, the last left in the hit table till the map's end) */
+	if (rt.cluster_rooms[id][slot].room < count)
+	{
+		uint32_t at = rt_hit_room(count * XGPU_VULKAN_RT_COPY_WORDS);
+
+		if (!at)
+			return NULL;
+		/* (the hit table may have moved) */
+		record = rt.hit_words + RT_HIT_MESH + id * 4u;
+		corners = rt.hit_words + record[0];
+		positions = (const float *)(rt.hit_words + record[2] + (triangles + 1u) / 2u);
+		rt.cluster_rooms[id][slot].at = at;
+		rt.cluster_rooms[id][slot].room = count;
+	}
+	position_bytes = ((VkDeviceSize)count * vertices * 12u + 15u) & ~(VkDeviceSize)15u;
+	corner_bytes = ((VkDeviceSize)count * triangles * 12u + 15u) & ~(VkDeviceSize)15u;
+	cluster = calloc(1, sizeof(*cluster));
+	if (!cluster || !(cluster->transforms = malloc((size_t)count * sizeof(*cluster->transforms))))
+	{
+		free(cluster);
+		return NULL;
+	}
+	if (!rt_buffer_make(position_bytes + corner_bytes + (micromap ? (VkDeviceSize)count * triangles * 4u : 0u),
+		VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, 1, &input))
+	{
+		free(cluster->transforms);
+		free(cluster);
+		return NULL;
+	}
+	/* (each copy's corners in the world, by its transform as given; its
+	triangles' corners its mesh's, past the copies before it; its
+	triangles' micromap indices its mesh's) */
+	world = input.mapped;
+	indices = (uint32_t *)((unsigned char *)input.mapped + position_bytes);
+	for (copy = 0; copy < count; copy++)
+	{
+		const float (*transform)[4] = rt.given[copies[copy]].transform;
+
+		memcpy(cluster->transforms[copy], transform, sizeof(cluster->transforms[copy]));
+		for (index = 0; index < vertices; index++)
+		{
+			const float *point = &positions[index * 3u];
+
+			for (row = 0; row < 3; row++)
+			{
+				world[((size_t)copy * vertices + index) * 3u + row] = transform[row][0] * point[0] +
+					transform[row][1] * point[1] + transform[row][2] * point[2] + transform[row][3];
+			}
+		}
+		for (index = 0; index < triangles * 3u; index++)
+			indices[(size_t)copy * triangles * 3u + index] = corners[index] + copy * vertices;
+	}
+	if (micromap)
+	{
+		uint32_t *omm = (uint32_t *)((unsigned char *)input.mapped + position_bytes + corner_bytes);
+
+		memcpy(omm, mesh->micromap_indices.mapped, (size_t)triangles * 4u);
+		for (copy = 1; copy < count; copy++)
+			memcpy(omm + (size_t)copy * triangles, omm, (size_t)triangles * 4u);
+		/* (its micromap's use: its mesh's, a copy's times the copies) */
+		link = mesh->micromap_link;
+		for (level = 0; level < link.usageCountsCount; level++)
+		{
+			usages[level] = mesh->micromap_link.pUsageCounts[level];
+			usages[level].count *= count;
+		}
+		link.pUsageCounts = usages;
+		link.indexBuffer.deviceAddress = input.address + position_bytes + corner_bytes;
+	}
+	rt_bounds(world, count * vertices, cluster->centre, &cluster->radius);
+	cluster->count = count;
+	cluster->slot = (uint32_t)slot;
+	/* its geometries, as its mesh's (rt_meshes_build): none opaque
+	(geometry 0), its copies' alpha-tested ones (geometry 1) */
+	primitives[0] = 0;
+	primitives[1] = count * triangles;
+	memset(geometries, 0, sizeof(geometries));
+	memset(ranges, 0, sizeof(ranges));
+	for (index = 0; index < 2; index++)
+	{
+		VkAccelerationStructureGeometryKHR *each = &geometries[index];
+
+		each->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+		each->geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+		each->geometry.triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+		each->geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+		each->geometry.triangles.vertexData.deviceAddress = input.address;
+		each->geometry.triangles.vertexStride = 12;
+		each->geometry.triangles.maxVertex = count * vertices - 1;
+		each->geometry.triangles.indexType = VK_INDEX_TYPE_UINT32;
+		each->geometry.triangles.indexData.deviceAddress = input.address + position_bytes;
+		each->flags = VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR | (index == 0 ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0);
+		ranges[index].primitiveCount = primitives[index];
+	}
+	if (micromap)
+		geometries[1].geometry.triangles.pNext = &link;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+	info.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+	info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+	info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+	info.geometryCount = 2;
+	info.pGeometries = geometries;
+	memset(&sizes, 0, sizeof(sizes));
+	sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+	rt.sizes(rt.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, primitives, &sizes);
+	memset(&scratch, 0, sizeof(scratch));
+	memset(&create, 0, sizeof(create));
+	create.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+	create.size = sizes.accelerationStructureSize;
+	create.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+	if (!rt_buffer_make(sizes.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, 0,
+		&cluster->own) || !rt_buffer_make(sizes.buildScratchSize + rt.scratch_alignment,
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &scratch))
+		goto failed;
+	create.buffer = cluster->own.buffer;
+	if (rt.create(rt.device, &create, NULL, &cluster->structure) != VK_SUCCESS)
+	{
+		cluster->structure = VK_NULL_HANDLE;
+		goto failed;
+	}
+	info.dstAccelerationStructure = cluster->structure;
+	info.scratchData.deviceAddress = (scratch.address + rt.scratch_alignment - 1) &
+		~(VkDeviceAddress)(rt.scratch_alignment - 1);
+	rt.build(commands, 1, &info, &range_pointer);
+	memset(&address, 0, sizeof(address));
+	address.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
+	address.accelerationStructure = cluster->structure;
+	cluster->address = rt.structure_address(rt.device, &address);
+	cluster->bytes = sizes.accelerationStructureSize;
+	rt_live_bytes(cluster->bytes, 0);
+	/* (its copies' transforms where its slot says: no scene the GPU may
+	read names the slot, rt_cluster_slot) */
+	rt_hit_write(rt.cluster_rooms[id][slot].at, cluster->transforms, count * XGPU_VULKAN_RT_COPY_WORDS);
+	rt_hit_write(RT_HIT_CLUSTERS + id * XGPU_VULKAN_RT_CLUSTER_SLOTS + (uint32_t)slot, &rt.cluster_rooms[id][slot].at, 1);
+	/* (its input and scratch let go of once the build is done) */
+	rt_garbage_add(&input, VK_NULL_HANDLE);
+	rt_garbage_add(&scratch, VK_NULL_HANDLE);
+	return cluster;
+failed:
+	if (cluster->own.buffer)
+		rt_buffer_free(&cluster->own);
+	if (scratch.buffer)
+		rt_buffer_free(&scratch);
+	rt_buffer_free(&input);
+	free(cluster->transforms);
+	free(cluster);
+	return NULL;
+}
+
+/* this build's copies (rt.copies, rt.copied) and their clusters, those
+whose copies changed built again in the commands (before the scene that
+names them), those with fewer than two let go of */
+static void rt_clusters_update(VkCommandBuffer commands)
+{
+	unsigned char kept[XGPU_STREAM_WORLD_AO_MESHES];
+	uint32_t index, run, end, count = 0, built = 0;
+
+	rt.copy_count = 0;
+	memset(rt.copied, 0, sizeof(rt.copied));
+	memset(kept, 0, sizeof(kept));
+	if (rt.objects_opaque && rt.given_count && (rt.copies || (rt.copies = malloc(
+		XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM * sizeof(*rt.copies)))))
+	{
+		for (index = 0; index < rt.given_count && index < XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM; index++)
+		{
+			if (rt_copy_is(index))
+				rt.copies[rt.copy_count++] = index;
+		}
+		qsort(rt.copies, rt.copy_count, sizeof(*rt.copies), rt_copies_order);
+	}
+	/* (each mesh's copies: its cluster kept, built again or made; the
+	copies of none left out of the list) */
+	for (run = 0; run < rt.copy_count; run = end)
+	{
+		uint32_t id = rt.given[rt.copies[run]].mesh;
+		struct rt_cluster *cluster;
+
+		for (end = run + 1; end < rt.copy_count && rt.given[rt.copies[end]].mesh == id; end++)
+			;
+		if (end - run < 2)
+			continue;
+		cluster = rt.clusters[id];
+		if (!rt_cluster_holds(cluster, &rt.copies[run], end - run))
+		{
+			rt_cluster_release(id);
+			cluster = rt.clusters[id] = rt_cluster_build(commands, id, &rt.copies[run], end - run);
+			built += cluster != NULL;
+		}
+		if (!cluster)
+			continue;
+		kept[id] = 1;
+		for (index = run; index < end; index++)
+		{
+			rt.copied[rt.copies[index]] = 1;
+			rt.copies[count++] = rt.copies[index];
+		}
+	}
+	rt.copy_count = count;
+	for (index = 0; index < XGPU_STREAM_WORLD_AO_MESHES; index++)
+	{
+		if (!kept[index])
+			rt_cluster_release(index);
+	}
+	rt.cluster_builds += built;
+	/* (built before the scene that names them) */
+	if (built)
+	{
+		VkMemoryBarrier barrier;
+
+		memset(&barrier, 0, sizeof(barrier));
+		barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+		barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+		rt.barrier(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+			VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &barrier, 0, NULL, 0, NULL);
+	}
+}
+
+/* a mesh's cluster's instance: the structure's (custom index 0, its mask,
+no facing culled, as rt_instance_of makes a copy's), in the world */
+static void rt_cluster_instance(uint32_t id, VkAccelerationStructureInstanceKHR *instance)
+{
+	memset(instance, 0, sizeof(*instance));
+	instance->transform.matrix[0][0] = instance->transform.matrix[1][1] = instance->transform.matrix[2][2] = 1.0f;
+	instance->instanceCustomIndex = 0;
+	instance->mask = XGPU_WORLD_AO_INSTANCE_STRUCTURE;
+	instance->instanceShaderBindingTableRecordOffset = id | ((rt.clusters[id]->slot + 1u) << XGPU_VULKAN_RT_COPY_SHIFT);
+	instance->flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+	instance->accelerationStructureReference = rt.clusters[id]->address;
+}
+
+/* the scene's clusters' copies' colours (at its instances' colours, which,
+checked, say whether the given colours are taken: rt_scene_colours_begin):
+by each cluster's built instance its first copy among the scene's
+copies, and by each copy's place its given instance's colours' pair,
+rt_scene_colour's; and the slot of each mesh's cluster it names
+(which: the scene's index, rt_cluster_slot) */
+static void rt_scene_copies(uint32_t at, uint32_t which, uint32_t first_built)
+{
+	static const uint32_t none[2];
+	uint32_t index, run, end;
+
+	memset(rt.scene_slots[which], 0, sizeof(rt.scene_slots[which]));
+	for (run = 0; run < rt.copy_count; run = end)
+	{
+		uint32_t id = rt.given[rt.copies[run]].mesh;
+
+		for (end = run + 1; end < rt.copy_count && rt.given[rt.copies[end]].mesh == id; end++)
+			;
+		rt.scene_slots[which][id] = (unsigned char)(rt.clusters[id]->slot + 1u);
+		if (rt.hit_words && first_built < XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM)
+			rt_hit_write(at + RT_INSTANCE_CLUSTERS + first_built, &run, 1);
+		first_built++;
+	}
+	for (index = 0; rt.hit_words && index < rt.copy_count; index++)
+	{
+		uint32_t given = rt.copies[index];
+
+		rt_hit_write(at + RT_INSTANCE_COPIES + 2u * index, rt.colour_count ? rt.colours + 2u * given : none, 2);
+	}
+}
+
 /* a scene's instances built into its structure, in the commands; or,
 from (not NULL), its structure refit from from's, whose instances were
 the same but for their transforms (and their structures' contents: a
@@ -4106,22 +4581,24 @@ static void rt_scene_build(VkCommandBuffer commands, struct rt_scene *scene, uin
 (the radius by its longest axis: a rigid transform's scale) */
 static void rt_instance_sphere(const VkAccelerationStructureInstanceKHR *instance, float sphere[4])
 {
-	const struct rt_mesh *mesh = rt.meshes[instance->instanceShaderBindingTableRecordOffset];
+	/* (a cluster's instance its cluster's, in the world: rt_cluster_instance) */
+	uint32_t offset = instance->instanceShaderBindingTableRecordOffset,
+		id = offset & (XGPU_STREAM_WORLD_AO_MESHES - 1u);
+	const struct rt_cluster *cluster = offset >> XGPU_VULKAN_RT_COPY_SHIFT ? rt.clusters[id] : NULL;
+	const float *centre = cluster ? cluster->centre : rt.meshes[id]->centre;
+	float radius = cluster ? cluster->radius : rt.meshes[id]->radius;
 	const float (*matrix)[4] = instance->transform.matrix;
 	float scale = 0.0f;
 	int row, column;
 
 	for (row = 0; row < 3; row++)
-	{
-		sphere[row] = matrix[row][0] * mesh->centre[0] + matrix[row][1] * mesh->centre[1] +
-			matrix[row][2] * mesh->centre[2] + matrix[row][3];
-	}
+		sphere[row] = matrix[row][0] * centre[0] + matrix[row][1] * centre[1] + matrix[row][2] * centre[2] + matrix[row][3];
 	for (column = 0; column < 3; column++)
 	{
 		scale = fmaxf(scale, matrix[0][column] * matrix[0][column] + matrix[1][column] * matrix[1][column] +
 			matrix[2][column] * matrix[2][column]);
 	}
-	sphere[3] = mesh->radius * sqrtf(scale);
+	sphere[3] = radius * sqrtf(scale);
 }
 
 /* whether this build's instances (rt.instances_now, count) may refit the
@@ -4233,7 +4710,7 @@ int xgpu_vulkan_rt_build(void)
 	VkCommandBuffer commands;
 	struct rt_scene *scene = NULL, *from;
 	VkAccelerationStructureInstanceKHR *swap;
-	uint32_t index, count = 0, colours;
+	uint32_t index, count = 0, colours, run, end, clusters_built;
 	int which;
 
 	if (!rt.ready)
@@ -4258,9 +4735,9 @@ int xgpu_vulkan_rt_build(void)
 	{
 		rt.memory_frames = 0;
 		rt_memory_log("now");
-		host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene's tree: %u built, %u refit", rt.scene_builds,
-			rt.scene_refits);
-		rt.scene_builds = rt.scene_refits = 0;
+		host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene's tree: %u built, %u refit; %u clusters built, %u "
+			"copies in them now", rt.scene_builds, rt.scene_refits, rt.cluster_builds, rt.copy_count);
+		rt.scene_builds = rt.scene_refits = rt.cluster_builds = 0;
 	}
 	rt_garbage_collect();
 	commands = xgpu_vulkan_early_commands();
@@ -4268,6 +4745,7 @@ int xgpu_vulkan_rt_build(void)
 	rt_meshes_build(commands);
 	rt_compaction_ask(commands);
 	rt_skin(commands);
+	rt_clusters_update(commands);
 	rt.given_new = 0;
 	rt.current = -1;
 	xgpu_vulkan_world_ao_touch();
@@ -4306,10 +4784,21 @@ int xgpu_vulkan_rt_build(void)
 	for (index = 0; index < rt.given_count; index++)
 	{
 		rt.built_of[index] = RT_NOT_BUILT;
-		if (!rt_instance_of(&rt.given[index], &rt.instances_now[count]))
+		if (rt.copied[index] || !rt_instance_of(&rt.given[index], &rt.instances_now[count]))
 			continue;
 		rt.built_of[index] = count;
 		count++;
+	}
+	/* (then the clusters, by mesh, each in place of its copies:
+	rt_scene_copies) */
+	clusters_built = count;
+	for (run = 0; run < rt.copy_count; run = end)
+	{
+		uint32_t id = rt.given[rt.copies[run]].mesh;
+
+		for (end = run + 1; end < rt.copy_count && rt.given[rt.copies[end]].mesh == id; end++)
+			;
+		rt_cluster_instance(id, &rt.instances_now[count++]);
 	}
 	from = rt_scene_refits(count) ? &rt.scenes[rt.refit_scene - 1] : NULL;
 	rt.refit_scene = 0;
@@ -4353,6 +4842,7 @@ int xgpu_vulkan_rt_build(void)
 		if (rt.built_of[index] != RT_NOT_BUILT)
 			rt_scene_colour(colours, index, rt.built_of[index]);
 	}
+	rt_scene_copies(colours, (uint32_t)(scene - rt.scenes), clusters_built);
 	rt_scene_build(commands, scene, count, from);
 	scene->used = serial;
 	/* (a new tree: its instances' spheres, which the refits after it keep
@@ -4616,6 +5106,7 @@ void xgpu_vulkan_rt_destroy(void)
 	if (rt.hit_layout)
 		rt.destroy_layout(rt.device, rt.hit_layout, NULL);
 	free(rt.garbage);
+	free(rt.copies);
 	free(rt.given);
 	free(rt.instances_now);
 	free(rt.instances_last);

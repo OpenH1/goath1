@@ -102,10 +102,16 @@ lt/material.glsl's) */
 the three scenes: by a hit's instance id (rayQueryGetIntersectionInstanceIdEXT, the scene's built
 order) its entries' first and count, then from XGPU_SPIRV_RT_HIT_INSTANCE_ENTRIES the entries,
 three words each (material, self-illumination colour, change colour): xgpu_stream.h's
-XGPU_WORLD_AO_MESH_INSTANCE_COLOURS; the current copy's start is a pass's uniform) */
+XGPU_WORLD_AO_MESH_INSTANCE_COLOURS; the current copy's start is a pass's uniform; then from
+XGPU_SPIRV_RT_HIT_INSTANCE_CLUSTERS by the instance id a cluster's first copy among the scene's,
+then by that copy's place its colours' entries' first and count: xgpu_vulkan_rt.c's rt_cluster,
+whose instance's shader binding table offset has its mesh's id below bit
+XGPU_SPIRV_RT_HIT_COPY_SHIFT and a slot of its from it, lt/e1.frag's hit_copy) */
 #define XGPU_SPIRV_RT_HIT_INSTANCES (XGPU_SPIRV_RT_HIT_EVAL_FRAMES + 3u * 4096u * 8u)
 #define XGPU_SPIRV_RT_HIT_INSTANCE_ENTRIES (2u * 4096u)
-#define XGPU_SPIRV_RT_HIT_INSTANCE_COPY (2u * 4096u + 3u * 4096u * 4u)
+#define XGPU_SPIRV_RT_HIT_INSTANCE_CLUSTERS (2u * 4096u + 3u * 4096u * 4u)
+#define XGPU_SPIRV_RT_HIT_INSTANCE_COPY (XGPU_SPIRV_RT_HIT_INSTANCE_CLUSTERS + 3u * 4096u)
+#define XGPU_SPIRV_RT_HIT_COPY_SHIFT 12u
 #define XGPU_SPIRV_RT_HIT_LEVEL 1.0f
 #define XGPU_SPIRV_BINDING_WORLD_SDF 1
 #define XGPU_SPIRV_BINDING_WORLD_AO 2
