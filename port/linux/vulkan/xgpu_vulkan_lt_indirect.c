@@ -1517,6 +1517,17 @@ static void indirect_store_draws(const struct xgpu_vulkan_lt_indirect_frame *fra
 		rectangle[2] = (int32_t)(slice < INDIRECT_STORE_SIDE ? slice : INDIRECT_STORE_SIDE);
 		rectangle[3] = (int32_t)((slice + INDIRECT_STORE_SIDE - 1u) / INDIRECT_STORE_SIDE);
 		indirect.store_turn ^= 1;
+		if (getenv("HALO_SKYDBG_DUMMY"))
+		{
+			float none[4][4];
+
+			memcpy(none, given, sizeof(none));
+			words[1] = 0u;
+			memcpy(none[3], words, sizeof(words));
+			words[1] = slice;
+			(void)indirect_pass(indirect.store_targets[indirect.store_turn], rectangle, frame,
+				indirect_draw_flags(INDIRECT_DRAW_STORE, shape, NULL, NULL), frame->cap, textures, none);
+		}
 		if (!indirect_pass(indirect.store_targets[indirect.store_turn], rectangle, frame,
 			indirect_draw_flags(INDIRECT_DRAW_STORE, shape, NULL, NULL), frame->cap, textures, given))
 			return;

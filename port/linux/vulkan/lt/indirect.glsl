@@ -1544,6 +1544,9 @@ void cache_vertex(vec3 origin, vec3 w, float wide, float density, bool given, iv
     if (!hit.hit)
     {
         direct = sky_light_along(w);
+#ifdef CACHEDBG_W1
+        direct += textureSize(sky_map, 0).x == 1 ? vec3(5.0) : vec3(0.0);
+#endif
         return;
     }
     if (!hit.attributes)

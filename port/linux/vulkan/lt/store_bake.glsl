@@ -63,6 +63,14 @@ void store_main(ivec2 texel)
             store.texels[to + STORE_TEXEL_QUADS * t + q] = store.texels[from + STORE_TEXEL_QUADS * t + q];
         return;
     }
+#ifdef SKYDBG_MIN
+    store.texels[STORE_TEXEL_QUADS * t] += vec4(textureSize(sky_map, 0).x == 1 ? vec3(5.0) : vec3(0.0), 1.0);
+    return;
+#endif
+#ifdef SKYDBG_MIN2
+    store.texels[STORE_TEXEL_QUADS * t] += vec4(textureSize(sky_map, 0).x == 2 * SKY_SIZE ? vec3(5.0) : vec3(0.0), 1.0);
+    return;
+#endif
     // (the texel's triangle: the last whose first texel is at most t, the table's words in order)
     uint table_at = table.words[STORE_HEADER], mesh = table.words[STORE_HEADER + 1u];
     uint triangles = table.words[STORE_HEADER + 2u], lo = 0u, hi = triangles - 1u;
