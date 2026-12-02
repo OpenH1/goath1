@@ -95,6 +95,7 @@ against the truth export's lights.json at the same tick.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "profile_sections.h"
 
 /* (the C library's own fopen: the dump's folder is a whole host path, not
 an Xbox path for port/linux/include/stdio.h to translate) */
@@ -316,9 +317,21 @@ int lt_lights_pass_chosen(int lighting, int enhanced)
 	return lighting && halo_world_ao_ray_queries() && halo_dynamic_lights_enhanced_chosen(enhanced);
 }
 
+/* (the frame's decision while one is drawn: -1 none, lt_lights_pass_frame) */
+static int lt_pass_drawn = -1;
+
 int lt_lights_pass_on(void)
 {
+	if (lt_pass_drawn >= 0)
+		return lt_pass_drawn;
 	return lt_lights_pass_chosen(config_boolean("display.ray_traced_lighting"), -1);
+}
+
+void lt_lights_pass_frame(int begun)
+{
+	lt_pass_drawn = -1;
+	if (begun)
+		lt_pass_drawn = lt_lights_pass_on() != 0;
 }
 
 /* whether the list is built and sent: HALO_LT_LIGHTS (or HALO_LT_LIGHTS_DUMP)
@@ -557,6 +570,40 @@ static void lt_gather_sky(struct lt_inputs *in)
 	memcpy(&in->ambient_power, sky + LT_SKY_OUTDOOR_AMBIENT_POWER_OFFSET, sizeof(in->ambient_power));
 }
 
+/* (object_lights.c) whether a light's colour and power change only with its
+object, and that object */
+boolean light_port_constant(long light_index, long *object_index);
+
+/* whether a light of the frame's can never change its power, colour or
+place (#1699; lt_lights_inputs.h's still): one the game's light datum is
+(a game light, a copy of one on another marker, a fixture's light datum),
+constant (attached, no function or change colour drives it:
+light_port_constant) on an object that never moves (world_rt_source_still:
+its marker's place fixed); a fixture's attachment that has no datum
+(dynamic_lights.c's datumless: its tag's colour and intensity) on such an
+object. Not the port's own lights (light_sources.c's), nor one with no id.
+A hint: the backend demotes one it sees change (xgpu_vulkan_lt_lights.c) */
+static unsigned int lt_light_still(unsigned int source, unsigned long long key)
+{
+	long light = (long)(key & 0xffffffffull), object = NONE;
+
+	switch (source)
+	{
+	case XGPU_LT_LIGHT_SOURCE_GAME:
+	case XGPU_LT_LIGHT_SOURCE_COPY:
+		return light_port_constant(light, &object) && world_rt_source_still(object);
+	case XGPU_LT_LIGHT_SOURCE_FIXTURE:
+		/* (dynamic_lights.c's keys: a datumless attachment's its number
+		plus one in bits 40 on and its object's handle, a light datum's its
+		handle alone) */
+		if ((key >> 40) & 0xffffu)
+			return (unsigned int)world_rt_source_still(light);
+		return light_port_constant(light, &object) && world_rt_source_still(object);
+	default:
+		return 0;
+	}
+}
+
 /* the lights' part: each light as drawn and what its rasterizer light, its
 tag, its datum, the gel pass and its object say of it */
 static void lt_gather_lights(struct lt_inputs *in, struct lt_input_light *out_lights,
@@ -650,6 +697,7 @@ static void lt_gather_lights(struct lt_inputs *in, struct lt_input_light *out_li
 			if (out->carrier_projectile)
 				out->visible_radius = object->object.bounding_sphere_radius;
 		}
+		out->still = lt_light_still(source, key);
 	}
 	lt_gather_visible(out_lights, count);
 }
@@ -1467,7 +1515,7 @@ static int lt_inputs_sent(void)
 
 /* ---------- public code */
 
-void lt_lights_frame(struct halo_dynamic_light const *lights, unsigned long long const *keys, long const *objects,
+static void lt_lights_frame_timed(struct halo_dynamic_light const *lights, unsigned long long const *keys, long const *objects,
 	unsigned long const *owners, unsigned char const *baked, long game_count, long count)
 {
 	int written, window = render.window_index;
@@ -1503,6 +1551,15 @@ void lt_lights_frame(struct halo_dynamic_light const *lights, unsigned long long
 	xgpu_backend_lt_lights(lt.lights, lt_lights_build_lamps(in, in_lamps, lt.lights, lt_emitters_append(lt.lights, written,
 		XGPU_STREAM_LT_LIGHTS_MAXIMUM), XGPU_STREAM_LT_LIGHTS_MAXIMUM), window, lt.frame);
 	lt_dump(written, window);
+}
+
+/* (the profiling build's section around it: profile_sections.h) */
+PROFILE_SECTION(lt_lights_frame_section, "lt_lights_frame")
+
+void lt_lights_frame(struct halo_dynamic_light const *lights, unsigned long long const *keys, long const *objects,
+	unsigned long const *owners, unsigned char const *baked, long game_count, long count)
+{
+	profile_scope(lt_lights_frame_section, lt_lights_frame_timed(lights, keys, objects, owners, baked, game_count, count);)
 }
 
 /* ---------- the objects' sun shadows */

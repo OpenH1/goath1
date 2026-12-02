@@ -84,6 +84,8 @@ enum
 	XGPU_LT_LIGHT_SKY_DOME = 1 << 16,
 	/* (an EMITTER's: its set solved from the lightmap, the level lit live) */
 	XGPU_LT_LIGHT_EMITTER_SOLVED = 1 << 17,
+	/* (xgpu_stream.h's: it can never change, from its tags, #1699) */
+	XGPU_LT_LIGHT_STILL = 1 << 18,
 };
 
 /* an id's source (its high word's top byte; dynamic_lights.c's keys, as
@@ -197,6 +199,11 @@ lights are enhanced; HALO_LT_E1, where given, overrides it (debug). Off,
 nothing of the pass or of the light model it brings runs: the dynamic
 lights, the flashlight and the surfaces are master's */
 int lt_lights_pass_on(void);
+/* (render.c's render_frame) a frame's drawing begun (TRUE) or ended (FALSE):
+between them lt_lights_pass_on is decided once, at the begin, not by a
+setting's lookup at each of its many calls a frame (every object, draw and
+light asks it); outside them, as it is now */
+void lt_lights_pass_frame(int begun);
 /* ... were display.ray_traced_lighting on (lighting) and display.dynamic_lights
 "enhanced" (enhanced 1, 0 not, -1 as the front end took it up): the same
 decision for the menus' choices before they are kept (menu_functions.c's

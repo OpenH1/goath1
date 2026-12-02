@@ -944,11 +944,12 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 
 		/* (id 0's own kinds: the textures' slots, the poses, the
 		materials' evaluations and animated values, the instances' colours
-		and moves, the glows) */
+		and moves, the glows, the facts) */
 		int whole_map = mesh->kind == XGPU_WORLD_AO_MESH_TEXTURES || mesh->kind == XGPU_WORLD_AO_MESH_POSES ||
 			mesh->kind == XGPU_WORLD_AO_MESH_MATERIALS || mesh->kind == XGPU_WORLD_AO_MESH_MATERIAL_FRAME ||
 			mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_COLOURS || mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_MOVES ||
-			mesh->kind == XGPU_WORLD_AO_MESH_GLOWS;
+			mesh->kind == XGPU_WORLD_AO_MESH_GLOWS || mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_FACTS ||
+			mesh->kind == XGPU_WORLD_AO_MESH_TEXTURE_FACTS;
 
 		if (mesh->id >= XGPU_STREAM_WORLD_AO_MESHES || mesh->count > XGPU_STREAM_WORLD_AO_MESH_TRIANGLES ||
 			(!mesh->id && !whole_map && (mesh->count || mesh->kind != XGPU_WORLD_AO_MESH_TRIANGLES)) ||
@@ -972,7 +973,11 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 				(uint64_t)mesh->count * sizeof(struct xgpu_world_ao_instance_move) != mesh->size)) ||
 			(mesh->kind == XGPU_WORLD_AO_MESH_GLOWS && (mesh->count > XGPU_WORLD_RT_GLOWS ||
 				(uint64_t)mesh->count * sizeof(struct xgpu_world_rt_glow) != mesh->size)) ||
-			mesh->kind > XGPU_WORLD_AO_MESH_GLOWS ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_FACTS && (mesh->count > XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM ||
+				(uint64_t)mesh->count * 8u != mesh->size)) ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_TEXTURE_FACTS && (mesh->count > XGPU_WORLD_RT_TEXTURES ||
+				(uint64_t)mesh->count * 8u != mesh->size)) ||
+			mesh->kind > XGPU_WORLD_AO_MESH_TEXTURE_FACTS ||
 			(mesh->size && !data_inside(decoder, start, size, mesh->data, mesh->size)))
 			return XGPU_STREAM_ERROR_BOUNDS;
 		CALL(world_ao_mesh, mesh);
@@ -1645,6 +1650,16 @@ static struct
 	void *call_argument;
 	uint32_t call_position;
 	uint64_t calls_run;
+	/* (display.step_in_wait; the game's thread only, under render.lock) a
+	step of the game's clock the next display_wait may wake for, told by
+	host_render_stream_step (due 0: none; taken by the wait that reads
+	it), and whether the last wait woke for it (host_render_stream_step_woken
+	reads it once) */
+	struct
+	{
+		uint64_t due, whole, cost;
+	} step;
+	int step_woken;
 } render =
 {
 	.variable_last = 1,
@@ -2400,7 +2415,12 @@ static void display_wait(uint64_t *start)
 	writes the next frame meanwhile) */
 	uint32_t queued = render.display_paced == HOST_RENDER_DISPLAY_VARIABLE ? FRAME_PACING_VARIABLE_QUEUED :
 		FRAME_PACING_QUEUED;
+	/* (display.step_in_wait: the step told for this wait, taken by it;
+	frame_pacing_step_wake) */
+	uint64_t step_due = render.step.due, step_whole = render.step.whole, step_cost = render.step.cost, wake;
 
+	render.step.due = 0;
+	render.step_woken = 0;
 	if (!render.display_paced)
 		return;
 	clock_gettime(CLOCK_REALTIME, &until);
@@ -2472,9 +2492,14 @@ static void display_wait(uint64_t *start)
 				*start = now;
 				render.ring->waits++;
 			}
+			/* (or until a step of the game's clock falls due first: the
+			game runs it in a frame that draws nothing, then waits on,
+			host_render_stream_step_wait) */
+			wake = frame_pacing_step_wake(now, start_time, step_due, step_whole, step_cost);
 			pthread_mutex_unlock(&render.lock);
-			sleep_until(start_time);
+			sleep_until(wake ? wake : start_time);
 			pthread_mutex_lock(&render.lock);
+			render.step_woken = wake != 0;
 		}
 		return;
 	}
@@ -2504,10 +2529,73 @@ static void display_wait(uint64_t *start)
 			*start = now;
 			render.ring->waits++;
 		}
+		/* (or until a step falls due first, as above) */
+		wake = frame_pacing_step_wake(now, start_time, step_due, step_whole, step_cost);
 		pthread_mutex_unlock(&render.lock);
-		sleep_until(start_time);
+		sleep_until(wake ? wake : start_time);
 		pthread_mutex_lock(&render.lock);
+		render.step_woken = wake != 0;
 	}
+}
+
+static void guest_waited(uint64_t start);
+
+/* (display.step_in_wait, the game's thread) a step of the game's clock
+that the next wait for the display (this frame's submit's, or
+host_render_stream_step_wait's) may wake for: due left microseconds from
+now (0 or less: due already), the frame that runs it whole microseconds
+long and cost of them beside the step, each with its margin (main.c's
+main_frame_step_lead); cost 0: none. The guest tells it before each wait,
+as it has none to tell or one */
+void host_render_stream_step(int left_microseconds, unsigned int whole_microseconds, unsigned int cost_microseconds)
+{
+	uint64_t now = monotonic_nanoseconds();
+
+	pthread_mutex_lock(&render.lock);
+	render.step.due = !cost_microseconds ? 0 : left_microseconds > 0 ?
+		now + (uint64_t)left_microseconds * 1000ull : now;
+	render.step.whole = (uint64_t)whole_microseconds * 1000ull;
+	render.step.cost = (uint64_t)cost_microseconds * 1000ull;
+	pthread_mutex_unlock(&render.lock);
+}
+
+/* whether the last wait for the display woke for a step before the frame's
+start, once */
+int host_render_stream_step_woken(void)
+{
+	int woken;
+
+	pthread_mutex_lock(&render.lock);
+	woken = render.step_woken;
+	render.step_woken = 0;
+	pthread_mutex_unlock(&render.lock);
+	return woken;
+}
+
+/* (a frame woken for a step, which drew nothing) the rest of the wait for
+the display, to the next frame's start, which a step told first
+(host_render_stream_step) may wake again: whether it did */
+int host_render_stream_step_wait(void)
+{
+	uint64_t start = 0, paced;
+	int woken;
+
+	if (!render.running)
+		return 0;
+	pthread_mutex_lock(&render.lock);
+	paced = render.display_paced ? monotonic_nanoseconds() : 0;
+	display_wait(&start);
+	if (paced)
+	{
+		render.paced_nanoseconds += monotonic_nanoseconds() - paced;
+		__atomic_store_n(&render.ring->paced_microseconds, (uint32_t)(render.paced_nanoseconds / 1000u),
+			__ATOMIC_RELEASE);
+	}
+	guest_waited(start);
+	woken = render.step_woken;
+	render.step_woken = 0;
+	pthread_mutex_unlock(&render.lock);
+	return woken;
 }
 
 /* whether the game waits for the render thread, or will: a guest waiting,
@@ -2682,6 +2770,20 @@ void host_render_stream_gpu_time(uint64_t nanoseconds)
 	render.gpu_nanoseconds = nanoseconds;
 	__atomic_store_n(&ring->gpu_microseconds, (uint32_t)(nanoseconds / 1000u), __ATOMIC_RELEASE);
 	__atomic_store_n(&ring->gpu_measured, 1u, __ATOMIC_RELEASE);
+}
+
+/* (display.frame_generation) the frames generated presented: a running
+count, read by the guest at any time */
+static uint32_t frames_generated;
+
+void host_render_stream_frame_generated(void)
+{
+	__atomic_add_fetch(&frames_generated, 1u, __ATOMIC_RELEASE);
+}
+
+unsigned int host_render_stream_frames_generated(void)
+{
+	return __atomic_load_n(&frames_generated, __ATOMIC_ACQUIRE);
 }
 
 uint32_t host_render_stream_frame_playing(void)
