@@ -762,10 +762,11 @@ static struct xgpu_vulkan_image *indirect_bounce_image(struct xgpu_vulkan_image 
 /* a draw's textures (its six slots: an empty one a stand-in) and uniforms
 (the frame's pass and parameters, its flags, cap and the indirect
 parameters): indirect_pass's, and the bounce's raygen kernel's
-(indirect_bounce) */
+(indirect_bounce); its control words into control (xgpu_vulkan_lt_work_note's) */
 static int indirect_inputs(const struct xgpu_vulkan_lt_indirect_frame *frame, int flags, int cap,
 	struct xgpu_vulkan_image *const textures[6], const float parameters[4][4],
-	struct xgpu_vulkan_texture drawn[XGPU_VULKAN_TEXTURES], struct xgpu_vulkan_range *uniforms)
+	struct xgpu_vulkan_texture drawn[XGPU_VULKAN_TEXTURES], struct xgpu_vulkan_range *uniforms,
+	int32_t control[4])
 {
 	unsigned char *bytes;
 	int stage;
