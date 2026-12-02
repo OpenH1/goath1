@@ -6559,7 +6559,6 @@ static void rt_scene_copies(uint32_t at)
 		rt_hit_write(at + RT_INSTANCE_COPIES + 2u * index, rt.colour_count ? rt.colours + 2u * given : none, 2);
 	}
 }
-}
 
 /* a scene's instances built into its structure, in the commands; or,
 from (not NULL), its structure refit from from's, whose instances were
