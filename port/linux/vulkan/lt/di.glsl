@@ -88,8 +88,44 @@
 // for the lights at a hit (di_hit_layers sets it): di_footprint's punctual lights, the area lights' area_geometry
 float di_hit_wide = 0.0;
 
+// which of a hit's lights its direct light samples (lt/indirect.glsl's hit_layers, di_hit_layers: the radiance cache's
+// layers): HIT_STATIC the level's own (its light sources, the list's kind 0, and the wide suns and fills), HIT_DYNAMIC
+// the dynamic lights, the flashlight and the objects' lamps (kind 1 and the heroes), HIT_NARROW the narrow suns. Each
+// kind is its own estimator (its own RIS or rows, its own samples), so leaving one out leaves the others' estimates
+// as they were: what is sampled is exactly the sum of the kinds asked for. HIT_ALL every caller's but two: the light
+// grid where the cache's open-air entries hold its point's static direct light (grid_main: dynamic and narrow), and
+// the cache's open-air point's own sample of that light (cache_update_main: static)
+#define HIT_STATIC 1
+#define HIT_DYNAMIC 2
+#define HIT_NARROW 4
+#define HIT_ALL 7
+#ifdef STORE_PATHS
+// (the radiance cache's update for the light store's paths, lt/indirect.glsl's STORE_PATHS: the dynamic lights alone at
+// every hit, fixed, so the static lights' sampling is no part of that kernel)
+const int hit_kinds = HIT_DYNAMIC;
+#define HIT_KINDS_SET(kinds)
+#else
+int hit_kinds = HIT_ALL;
+#define HIT_KINDS_SET(kinds) hit_kinds = (kinds)
+#endif
+
 // the light tree (the level's emissive surfaces by their materials' emission: its sampling, tree_pick and tree_light)
 #include "light_tree.glsl"
+
+#ifdef STORE_DIRECT
+// STORE_DIRECT (HALO_LT_STORE=1: the kernels e1_di_store.frag, e1_di_shade_store.rgen, e1_di_reservoir_level_store.*):
+// at the structure's pixels the level's light sources' light is the light store's direct layer (lt/store.glsl's
+// store_direct), not their reservoirs'. The level reservoirs' draw finds the pixel's triangle of the store and its
+// barycentrics with one short ray along the eye's ray about the pixel's own distance (di_store_pixel) and writes that
+// light into the pixel's level reservoir marked (x DI_STORE_MARK, yzw the light, W-weighted as a pick's is: no ray
+// left to trace); the main draw adds it as it is, no spatial reuse; a neighbour's or the frame before's marked
+// reservoir is no sample and no count to a merge (di_read). Where the store holds none of the pixel (an object, the
+// scenery, a triangle not yet sampled) the reservoirs as before. The pre-pass gives no triangle of the BSP: Halo draws
+// the structure from each frame's list of visible surfaces in a dynamic index buffer (structure_render.c's
+// structure_render_build_dynamic_triangles), so gl_PrimitiveID indexes that list; hence the ray
+#include "store.glsl"
+#define DI_STORE_MARK -1024.0
+#endif
 
 // (the grid: pass.di_grid's low corner and 1 / its cell's size, pass.di_dims its cells along each axis)
 vec4 di_texel(int row, int t)
@@ -297,6 +333,60 @@ vec3 di_through()
     return through_from(di_ray_origin, di_ray_d, di_ray_t, di_ray_receiver, di_ray_owner, di_ray_carrier, di_ray_mask);
 }
 
+// ---------- the main draw as two kernels (LT_DI_SHADE, then LT_DI_TRACE: xgpu_vulkan_lt.c's lt_di_wave, where the
+// device runs raygen kernels; ~/dev/rt2-3x-plan.md lever 6)
+// The main draw's whole light transport in one kernel held the spatial reuse's targets, the light choice and the ray
+// walks at once: the register file full, a warp slot in 5 holding work, its rays' latency unhidden. Split, the same
+// light: the shading kernel (main below, LT_DI_SHADE) does all but the shadow rays of its picks, and writes each pick
+// that wants one as a record (its unshadowed light and its ray); the rays' kernel (LT_DI_TRACE, di_wave_trace) walks
+// the records' rays and the suns' and the sky's (sun_real, sky_direct: their rays from the pixel alone), and keeps the
+// count's mean (di_finish) as the one kernel did. Every term is the one kernel's: f x through with f and the ray
+// di_light's, only summed in another order (the picks without a ray first, then the records in the order they were
+// drawn), so the light is the same to float rounding. The ray: its origin ray_origin(p, n) at the pixel (every di_light's
+// and tree_light's, found again from the same inputs), its direction and length kept as their product (d t: d and t
+// again as v / |v| and |v|, to rounding).
+// Records (an RGBA32_UINT image 3 windows wide and 3 high: a pixel's texel j at its pixel + (j mod 3, j / 3) x the
+// window's size): texel 0 the picks' light without a ray (rgb, float bits) and the records' count (w); each record k
+// two texels, 1 + 2k: d t (xyz) and its carrier (w's low 24 bits; bit 24 the receiver left out: -1, else the
+// pixel's), 2 + 2k: its light (xyz) and its owner (w's low 24 bits). An instance's custom index is 24 bits
+// (VkAccelerationStructureInstanceKHR's instanceCustomIndex): an owner or carrier past it (none, 0xffffffff) is
+// kept as 0xffffff, which no instance has (an object's owner is its datum index plus one, world_rt.c), so either
+// matches no candidate, as before. At most DI_WAVE_RECORDS a pixel: the main draw's shadow rays (each kind's spatial
+// pick (di_spatial), the dynamic lights' two heroes (di_heroes_light)); the re-shade (DI_KEPT) is the one kernel's
+#define DI_WAVE_RECORDS 4
+#define DI_WAVE_NONE 0xffffffu
+#define DI_WAVE_RECEIVER_NONE 0x1000000u
+#if defined(LT_DI_SHADE) || defined(LT_DI_TRACE)
+ivec2 di_wave_at(ivec2 pixel, int j)
+{
+    return pixel + ivec2(j % 3, j / 3) * textureSize(inputs, 0);
+}
+#endif
+
+#ifdef LT_DI_SHADE
+// (the shading kernel's pixel and its records so far)
+ivec2 di_wave_pixel;
+int di_wave_count = 0;
+
+// f x di_through(), deferred: where the last di_light has a ray, f and the ray kept as a record for the rays' kernel
+// (0 here: its light is the rays' kernel's); else f (di_through's 1). An f of 0 keeps none: its light is 0 whatever
+// the ray finds
+vec3 di_wave_defer(vec3 f)
+{
+    if (di_ray_t <= 0.0)
+        return f;
+    if (all(equal(f, vec3(0.0))) || di_wave_count >= DI_WAVE_RECORDS)
+        return vec3(0.0);
+    uint receiver = di_ray_receiver < 0 ? DI_WAVE_RECEIVER_NONE : 0u;
+    imageStore(wave_records_out, di_wave_at(di_wave_pixel, 1 + 2 * di_wave_count),
+        uvec4(floatBitsToUint(di_ray_d * di_ray_t), min(di_ray_carrier, DI_WAVE_NONE) | receiver));
+    imageStore(wave_records_out, di_wave_at(di_wave_pixel, 2 + 2 * di_wave_count),
+        uvec4(floatBitsToUint(f), min(di_ray_owner, DI_WAVE_NONE)));
+    di_wave_count++;
+    return vec3(0.0);
+}
+#endif
+
 // ---------- the grid
 
 // p's cell (-1 off the grid)
@@ -497,20 +587,20 @@ void di_cell_read(vec3 p)
 }
 
 // a group of kind k (0 the level's light sources, 1 the dynamic lights) by the kind's importance to the view (its
-// global shares) for v in [0, 1)
+// global shares) for v in [0, 1): from the kind's alias table (xgpu_vulkan_lt.c's lt_di_alias, made with the shares:
+// group j's texel 4, x its threshold, y its alias, of the kind's groups), so a draw is one group's read, not a search
+// of the shares' sums (each step's read waiting on the one before), and each group is drawn with its share (texel
+// 3's w, the chance the callers give it) exactly: v's bucket j = floor(v count), uniform over the groups, its
+// fraction kept below the threshold or else the alias
 int di_global_pick(float v, int k)
 {
     int first = k == 0 ? 0 : pass.di_counts.z, count = k == 0 ? pass.di_counts.z : pass.di_counts.w - pass.di_counts.z;
-    int low = 0, high = count - 1;
-    while (low < high)
-    {
-        int middle = (low + high) >> 1;
-        if (di_texel(di_group_row(first + middle), 0).w > v)
-            high = middle;
-        else
-            low = middle + 1;
-    }
-    return first + low;
+    if (count <= 1)
+        return first;
+    float x = v * float(count);
+    int j = min(int(x), count - 1);
+    vec4 t = di_texel(di_group_row(first + j), 4);
+    return first + (x - float(j) < t.x ? j : int(t.y));
 }
 
 // a level's group's density of being drawn by its candidates: the mixture of the level's importance to the view
@@ -562,7 +652,9 @@ int di_group_pick(float u)
     return last;
 }
 
-// a group's light (its row) for u, and its share of the group
+// a group's light (its row) for u, and its share of the group: from the group's alias table (xgpu_vulkan_lt.c's
+// lt_di_alias, made with the shares: a group of more than one light is of triangles, row j's texel 4 y its threshold
+// and z its alias, of the group's rows), each light drawn with its share (texel 4's x) exactly, as di_global_pick
 int di_light_pick(int group, float u, out float share)
 {
     vec4 g0 = di_texel(di_group_row(group), 0);
@@ -570,17 +662,17 @@ int di_light_pick(int group, float u, out float share)
     share = 1.0;
     if (count <= 1)
         return first;
-    int low = 0, high = count - 1;
-    while (low < high)
+    float x = u * float(count);
+    int j = min(int(x), count - 1);
+    vec4 t = di_texel(first + j, 4);
+    if (x - float(j) < t.y)
     {
-        int middle = (low + high) >> 1;
-        if (di_texel(first + middle, 3).w > u)
-            high = middle;
-        else
-            low = middle + 1;
+        share = t.x;
+        return first + j;
     }
-    share = di_texel(first + low, 4).x;
-    return first + low;
+    int row = first + int(t.z);
+    share = di_texel(row, 4).x;
+    return row;
 }
 
 // ---------- the reservoirs
@@ -601,6 +693,11 @@ struct DiReservoir
 // the sparkle about a shield's light on a still world)
 DiReservoir di_read(vec4 t)
 {
+#ifdef STORE_DIRECT
+    // (the light store's light at a structure pixel: no sample, no count, di_store_pixel)
+    if (t.x <= DI_STORE_MARK)
+        return DiReservoir(-1, vec2(0.0), 0.0, 0.0);
+#endif
     if (t.x < 0.0)
         return DiReservoir(-1, vec2(0.0), max(-1.0 - t.x, 0.0), 0.0);
     int packed = int(t.x + 0.5);
@@ -862,7 +959,8 @@ DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout ui
         float chance = 0.0, v = 0.0;
         if (kind == 0 && c < from_tree)
         {
-            int leaf = tree_pick(p, shaded, random(h), chance);
+            // (the alias table's draw takes a whole 32-bit number: its bucket and its comparison, tree_pick)
+            int leaf = tree_pick(hash_next(h), chance);
             xi = vec2(random(h), random(h));
             if (leaf < 0)
                 continue;
@@ -1056,7 +1154,7 @@ float di_footprint(int row, vec3 p, vec3 n, float wide)
 
 // one hero group's light (its rows first to first + count; first -1 none): one light of it by its share at u, one
 // point of that light at xi as the reservoirs draw one, over their density, with its shadow ray where seen; at a hit
-// (body: di_hit_light's), 0 where p is within the light's body (di_within_body).
+// (body: di_hit_layers'), 0 where p is within the light's body (di_within_body).
 // Drawn (di_hero_draw: the light's row, -1 none, xi moved to its point, its density) apart from its light there (one
 // di_light, the caller's), then shaded (di_hero_shade): a caller that weighs other lights too takes all of them
 // through its one di_light (di_hit_layers)
@@ -1086,7 +1184,11 @@ vec3 di_hero_shade(vec3 f, int row, float density, vec3 p, vec3 n, bool seen, bo
     // (at a hit, a punctual light over the hit's footprint: di_footprint)
     if (body)
         f *= di_footprint(row, p, n, di_hit_wide);
+#ifdef LT_DI_SHADE
+    return seen ? di_wave_defer(f / density) : f / density;
+#else
     return f * (seen ? di_through() : vec3(1.0)) / density;
+#endif
 }
 
 vec3 di_hero_light(int first, int count, vec2 xi, float u, vec3 p, vec3 n, vec3 shaded, int receiver, bool seen,
@@ -1419,17 +1521,38 @@ vec3 di_spatial(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, float di
     if (chosen < 0)
         return vec3(0.0);
     vec3 f = di_light(chosen_r.row, p, n, shaded, chosen_r.xi, receiver);
+#ifdef LT_DI_SHADE
+    return chosen > 0 && (pass.control.w & VISIBILITY) != 0 ? di_wave_defer(f * (w_sum / chosen_target)) :
+        f * (w_sum / chosen_target);
+#else
     vec3 seen = chosen > 0 && (pass.control.w & VISIBILITY) != 0 ? di_through() : vec3(1.0);
     return f * seen * (w_sum / chosen_target);
+#endif
 }
 
 // ---------- the lights at a hit (lt/indirect.glsl's: a bounce's or a reflection's; ~/dev/rt2-unified-design.md
 // section 2A, "hit points use the same sampler with RIS only")
 
-// whether the unified light is the pass's (HALO_LT_DI=old: not, the old samplers at the hits as at the pixels)
+// whether the unified light is the pass's (HALO_LT_DI=old: not, the old samplers at the hits as at the pixels). The
+// indirect light's parts (lt/indirect.glsl's LT_PART_*) know it when they are built: theirs is the unified light,
+// their LT_HIT_OLD kernels the old samplers' (xgpu_vulkan_lt_indirect.c's indirect_kernel draws those with
+// HALO_LT_DI=old). A uniform read here made NVIDIA's compiler version the parts on it, a whole copy of their body
+// for each value (~/dev/rt2-nsight-findings.md, "the compiler cliff")
+#if defined(LT_INDIRECT) && (defined(LT_PART_GRID) || defined(LT_PART_BOUNCE) || defined(LT_PART_SPECULAR) || \
+    defined(LT_PART_CACHE))
+#ifdef LT_HIT_OLD
+#define DI_HIT_KNOWN false
+#else
+#define DI_HIT_KNOWN true
+#endif
+#endif
 bool di_hit_on()
 {
+#ifdef DI_HIT_KNOWN
+    return DI_HIT_KNOWN;
+#else
     return (pass.di.x & DI_ON) != 0;
+#endif
 }
 
 // the unified list's light at a hit p (n its geometric normal, toward the ray; shaded its material's bump-mapped
@@ -1440,16 +1563,15 @@ bool di_hit_on()
 // (wide, Hit.wide: di_footprint), its RIS's target as a pixel's (any target leaves the estimate unbiased for the light
 // it weighs). Otherwise unbiased: its expectation the light a pixel at p gets from the list, over the footprint. The suns are not in the list (the
 // pixels' sun_real; a hit's, lt/indirect.glsl's suns_at). 0 where the unified light is off (di_hit_on).
-// Split by the radiance cache's layers (lt/indirect_cache.glsl): the level's light sources (the list's kind 0) the
-// static light, returned; the dynamic lights, the flashlight and the objects' lamps (kind 1 and the heroes) the
-// dynamic, in dynamic. di_hit_light is their sum: the same samples in the same order
-vec3 di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout uint h, out vec3 dynamic)
+// Each pick a term of the hit's one shadow ray (lt/e1.frag's one_add, between the caller's one_begin and one_end:
+// lt/indirect.glsl's hit_layers), in the radiance cache's layers (lt/indirect_cache.glsl): the level's light sources
+// (the list's kind 0) the static light's, layer 0; the dynamic lights, the flashlight and the objects' lamps (kind 1
+// and the heroes) the dynamic's, layer 1
+void di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout uint h)
 {
-    vec3 lit = vec3(0.0);
-    dynamic = vec3(0.0);
     di_hit_wide = wide;
     if (!di_hit_on())
-        return lit;
+        return;
     // (di_ris's dynamic kind finds the hit's heroes, di_dynamic_read; none where it has no dynamic light to read)
     di_heroes = ivec2(-1);
     // (each kind's RIS pick (k 0, 1), then the 2 heroes' points (k 2, 3), in that order: each one's light at the hit
@@ -1457,6 +1579,9 @@ vec3 di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout 
     ivec4 heroes = ivec4(-1, 0, -1, 0);
     for (int k = 0; k < 4; k++)
     {
+        // (the kinds the caller asks for, hit_kinds: the static RIS k 0; the dynamic RIS and its heroes k 1-3)
+        if ((hit_kinds & (k == 0 ? HIT_STATIC : HIT_DYNAMIC)) == 0)
+            continue;
         int row;
         vec2 xi;
         float w = 0.0, density = 0.0;
@@ -1488,177 +1613,105 @@ vec3 di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout 
         f *= di_footprint(row, p, n, wide);
         if (k < 2 && !(dot(f, f) > 0.0))
             continue;
-#ifdef LEAN_HIT
-        // (the lean light transport: a term of the hit's one shadow ray, the caller's one_begin and one_end
-        // (lt/indirect.glsl's hit_layers))
+        // (a term of the hit's one shadow ray)
+#ifdef LT_PART_STORE
+        // (the light store's samples: the level's light sources' term marked, its direct layer's, lt/e1.frag's one_tag)
+        one_tag = k == 0 ? 1 : 0;
+#endif
         one_add(k >= 2 ? f / density : f * w, di_ray_origin, di_ray_d, di_ray_t, di_ray_receiver, di_ray_owner,
             di_ray_carrier, di_ray_mask, k == 0 ? 0 : 1, random(h));
-        continue;
+#ifdef LT_PART_STORE
+        one_tag = 0;
 #endif
-        vec3 seen = di_through();
-        vec3 add = k >= 2 ? f * seen / density : f * seen * w;
-        if (k == 0)
-            lit += add;
-        else
-            dynamic += add;
     }
-    return lit;
 }
 
-vec3 di_hit_light(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout uint h)
+#ifdef STORE_DIRECT
+// the light store's direct layer at a structure pixel (its triangle and barycentrics: lt/store.glsl's store_pixel), its
+// shaded normal shaded, into e; false where the store holds none of it. The normal the layer's facing is taken at is
+// the triangle's interpolated normal there, the one its texels were lit for
+bool di_store_pixel(ivec2 pixel, uvec4 words, vec3 shaded, out vec3 e)
 {
-    vec3 dynamic;
-    vec3 lit = di_hit_layers(p, n, shaded, receiver, wide, h, dynamic);
-    return lit + dynamic;
+    e = vec3(0.0);
+    uint triangle;
+    vec2 b;
+    vec3 normal;
+    if (!store_pixel(pixel, words, triangle, b, normal))
+        return false;
+    return store_direct(triangle, b, normal, shaded, e);
 }
 
-// (LT_INDIRECT: lt/indirect.glsl's kernel, which has its own main, takes the list's functions alone)
-#ifndef LT_INDIRECT
-void main()
-{
-    ivec2 pixel = ivec2(gl_FragCoord.xy);
-    // (the reservoirs' draws (RESERVOIR) a kernel of their own, e1_di_reservoir.frag (LT_DI_RESERVOIR), the level's
-    // light sources' (the left part) one more, e1_di_reservoir_level.frag (LT_DI_LEVEL: its kind a constant, so the
-    // dynamic lights' arrays and walk are not its registers and local memory: 128 registers and 144 bytes, not 168
-    // and 368, on a 4090); the main draw without RIS, e1_di.frag (its RIS, di_sample's, the kernel's most registers:
-    // 255, else 168), and with it e1_di_ris.frag (LT_DI_RIS), which xgpu_vulkan_lt.c's lt_pass_draw takes for a main
-    // draw with neither this frame's reservoirs (DI_REUSE) nor the re-shade's kept ones (DI_KEPT); the rest
-    // e1_di.frag (xgpu_vulkan_lt.c's di_reservoir_pass): reservoir a constant in each, so neither holds the other's
-    // code (the driver's registers and local memory are a kernel's whole code's most: the reservoirs' draw took the
-    // spatial reuse's and the shading's, ~/dev/rt2-speed-architecture.md)
-#ifdef LT_DI_RESERVOIR
-    const bool reservoir = true;
-#else
-    const bool reservoir = false;
-    if ((pass.control.w & DI_GRID) != 0)
-    {
-        result = di_grid_texel(pixel);
-        return;
-    }
-#endif
-    if ((pass.control.w & GRADIENT) != 0)
-        pixel = lt_gradient_pixel_in(pixel, pass.history.y);
-    // (the reservoirs' halves: the left the level's light sources', the right the dynamic lights', at the
-    // pixel a window's width to the left)
 #ifdef LT_DI_LEVEL
-    int half_width = textureSize(inputs, 0).x;
-    const int kind = 0;
-#else
-    int half_width = textureSize(inputs, 0).x, kind = 0;
-    if (reservoir && pixel.x >= half_width)
+// the difference term (~/dev/rt2-live-bake-design.md section 3, milestone 3): the level's light sources' light that the
+// objects block at a structure pixel the store lights. The store's direct layer is that light through the still world
+// alone (its shadow rays' mask RT_MASK_STRUCTURE, lt/store_bake.glsl), E_s = integral of f T_s; the pixel's is through
+// everything, integral of f T_s T_o (T a segment's transmittance: through_from's, the product over the surfaces it
+// passes, so the still world's and the objects' multiply), so it is E_s less D = integral of f T_s (1 - T_o). One
+// sample of D: a light of the level's drawn as one of di_ris's candidates is (the light tree's leaves by their share
+// of the two techniques' power, tree_candidates's, else the cell's groups), f over its chance (unbiased for the
+// unshadowed integral, so f T_s (1 - T_o) over it is for D), its ray through the objects alone (di_light's mask less
+// the still world's); only where they take light away (T_o < 1, the pixels in an object's shadow) a second through the
+// still world alone. Exact in expectation, whatever the store's error. One candidate, not di_ris's RIS: D is 0 but
+// where objects block, so the pixels pay one draw and one ray, the RIS's candidates (1.1 ms of b30's frame) none
+vec3 di_store_blocked(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver)
+{
+    uint h = seed(pixel, 11u);
+    float tree = tree_power() / (TREE_PI * TREE_PI), groups = pass.di_power.x;
+    float share = tree > 0.0 ? (groups > 0.0 ? tree / (tree + groups) : 1.0) : 0.0;
+    float chance;
+    int row;
+    vec2 xi;
+    if (random(h) < share)
     {
-        kind = pixel.x >= 2 * half_width ? 2 : 1;
-        pixel.x -= kind * half_width;
-    }
-#endif
-    uvec4 words = texelFetch(inputs, pixel, 0);
-    vec3 n = unfold(unpackSnorm2x16(words.x));
-    vec3 shaded = unfold(unpackSnorm2x16(texelFetch(guides, pixel, 0).x));
-    if (dot(shaded, shaded) < 0.5 || dot(shaded, n) < 0.0)
-        shaded = n;
-    vec3 p = pixel_point(pixel, words);
-    bool present = (words.y & INPUT_PRESENT) != 0u;
-    int receiver = int(words.w);
-    // (the weapon's pixel: its rays from the eye, ray_origin; its own toward the lights from its point, weapon_here)
-    from_eye = present && first_person(words.w);
-    weapon_here(p, n);
-    // (the pixel's own receiver point: its rays start off it by its float error alone)
-    if (present && (pass.control.w & DI_GRID) == 0)
-        receiver_here(p);
-    // (the temporal reuse: at every pixel but in the denoiser's re-shade. A gradient pixel's reservoir keeps its
-    // history too: the RIS alone that the gradient compares is drawn again by the main draw there, from the same
-    // seed. Drawn RIS alone into the reservoir, it restarted the chain of one pixel in 9 each frame (M 1 there, and
-    // its neighbours reusing it): a pixel's history about 9 frames, not DI_M_CAP, and one pixel a 3x3 block at
-    // 8 candidates each frame, lit or dark: the specks on lamp-lit ground, worse at 4K's half-resolution lighting)
-    bool reuse = (pass.control.w & GRADIENT) == 0;
-    ivec2 q;
-    if (reservoir)
-    {
-        // (the third part: the pixel's heroes, kept for its neighbours' spatial merge and the next frame's temporal
-        // one, each domain's target the light less its own heroes')
-        if (kind == 2)
-        {
-            di_heroes = ivec2(-1);
-            if (present && pass.di_power.y > 0.0 && pass.di_counts.w > pass.di_counts.z)
-                di_dynamic_read(p, n, shaded);
-            result = vec4(di_hero_rows(di_heroes));
-            return;
-        }
-        // (the pixel's reservoir of its kind: di_sample's, in the loop below)
-        if (!present)
-        {
-            result = vec4(-1.0, 0.0, 0.0, 0.0);
-            return;
-        }
+        int leaf = tree_pick(hash_next(h), chance);
+        xi = vec2(random(h), random(h));
+        if (leaf < 0)
+            return vec3(0.0);
+        chance *= tree_leaf_draw(uint(leaf), p, xi) * share;
+        row = DI_TREE_ROW + leaf;
     }
     else
     {
-        result = vec4(0.0);
-        guides_write(pixel, words, present);
-        if (!present)
-            return;
+        if (!(groups > 0.0))
+            return vec3(0.0);
+        di_cell_read(p + n * 0.02);
+        float u = random(h), v = random(h);
+        xi = vec2(random(h), random(h));
+        int group = di_group_pick(u);
+        if (group < 0)
+            return vec3(0.0);
+        chance = di_group_chance(group) * (1.0 - share);
+        row = di_candidate_draw(group, chance, v, xi, p);
+        if (row < 0)
+            return vec3(0.0);
     }
-    vec3 lit = vec3(0.0);
-    // (each kind's reservoir drawn this frame, its sample's visibility found there (traced for a fresh pick,
-    // validated for the history's: W 0 where unseen), merged with DI_NEIGHBOURS neighbours' on a like surface. At
-    // the denoiser's gradient pixels the reservoir's own sample alone, which the re-shade (DI_KEPT) shades again
-    // from the frame before's reservoirs with this frame's visibility: the same sample on both sides of the gradient.
-    // Without reservoirs (reuse off), RIS alone, the same on both sides too. One sample a kind: a pick of a lamp's
-    // colour is never a pick taken from the level's light, kept for frames by the reuse (one sample for both
-    // swapped a pixel's colour between them for as long as its history kept it))
-    bool reshade = (pass.control.w & GRADIENT) != 0;
-    bool reused = (pass.di.x & DI_REUSE) != 0 && !reshade, kept = reshade && (pass.di.x & DI_KEPT) != 0;
-    bool spatial = !reservoir && reused && !lt_gradient_pixel(pixel, pass.history.y);
-    bool own = !reservoir && (reused || kept);
-    // (the reservoirs' draw: its one kind, written; the main draw: both kinds, shaded. Each kind's pick through one
-    // di_sample, one di_light and the heroes' one call: one copy each for the shader compiler, ~/dev/rt2-compile-fix.md)
-    for (int k = reservoir ? kind : 0; k < (reservoir ? kind + 1 : 2); k++)
+    if (!(chance > 0.0))
+        return vec3(0.0);
+    vec3 blocked = di_light(row, p, n, shaded, xi, receiver) / chance;
+    if (di_ray_t <= 0.0 || all(equal(blocked, vec3(0.0))))
+        return vec3(0.0);
+    // (the two walks through one call: one copy of its code for the shader compiler)
+    for (int k = 0; k < 2; k++)
     {
-        vec3 picked = vec3(0.0);
-        if (spatial)
-            picked = di_spatial(pixel, p, n, shaded, receiver, uintBitsToFloat(words.z), k, half_width);
-        else
-        {
-            // (the pixel's own reservoir where it was drawn already (reuse, or the re-shade's kept one); else RIS
-            // alone (and in the reservoirs' draw, the temporal reuse), drawn here)
-#if defined(LT_DI_RESERVOIR) || defined(LT_DI_RIS)
-            DiReservoir r = own ? di_read(texelFetch(reservoirs, pixel + ivec2(k * half_width, 0), 0)) :
-                di_sample(pixel, p, n, shaded, receiver, words.w, reservoir && reuse, k);
-#else
-            // (own here: a draw that is not is e1_di_ris.frag's)
-            DiReservoir r = di_read(texelFetch(reservoirs, pixel + ivec2(k * half_width, 0), 0));
-#endif
-            if (reservoir)
-            {
-                result = di_write(r);
-                return;
-            }
-            if (r.row >= 0 && r.w > 0.0)
-            {
-                vec3 f = di_light(r.row, p, n, shaded, r.xi, receiver);
-                picked = own ? f * r.w * (kept && (pass.control.w & VISIBILITY) != 0 ? di_through() : vec3(1.0)) :
-                    f * r.w;
-            }
-        }
-        if (k == 0)
-        {
-            lit += picked;
-            continue;
-        }
-        // (the dynamic lights' heroes, each its own point and ray every frame: the pixel's kept ones (the frame
-        // before's in the re-shade), added before the reservoir's pick; else the ones its RIS just found, after it)
-        vec3 heroes = di_heroes_light(pixel, p, n, shaded, receiver, own ? di_heroes_at(pixel) : di_hero_rows(di_heroes));
-        if (own)
-        {
-            lit += heroes;
-            lit += picked;
-        }
-        else
-        {
-            lit += picked;
-            lit += heroes;
-        }
+        vec3 through = through_from(di_ray_origin, di_ray_d, di_ray_t, di_ray_receiver, di_ray_owner, di_ray_carrier,
+            di_ray_mask & (k == 0 ? ~RT_MASK_STRUCTURE : RT_MASK_STRUCTURE));
+        if (k == 0 && all(equal(through, vec3(1.0))))
+            return vec3(0.0);
+        blocked *= k == 0 ? 1.0 - through : through;
     }
+    return blocked;
+}
+#endif
+#endif
+
+// (LT_INDIRECT: lt/indirect.glsl's kernel, which has its own main, takes the list's functions alone)
+#ifndef LT_INDIRECT
+// the light at the pixel after its reservoirs' picks (lit): the suns', the sky's (their rays the pixel's alone), then
+// the count's mean with its history (result) and the guide (this frame's sample). The main draw's tail; the rays'
+// kernel's (LT_DI_TRACE), after its records' rays
+void di_finish(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, uvec4 words, int receiver, vec3 lit)
+{
+    ivec2 q;
     // (the suns: their own estimator, not the reservoirs'. A sun is one known light that dominates where it
     // reaches: every pixel takes every sun, its seen share over stratified rays of its cone (sun_real: 2 a frame for
     // a narrow sun, 8 for a wide fill, SUN_FIRST where the pixel has no history), so open ground has no noise at
@@ -1697,4 +1750,264 @@ void main()
     if ((pass.control.w & GUIDES) != 0)
         guide_direct = vec4(lit, 1.0);
 }
+
+#ifdef LT_DI_TRACE
+// the rays' kernel (lt/e1.frag's LT_DI_WAVE; the shading kernel's records, di_wave_defer): at a pixel with a surface,
+// the picks' light without a ray, each record's light through its ray (its origin the one kernel's, ray_origin at the
+// pixel; its owner, carrier, receiver and mask di_light's: MASK_SHADOW, every di_light's), then di_finish
+void main()
+{
+    ivec2 pixel = wave_origin.origin + ivec2(gl_LaunchIDEXT.xy);
+    uvec4 words = texelFetch(inputs, pixel, 0);
+    result = vec4(0.0);
+    guide_direct = vec4(0.0);
+    if ((words.y & INPUT_PRESENT) != 0u)
+    {
+        vec3 n = unfold(unpackSnorm2x16(words.x));
+        vec3 shaded = unfold(unpackSnorm2x16(texelFetch(guides, pixel, 0).x));
+        if (dot(shaded, shaded) < 0.5 || dot(shaded, n) < 0.0)
+            shaded = n;
+        vec3 p = pixel_point(pixel, words);
+        int receiver = int(words.w);
+        // (the pixel's as the shading kernel had them: the weapon's from the eye, the receiver's own point)
+        from_eye = first_person(words.w);
+        weapon_here(p, n);
+        receiver_here(p);
+        uvec4 head = texelFetch(wave_records, di_wave_at(pixel, 0), 0);
+        vec3 lit = uintBitsToFloat(head.xyz), origin = ray_origin(p, n);
+        int count = min(int(head.w), DI_WAVE_RECORDS);
+        for (int k = 0; k < count; k++)
+        {
+            uvec4 ray = texelFetch(wave_records, di_wave_at(pixel, 1 + 2 * k), 0);
+            uvec4 light = texelFetch(wave_records, di_wave_at(pixel, 2 + 2 * k), 0);
+            vec3 v = uintBitsToFloat(ray.xyz);
+            float t = length(v);
+            lit += uintBitsToFloat(light.xyz) * through_from(origin, v / t, t,
+                (ray.w & DI_WAVE_RECEIVER_NONE) != 0u ? -1 : receiver, light.w & DI_WAVE_NONE, ray.w & DI_WAVE_NONE,
+                MASK_SHADOW);
+        }
+        di_finish(pixel, p, n, shaded, words, receiver, lit);
+    }
+    imageStore(wave_out[0], pixel, result);
+    if ((pass.control.w & GUIDES) != 0)
+        imageStore(wave_out[1], pixel, guide_direct);
+}
+#else
+#if defined(LT_DI_SHADE) || defined(LT_DI_LAUNCH)
+// (the shading kernel's and the launched reservoirs': main below calls it at its launch's pixel)
+void di_main(ivec2 pixel)
+{
+#else
+void main()
+{
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+#endif
+    // (the reservoirs' draws (RESERVOIR) a kernel of their own, e1_di_reservoir.frag (LT_DI_RESERVOIR), the level's
+    // light sources' (the left part) one more, e1_di_reservoir_level.frag (LT_DI_LEVEL: its kind a constant, so the
+    // dynamic lights' arrays and walk are not its registers and local memory: 128 registers and 144 bytes, not 168
+    // and 368, on a 4090); the main draw without RIS, e1_di.frag (its RIS, di_sample's, the kernel's most registers:
+    // 255, else 168), and with it e1_di_ris.frag (LT_DI_RIS), which xgpu_vulkan_lt.c's lt_pass_draw takes for a main
+    // draw with neither this frame's reservoirs (DI_REUSE) nor the re-shade's kept ones (DI_KEPT); the rest
+    // e1_di.frag (xgpu_vulkan_lt.c's di_reservoir_pass): reservoir a constant in each, so neither holds the other's
+    // code (the driver's registers and local memory are a kernel's whole code's most: the reservoirs' draw took the
+    // spatial reuse's and the shading's, ~/dev/rt2-speed-architecture.md)
+#ifdef LT_DI_RESERVOIR
+    const bool reservoir = true;
+#else
+    const bool reservoir = false;
+#ifndef LT_DI_SHADE
+    // (the shading kernel draws the main draw alone, never the grid: its rays not its code)
+    if ((pass.control.w & DI_GRID) != 0)
+    {
+        result = di_grid_texel(pixel);
+        return;
+    }
+#endif
+#endif
+    if ((pass.control.w & GRADIENT) != 0)
+        pixel = lt_gradient_pixel_in(pixel, pass.history.y);
+    // (the reservoirs' halves: the left the level's light sources', the right the dynamic lights', at the
+    // pixel a window's width to the left)
+#ifdef LT_DI_LEVEL
+    int half_width = textureSize(inputs, 0).x;
+    const int kind = 0;
+#else
+    int half_width = textureSize(inputs, 0).x, kind = 0;
+    if (reservoir && pixel.x >= half_width)
+    {
+        kind = pixel.x >= 2 * half_width ? 2 : 1;
+        pixel.x -= kind * half_width;
+    }
+#endif
+    uvec4 words = texelFetch(inputs, pixel, 0);
+    vec3 n = unfold(unpackSnorm2x16(words.x));
+    vec3 shaded = unfold(unpackSnorm2x16(texelFetch(guides, pixel, 0).x));
+    if (dot(shaded, shaded) < 0.5 || dot(shaded, n) < 0.0)
+        shaded = n;
+    vec3 p = pixel_point(pixel, words);
+    bool present = (words.y & INPUT_PRESENT) != 0u;
+    int receiver = int(words.w);
+    // (the weapon's pixel: its rays from the eye, ray_origin; its own toward the lights from its point, weapon_here)
+    from_eye = present && first_person(words.w);
+    weapon_here(p, n);
+    // (the pixel's own receiver point: its rays start off it by its float error alone)
+    if (present && (pass.control.w & DI_GRID) == 0)
+        receiver_here(p);
+    // (the temporal reuse: at every pixel but in the denoiser's re-shade. A gradient pixel's reservoir keeps its
+    // history too: the RIS alone that the gradient compares is drawn again by the main draw there, from the same
+    // seed. Drawn RIS alone into the reservoir, it restarted the chain of one pixel in 9 each frame (M 1 there, and
+    // its neighbours reusing it): a pixel's history about 9 frames, not DI_M_CAP, and one pixel a 3x3 block at
+    // 8 candidates each frame, lit or dark: the specks on lamp-lit ground, worse at 4K's half-resolution lighting)
+    bool reuse = (pass.control.w & GRADIENT) == 0;
+    if (reservoir)
+    {
+        // (the third part: the pixel's heroes, kept for its neighbours' spatial merge and the next frame's temporal
+        // one, each domain's target the light less its own heroes')
+        if (kind == 2)
+        {
+            di_heroes = ivec2(-1);
+            if (present && pass.di_power.y > 0.0 && pass.di_counts.w > pass.di_counts.z)
+                di_dynamic_read(p, n, shaded);
+            result = vec4(di_hero_rows(di_heroes));
+            return;
+        }
+        // (the pixel's reservoir of its kind: di_sample's, in the loop below)
+        if (!present)
+        {
+            result = vec4(-1.0, 0.0, 0.0, 0.0);
+            return;
+        }
+#if defined(STORE_DIRECT) && defined(LT_DI_LEVEL)
+        // (the light store's direct layer where it holds the pixel, marked: di_store_pixel)
+        vec3 stored;
+        if (di_store_pixel(pixel, words, shaded, stored))
+        {
+            // (less what the objects block of it: di_store_blocked)
+            result = vec4(DI_STORE_MARK, stored - di_store_blocked(pixel, p, n, shaded, receiver));
+            return;
+        }
+#endif
+    }
+    else
+    {
+        result = vec4(0.0);
+        guides_write(pixel, words, present);
+        if (!present)
+            return;
+    }
+    vec3 lit = vec3(0.0);
+    // (each kind's reservoir drawn this frame, its sample's visibility found there (traced for a fresh pick,
+    // validated for the history's: W 0 where unseen), merged with DI_NEIGHBOURS neighbours' on a like surface. At
+    // the denoiser's gradient pixels the reservoir's own sample alone, which the re-shade (DI_KEPT) shades again
+    // from the frame before's reservoirs with this frame's visibility: the same sample on both sides of the gradient.
+    // Without reservoirs (reuse off), RIS alone, the same on both sides too. One sample a kind: a pick of a lamp's
+    // colour is never a pick taken from the level's light, kept for frames by the reuse (one sample for both
+    // swapped a pixel's colour between them for as long as its history kept it))
+    bool reshade = (pass.control.w & GRADIENT) != 0;
+    bool reused = (pass.di.x & DI_REUSE) != 0 && !reshade, kept = reshade && (pass.di.x & DI_KEPT) != 0;
+    bool spatial = !reservoir && reused && !lt_gradient_pixel(pixel, pass.history.y);
+    bool own = !reservoir && (reused || kept);
+    // (the reservoirs' draw: its one kind, written; the main draw: both kinds, shaded. Each kind's pick through one
+    // di_sample, one di_light and the heroes' one call: one copy each for the shader compiler, ~/dev/rt2-compile-fix.md)
+    for (int k = reservoir ? kind : 0; k < (reservoir ? kind + 1 : 2); k++)
+    {
+        vec3 picked = vec3(0.0);
+#ifdef STORE_DIRECT
+        // (the light store's light at a structure pixel, its level reservoir marked (di_store_pixel): as it is)
+        if (k == 0 && !reservoir && (spatial || own))
+        {
+            vec4 level = texelFetch(reservoirs, pixel, 0);
+            if (level.x <= DI_STORE_MARK)
+            {
+                lit += level.yzw;
+                continue;
+            }
+        }
+#endif
+        if (spatial)
+            picked = di_spatial(pixel, p, n, shaded, receiver, uintBitsToFloat(words.z), k, half_width);
+        else
+        {
+            // (the pixel's own reservoir where it was drawn already (reuse, or the re-shade's kept one); else RIS
+            // alone (and in the reservoirs' draw, the temporal reuse), drawn here)
+#if defined(LT_DI_RESERVOIR) || defined(LT_DI_RIS)
+            DiReservoir r = own ? di_read(texelFetch(reservoirs, pixel + ivec2(k * half_width, 0), 0)) :
+                di_sample(pixel, p, n, shaded, receiver, words.w, reservoir && reuse, k);
+#else
+            // (own here: a draw that is not is e1_di_ris.frag's)
+            DiReservoir r = di_read(texelFetch(reservoirs, pixel + ivec2(k * half_width, 0), 0));
+#endif
+            if (reservoir)
+            {
+                result = di_write(r);
+                return;
+            }
+            if (r.row >= 0 && r.w > 0.0)
+            {
+                vec3 f = di_light(r.row, p, n, shaded, r.xi, receiver);
+#ifdef LT_DI_SHADE
+                picked = own && kept && (pass.control.w & VISIBILITY) != 0 ? di_wave_defer(f * r.w) : f * r.w;
+#else
+                picked = own ? f * r.w * (kept && (pass.control.w & VISIBILITY) != 0 ? di_through() : vec3(1.0)) :
+                    f * r.w;
+#endif
+            }
+        }
+        if (k == 0)
+        {
+            lit += picked;
+            continue;
+        }
+        // (the dynamic lights' heroes, each its own point and ray every frame: the pixel's kept ones (the frame
+        // before's in the re-shade), added before the reservoir's pick; else the ones its RIS just found, after it)
+        vec3 heroes = di_heroes_light(pixel, p, n, shaded, receiver, own ? di_heroes_at(pixel) : di_hero_rows(di_heroes));
+        if (own)
+        {
+            lit += heroes;
+            lit += picked;
+        }
+        else
+        {
+            lit += picked;
+            lit += heroes;
+        }
+    }
+#ifdef LT_DI_SHADE
+    // (the picks' light without a ray and the records' count: the rays' kernel's)
+    imageStore(wave_records_out, di_wave_at(di_wave_pixel, 0), uvec4(floatBitsToUint(lit), uint(di_wave_count)));
+#else
+    di_finish(pixel, p, n, shaded, words, receiver, lit);
+#endif
+}
+#ifdef LT_DI_SHADE
+// the shading kernel (lt/e1.frag's LT_DI_WAVE): main's at its launch's pixel, its records written there
+// (di_wave_defer), the material guides' outputs (zeros: guides_write's, its materials the material pass's)
+void main()
+{
+    ivec2 pixel = wave_origin.origin + ivec2(gl_LaunchIDEXT.xy);
+    di_wave_pixel = pixel;
+    guide_diffuse_albedo = guide_specular_albedo = guide_emission = vec4(0.0);
+    di_main(pixel);
+    if ((pass.control.w & GUIDES) != 0)
+    {
+        imageStore(wave_out[0], pixel, guide_diffuse_albedo);
+        imageStore(wave_out[1], pixel, guide_specular_albedo);
+        imageStore(wave_out[2], pixel, guide_emission);
+    }
+}
+#endif
+#ifdef LT_DI_LAUNCH
+// LT_DI_LAUNCH (with LT_DI_RESERVOIR: tools/vulkan_lt_shaders.py's e1_di_reservoir*.rgen): the reservoirs' draw as a
+// ray-tracing pipeline's raygen kernel (xgpu_vulkan_lt.c's lt_reservoir_draw), a launch's thread a texel of the
+// draw's: the same main, its reservoir stored where the draw's target is (set 5's first output). The same code runs
+// faster launched than drawn on a 4090 (~/dev/rt2-nsight-findings.md, "the compiler cliff")
+void main()
+{
+    ivec2 pixel = wave_origin.origin + ivec2(gl_LaunchIDEXT.xy);
+    result = vec4(0.0);
+    di_main(pixel);
+    imageStore(wave_out[0], pixel, result);
+}
+#endif
+#endif
 #endif

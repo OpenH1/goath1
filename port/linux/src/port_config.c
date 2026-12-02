@@ -309,6 +309,13 @@ static const struct config_setting config_settings[] =
 		"refresh rate, -1 for no limit (which can hang some Intel graphics). On\n"
 		"Linux, the display's refresh rate or a whole fraction of it (60 at\n"
 		"60 Hz, 30) shows the frames in step with the display, as vsync does." },
+	{ "display.step_in_wait", _config_boolean, "false", "HALO_STEP_IN_WAIT", _environment_value, _platform_all,
+		"Run a tick of the game that falls due while a frame waits for its time\n"
+		"(display.max_fps, display.vrr's cap, or with vsync and display.low_latency\n"
+		"the display) in that wait, in every game, so that the frame after it\n"
+		"does not carry the tick and starts later, its input fresher. Its input\n"
+		"is read no earlier than the frame would have read it. false: only in an\n"
+		"OpenH1 network game, and only in display.max_fps's wait, as before." },
 	{ "display.menu_max_fps", _config_integer, "0", "HALO_MENU_MAX_FPS", _environment_value, _platform_desktop,
 		"While the main menu's map is up (the main menu, its menus and the\n"
 		"lobby, over no game), the most frames a second, with vsync on or off:\n"
@@ -319,8 +326,9 @@ static const struct config_setting config_settings[] =
 	{ "display.stats_log", _config_boolean, "false", "HALO_STATS_LOG", _environment_value, _platform_all,
 		"A line a second in the log with the frame rate, the mode, the map, the\n"
 		"renderer and the size of the 3D view, so a graphics bug's report or two\n"
-		"builds compared say which of them was running and at what frame rate.\n"
-		"Nothing is sent anywhere; off by default." },
+		"builds compared say which of them was running and at what frame rate\n"
+		"(with frame generation, the frames shown a second too: shown=). Nothing\n"
+		"is sent anywhere; off by default." },
 	{ "display.mcc_texture_prepare_mb", _config_integer, "0", "HALO_MCC_TEXTURE_PREPARE_MB", _environment_value, _platform_desktop,
 		"MCC only: prepare large non-paletted textures during loading, within\n"
 		"this estimated GPU memory budget in MiB (0 disables, maximum 512).\n"
@@ -357,6 +365,16 @@ static const struct config_setting config_settings[] =
 		"temporal scaler, the same way, on Metal (macOS, iOS; else off). Not in\n"
 		"VR (docs/temporal-aa.md). Commented out: \"metalfx\" where the GPU has\n"
 		"MetalFX's temporal scaler (Apple silicon, an A14 or later), else \"off\"." },
+	{ "display.frame_generation", _config_string, "\"off\"", "HALO_FRAME_GENERATION", _environment_value,
+		_platform_desktop,
+		"A frame generated between each two the game draws, shown between them,\n"
+		"for up to twice the frames on screen: \"off\", or \"dlss\", NVIDIA DLSS\n"
+		"Frame Generation (Vulkan, an RTX 40 or later, with the DLSS add-on).\n"
+		"It needs display.temporal_aa on (its motion). The game's own frames,\n"
+		"their input and their latency stay as they were, plus about half a\n"
+		"frame; best where the game already runs at 60 or more. With\n"
+		"display.hdr too (HDR10). Not in split screen or VR\n"
+		"(docs/temporal-aa.md)." },
 	{ "display.temporal_aa_sharpness", _config_real, "0.8", "HALO_TEMPORAL_AA_SHARPNESS", _environment_value,
 		_platform_all,
 		"How much display.temporal_aa \"fsr\" or \"metalfx\" sharpens its\n"
@@ -699,12 +717,13 @@ static const struct config_setting config_settings[] =
 	{ "display.perf_overlay", _config_string, "\"off\"", "HALO_PERF_OVERLAY", _environment_value, _platform_all,
 		"The performance overlay, in display.perf_overlay_corner's corner: \"off\";\n"
 		"\"simple\", the frame rate averaged over half a second, green at 30 and\n"
-		"over (the console's display_framerate draws it too); or \"detailed\", with the\n"
-		"frame's time, the 1% low over the last 10 seconds, and a frame's\n"
-		"milliseconds on the GPU (as the backend measures it), the renderer's\n"
-		"thread, waiting for the display and on the game's thread. An older\n"
-		"version's display.show_fps or display.show_frame_rate = true reads as\n"
-		"\"simple\"." },
+		"over (the console's display_framerate draws it too), and with frame\n"
+		"generation the frames shown as well (\"54 drawn / 108 shown\"); or\n"
+		"\"detailed\", with the frame's time, the 1% low over the last 10\n"
+		"seconds, and a frame's milliseconds on the GPU (as the backend measures\n"
+		"it), the renderer's thread, waiting for the display and on the game's\n"
+		"thread. An older version's display.show_fps or display.show_frame_rate\n"
+		"= true reads as \"simple\"." },
 	{ "display.perf_overlay_corner", _config_string, "\"bottom_right\"", "HALO_PERF_OVERLAY_CORNER",
 		_environment_value, _platform_all,
 		"The performance overlay's corner: \"bottom_right\" (the console's\n"
@@ -3330,8 +3349,10 @@ static const struct config_setting config_settings[] =
 		"A file to write a line to for each frame presented once the scenario's\n"
 		"simulation has started: its seconds, then microseconds of the frame,\n"
 		"the GPU's (-1 not measured), the render thread's, the game's waits for\n"
-		"the renderer and the display, and the game thread's CPU (a benchmark's:\n"
-		"tools/bench.py; port/linux/src/report.c). Empty: none." },
+		"the renderer and the display, the game thread's CPU, the pacing's part\n"
+		"of the waits and the frames frame generation presented since the frame\n"
+		"before (a benchmark's: tools/bench.py; port/linux/src/report.c). Empty:\n"
+		"none." },
 	{ "debug.frame_log_seconds", _config_real, "0.0", "HALO_FRAME_LOG_SECONDS", _environment_value, _platform_all,
 		"With debug.frame_log, quit once the scenario has run this many seconds\n"
 		"of simulation; 0 never." },
@@ -5762,6 +5783,7 @@ static const struct
 	{ "display.anti_aliasing", { "off", "fxaa", "smaa", "ssaa2x", "msaa2x", "msaa4x", NULL }, NULL },
 	{ "display.ambient_occlusion", { "off", "world", "ray_traced", NULL }, "off" },
 	{ "display.temporal_aa", { "off", "fsr", "dlss", "metalfx", NULL }, "off" },
+	{ "display.frame_generation", { "off", "dlss", NULL }, "off" },
 	{ "display.safe_graphics_offer", { "ask", "off", NULL }, "off" },
 	{ "display.shadows", { "classic", "ray_traced", NULL }, "classic" },
 	{ "debug.rt_render_geometry", { "auto", "on", "off", NULL }, "auto" },

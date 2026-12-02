@@ -95,6 +95,9 @@ enum
 	XGPU_WORLD_RT_MATERIALS, _TEXTURES: slot 0 none) */
 	WORLD_RT_MATERIALS = 4096,
 	WORLD_RT_TEXTURES = 512,
+	/* a model's details (world_rt_source_detail's: its levels, models.c's
+	NUMBER_OF_DETAIL_LEVELS_PER_MODEL, by model_detail.h's three rules) */
+	WORLD_RT_DETAILS = 5 * 3,
 	/* a material's flags (xgpu_stream.h's XGPU_WORLD_RT_MATERIAL_*) */
 	WORLD_RT_MATERIAL_ALPHA_TESTED = 1,
 	WORLD_RT_MATERIAL_TWO_SIDED = 2,
@@ -395,6 +398,14 @@ rules): its level plus the levels' count times the rules, the first such
 that draws the same geometry in every region (0 for a definition without a
 model) */
 short world_rt_source_detail(long definition, long object_index);
+/* a definition's details that draw geometry of their own (each as
+world_rt_source_detail could give it: the first detail of the same
+geometry), at most maximum; their count */
+short world_rt_source_details(long definition, short *details, short maximum);
+/* the map's object definitions' tag indices (each tag of the object group
+or a group of it), at most maximum (definitions NULL: none written); their
+count */
+long world_rt_source_definitions(long *definitions, long maximum);
 /* a definition's model's render mesh, its model's space (its default pose),
 each vertex with its nodes: its regions' first permutations at a detail
 (world_rt_source_detail's: the geometry drawn), the opaque parts first, then
@@ -413,8 +424,22 @@ long world_rt_source_model_glows(long definition, short detail, struct world_rt_
 /* a map's texture as the renderer has it now (its header: NULL while it is
 not loaded, which this asks for) */
 void const *world_rt_source_texture(struct world_rt_source_map const *map);
+/* the same, read now where it is not yet loaded and waited for (a map's
+load: world_rt.c's preload) */
+void const *world_rt_source_texture_now(struct world_rt_source_map const *map);
 /* ... a cube map's (a light's gel), the same */
 void const *world_rt_source_cube_texture(struct world_rt_source_map const *map);
+/* a lightmap page's size from its bitmap tag (width | height << 16; 0 none),
+its texels never read: the live bake's store density (#1699) */
+unsigned long world_rt_source_lightmap_size(struct world_rt_source_map const *map);
+/* whether an object can never move, from its tags and the scenario (#1699,
+~/dev/rt2-engine-static-design.md section 1): scenery, sound scenery or a
+light fixture, attached to nothing, with no animation graph, in no device
+group, its name (if any) not among the scripts' strings. A hint (the
+renderer demotes what it sees move); answered once an object handle, until
+world_rt_source_still_forget (a map unloaded). Read only */
+int world_rt_source_still(long object_index);
+void world_rt_source_still_forget(void);
 /* the engine's one material evaluation (~/dev/rt2-material-pass.md): a
 shader's (its tag index) evaluation as drawn with the permutation, from its
 tag (0: not a class the evaluation has yet, eval's class NONE); and its
@@ -486,6 +511,17 @@ int world_rt_source_glow(long shader, struct world_rt_source_shading const *shad
 /* the frame's glows (as xgpu_stream.h's WORLD_AO_MESH _GLOWS), sent before
 its instances as they change */
 void halo_world_rt_glows(struct world_rt_glow const *glows, unsigned long count);
+/* facts for the renderer (#1699; xgpu_stream.h's WORLD_AO_MESH
+_INSTANCE_FACTS and _TEXTURE_FACTS, kind WORLD_RT_FACTS_*): pairs of words,
+count of pairs */
+enum
+{
+	WORLD_RT_FACTS_INSTANCES = 11,
+	WORLD_RT_FACTS_TEXTURES = 12,
+	/* (an instance's facts' still bit: xgpu_stream.h's XGPU_WORLD_RT_FACT_STILL) */
+	WORLD_RT_FACT_STILL = 1,
+};
+void halo_world_rt_facts(unsigned int kind, unsigned int const *pairs, unsigned long count);
 /* a definition's nodes (at most WORLD_RT_NODES), its bounding sphere in
 its model's space (centre, radius) and whether it is an item (a weapon,
 equipment or garbage); 0 if it has none */

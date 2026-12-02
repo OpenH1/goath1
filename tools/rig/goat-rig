@@ -149,9 +149,12 @@ def gpu_locked(label, shared):
                     handle.close()
                 return
             # (every slot taken: said to an idle kept workbench replay holding one, which then gives it up,
-            # tools/rt2_bench_keep.py)
+            # tools/rt2_bench_keep.py). The shared hold on gpu.lock is let go while it waits: a slot's owner
+            # about to measure waits for gpu.lock alone, and a waiter holding it shared would never let it
             (LOCKS / "gpu-wanted").touch()
+            fcntl.flock(gpu, fcntl.LOCK_UN)
             time.sleep(1)
+            fcntl.flock(gpu, fcntl.LOCK_SH)
 
 
 def git(*arguments, check=True, capture=True, cwd=None):
@@ -254,7 +257,11 @@ def cmd_build(argv):
             options.append("--dlss")
         configured = tree / "build.ninja"
         stamp = tree / "build" / ".rig-configure"
-        if not configured.exists() or not stamp.exists() or stamp.read_text() != " ".join(options):
+        # (also when ninja cannot read the build.ninja an earlier commit wrote: it would stop on it before its own
+        # rule could run configure.py again)
+        if (not configured.exists() or not stamp.exists() or stamp.read_text() != " ".join(options)
+                or subprocess.run(["ninja", "-t", "query", "build.ninja"], cwd=tree, env=build_env(),
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode):
             say(f"configuring {tree.name}")
             with open(tree / "configure.log", "w") as log:
                 if subprocess.run([sys.executable, "configure.py", *options], cwd=tree, env=build_env(),
@@ -291,7 +298,7 @@ def cmd_build(argv):
 
 # the DLSS add-on's files beside a build's binaries (tools/vulkan_build.py's dlss_module and dlss_module_windows)
 DLSS_FILES = re.compile(r"^build (build/(?:linux_x86_64|windows)/(?:libopenh1_dlss\.so|openh1_dlss\.dll|"
-                        r"libnvidia-ngx-dlssd?\.so\.[0-9.]+|nvngx_dlssd?\.dll|NVIDIA-DLSS-LICENSE\.txt)):",
+                        r"libnvidia-ngx-dlss[dg]?\.so\.[0-9.]+|nvngx_dlss[dg]?\.dll|NVIDIA-DLSS-LICENSE\.txt)):",
                         re.MULTILINE)
 # (... a Windows build's, which go into bosgame's VM beside halo.exe and halo_replay.exe: every Windows build has them)
 WINDOWS_DLSS_FILES = ["openh1_dlss.dll", "nvngx_dlss.dll", "nvngx_dlssd.dll"]
@@ -362,6 +369,14 @@ def cmd_path(argv):
     parser.add_argument("ref")
     args = parser.parse_args(argv)
     print(game_of(args.ref)[0])
+
+
+def release_tree(tree):
+    """whether a built tree is a release build (configure.py --release writes HALO_RELEASE into build.ninja)"""
+    try:
+        return b"HALO_RELEASE" in (Path(tree) / "build.ninja").read_bytes()
+    except OSError:
+        return False
 
 
 def game_of(ref):
@@ -513,6 +528,11 @@ def cmd_run(argv):
             "size": [width, height], "menu": args.menu is not None}
     for number, (name, ref) in enumerate(instances, start=1):
         binary, tree, is_opence = game_of(ref)
+        settings = args.env + (groups[number - 1] if number <= len(groups) else [])
+        if tree and any(item.startswith("HALO_DEMO_PLAY=") for item in settings) and not release_tree(tree):
+            # (a demo plays only on the build it was recorded for: a release's demo on a debug build never
+            # starts, and the run times nothing)
+            die(f"{ref} is a debug build and the run plays a demo: goat-rig build {ref} --release")
         address = f"127.0.0.{199 + number}"
         peers = [f"127.0.0.{199 + n}" for n in range(1, len(instances) + 1) if n != number]
         # (the peers too: a socket bound to its own 127.0.0.x hears no datagram sent to 127.255.255.255)

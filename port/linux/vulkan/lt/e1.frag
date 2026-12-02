@@ -19,23 +19,42 @@
 #endif
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
-// (the bounce's raygen kernel: lt/indirect.glsl's LT_RAYGEN)
+// (the indirect parts' raygen kernels: lt/indirect.glsl's LT_RAYGEN; LT_REORDER, the ones that reorder their threads)
 #ifdef LT_RAYGEN
 #extension GL_EXT_ray_tracing : require
+// (the grid's work list kernels: lt/indirect.glsl's LT_GRID_MARK appends a subgroup's cells at once)
+#ifdef LT_GRID_MARK
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#endif
+#ifdef LT_REORDER
 #extension GL_NV_shader_invocation_reorder : require
+#endif
+#endif
+// (the unified direct light's main draw as two raygen kernels, its shading and its rays: lt/di.glsl's LT_DI_SHADE and
+// LT_DI_TRACE; its reservoirs' draws launched as raygen kernels: LT_DI_LAUNCH)
+#if defined(LT_DI_SHADE) || defined(LT_DI_TRACE) || defined(LT_DI_LAUNCH)
+#define LT_DI_WAVE
+#extension GL_EXT_ray_tracing : require
+#endif
+
+// RAY_WALK(q, initialize) body: initialize (rayQueryInitializeEXT on q), then body for each candidate while
+// rayQueryProceedEXT(q). On RADV (LT_RQ_PROCEED_FIRST: the kernels' RADV set, xgpu_vulkan_lt.c's
+// xgpu_vulkan_lt_kernel) it is written with the proceed ahead of the initialize in the shader's order: RADV (Mesa
+// 26.3.1, still so in its main) reads a query's initialize after it has lowered and freed it, when it lowers the
+// query's next proceed (src/amd/vulkan/nir/radv_nir_lower_ray_queries.c, lower_rq_proceed's vars->initialize), which
+// crashed the pipeline compilers where that memory was reused; a proceed met ahead of every initialize of its query
+// has none to read. Every other driver keeps the plain walk: NVIDIA's faults (Xid 13) on the reordered one
+#ifdef LT_RQ_PROCEED_FIRST
+#define RAY_WALK(q, initialize) for (bool q##_begun = false; ; q##_begun = true) \
+    if (q##_begun && !rayQueryProceedEXT(q)) break; else if (!q##_begun) { initialize; } else
+#else
+#define RAY_WALK(q, initialize) initialize; while (rayQueryProceedEXT(q))
 #endif
 
 #include "camera.glsl"
 #include "gradient_pixel.glsl"
 #include "hash.glsl"
-
-// the lean light transport (LT_LEAN: HALO_LT_LEAN=1's kernels, ~/dev/rt2-speed-architecture.md): a secondary hit's
-// direct light one shadow ray for all its lights (one_*: the radiance cache's update paths and the light grid), and the
-// narrow suns in the cache's lit layers, so that no bounce or reflection hit traces them
-#ifdef LT_LEAN
-#define LEAN_HIT
-#define LEAN_NARROW
-#endif
 
 // (xgpu.h, xgpu_spirv.h)
 #define INPUT_PRESENT 0x400u
@@ -212,9 +231,24 @@ float pixel_angle()
         max(float(pass.corners.z - pass.corners.x), 1.0));
 }
 
+#ifdef LT_PART_STORE
+// (the light store's samples, lt/store.glsl: their rays' lift where it is set (>= 0), no pixel under them; the mask
+// their shadow rays are kept to (the still world's), and the sequence's index stratified takes in the frame's place)
+float store_lift = -1.0, strata_frame = -1.0;
+uint one_mask_keep = 0xFFFFFFFFu;
+#endif
+
 // a pixel's footprint at its surface p (the cone's width where a ray from the pixel's surface leaves it)
 float pixel_wide(vec3 p)
 {
+#ifdef LT_PART_STORE
+    // (a light store's sample is a point: its texel's footprint is its places' own spread over the hat's support
+    // (lt/store_bake.glsl), so its lights are taken at the point, not again over a footprint about it (a footprint
+    // on top of the spread filtered twice: a lamp's near light over a narrow sill spread onto the plane past its
+    // edges, a10 cryo's sill lit low))
+    if (store_lift >= 0.0)
+        return 0.0;
+#endif
     return pixel_angle() * length(p - pass.camera[0].xyz);
 }
 
@@ -223,6 +257,10 @@ float pixel_wide(vec3 p)
 // themselves). A pixel's own receiver needs none: ray_origin
 float ray_lift(vec3 p)
 {
+#ifdef LT_PART_STORE
+    if (store_lift >= 0.0)
+        return store_lift;
+#endif
     return 0.004 + 1.5 * pixel_wide(p);
 }
 
@@ -367,10 +405,41 @@ layout(set = 4, binding = 4) uniform samplerCube gels[GELS];
 // without a format: each the target's own), its launch's origin in their pixels pushed)
 vec4 result, bounce_history, guide_2;
 layout(set = 5, binding = 0) uniform writeonly image2D raygen_out[3];
+#if defined(LT_GRID_MARK) || defined(LT_GRID_LIST)
+// (a launch over a work list (xgpu_vulkan.c's xgpu_vulkan_trace, XGPU_VULKAN_TRACE_*): list 0 the launch's rectangle,
+// 1 the mark that writes the lists (LT_GRID_MARK), 2 the front list's items, 3 the back list's (LT_GRID_LIST); room
+// the items' room, the rectangle's texels. The lists in set 5's binding 2: words 0-2 the front list's launch
+// (VkTraceRaysIndirectCommandKHR: its count, 1, 1), 4-6 the back list's, from 8 the items (a texel's x | y << 16),
+// the front list's from the first up, the back list's from the last down: a texel is in one list at most, so the
+// two never meet)
+layout(push_constant) uniform RaygenOrigin
+{
+    ivec2 origin;
+    uint list, room;
+} raygen_origin;
+layout(set = 5, binding = 2, std430) buffer WorkList
+{
+    uint words[];
+} work_list;
+#define WORK_LIST_ITEMS 8u
+#else
 layout(push_constant) uniform RaygenOrigin
 {
     ivec2 origin;
 } raygen_origin;
+#endif
+#elif defined(LT_DI_WAVE)
+// (the unified direct light's two kernels' outputs, lt/di.glsl's di_wave_*: set 5's storage images, written without a
+// format (each the target's own), as the bounce's raygen kernel's above; binding 1 the shading's records (RGBA32_UINT),
+// which the rays' kernel reads as its texture 6; the launch's origin in the targets' pixels pushed)
+vec4 result, guide_direct, guide_diffuse_albedo, guide_specular_albedo, guide_emission;
+layout(set = 5, binding = 0) uniform writeonly image2D wave_out[3];
+layout(set = 5, binding = 1) uniform writeonly uimage2D wave_records_out;
+layout(set = 1, binding = 6) uniform usampler2D wave_records;
+layout(push_constant) uniform WaveOrigin
+{
+    ivec2 origin;
+} wave_origin;
 #else
 layout(location = 0) out vec4 result;
 #ifdef LT_INDIRECT
@@ -582,11 +651,10 @@ float visible_through(vec3 origin, vec3 d, float t_max, int receiver, uint owner
     for (uint walk = 0u; walk < 2u; walk++)
     {
         through = vec3(1.0);
-        if (walk == 0u)
+        RAY_WALK(q, if (walk == 0u)
             rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max);
         else
-            rayQueryInitializeEXT(q, scene_candidates, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max);
-        while (rayQueryProceedEXT(q))
+            rayQueryInitializeEXT(q, scene_candidates, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max))
         {
             int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
             bool taken = candidate == 0 ||
@@ -621,9 +689,8 @@ float visible_through(vec3 origin, vec3 d, float t_max, int receiver, uint owner
             return 1.0;
         vec3 along = to / length_to;
         rayQueryEXT own;
-        rayQueryInitializeEXT(own, scene, gl_RayFlagsTerminateOnFirstHitEXT, MASK_FIRST_PERSON, start, 0.0, along,
-            length_to);
-        while (rayQueryProceedEXT(own))
+        RAY_WALK(own, rayQueryInitializeEXT(own, scene, gl_RayFlagsTerminateOnFirstHitEXT, MASK_FIRST_PERSON, start,
+            0.0, along, length_to))
         {
             if (alpha_passes(own, along, cone))
                 rayQueryConfirmIntersectionEXT(own);
@@ -770,10 +837,15 @@ vec2 stratified(ivec2 pixel, float salt)
 {
     const vec2 r2 = vec2(0.75487766624669276, 0.56984029099805327);
     vec2 start = vec2(pcg4d(uvec4(uvec2(pixel), 0x52325354u, 0u)).xy >> 8) * (1.0 / 16777216.0);
+#ifdef LT_PART_STORE
+    float frame = strata_frame >= 0.0 ? strata_frame : pass.history.y;
+    return fract(start + (frame + salt * 7.0) * r2 + vec2(0.3819660113 * salt, 0.6180339887 * salt));
+#else
     return fract(start + (pass.history.y + salt * 7.0) * r2 + vec2(0.3819660113 * salt, 0.6180339887 * salt));
+#endif
 }
 
-// ---------- one shadow ray a shading point (the lean light transport's hits, LT_LEAN: ~/dev/rt2-speed-architecture.md)
+// ---------- one shadow ray a shading point (a secondary hit's: lt/indirect.glsl's hit_layers; ~/dev/rt2-speed-architecture.md)
 // A point's direct light is a sum of estimates, each an unshadowed light e_k (its sample's f W, a sun's unblocked
 // irradiance, ...) times the visibility V_k of its own ray. One of them is chosen, with chance P_k = lum(e_k) / sum
 // lum(e_j) (one-sample MIS over the sum's terms, Veach 1997: any chance that is not 0 where the term is not), its ray
@@ -789,12 +861,23 @@ vec3 one_origin, one_d;
 float one_t;
 int one_receiver, one_layer;
 uint one_owner, one_carrier, one_mask;
+#ifdef LT_PART_STORE
+// (the light store's samples, lt/store_bake.glsl: the level's light sources' terms (one_tag 1 while lt/di.glsl's kind 0
+// adds its own) apart too: their light in one_level and its direction, each term's luminance times its unit direction,
+// in one_level_d; the store's direct layer)
+int one_tag = 0, one_tag_chosen = 0;
+vec3 one_level = vec3(0.0), one_level_d = vec3(0.0);
+#endif
 
 void one_begin()
 {
     one_known[0] = one_known[1] = one_known[2] = one_e = vec3(0.0);
     one_total = one_w = 0.0;
     one_layer = -1;
+#ifdef LT_PART_STORE
+    one_tag_chosen = 0;
+    one_level = one_level_d = vec3(0.0);
+#endif
 }
 
 void one_add(vec3 e, vec3 origin, vec3 d, float t, int receiver, uint owner, uint carrier, uint mask, int layer,
@@ -805,6 +888,13 @@ void one_add(vec3 e, vec3 origin, vec3 d, float t, int receiver, uint owner, uin
     if (!(t > 0.0))
     {
         one_known[layer] += e;
+#ifdef LT_PART_STORE
+        if (one_tag == 1)
+        {
+            one_level += e;
+            one_level_d += luminance_of(e) * d;
+        }
+#endif
         return;
     }
     float w = luminance_of(e);
@@ -823,6 +913,9 @@ void one_add(vec3 e, vec3 origin, vec3 d, float t, int receiver, uint owner, uin
         one_carrier = carrier;
         one_mask = mask;
         one_layer = layer;
+#ifdef LT_PART_STORE
+        one_tag_chosen = one_tag;
+#endif
     }
 }
 
@@ -834,8 +927,19 @@ void one_end(out vec3 layer0, out vec3 layer1, out vec3 layer2)
     layer2 = one_known[2];
     if (one_layer < 0 || !(one_w > 0.0))
         return;
+#ifdef LT_PART_STORE
+    vec3 seen = through_from(one_origin, one_d, one_t, one_receiver, one_owner, one_carrier, one_mask & one_mask_keep);
+#else
     vec3 seen = through_from(one_origin, one_d, one_t, one_receiver, one_owner, one_carrier, one_mask);
+#endif
     vec3 e = one_e * (one_total / one_w) * seen;
+#ifdef LT_PART_STORE
+    if (one_tag_chosen == 1)
+    {
+        one_level += e;
+        one_level_d += luminance_of(e) * one_d;
+    }
+#endif
     if (one_layer == 0)
         layer0 += e;
     else if (one_layer == 1)
@@ -1730,6 +1834,10 @@ void guides_write(ivec2 pixel, uvec4 words, bool present)
     guide_emission = vec4(0.0);
     if (!present || words.w != 0u)
         return;
+#ifdef LT_DI_SHADE
+    // (the main draw's shading kernel: drawn only where the material pass drew the materials, or with no guides
+    // (xgpu_vulkan_lt.c's lt_di_wave), so the primary ray and the material's evaluation are not its code)
+#else
 #ifdef LT_DI
     if ((pass.di.x & DI_MATERIALS_DRAWN) != 0)
         return;
@@ -1737,8 +1845,7 @@ void guides_write(ivec2 pixel, uvec4 words, bool present)
     vec3 origin = pass.camera[0].xyz, d = pixel_ray(pixel, words.w);
     float distance = uintBitsToFloat(words.z);
     rayQueryEXT q;
-    rayQueryInitializeEXT(q, scene, 0u, 1u, origin, 0.0, d, distance * 1.01 + 0.05);
-    while (rayQueryProceedEXT(q))
+    RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, 1u, origin, 0.0, d, distance * 1.01 + 0.05))
     {
         if (alpha_passes(q, d, vec2(0.0, pixel_angle())))
             rayQueryConfirmIntersectionEXT(q);
@@ -1754,6 +1861,7 @@ void guides_write(ivec2 pixel, uvec4 words, bool present)
     guide_diffuse_albedo = vec4(m.diffuse, 1.0);
     guide_specular_albedo = vec4(m.specular, m.mask);
     guide_emission = vec4(m.emission, 1.0);
+#endif
 }
 #endif
 
