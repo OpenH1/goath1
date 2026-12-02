@@ -117,6 +117,19 @@ float sky_sh_basis(int i, vec3 d)
 #ifdef SKY_MAP
 // (the occlusion's set: xgpu_vulkan.h's XGPU_VULKAN_BINDING_LT_SKY; a 1x1 of zeros where there is none)
 layout(set = 3, binding = 14) uniform sampler2D sky_map;
+#ifdef SKYDBG_PRINTF
+#extension GL_EXT_debug_printf : enable
+layout(set = 3, binding = 9) uniform sampler2D probe9;
+layout(set = 3, binding = 10) uniform sampler2D probe10;
+layout(set = 3, binding = 12) uniform sampler2D probe12;
+layout(set = 3, binding = 13) uniform sampler2D probe13;
+void sky_probe_print(int who)
+{
+    debugPrintfEXT("SKYPROBE %d f=%.0f sky=%d,%d b9=%d b10=%d b12=%d,%d b13=%d", who, pass.history.y, textureSize(sky_map, 0).x,
+        textureSize(sky_map, 0).y, textureSize(probe9, 0).x, textureSize(probe10, 0).x, textureSize(probe12, 0).x,
+        textureSize(probe12, 0).y, textureSize(probe13, 0).x);
+}
+#endif
 
 // whether the map is made (not the 1x1 stand-in)
 bool sky_made()

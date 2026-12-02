@@ -1029,6 +1029,8 @@ static int indirect_pass(struct xgpu_vulkan_image *into, const int32_t rectangle
 	xgpu_vulkan_draw(&draw);
 	{
 		extern void xgpu_vulkan_sky_trace_dbg(const char *what, int flags);
+		if (getenv("HALO_SKY_TRACE") && (flags & INDIRECT_STORE))
+			fprintf(stderr, "skyframe %.0f\n", (double)frame->pass->history[1]);
 		xgpu_vulkan_sky_trace_dbg("draw", flags);
 	}
 	xgpu_vulkan_lt_work_note(&described, rectangle, control);

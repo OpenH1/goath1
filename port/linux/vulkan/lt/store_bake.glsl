@@ -63,6 +63,10 @@ void store_main(ivec2 texel)
             store.texels[to + STORE_TEXEL_QUADS * t + q] = store.texels[from + STORE_TEXEL_QUADS * t + q];
         return;
     }
+#ifdef SKYDBG_PRINTF
+    if (t == 0u)
+        sky_probe_print(1);
+#endif
 #ifdef SKYDBG_MIN
     store.texels[STORE_TEXEL_QUADS * t] += vec4(textureSize(sky_map, 0).x == 1 ? vec3(5.0) : vec3(0.0), 1.0);
     return;

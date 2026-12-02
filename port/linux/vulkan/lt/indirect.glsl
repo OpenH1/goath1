@@ -1594,6 +1594,10 @@ void cache_update_main(ivec2 texel)
     // (its role: the draw's rows CACHE_PATH_SIDE to twice it the surface paths, below them the open-air vertices, a
     // stratum's two at the same pixel)
     bool air_role = texel.y < CACHE_PATH_SIDE;
+#ifdef SKYDBG_PRINTF
+    if (texel == ivec2(0))
+        sky_probe_print(2);
+#endif
     // (its turn among the rotated paths: the draw's 8x8 tiles over DYNAMIC_FRAMES frames, so a stratum's path whose
     // first entry is settled is drawn at least once within the dynamic layer's history, the window the cache already
     // keeps an entry's changing light in)

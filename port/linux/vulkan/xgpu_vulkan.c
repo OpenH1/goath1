@@ -8493,6 +8493,9 @@ void xgpu_vulkan_sky_trace_dbg(const char *what, int flags)
 
 void xgpu_vulkan_lt_sky_set(struct xgpu_vulkan_image *image)
 {
+	if (getenv("HALO_SKY_TRACE") && vk.lt_sky != image)
+		fprintf(stderr, "skyset %p(%u) serial=%llu\n", (void *)image, image ? image->description.width : 0u,
+			(unsigned long long)vk.serial);
 	if (vk.lt_sky == image)
 		return;
 	vk.lt_sky = image;

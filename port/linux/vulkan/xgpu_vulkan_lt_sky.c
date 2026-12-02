@@ -275,6 +275,8 @@ static void sky_restart(void)
 	if (sky_kept_generation == generation)
 		return;
 	sky_kept_generation = generation;
+	if (getenv("HALO_SKY_TRACE"))
+		fprintf(stderr, "skyrestart generation %u\n", generation);
 	xgpu_vulkan_lt_sky_set(NULL);
 	xgpu_vulkan_image_destroy(sky.map);
 	xgpu_vulkan_image_destroy(sky.other);
@@ -311,6 +313,8 @@ void xgpu_vulkan_lt_sky_frame(int light, int cut)
 	light = light != 0;
 	/* (no faces this frame: the map kept, its stages too; its tables made
 	again whole from its level 0 where it turned to or from a light) */
+	if (getenv("HALO_SKY_TRACE"))
+		fprintf(stderr, "skyframe-sky faces=%d map=%p light=%d/%d cut=%d\n", from_faces, (void *)sky.map, light, sky.light, cut);
 	if (!from_faces && (!sky.map || light == sky.light))
 		return;
 	if (!sky_shaders())
