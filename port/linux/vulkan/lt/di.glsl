@@ -1212,7 +1212,74 @@ vec3 di_point(ivec2 pixel, uvec4 words)
     return pixel_point(pixel, words);
 }
 
+// ---------- the reservoirs' draws as two kernels (LT_DI_RESERVOIR with LT_DI_SHADE, then with LT_DI_TRACE:
+// xgpu_vulkan_lt.c's lt_di_reservoir_wave, where the device runs raygen kernels; ~/dev/rt2-round3-plan.md lever 1)
+// The main draw's split (above) for the reservoirs' draws: the shading kernel draws di_sample's RIS, its history and
+// the merge's targets, and keeps its two rays (the fresh pick's shadow ray, the history's validation ray) and the
+// merge's inputs as a record; the rays' kernel walks the rays and merges (di_merge, the one kernel's code). Every
+// value is the one kernel's: the same di_light calls make the targets and the rays (the rays' origin ray_origin(p, n)
+// at the pixel, found again from the same inputs, with from_eye, weapon_here and receiver_here set as the one kernel
+// set them), each ray kept whole (its direction, its length, its receiver, owner, carrier and mask: the bits
+// di_seen walks), the merge's random numbers from the same hash state; so the reservoir is the same, bit for bit.
+// (One difference that changes nothing: the one kernel skipped the frame before's target of this frame's pick on a
+// history without a sample (e 3) where the fresh pick was unseen, which the shading kernel does not know yet; its
+// value is then never read, r.w being 0.)
+// Records (the main draw's image, lt.di_records: the level's draws, then the dynamic lights', then the main draw use
+// it in turn), at a pixel's texel j (di_wave_at):
+//   0: the pick's row (int bits), xi, W;
+//   1: its target, M, the hash state, the flags (DI_PENDING_*);
+//   2: (a merge or a count merged) the history's count, the frame before's target of this frame's pick, the
+//      history's target here now (unseen), the history's target then;
+//   3: (a merge) the history's row now (int bits), its xi, its W;
+//   4 + 2 j, 5 + 2 j: ray j (0 the fresh pick's, 1 the validation): d and t; its carrier, owner, receiver (int bits),
+//      mask
+#if defined(LT_DI_RESERVOIR) && defined(LT_DI_SHADE)
+#define DI_RESERVOIR_SHADE
+#endif
+#if defined(LT_DI_RESERVOIR) && defined(LT_DI_TRACE)
+#define DI_RESERVOIR_TRACE
+#endif
+#define DI_PENDING_MERGE 1u
+#define DI_PENDING_COUNTED 2u
+#define DI_PENDING_RAY 4u
+
+#ifdef DI_RESERVOIR_SHADE
+// (whether the shading kernel kept the pixel's reservoir for the rays' kernel, its flags so far)
+bool di_pending = false;
+uint di_pending_flags = 0u;
+
+// di_seen() of the last di_light, deferred: its ray kept as ray j (none where it has no ray: seen, di_seen's 1)
+void di_pending_ray(ivec2 pixel, int j)
+{
+    if (di_ray_t <= 0.0)
+        return;
+    imageStore(wave_records_out, di_wave_at(pixel, 4 + 2 * j), uvec4(floatBitsToUint(di_ray_d), floatBitsToUint(di_ray_t)));
+    imageStore(wave_records_out, di_wave_at(pixel, 5 + 2 * j),
+        uvec4(di_ray_carrier, di_ray_owner, uint(di_ray_receiver), di_ray_mask));
+    di_pending_flags |= DI_PENDING_RAY << uint(j);
+}
+
+// di_sample's merge inputs, kept
+void di_pending_keep(ivec2 pixel, DiReservoir r, float target, uint h, bool merge, bool counted, float m_before,
+    float t_was_now, float t_now_before, float t_was_before, int row_now, vec2 before_xi, float before_w)
+{
+    uint flags = di_pending_flags | (merge ? DI_PENDING_MERGE : 0u) | (counted ? DI_PENDING_COUNTED : 0u);
+    imageStore(wave_records_out, di_wave_at(pixel, 0), uvec4(uint(r.row), floatBitsToUint(r.xi), floatBitsToUint(r.w)));
+    imageStore(wave_records_out, di_wave_at(pixel, 1), uvec4(floatBitsToUint(target), floatBitsToUint(r.m), h, flags));
+    if (merge || counted)
+        imageStore(wave_records_out, di_wave_at(pixel, 2),
+            floatBitsToUint(vec4(m_before, t_was_now, t_now_before, t_was_before)));
+    if (merge)
+        imageStore(wave_records_out, di_wave_at(pixel, 3),
+            uvec4(uint(row_now), floatBitsToUint(before_xi), floatBitsToUint(before_w)));
+    di_pending = true;
+}
+#endif
+
 // ---------- the kernel
+
+DiReservoir di_merge(DiReservoir r, float target, uint h, bool merge, bool counted, float m_before, float t_was_now,
+    float t_now_before, float seen_before, float t_was_before, int row_now, vec2 before_xi, float before_w);
 
 // the pixel's reservoir (DI_RESERVOIR): RIS, its pick's visibility traced (an unseen pick keeps its count and weighs 0:
 // visibility reuse, so that an occluded light, a lamp behind the wall, never wins the merges after it), merged with
@@ -1270,8 +1337,12 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
             luminance_of(di_light(row, at, at_n, shaded, xi, receiver)) : 0.0;
         if (e == 0)
         {
+#ifdef DI_RESERVOIR_SHADE
+            di_pending_ray(pixel, 0);
+#else
             if (di_seen() <= 0.0)
                 r.w = 0.0;
+#endif
         }
         else if (e == 1)
         {
@@ -1281,13 +1352,34 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
             // that a wall hides (they weigh 0) and brightened the room by a fifth)
             t_now_before = t;
             if (t_now_before > 0.0 && (pass.control.w & VISIBILITY) != 0)
+#ifdef DI_RESERVOIR_SHADE
+                di_pending_ray(pixel, 1);
+#else
                 seen_before = di_seen();
+#endif
         }
         else if (e == 2)
             t_was_before = t;
         else
             t_was_now = t;
     }
+#ifdef DI_RESERVOIR_SHADE
+    // (the shading kernel: the merge's inputs kept for the rays' kernel, which walks the rays and merges)
+    di_pending_keep(pixel, r, target, h, merge, counted, m_before, t_was_now, t_now_before, t_was_before, row_now,
+        before.xi, before.w);
+    return r;
+#else
+    return di_merge(r, target, h, merge, counted, m_before, t_was_now, t_now_before, seen_before, t_was_before,
+        row_now, before.xi, before.w);
+#endif
+}
+
+// (di_sample's tail after its rays (r.w 0 already where its fresh pick is unseen; seen_before the history's sample's
+// validation ray's): the merge with the history, or its count merged. The one kernel's, and the reservoirs' rays'
+// kernel's (DI_RESERVOIR_TRACE) with the same inputs, so the same reservoir)
+DiReservoir di_merge(DiReservoir r, float target, uint h, bool merge, bool counted, float m_before, float t_was_now,
+    float t_now_before, float seen_before, float t_was_before, int row_now, vec2 before_xi, float before_w)
+{
     if (merge)
     {
         // (the merge's MIS, the balance heuristic over the two techniques, this frame's RIS (count r.m) and the
@@ -1301,11 +1393,11 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
         t_was_before = t_was_before * seen_before;
         t_was_now = r.row >= 0 ? t_was_now * seen_now : 0.0;
         float w_now = r.row >= 0 ? di_balance(r.m, target, m_before, t_was_now) * target * r.w : 0.0;
-        float w_before = di_balance(m_before, t_was_before, r.m, t_now_before) * t_now_before * before.w;
+        float w_before = di_balance(m_before, t_was_before, r.m, t_now_before) * t_now_before * before_w;
         DiReservoir merged = DiReservoir(-1, vec2(0.0), r.m + m_before, 0.0);
         float w_sum = 0.0, chosen = 0.0;
         di_take(merged, w_sum, chosen, r.row, r.xi, target, w_now, random(h));
-        di_take(merged, w_sum, chosen, row_now, before.xi, t_now_before, w_before, random(h));
+        di_take(merged, w_sum, chosen, row_now, before_xi, t_now_before, w_before, random(h));
         merged.w = merged.row >= 0 && chosen > 0.0 ? w_sum / chosen : 0.0;
         // (neither seen: a sample of weight 0 kept with the count, never the count dropped. A count that falls
         // back to 1 whenever both samples are hidden depends on the visibility the weights depend on, and the
@@ -1314,7 +1406,7 @@ DiReservoir di_sample(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver, ui
         if (merged.row < 0)
         {
             merged.row = r.row >= 0 ? r.row : row_now;
-            merged.xi = r.row >= 0 ? r.xi : before.xi;
+            merged.xi = r.row >= 0 ? r.xi : before_xi;
         }
         r = merged;
     }
@@ -1625,7 +1717,55 @@ void di_finish(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, uvec4 words, int receiv
         guide_direct = vec4(lit, 1.0);
 }
 
-#ifdef LT_DI_TRACE
+#ifdef DI_RESERVOIR_TRACE
+// the reservoirs' rays' kernel (lt/e1.frag's LT_DI_WAVE; the shading kernel's records, di_pending_keep): launched over
+// a kind's window of the reservoirs (the level's light sources' or the dynamic lights'), at a pixel with a surface its
+// records' rays walked (di_seen's: visible_from) and di_sample's merge (di_merge), written. A pixel without one the
+// shading kernel wrote (main's (-1, 0, 0, 0))
+void main()
+{
+    ivec2 at = wave_origin.origin + ivec2(gl_LaunchIDEXT.xy), pixel = at;
+    int half_width = textureSize(inputs, 0).x;
+    pixel.x -= (pixel.x >= 2 * half_width ? 2 : pixel.x >= half_width ? 1 : 0) * half_width;
+    uvec4 words = texelFetch(inputs, pixel, 0);
+    if ((words.y & INPUT_PRESENT) == 0u)
+        return;
+    vec3 n = unfold(unpackSnorm2x16(words.x));
+    vec3 p = pixel_point(pixel, words);
+    // (the pixel's as the shading kernel had them: the weapon's from the eye, the receiver's own point)
+    from_eye = first_person(words.w);
+    weapon_here(p, n);
+    if ((pass.control.w & DI_GRID) == 0)
+        receiver_here(p);
+    uvec4 a = texelFetch(wave_records, di_wave_at(pixel, 0), 0), b = texelFetch(wave_records, di_wave_at(pixel, 1), 0);
+    uint flags = b.w;
+    bool merge = (flags & DI_PENDING_MERGE) != 0u, counted = (flags & DI_PENDING_COUNTED) != 0u;
+    vec4 c = merge || counted ? uintBitsToFloat(texelFetch(wave_records, di_wave_at(pixel, 2), 0)) : vec4(0.0);
+    uvec4 d = merge ? texelFetch(wave_records, di_wave_at(pixel, 3), 0) : uvec4(0xffffffffu, 0u, 0u, 0u);
+    // (the rays: the fresh pick's (j 0: unseen, its W 0) and the history's validation ray (j 1); either one's origin
+    // the pixel's, every di_light's ray_origin(p, n))
+    vec3 origin = ray_origin(p, n);
+    float seen_fresh = 1.0, seen_before = 1.0;
+    for (int j = 0; j < 2; j++)
+    {
+        if ((flags & (DI_PENDING_RAY << uint(j))) == 0u)
+            continue;
+        uvec4 ray = texelFetch(wave_records, di_wave_at(pixel, 4 + 2 * j), 0);
+        uvec4 by = texelFetch(wave_records, di_wave_at(pixel, 5 + 2 * j), 0);
+        float seen = visible_from(origin, uintBitsToFloat(ray.xyz), uintBitsToFloat(ray.w), int(by.z), by.y, by.x, by.w);
+        if (j == 0)
+            seen_fresh = seen;
+        else
+            seen_before = seen;
+    }
+    DiReservoir r = DiReservoir(int(a.x), uintBitsToFloat(a.yz), uintBitsToFloat(b.y), uintBitsToFloat(a.w));
+    if (seen_fresh <= 0.0)
+        r.w = 0.0;
+    r = di_merge(r, uintBitsToFloat(b.x), b.z, merge, counted, c.x, c.y, c.z, seen_before, c.w, int(d.x),
+        uintBitsToFloat(d.yz), uintBitsToFloat(d.w));
+    imageStore(wave_out[0], at, di_write(r));
+}
+#elif defined(LT_DI_TRACE)
 // the rays' kernel (lt/e1.frag's LT_DI_WAVE; the shading kernel's records, di_wave_defer): at a pixel with a surface,
 // the picks' light without a ray, each record's light through its ray (its origin the one kernel's, ray_origin at the
 // pixel; its owner, carrier, receiver and mask di_light's: MASK_SHADOW, every di_light's), then di_finish
@@ -1831,7 +1971,18 @@ void main()
     di_finish(pixel, p, n, shaded, words, receiver, lit);
 #endif
 }
-#ifdef LT_DI_SHADE
+#ifdef DI_RESERVOIR_SHADE
+// the reservoirs' shading kernel (lt/e1.frag's LT_DI_WAVE): main's at its launch's pixel (a reservoirs' window's),
+// its reservoir kept for the rays' kernel (di_pending_keep), else (a pixel without a surface; the dynamic lights'
+// heroes, the third window) written here
+void main()
+{
+    ivec2 at = wave_origin.origin + ivec2(gl_LaunchIDEXT.xy);
+    di_main(at);
+    if (!di_pending)
+        imageStore(wave_out[0], at, result);
+}
+#elif defined(LT_DI_SHADE)
 // the shading kernel (lt/e1.frag's LT_DI_WAVE): main's at its launch's pixel, its records written there
 // (di_wave_defer), the material guides' outputs (zeros: guides_write's, its materials the material pass's)
 void main()

@@ -82,6 +82,12 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            # LT_DI_SHADE, LT_DI_TRACE, xgpu_vulkan_lt.c's lt_di_wave)
            ("lt_e1_di_shade_spirv", "e1.frag", ["LT_DI", "LT_DI_SHADE"]),
            ("lt_e1_di_trace_spirv", "e1.frag", ["LT_DI", "LT_DI_TRACE"]),
+           # (its reservoirs' draws as two raygen kernels each, the shading (the level's light sources', the dynamic
+           # lights') and the rays (either's): lt/di.glsl's DI_RESERVOIR_SHADE, DI_RESERVOIR_TRACE, xgpu_vulkan_lt.c's
+           # lt_di_reservoir_wave)
+           ("lt_e1_di_reservoir_level_shade_spirv", "e1.frag", ["LT_DI", "LT_DI_RESERVOIR", "LT_DI_LEVEL", "LT_DI_SHADE"]),
+           ("lt_e1_di_reservoir_shade_spirv", "e1.frag", ["LT_DI", "LT_DI_RESERVOIR", "LT_DI_SHADE"]),
+           ("lt_e1_di_reservoir_trace_spirv", "e1.frag", ["LT_DI", "LT_DI_RESERVOIR", "LT_DI_TRACE"]),
            # (the lean light transport, HALO_LT_LEAN=1: the kernels whose light it changes, LT_LEAN, a set of their own
            # (xgpu_vulkan_lt.c's xgpu_vulkan_lt_kernel takes <name>_lean.frag in <name>.frag's place))
            ("lt_indirect_lean_spirv", "e1.frag", ["LT_INDIRECT", "LT_LEAN"]),
@@ -121,7 +127,9 @@ def kernel_name(source: str, defines=()) -> str:
     if "LT_DI" in defines:
         for define in ("LT_DI_SHADE", "LT_DI_TRACE"):
             if define in defines:
-                return source.replace(".frag", f"_di_{define[6:].lower()}.rgen")
+                reservoir = ("_reservoir_level" if "LT_DI_LEVEL" in defines else "_reservoir") if \
+                    "LT_DI_RESERVOIR" in defines else ""
+                return source.replace(".frag", f"_di{reservoir}_{define[6:].lower()}.rgen")
         if "LT_DI_RESERVOIR" in defines:
             return source.replace(".frag", "_di_reservoir_level.frag" if "LT_DI_LEVEL" in defines else
                                   "_di_reservoir.frag")
