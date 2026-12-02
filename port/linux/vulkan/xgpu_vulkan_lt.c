@@ -110,6 +110,10 @@ struct lt_params
 	before's grid's first row) */
 	int32_t di_dims[4];
 	int32_t di_before_grid;
+	/* where the scene's records start in the hit table
+	(xgpu_vulkan_rt_scene_records_at: lt/scene_records.glsl's
+	SCENE_RECORDS_AT for the kernels) */
+	uint32_t scene_records;
 };
 _Static_assert(LT_PARAMS_OFFSET + sizeof(struct lt_params) <= 192 * 16, "the parameters within the uniforms");
 _Static_assert(LT_PARAMS_OFFSET + sizeof(struct lt_params) <= 1536, "the parameters before the indirect light's");
@@ -4056,6 +4060,7 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	tree_corner, tree_emitter_material) */
 	params.owners[2] = xgpu_vulkan_rt_instances_at();
 	params.owners[3] = xgpu_vulkan_rt_emitter_slots_at();
+	params.scene_records = xgpu_vulkan_rt_scene_records_at();
 	/* (W2's reservoirs: RIS and the temporal reuse, from the last frame's,
 	which the main draw then reuses spatially; the left half the dynamic
 	lights', the right half the level's light sources' (lt/e1.frag's

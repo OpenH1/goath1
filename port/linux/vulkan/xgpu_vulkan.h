@@ -1043,6 +1043,7 @@ void xgpu_vulkan_rt_instance_colours(const uint32_t *words, uint32_t count);
 struct xgpu_world_rt_glow;
 void xgpu_vulkan_rt_glows(const struct xgpu_world_rt_glow *glows, uint32_t count);
 uint32_t xgpu_vulkan_rt_instances_at(void);
+uint32_t xgpu_vulkan_rt_scene_records_at(void);
 uint32_t xgpu_vulkan_rt_eval_frame_at(void);
 /* an evaluated material's map's image (its record's slots: xgpu_stream.h's
 struct xgpu_world_rt_material_eval, map 4 the bump map), as a draw's stage

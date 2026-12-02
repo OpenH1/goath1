@@ -208,6 +208,9 @@ layout(set = 0, binding = 1, std140) uniform Pass
     // (x, y, z the grid's cells along each axis, w all of them; and the frame before's grid's first row)
     ivec4 di_dims;
     int di_before_grid;
+    // where the scene's records start in the hit table (xgpu_vulkan_rt.c's RT_HIT_SCENE: lt/scene_records.glsl's
+    // SCENE_RECORDS_AT)
+    uint scene_records;
 #endif
 #ifdef LT_INDIRECT
     // (the indirect light's and reflections' kernel, lt/indirect.glsl: xgpu_vulkan_lt_indirect.c's struct

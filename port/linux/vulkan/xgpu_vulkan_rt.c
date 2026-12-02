@@ -156,9 +156,6 @@ for each scene), each texture slot's and each mesh's; ~/dev/rt2-scene-records.md
 _Static_assert(XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM == SCENE_INSTANCES_MOST && XGPU_WORLD_RT_TEXTURES == SCENE_TEXTURE_SLOTS &&
 	XGPU_STREAM_WORLD_AO_MESHES == SCENE_MESHES,
 	"lt/scene_records.glsl's layout is the hit table's");
-/* (lt/light_tree.glsl's LT_PVS reads the meshes' records from this word, a
-number of its own until a pass's uniform carries it) */
-_Static_assert(RT_HIT_SCENE == 1097728u, "lt/light_tree.glsl's LT_PVS_SCENE_RECORDS_AT is RT_HIT_SCENE");
 #define RT_HIT_DATA (RT_HIT_SCENE + SCENE_RECORDS_WORDS(RT_SCENES))
 /* (the emitters' lists made in turn: one is made again only once the GPU
 is done with every frame that read it) */
@@ -6230,6 +6227,14 @@ void xgpu_vulkan_rt_instance_colours(const uint32_t *words, uint32_t count)
 uint32_t xgpu_vulkan_rt_instances_at(void)
 {
 	return rt.current >= 0 ? rt.instances_at : 0u;
+}
+
+/* where the scene's records start in the hit table (RT_HIT_SCENE, words:
+lt/scene_records.glsl's SCENE_RECORDS_AT, which the kernels read from the
+pass's uniform, lt/e1.frag's scene_records) */
+uint32_t xgpu_vulkan_rt_scene_records_at(void)
+{
+	return RT_HIT_SCENE;
 }
 
 /* (the scene's copy: its entries the given's, checked whole (a pair for

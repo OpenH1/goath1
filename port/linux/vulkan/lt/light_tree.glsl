@@ -804,10 +804,8 @@ float tree_leaf_draw(uint leaf, vec3 p, inout vec2 xi)
 // world_rt_source_structure_clusters). A candidate left out is one whose target is 0 (its RIS weight 0: the reservoir
 // still counts it), which is exact where its light at the receiver is 0: the PVS holds every cluster any point of the
 // receiver's cluster can see, so a light source in no cluster of it has no straight line to the receiver
-// (where the scene's records start in the hit table: xgpu_vulkan_rt.c's RT_HIT_SCENE, which asserts it is this word;
-// no pass's uniform carries it to the kernels yet)
-#define LT_PVS_SCENE_RECORDS_AT 1097728u
-#define SCENE_RECORDS_AT LT_PVS_SCENE_RECORDS_AT
+// (where the scene's records start in the hit table: the pass's uniform, xgpu_vulkan_rt.c's RT_HIT_SCENE)
+#define SCENE_RECORDS_AT pass.scene_records
 #include "scene_records.glsl"
 
 // a triangle's cluster set in its mesh ((mesh + 1) << 16 | set; 0: the mesh has none, or the triangle is in no cluster)
