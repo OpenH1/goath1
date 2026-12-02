@@ -921,6 +921,19 @@ struct world_rt_subcluster_layout
 };
 typedef char world_rt_subcluster_layout_size_assert[sizeof(struct world_rt_subcluster_layout) == 0x24 ? 1 : -1];
 
+/* (count zeroed elements of size bytes, from the allocator free gives back
+to: cseries.h maps malloc and free to the game's debug allocator and has no
+calloc of its own, so the C library's calloc would hand free a pointer it
+never gave out) */
+static void *cluster_zeroed(size_t count, size_t size)
+{
+	void *made = malloc(count * size);
+
+	if (made)
+		memset(made, 0, count * size);
+	return made;
+}
+
 /* (a cluster set's hash: its clusters' indices, FNV-1a) */
 static unsigned long cluster_set_hash(long const *clusters, long count)
 {
@@ -954,7 +967,7 @@ long world_rt_source_structure_clusters(short bsp_index, long const *surfaces, l
 		return 0;
 	cluster_words = BIT_VECTOR_SIZE_IN_LONGS(cluster_count);
 	/* (each surface's clusters: counted, placed, then sorted and each once) */
-	first = calloc((size_t)surface_count + 1, sizeof(*first));
+	first = cluster_zeroed((size_t)surface_count + 1, sizeof(*first));
 	cursor = malloc(sizeof(*cursor) * (size_t)surface_count);
 	if (!first || !cursor)
 		goto done;
@@ -1072,9 +1085,9 @@ long world_rt_source_structure_clusters(short bsp_index, long const *surfaces, l
 		goto done;
 	/* (each cluster's PVS, itself in it whatever the data say: a cluster sees itself; then each set's clusters'
 	PVS together, and its clusters, as bit rows over the clusters) */
-	pvs = calloc((size_t)cluster_count * (size_t)cluster_words, sizeof(*pvs));
-	seen = calloc((size_t)set_count * (size_t)cluster_words, sizeof(*seen));
-	in_set = calloc((size_t)set_count * (size_t)cluster_words, sizeof(*in_set));
+	pvs = cluster_zeroed((size_t)cluster_count * (size_t)cluster_words, sizeof(*pvs));
+	seen = cluster_zeroed((size_t)set_count * (size_t)cluster_words, sizeof(*seen));
+	in_set = cluster_zeroed((size_t)set_count * (size_t)cluster_words, sizeof(*in_set));
 	if (!pvs || !seen || !in_set)
 		goto done;
 	for (index = 0; index < cluster_count; index++)

@@ -85,6 +85,21 @@ one of material 1, one transparent left out; and the times it was read,
 and filled) */
 static int render_asked, render_filled;
 
+/* (the BSP's cluster sets: none here, so its mesh goes without them;
+test_structure_clusters.py tests their making) */
+long world_rt_source_structure_clusters(short bsp_index, long const *surfaces, long count, unsigned short *sets,
+	unsigned int *rows, long room, long *row_words)
+{
+	(void)bsp_index;
+	(void)surfaces;
+	(void)count;
+	(void)sets;
+	(void)rows;
+	(void)room;
+	*row_words = 0;
+	return 0;
+}
+
 long world_rt_source_structure_mesh(short index, struct world_rt_source_mesh *mesh)
 {
 	static const float positions[7][3] = { { 0, 0, 0 }, { 0, 0, 1 }, { 0, 1, 1 }, { 0, 1, 0 }, { 5, 0, 0 }, { 5, 0, 1 },
