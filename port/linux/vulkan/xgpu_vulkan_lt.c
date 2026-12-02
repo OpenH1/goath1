@@ -1777,13 +1777,42 @@ static struct
 static int lt_lamp_was_count[4];
 static uint32_t lt_lamp_next_key;
 
+/* (the frame before's lamps grouped by owner, for lt_lamp_keys_make: an
+open-addressed table of owners (4 slots a lamp, -1 empty), each slot's
+first lamp, and each lamp's next of the same owner, in the list's order.
+A lamp's search walks its owner's lamps alone, in the same order as a walk
+of the whole list that skips the others' (which it did), so the same lamp
+is found: the same keys, in a time of the lamps, not of their square) */
+#define LT_LAMP_OWNER_SLOTS (4 * LT_OBJECT_LAMPS)
+
+static unsigned lt_lamp_owner_slot(uint32_t owner)
+{
+	return (owner * 0x9e3779b1u) >> 21 & (LT_LAMP_OWNER_SLOTS - 1);
+}
+
 static void lt_lamp_keys_make(int window, const struct xgpu_vulkan_lt_object_lamp *lamps, int count)
 {
 	static unsigned char taken[LT_OBJECT_LAMPS];
 	static float middles[LT_OBJECT_LAMPS][3];
+	static int owner_first[LT_LAMP_OWNER_SLOTS], same_next[LT_OBJECT_LAMPS];
+	static uint32_t owner_of[LT_LAMP_OWNER_SLOTS];
 	int lamp, was, axis;
 
 	memset(taken, 0, sizeof(taken));
+	memset(owner_first, 0xff, sizeof(owner_first));
+	/* (from the last lamp to the first, each put before its owner's: each
+	owner's chain in the list's order) */
+	for (was = lt_lamp_was_count[window] - 1; was >= 0; was--)
+	{
+		uint32_t owner = lt_lamp_was[window][was].owner;
+		unsigned slot = lt_lamp_owner_slot(owner);
+
+		while (owner_first[slot] >= 0 && owner_of[slot] != owner)
+			slot = (slot + 1) & (LT_LAMP_OWNER_SLOTS - 1);
+		owner_of[slot] = owner;
+		same_next[was] = owner_first[slot];
+		owner_first[slot] = was;
+	}
 	for (lamp = 0; lamp < count; lamp++)
 	{
 		const float *c = lamps[lamp].corners;
@@ -1799,11 +1828,18 @@ static void lt_lamp_keys_make(int window, const struct xgpu_vulkan_lt_object_lam
 		}
 		reach = sqrtf(reach) + LT_LAMP_REACH;
 		best = reach * reach;
-		for (was = 0; was < lt_lamp_was_count[window]; was++)
+		{
+			unsigned slot = lt_lamp_owner_slot(lamps[lamp].owner);
+
+			while (owner_first[slot] >= 0 && owner_of[slot] != lamps[lamp].owner)
+				slot = (slot + 1) & (LT_LAMP_OWNER_SLOTS - 1);
+			was = owner_first[slot];
+		}
+		for (; was >= 0; was = same_next[was])
 		{
 			float d2 = 0.0f;
 
-			if (taken[was] || lt_lamp_was[window][was].owner != lamps[lamp].owner)
+			if (taken[was])
 				continue;
 			for (axis = 0; axis < 3; axis++)
 			{
