@@ -149,6 +149,10 @@ struct xgpu_backend_frame_times
 };
 
 int xgpu_backend_frame_times(struct xgpu_backend_frame_times *times);
+/* (display.frame_generation) the frames the backend generated and presented
+between those the game drew, a running count modulo 2^32 (0 where it
+generates none): the frames shown are the game's presented and these */
+unsigned long xgpu_backend_frames_generated(void);
 /* the number of the last frame handed to the backend (xgpu_backend_frame_end:
 the stream's frames_submitted; 0 none), and each recent frame's own GPU
 time by its number (NULL while the backend has no stream): the running
@@ -256,6 +260,20 @@ begun (XGPU_WORLD_AO_PREPASS_BEGIN), and ended (_END, pass), nonzero where
 it is played again (0: drawn as the pre-pass's alone, the surfaces to be
 walked again) */
 int xgpu_backend_world_ao_walk(int phase, xgpu_target target, const struct xgpu_world_ao_pass *pass);
+/* the ray-traced lighting's compose (the backend's material pass, M3): the
+structure's passes it lights (xgpu_stream.h's XGPU_WORLD_RT_PASS_*, the draw
+uniforms' material[1]) are left out of the window it composed, so the game
+need not send them. lit: the pre-pass about to begin (or begun) is one the
+compose lights (the light pass on, its material draws in the twins' place:
+the backend's material.replaces); told before its BEGIN. Then, as the
+backend decides it: a structure pass's draw into color left out of the
+walk (the pre-pass's: a lightmap draw whose material draw is drawn in its
+place, never played again as the surfaces'), or after it (the window's
+owner the compose: the backend's material.owned, kept until another
+colour is drawn into) */
+void xgpu_backend_compose_lit(int lit);
+int xgpu_backend_compose_walk_leaves_out(xgpu_target color);
+int xgpu_backend_compose_leaves_out(xgpu_target color);
 /* display.temporal_aa's motion (xgpu_stream.h's MOTION): a window's objects
 begun or ended (XGPU_MOTION_OBJECTS_BEGIN, _END), and the window's motion
 resolved (_RESOLVE, pass) */
@@ -310,6 +328,9 @@ void xgpu_backend_world_rt_glows(const struct xgpu_world_rt_glow *glows, unsigne
 (xgpu_stream.h's WORLD_AO_MESH _INSTANCE_MOVES) */
 struct xgpu_world_ao_instance_move;
 void xgpu_backend_world_rt_instance_moves(const struct xgpu_world_ao_instance_move *moves, unsigned long count);
+/* facts for the ray-traced scene, count pairs of words (xgpu_stream.h's
+WORLD_AO_MESH _INSTANCE_FACTS or _TEXTURE_FACTS, kind) */
+void xgpu_backend_world_rt_facts(unsigned int kind, const unsigned int *pairs, unsigned long count);
 /* (palette: the device's palette, which a palettized texture's texels
 index (the game's one, the vector palette of its P8 bump maps:
 rasterizer_xbox.c sets it on every stage); NULL none) */
@@ -865,6 +886,19 @@ void xgpu_backend_present(xgpu_target back_buffer);
 /* after either present: textures, streamed data and counters for the
 next frame */
 void xgpu_backend_frame_end(void);
+/* (display.step_in_wait) the game's step of its clock that the host's wait
+for the display, in xgpu_backend_frame_end's submit, may wake for: lead
+(main.c's main_frame_step_lead) gives when it falls due, microseconds from
+now, the whole time of the frame that runs it and that frame's work beside
+the step, each with its margin, or FALSE for none; whether the last wait
+woke for it (the frame's time still to come: sdl_platform.c's
+platform_video_swap waits no more, and a frame of the game's runs the
+step); and the rest of that wait, after such a frame, TRUE where a step
+woke it again */
+void xgpu_backend_frame_step_hook(int (*lead)(int *left_microseconds, unsigned int *whole_microseconds,
+	unsigned int *cost_microseconds));
+int xgpu_backend_frame_woken_for_step(void);
+int xgpu_backend_frame_step_wait(void);
 
 /* ---------- enhanced dynamic lights (display.dynamic_lights)
 

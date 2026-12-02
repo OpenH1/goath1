@@ -44,30 +44,33 @@ int xgpu_vulkan_lt_mode(void);
 (xgpu_vulkan_lt_sky.c): the faces the sky was drawn into this frame and
 each face's right, up and forward (the stream's sky_capture; NULL none);
 the map made from them at the frame's pass (xgpu_vulkan_lt_sky_frame;
-light 0: what a ray sees alone, no light); its kernel's pipelines asked
-for with the pass's */
+light 0: what a ray sees alone, no light; cut: its tables made whole
+this frame, the pass's history begun again; it returns whether the sets
+name a whole map of that light this frame: none where no faces were ever
+drawn since the map was let go (a level's first frames before its sky's
+draw, a reload, a replay's frames played without their GPU work), or where
+a draw of it was not drawn); its kernel's pipelines asked for with the
+pass's */
 void xgpu_vulkan_lt_sky_atlas(struct xgpu_vulkan_image *atlas, const float (*basis)[3][3]);
-void xgpu_vulkan_lt_sky_frame(int light);
+int xgpu_vulkan_lt_sky_frame(int light, int cut);
 void xgpu_vulkan_lt_sky_prepare(void);
 /* the pass's pipelines (its kernels', the unified direct light's, the
 denoiser's, the indirect light's) asked for as the map's are made, so that
 the compilers make them while it loads, not at its first lit frame; nothing
 with the pass off */
 void xgpu_vulkan_lt_prepare(void);
+/* the shading kernels' records for the rays' kernels after them (an
+RGBA32_UINT image at least 3 x inputs' width and 3 x its height, a pixel's 9
+texels: lt/indirect.glsl's wave_at), the direct light's, which the indirect
+parts' raygen kernels write again after it (xgpu_vulkan_lt_indirect.c's
+indirect_wave); NULL where it cannot be had */
+struct xgpu_vulkan_image *xgpu_vulkan_lt_records(const struct xgpu_vulkan_image *inputs);
 /* the pass on and its last frame's level lit live by the sky (lt/e1.frag's
 LIGHTS_REAL from the sky's records: its lights the whole static light, no
 lightmap, the view where it sees the sky), for the camera's contrast
 (xgpu_hdr.h's XGPU_HDR_MODE_CAMERA). Not a level lit by its solved light
 sources alone (port/assets/emitters): those are fitted to the bake's own
 light, which the contrast would bend a second time */
-/* the lean light transport's kernels in effect (HALO_LT_LEAN=1) */
-int xgpu_vulkan_lt_lean(void);
-/* the shading kernels' records for the rays' kernels after them (an
-RGBA32_UINT image at least 3 x inputs' width and 3 x its height, a pixel's 9
-texels: lt/indirect.glsl's wave_at), the direct light's, which the indirect
-parts' raygen kernels write again after it (xgpu_vulkan_lt_indirect.c's
-indirect_specular_wave); NULL where it cannot be had */
-struct xgpu_vulkan_image *xgpu_vulkan_lt_records(const struct xgpu_vulkan_image *inputs);
 int xgpu_vulkan_lt_live(void);
 /* the pre-pass's twins' guides (xgpu_spirv.h's C1), which the pass reads
 for the shaded normal */
@@ -134,6 +137,10 @@ struct xgpu_vulkan_lt_fog_screen
 void xgpu_vulkan_lt_fog_screen(const struct xgpu_vulkan_lt_fog_screen *screen);
 int xgpu_vulkan_lt_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
 	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block);
+/* the pre-pass's BEGIN: the image to draw this frame's inputs into, given
+the one the last frame's were drawn into, which the light pass keeps as its
+previous frame's in place of a copy (inputs itself where it kept none) */
+struct xgpu_vulkan_image *xgpu_vulkan_lt_inputs_next(struct xgpu_vulkan_image *inputs);
 /* why the last xgpu_vulkan_lt_draw bound no light (NULL: it bound one) */
 const char *xgpu_vulkan_lt_none_why(void);
 /* HALO_LT_E1=denoise, for the denoiser's A-SVGF gradients: the pass drawn

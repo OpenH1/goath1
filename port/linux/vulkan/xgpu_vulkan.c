@@ -51,10 +51,12 @@ options' gamma) first, where the setting is not 1.
 #include "xgpu_vulkan_galaxy.h"
 #include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_pacing.h"
+#include "xgpu_vulkan_framegen.h"
 #include "xgpu_vulkan_post.h"
 #include "xgpu_vulkan_post_shaders.h"
 #include "host.h"
 #include "host_load_trace.h"
+#include "host_render_stream.h"
 #include "../src/loading_presentation.h"
 #include "../src/loading_art.h"
 /* (the reference's xgpu_hdr_sdr_pixel: the screenshot key's pictures) */
@@ -63,7 +65,11 @@ options' gamma) first, where the setting is not 1.
 #include "../src/xgpu_stream.h"
 
 #ifdef _WIN32
-/* (the 64-bit Windows host: Windows's loader, vulkan-1.dll) */
+/* (the 64-bit Windows host: Windows's loader, vulkan-1.dll). Not with the
+guest's headers (xgpu.h, xgpu_backend.h, xgpu_shader.h, xgpu_spirv.h): their
+platform.h (xgpu_vulkan_platform.h) types DWORD as the guest's 4 bytes,
+Windows's as unsigned long, so this file reaches them through
+xgpu_vulkan.h's functions (xgpu_vulkan_stream.c's) */
 #include <windows.h>
 #else
 #include <dlfcn.h>
@@ -1107,6 +1113,8 @@ struct xgpu_vulkan_image
 	pieces sampled it (its chain_number) */
 	uint64_t aside_read;
 	uint8_t pass_slot, clears[2], discarded[2], transient;
+	/* made with VK_IMAGE_USAGE_STORAGE_BIT (xgpu_vulkan_image_storage) */
+	uint8_t storage;
 };
 
 struct xgpu_vulkan_buffer
@@ -1610,6 +1618,8 @@ static struct
 	VkImage swapchain_images[8];
 	uint32_t swapchain_image_count;
 	VkSemaphore acquired[SLOTS], presentable[8];
+	/* the swapchain made with display.frame_generation's image more */
+	int framegen_images;
 	int swapchain_stale;
 	VkPresentModeKHR present_mode;
 	/* debug.vulkan_present_mode's, plus one (0: none asked, the interval's
@@ -2414,7 +2424,11 @@ static void gpu_time_start(void);
 
 static void pass_times_mark(VkCommandBuffer main, const char *label);
 static const char *pass_times_label(const struct segment *segment, int aside);
+static void pass_times_mark_segment(VkCommandBuffer main, const struct segment *segment, int aside);
 static void timing_mark(VkCommandBuffer main, const struct segment *segment, int aside, int outside);
+static void timing_outside_owner(const char *owner);
+static void timing_early(VkCommandBuffer early, int end);
+static int timing_on(void);
 
 /* the barrier after a write to an image, or (vertex_read) to what a vertex
 stage reads */
@@ -2594,6 +2608,7 @@ static VkCommandBuffer early_commands_begun(void)
 		barrier(vk.slot->early, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
 			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
 		vk.early_recording = 1;
+		timing_early(vk.slot->early, 0);
 	}
 	return vk.slot->early;
 }
@@ -3157,6 +3172,7 @@ static void segments_play(void)
 			if (segment->transfer > vk.transfers_played)
 				vk.transfers_played = segment->transfer;
 			pass_times_mark(main, segment->owner ? segment->owner : "outside passes");
+			timing_outside_owner(segment->owner);
 			timing_mark(main, NULL, 0, 1);
 			continue;
 		}
@@ -3174,7 +3190,7 @@ static void segments_play(void)
 				{
 					pass_play(main, between, between);
 					vk.statistics.passes_aside++;
-					pass_times_mark(main, pass_times_label(aside, 1));
+					pass_times_mark_segment(main, aside, 1);
 					timing_mark(main, aside, 1, 0);
 				}
 				else
@@ -3183,17 +3199,18 @@ static void segments_play(void)
 					if (aside->transfer > vk.transfers_played)
 						vk.transfers_played = aside->transfer;
 					pass_times_mark(main, aside->owner ? aside->owner : "outside passes");
+					timing_outside_owner(aside->owner);
 					timing_mark(main, NULL, 0, 1);
 				}
 			}
 			pass_play(main, index, last);
-			pass_times_mark(main, pass_times_label(segment, 0));
+			pass_times_mark_segment(main, segment, 0);
 			timing_mark(main, segment, 0, 0);
 			index = last;
 			continue;
 		}
 		pass_play(main, index, index);
-		pass_times_mark(main, pass_times_label(segment, 0));
+		pass_times_mark_segment(main, segment, 0);
 		timing_mark(main, segment, 0, 0);
 	}
 	vk.segment_count = 0;
@@ -3231,6 +3248,7 @@ static void direct_outside_mark(void)
 		return;
 	vk.direct_outside = 0;
 	pass_times_mark(vk.slot->main, vk.direct_outside_owner ? vk.direct_outside_owner : "outside passes");
+	timing_outside_owner(vk.direct_outside_owner);
 	timing_mark(vk.slot->main, NULL, 0, 1);
 }
 
@@ -3583,8 +3601,9 @@ static int pass_times_owned(const char *label)
 
 void xgpu_vulkan_pass_owner(const char *owner)
 {
-	/* (kept only while the passes are timed) */
-	if (host_pass_times)
+	/* (kept only while the passes are timed, by debug.pass_times or for a
+	caller: xgpu_vulkan_timing_*) */
+	if (host_pass_times || timing_on() || !owner)
 		vk.pass_owner = owner;
 }
 
@@ -3598,7 +3617,7 @@ void xgpu_vulkan_pass_category(uint32_t category)
 	pass going on under the new one) */
 	if (host_pass_times && !vk.deferred && vk.pass_active && !vk.direct_pass.owner)
 	{
-		pass_times_mark(vk.slot->main, pass_times_label(&vk.direct_pass, 0));
+		pass_times_mark_segment(vk.slot->main, &vk.direct_pass, 0);
 		vk.direct_pass.category = value;
 	}
 	vk.pass_category = value;
@@ -3726,6 +3745,15 @@ void xgpu_vulkan_pass_times_follow(int frames)
 #endif
 }
 
+/* whether a labelled pass_times_mark now would write a timestamp: only on a
+timed frame whose start was marked, with room left (so a pass's label is
+built only then: pass_times_mark_segment) */
+static int pass_times_due(void)
+{
+	return host_pass_times && !pass_times.pending && pass_times.used && pass_times.frame == vk.frame &&
+		pass_times.used < PASS_TIMES_MAXIMUM;
+}
+
 /* a timestamp in the main command buffer, after the work label names (NULL:
 a submission's start, which begins the frame's timing on a timed frame) */
 static void pass_times_mark(VkCommandBuffer main, const char *label)
@@ -3739,7 +3767,7 @@ static void pass_times_mark(VkCommandBuffer main, const char *label)
 		vkResetQueryPool(vk.device, pass_times.pool, 0, PASS_TIMES_MAXIMUM);
 		pass_times.frame = vk.frame;
 	}
-	if (!pass_times.used && label)
+	if (label && !pass_times_due())
 		return;
 	if (pass_times.frame != vk.frame || pass_times.used >= PASS_TIMES_MAXIMUM)
 		return;
@@ -3787,6 +3815,14 @@ static const char *pass_times_label(const struct segment *segment, int aside)
 		segment->area.extent.height, segment->color.image ? " colour" : "", segment->depth.image ? " depth" : "",
 		image && image->description.samples > 1 ? " msaa" : "", segment->ended_by ? segment->ended_by : "?");
 	return label;
+}
+
+/* a timestamp after a pass, labelled by pass_times_label only when it will be
+written (the label's formatting was every pass's cost with debug.pass_times off) */
+static void pass_times_mark_segment(VkCommandBuffer main, const struct segment *segment, int aside)
+{
+	if (pass_times_due())
+		pass_times_mark(main, pass_times_label(segment, aside));
 }
 
 static void pass_times_frame_end(void)
@@ -3909,14 +3945,29 @@ a draw's time is its own, without the overlap, and the frame drawn so is
 slower than it is untimed (its passes' times are those of the frame drawn
 so); a tiler's draws are binned and shaded at the pass's end, so their
 timestamps say little. HALO_VULKAN_TIMING_DRAWS=0 times the passes alone
-(the frame drawn as untimed; the replay's subtraction needs no more). */
+(the frame drawn as untimed; the replay's subtraction needs no more).
+
+The early commands (the ray-traced scene's builds, its skinning, the
+uploads before the draws) are a span of their own, from their start to
+their end: a pass "early commands". Named work outside passes (a kernel
+launched, xgpu_vulkan_trace; a setting's work between
+xgpu_vulkan_outside_begin and _end: "DLSS RR", "FSR"; the scene's builds,
+xgpu_vulkan_work_timed) has timestamps of its own about it, between its
+barriers, and is a pass of its own where its span lies in a piece of work
+outside passes or in the early commands: that piece split into its named
+work, in order, and the rest (barriers, copies, uploads) last under the
+piece's own name. The passes' times still sum to the frame's. The owners
+of passes (xgpu_vulkan_pass_owner) are kept while a frame is timed, and
+name its passes first ("LIGHT TRANSPORT e1_di_shade.rgen"). */
 
 #define TIMING_QUERIES 16384
-/* (room kept for the passes' timestamps) */
+/* (room kept for the passes' timestamps, and the named work's) */
 #define TIMING_PASS_ROOM 1024
+#define TIMING_WORK_ROOM 512
 #define TIMING_LABEL 64
 
-enum { TIMING_START, TIMING_PASS, TIMING_DRAW_BEFORE, TIMING_DRAW_AFTER };
+enum { TIMING_START, TIMING_PASS, TIMING_DRAW_BEFORE, TIMING_DRAW_AFTER, TIMING_EARLY_START, TIMING_EARLY_END,
+	TIMING_WORK_BEFORE, TIMING_WORK_AFTER };
 
 static struct
 {
@@ -3929,17 +3980,29 @@ static struct
 	struct
 	{
 		uint8_t what;
-		/* a draw's number; a pass's place in passes */
+		/* a draw's number; a pass's place in passes; a named work's in
+		works */
 		uint32_t index;
 	} marks[TIMING_QUERIES];
 	struct
 	{
 		char label[TIMING_LABEL];
 		uint32_t width, height;
+		/* (work outside passes, or the early commands: split by the named
+		work in it) */
+		int outside;
 	} passes[TIMING_PASS_ROOM];
 	uint32_t pass_count;
-	/* the results */
-	struct xgpu_vulkan_pass_time results[TIMING_PASS_ROOM];
+	/* the named work's names; the one begun (UINT32_MAX: none); the early
+	commands' pass being recorded (UINT32_MAX: none) */
+	char works[TIMING_WORK_ROOM][TIMING_LABEL];
+	uint32_t work_count, work_open, early_pass;
+	/* the owner of the work outside passes timing_mark marks next */
+	const char *outside_owner;
+	/* the passes' spans; the results (the spans split), and each pass's
+	place in them */
+	struct xgpu_vulkan_pass_time spans[TIMING_PASS_ROOM], results[TIMING_PASS_ROOM + TIMING_WORK_ROOM];
+	uint32_t result_of[TIMING_PASS_ROOM];
 	uint32_t *draw_pass;
 	double *draw_ms;
 	uint32_t draw_count, draw_capacity;
@@ -3947,6 +4010,11 @@ static struct
 } timing;
 
 static int timing_write(VkCommandBuffer commands, uint8_t what, uint32_t index);
+
+static int timing_on(void)
+{
+	return timing.active;
+}
 
 int xgpu_vulkan_timing_begin(void)
 {
@@ -3969,6 +4037,9 @@ int xgpu_vulkan_timing_begin(void)
 	vkResetQueryPool(vk.device, timing.pool, 0, TIMING_QUERIES);
 	timing.used = 0;
 	timing.pass_count = 0;
+	timing.work_count = 0;
+	timing.work_open = timing.early_pass = UINT32_MAX;
+	timing.outside_owner = NULL;
 	timing.draw = UINT32_MAX;
 	timing.done = 0;
 	timing.draws_off = getenv("HALO_VULKAN_TIMING_DRAWS") && !atoi(getenv("HALO_VULKAN_TIMING_DRAWS"));
@@ -4010,12 +4081,65 @@ static void timing_draw_mark(VkCommandBuffer commands, int after)
 		timing_write(commands, TIMING_DRAW_AFTER, timing.draw);
 }
 
+void xgpu_vulkan_work_timed(VkCommandBuffer commands, const char *name, int after)
+{
+	if (!timing.active)
+		return;
+	if (after)
+	{
+		if (timing.work_open != UINT32_MAX)
+			timing_write(commands, TIMING_WORK_AFTER, timing.work_open);
+		timing.work_open = UINT32_MAX;
+		return;
+	}
+	/* (one at a time: one begun and not ended has no span) */
+	timing.work_open = UINT32_MAX;
+	if (!name || timing.work_count >= TIMING_WORK_ROOM || !timing_write(commands, TIMING_WORK_BEFORE, timing.work_count))
+		return;
+	if (vk.pass_owner && strcmp(vk.pass_owner, name))
+		snprintf(timing.works[timing.work_count], TIMING_LABEL, "%s %s", vk.pass_owner, name);
+	else
+		snprintf(timing.works[timing.work_count], TIMING_LABEL, "%s", name);
+	timing.work_open = timing.work_count++;
+}
+
+/* (the early commands begun, after their first barrier, or ended, after
+their last: their span a pass of its own) */
+static void timing_early(VkCommandBuffer early, int end)
+{
+	if (!timing.active)
+		return;
+	if (end)
+	{
+		if (timing.early_pass != UINT32_MAX)
+			timing_write(early, TIMING_EARLY_END, timing.early_pass);
+		timing.early_pass = UINT32_MAX;
+		return;
+	}
+	timing.early_pass = UINT32_MAX;
+	if (timing.pass_count >= TIMING_PASS_ROOM || !timing_write(early, TIMING_EARLY_START, timing.pass_count))
+		return;
+	snprintf(timing.passes[timing.pass_count].label, TIMING_LABEL, "early commands");
+	timing.passes[timing.pass_count].width = timing.passes[timing.pass_count].height = 0;
+	timing.passes[timing.pass_count].outside = 1;
+	timing.early_pass = timing.pass_count++;
+}
+
+/* (the work outside passes timing_mark marks next: the setting that owns
+it, NULL none) */
+static void timing_outside_owner(const char *owner)
+{
+	timing.outside_owner = owner;
+}
+
 /* (segments_play) a submission's start (segment NULL, outside 0), or the
 end of a pass (segment) or of work outside passes (outside) */
 static void timing_mark(VkCommandBuffer main, const struct segment *segment, int aside, int outside)
 {
 	const struct xgpu_vulkan_image *image;
+	const char *owner = timing.outside_owner;
 
+	timing.outside_owner = NULL;
 	if (!timing.active)
 		return;
 	if (!segment && !outside)
@@ -4025,15 +4149,17 @@ static void timing_mark(VkCommandBuffer main, const struct segment *segment, int
 	}
 	if (timing.pass_count >= TIMING_PASS_ROOM || !timing_write(main, TIMING_PASS, timing.pass_count))
 		return;
+	timing.passes[timing.pass_count].outside = outside;
 	if (outside)
 	{
-		snprintf(timing.passes[timing.pass_count].label, TIMING_LABEL, "outside passes");
+		snprintf(timing.passes[timing.pass_count].label, TIMING_LABEL, "%s%soutside passes", owner ? owner : "",
+			owner ? " " : "");
 		timing.passes[timing.pass_count].width = timing.passes[timing.pass_count].height = 0;
 	}
 	else
 	{
 		image = segment->color.image ? segment->color.image : segment->depth.image;
-		/* (a setting's pass named by its owner first, where the passes' owners are kept: HALO_PASS_TIMES) */
+		/* (a setting's pass named by its owner first) */
 		snprintf(timing.passes[timing.pass_count].label, TIMING_LABEL, "%s%s%s%ux%u%s%s%s",
 			segment->owner ? segment->owner : "", segment->owner ? " " : "", aside ? "aside " : "pass ",
 			segment->area.extent.width, segment->area.extent.height, segment->color.image ? " colour" : "",
@@ -4056,9 +4182,10 @@ static void timing_frame_end(void)
 int xgpu_vulkan_timing_wait(double seconds, struct xgpu_vulkan_timing *result)
 {
 	static uint64_t times[TIMING_QUERIES][2];
+	static uint32_t work_before[TIMING_WORK_ROOM], work_after[TIMING_WORK_ROOM], early_start[TIMING_PASS_ROOM];
 	uint64_t mask = vk.timestamp_bits >= 64 ? UINT64_MAX : (UINT64_C(1) << vk.timestamp_bits) - 1, first = 0, previous = 0;
 	double period = (double)vk.properties.limits.timestampPeriod * 1e-6, frame = 0.0, waited = 0.0;
-	uint32_t index, pass, draws = 0;
+	uint32_t index, pass, work, count, draws = 0;
 	int have_first = 0, have_previous = 0;
 	VkResult status;
 
@@ -4077,7 +4204,10 @@ int xgpu_vulkan_timing_wait(double seconds, struct xgpu_vulkan_timing *result)
 			return 0;
 		for (index = 0; index < timing.used && ready; index++)
 		{
-			if ((timing.marks[index].what == TIMING_START || timing.marks[index].what == TIMING_PASS) && !times[index][1])
+			uint8_t what = timing.marks[index].what;
+
+			if ((what == TIMING_START || what == TIMING_PASS || what == TIMING_EARLY_START || what == TIMING_EARLY_END) &&
+				!times[index][1])
 				ready = 0;
 		}
 		if (ready)
@@ -4091,32 +4221,108 @@ int xgpu_vulkan_timing_wait(double seconds, struct xgpu_vulkan_timing *result)
 			waited += 0.0002;
 		}
 	}
-	/* the passes: each from the timestamp before it, in its submission */
+	/* (the frame's first timestamp: its first submission's start, or the
+	early commands' that submission runs before it) */
 	for (index = 0; index < timing.used; index++)
 	{
-		if (timing.marks[index].what == TIMING_START)
+		uint8_t what = timing.marks[index].what;
+
+		if ((what == TIMING_START || what == TIMING_EARLY_START) &&
+			(!have_first || ((times[index][0] - first) & mask) > (mask >> 1)))
 		{
-			if (!have_first)
-			{
-				first = times[index][0];
-				have_first = 1;
-			}
+			first = times[index][0];
+			have_first = 1;
+		}
+	}
+	for (pass = 0; pass < timing.pass_count; pass++)
+	{
+		memset(&timing.spans[pass], 0, sizeof(timing.spans[pass]));
+		timing.spans[pass].kind = timing.passes[pass].label;
+		timing.spans[pass].width = timing.passes[pass].width;
+		timing.spans[pass].height = timing.passes[pass].height;
+		early_start[pass] = UINT32_MAX;
+	}
+	/* the passes: each from the timestamp before it, in its submission; the
+	early commands', from their start to their end */
+	for (index = 0; index < timing.used; index++)
+	{
+		uint8_t what = timing.marks[index].what;
+
+		pass = timing.marks[index].index;
+		if (what == TIMING_EARLY_START)
+		{
+			early_start[pass] = index;
+			continue;
+		}
+		if (what == TIMING_EARLY_END)
+		{
+			if (early_start[pass] == UINT32_MAX)
+				continue;
+			timing.spans[pass].start_ms = (double)((times[early_start[pass]][0] - first) & mask) * period;
+			timing.spans[pass].end_ms = (double)((times[index][0] - first) & mask) * period;
+			timing.spans[pass].ms = (double)((times[index][0] - times[early_start[pass]][0]) & mask) * period;
+			frame += timing.spans[pass].ms;
+			continue;
+		}
+		if (what == TIMING_START)
+		{
 			previous = times[index][0];
 			have_previous = 1;
 			continue;
 		}
-		if (timing.marks[index].what != TIMING_PASS || !have_previous)
+		if (what != TIMING_PASS || !have_previous)
 			continue;
-		pass = timing.marks[index].index;
-		timing.results[pass].kind = timing.passes[pass].label;
-		timing.results[pass].width = timing.passes[pass].width;
-		timing.results[pass].height = timing.passes[pass].height;
-		timing.results[pass].draws = 0;
-		timing.results[pass].start_ms = (double)((previous - first) & mask) * period;
-		timing.results[pass].end_ms = (double)((times[index][0] - first) & mask) * period;
-		timing.results[pass].ms = (double)((times[index][0] - previous) & mask) * period;
-		frame += timing.results[pass].ms;
+		timing.spans[pass].start_ms = (double)((previous - first) & mask) * period;
+		timing.spans[pass].end_ms = (double)((times[index][0] - first) & mask) * period;
+		timing.spans[pass].ms = (double)((times[index][0] - previous) & mask) * period;
+		frame += timing.spans[pass].ms;
 		previous = times[index][0];
+	}
+	/* the named work's timestamps (UINT32_MAX: none) */
+	for (work = 0; work < timing.work_count; work++)
+		work_before[work] = work_after[work] = UINT32_MAX;
+	for (index = 0; index < timing.used; index++)
+	{
+		work = timing.marks[index].index;
+		if (work >= timing.work_count || !times[index][1])
+			continue;
+		if (timing.marks[index].what == TIMING_WORK_BEFORE)
+			work_before[work] = index;
+		else if (timing.marks[index].what == TIMING_WORK_AFTER)
+			work_after[work] = index;
+	}
+	/* the results: each pass as it is, but work outside passes (and the
+	early commands) split into the named work its span holds, in order (a
+	piece's work is in one command buffer, recorded in the order it runs),
+	and the rest under its own name, last */
+	count = 0;
+	for (pass = 0; pass < timing.pass_count; pass++)
+	{
+		const struct xgpu_vulkan_pass_time *span = &timing.spans[pass];
+		double rest = span->ms;
+
+		for (work = 0; timing.passes[pass].outside && work < timing.work_count; work++)
+		{
+			struct xgpu_vulkan_pass_time *named = &timing.results[count];
+			double start, end;
+
+			if (work_before[work] == UINT32_MAX || work_after[work] == UINT32_MAX)
+				continue;
+			start = (double)((times[work_before[work]][0] - first) & mask) * period;
+			end = (double)((times[work_after[work]][0] - first) & mask) * period;
+			if (start < span->start_ms || end > span->end_ms || end < start)
+				continue;
+			memset(named, 0, sizeof(*named));
+			named->kind = timing.works[work];
+			named->start_ms = start;
+			named->end_ms = end;
+			named->ms = (double)((times[work_after[work]][0] - times[work_before[work]][0]) & mask) * period;
+			rest -= named->ms;
+			count++;
+		}
+		timing.results[count] = *span;
+		timing.results[count].ms = rest;
+		timing.result_of[pass] = count++;
 	}
 	/* the draws: each its own time, in the pass whose span holds its end */
 	for (index = 0; index + 1 < timing.used; index++)
@@ -4157,22 +4363,23 @@ int xgpu_vulkan_timing_wait(double seconds, struct xgpu_vulkan_timing *result)
 		end = (double)((times[index + 1][0] - first) & mask) * period;
 		for (pass = 0; pass < timing.pass_count; pass++)
 		{
-			if (end > timing.results[pass].start_ms && end <= timing.results[pass].end_ms)
+			if (!timing.passes[pass].outside && end > timing.spans[pass].start_ms && end <= timing.spans[pass].end_ms)
 			{
 				if (timing.draw_pass[draw] == UINT32_MAX)
-					timing.results[pass].draws++;
-				timing.draw_pass[draw] = pass;
+					timing.results[timing.result_of[pass]].draws++;
+				timing.draw_pass[draw] = timing.result_of[pass];
 				break;
 			}
 		}
 	}
 	snprintf(timing.note, sizeof(timing.note), "Vulkan timestamps at the bottom of the pipeline about each draw "
 		"(period %.3f ns, %u valid bits): overlapping draws are drawn one after another, so a draw's ms is its own "
-		"and the timed frame is slower than untimed; a tiler's draws are shaded at the pass's end",
+		"and the timed frame is slower than untimed; a tiler's draws are shaded at the pass's end. Named work outside "
+		"passes (kernels launched, DLSS RR, the scene's builds) timed about each; the early commands a pass",
 		(double)vk.properties.limits.timestampPeriod, vk.timestamp_bits);
 	result->frame_ms = frame;
 	result->passes = timing.results;
-	result->pass_count = timing.pass_count;
+	result->pass_count = count;
 	result->draw_pass = timing.draw_pass;
 	result->draw_ms = timing.draw_ms;
 	result->draw_count = draws;
@@ -4802,6 +5009,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 		free(image);
 		return NULL;
 	}
+	image->storage = (info.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
 	vkGetImageMemoryRequirements(vk.device, image->image, &requirements);
 	if (!(image->transient ? memory_transient(&requirements, &image->memory) :
 		memory_own(description) ? memory_of_its_own(&requirements, &image->memory) :
@@ -5270,6 +5478,10 @@ void xgpu_vulkan_image_copy_rectangle(struct xgpu_vulkan_image *source, uint32_t
 	image_transfer_done(commands, destination, source);
 }
 
+/* (xgpu_vulkan_trace's) the kernel whose launch xgpu_vulkan_outside_begin
+begins, its timed work's name (NULL: the owner's) */
+static const char *outside_kernel;
+
 /* display.temporal_aa "fsr"'s work (xgpu_vulkan_fsr.c): compute passes,
 copies and a blit outside the passes, between barriers as wide as the
 replay's (inspect_after): what came before done, what comes after waiting.
@@ -5295,11 +5507,15 @@ VkCommandBuffer xgpu_vulkan_outside_begin(struct xgpu_vulkan_image *const *read,
 	vk.transfer_unnumbered = 1;
 	barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 		VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+	/* (timed for a caller as its own, between the barriers: named by the
+	kernel launched, else by the setting that owns it) */
+	xgpu_vulkan_work_timed(commands, outside_kernel ? outside_kernel : vk.pass_owner, 0);
 	return commands;
 }
 
 void xgpu_vulkan_outside_end(VkCommandBuffer commands)
 {
+	xgpu_vulkan_work_timed(commands, NULL, 1);
 	barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 		VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 	/* (the draws after it bind their state again: the compute pipelines
@@ -5317,6 +5533,11 @@ VkImage xgpu_vulkan_image_handle(const struct xgpu_vulkan_image *image)
 VkImageView xgpu_vulkan_image_view(const struct xgpu_vulkan_image *image)
 {
 	return image ? image->sampled : VK_NULL_HANDLE;
+}
+
+int xgpu_vulkan_image_storage(const struct xgpu_vulkan_image *image)
+{
+	return image && image->storage;
 }
 
 VkFormat xgpu_vulkan_image_format(const struct xgpu_vulkan_image *image)
@@ -6428,6 +6649,82 @@ bounds the driver's memory of the compiles at once. (A pipeline cache
 needs no lock of ours: Vulkan synchronizes one not made externally
 synchronized.) */
 #define PIPELINE_WORKERS_MOST 16
+/* HALO_VK_PIPELINE_STATS=1 (a diagnostic): the driver's own statistics of
+each light-transport kernel's pipeline as it is made (registers, spills,
+instruction counts: VK_KHR_pipeline_executable_properties), one log line an
+executable. How a kernel's code shape changes what the compiler builds
+(~/dev/rt2-nsight-findings.md, "the compiler cliff") */
+const char *xgpu_vulkan_lt_kernel_name(VkShaderModule module);
+static struct
+{
+	int on;
+	PFN_vkGetPipelineExecutablePropertiesKHR properties;
+	PFN_vkGetPipelineExecutableStatisticsKHR statistics;
+} pipeline_stats;
+
+static void pipeline_stats_log(VkPipeline pipeline, const char *name)
+{
+	VkPipelineExecutablePropertiesKHR executables[8];
+	VkPipelineInfoKHR info;
+	uint32_t count = 8, index;
+
+	if (!pipeline_stats.on || !pipeline || !name)
+		return;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
+	info.pipeline = pipeline;
+	for (index = 0; index < count; index++)
+	{
+		memset(&executables[index], 0, sizeof(executables[index]));
+		executables[index].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
+	}
+	if (pipeline_stats.properties(vk.device, &info, &count, executables) < 0 || !count)
+	{
+		host_logf(HOST_LOG_WARN, "pipeline stats: %s: the driver gives none", name);
+		return;
+	}
+	for (index = 0; index < count; index++)
+	{
+		VkPipelineExecutableStatisticKHR statistics[32];
+		VkPipelineExecutableInfoKHR executable;
+		uint32_t many = 32, at;
+		char line[2048];
+		size_t used;
+
+		memset(&executable, 0, sizeof(executable));
+		executable.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR;
+		executable.pipeline = pipeline;
+		executable.executableIndex = index;
+		for (at = 0; at < many; at++)
+		{
+			memset(&statistics[at], 0, sizeof(statistics[at]));
+			statistics[at].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+		}
+		if (pipeline_stats.statistics(vk.device, &executable, &many, statistics) < 0)
+			continue;
+		used = (size_t)snprintf(line, sizeof(line), "pipeline stats: %s [%s, subgroup %u]", name,
+			executables[index].name, executables[index].subgroupSize);
+		for (at = 0; at < many && used < sizeof(line); at++)
+		{
+			const VkPipelineExecutableStatisticKHR *statistic = &statistics[at];
+
+			if (statistic->format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR)
+				used += (size_t)snprintf(line + used, sizeof(line) - used, "; %s=%u", statistic->name,
+					statistic->value.b32);
+			else if (statistic->format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR)
+				used += (size_t)snprintf(line + used, sizeof(line) - used, "; %s=%lld", statistic->name,
+					(long long)statistic->value.i64);
+			else if (statistic->format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR)
+				used += (size_t)snprintf(line + used, sizeof(line) - used, "; %s=%llu", statistic->name,
+					(unsigned long long)statistic->value.u64);
+			else
+				used += (size_t)snprintf(line + used, sizeof(line) - used, "; %s=%g", statistic->name,
+					statistic->value.f64);
+		}
+		host_logf(HOST_LOG_WARN, "%s", line);
+	}
+}
+
 static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *description,
 	VkResult *result, double *elapsed);
 static struct
@@ -6853,8 +7150,12 @@ static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *
 	{
 		host_load_trace("vulkan.pipeline.driver.begin", "hash=%08x", description_hash(description));
 		started = seconds_now();
+		if (pipeline_stats.on && xgpu_vulkan_lt_kernel_name(description->pixel_shader))
+			info.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 		*result = vkCreateGraphicsPipelines(vk.device, vk.pipeline_cache, 1, &info, NULL, &pipeline);
 		*elapsed = seconds_now() - started;
+		if (*result == VK_SUCCESS)
+			pipeline_stats_log(pipeline, xgpu_vulkan_lt_kernel_name(description->pixel_shader));
 		host_load_trace("vulkan.pipeline.driver.end", "hash=%08x result=%d", description_hash(description), *result);
 	}
 	else
@@ -7388,7 +7689,7 @@ static void pass_end_body(void)
 	{
 		vkCmdEndRendering(vk.slot->main);
 		pass_barrier(vk.slot->main);
-		pass_times_mark(vk.slot->main, pass_times_label(&vk.direct_pass, 0));
+		pass_times_mark_segment(vk.slot->main, &vk.direct_pass, 0);
 		timing_mark(vk.slot->main, &vk.direct_pass, 0, 0);
 	}
 	vk.pass_active = 0;
@@ -8960,7 +9261,10 @@ until it is made. Its shader binding table holds the raygen group alone: the
 kernel traces no ray of the pipeline's own (its rays are ray queries), so the
 miss, hit and callable tables are empty. */
 
-#define TRACE_KERNELS 8
+/* (the kernels' slots: the bounce's, the grid's (its mark and list too),
+the reflections', the direct light's four; a reload's take the slot of the
+longest unused) */
+#define TRACE_KERNELS 12
 #define TRACE_POOLS 8
 #define TRACE_POOL_SETS 16
 
@@ -8990,6 +9294,8 @@ static struct
 	PFN_vkCreateRayTracingPipelinesKHR create_pipelines;
 	PFN_vkGetRayTracingShaderGroupHandlesKHR group_handles;
 	PFN_vkCmdTraceRaysKHR trace_rays;
+	PFN_vkCmdTraceRaysIndirectKHR trace_rays_indirect;
+	PFN_vkCmdUpdateBuffer update_buffer;
 	PFN_vkGetBufferDeviceAddress buffer_address;
 	PFN_vkDestroyPipeline destroy_pipeline;
 	uint32_t handle_size, handle_alignment, base_alignment;
@@ -9005,7 +9311,24 @@ static struct
 		uint64_t serial;
 	} pools[TRACE_POOLS];
 	int pool;
+	/* the work lists (xgpu_vulkan_trace's list, lt/e1.frag's work_list:
+	TRACE_LIST_HEAD words of the two lists' launches, then room items),
+	made at the first MARK (else a stand-in of the head alone, which set 5's
+	binding 2 names for the kernels that read no list), its address */
+	VkBuffer list;
+	VkDeviceMemory list_memory;
+	VkDeviceAddress list_address;
+	uint32_t list_room;
+	int list_failed;
 } trace;
+
+/* (device creation's: the indirect launch's feature enabled, and the raygen
+stage's subgroups' ballots: xgpu_vulkan_trace_lists) */
+static int trace_indirect_enabled, trace_raygen_ballots;
+
+/* (the work lists' head: the front list's launch, VkTraceRaysIndirectCommandKHR
+in words 0-2, the back list's in 4-6; lt/e1.frag's WORK_LIST_ITEMS) */
+#define TRACE_LIST_HEAD 8u
 
 /* (device creation's) the functions and the pipelines' properties; FALSE
 where the device only takes the reorder's hint (no reordering: nothing to
@@ -9023,6 +9346,9 @@ static int trace_create(const VkPhysicalDeviceRayTracingPipelinePropertiesKHR *p
 	trace.group_handles = (PFN_vkGetRayTracingShaderGroupHandlesKHR)vkGetDeviceProcAddr(vk.device,
 		"vkGetRayTracingShaderGroupHandlesKHR");
 	trace.trace_rays = (PFN_vkCmdTraceRaysKHR)vkGetDeviceProcAddr(vk.device, "vkCmdTraceRaysKHR");
+	trace.trace_rays_indirect = trace_indirect_enabled ?
+		(PFN_vkCmdTraceRaysIndirectKHR)vkGetDeviceProcAddr(vk.device, "vkCmdTraceRaysIndirectKHR") : NULL;
+	trace.update_buffer = (PFN_vkCmdUpdateBuffer)vkGetDeviceProcAddr(vk.device, "vkCmdUpdateBuffer");
 	trace.buffer_address = (PFN_vkGetBufferDeviceAddress)vkGetDeviceProcAddr(vk.device, "vkGetBufferDeviceAddress");
 	trace.destroy_pipeline = (PFN_vkDestroyPipeline)vkGetDeviceProcAddr(vk.device, "vkDestroyPipeline");
 	trace.handle_size = properties->shaderGroupHandleSize;
@@ -9037,10 +9363,10 @@ static int trace_create(const VkPhysicalDeviceRayTracingPipelinePropertiesKHR *p
 
 /* (layouts_make's) the outputs' set and the kernels' pipeline layout: the
 draws' sets (0 to 4), the outputs' (5: binding 0 the targets, 1 the records,
-xgpu_vulkan_trace's), the origin pushed */
+2 the work lists, xgpu_vulkan_trace's), the origin, list and room pushed */
 static int trace_layouts_make(const VkDescriptorSetLayout draws[5])
 {
-	VkDescriptorSetLayoutBinding outputs[2];
+	VkDescriptorSetLayoutBinding outputs[3];
 	VkDescriptorSetLayoutCreateInfo info;
 	VkDescriptorSetLayout sets[6];
 	VkPipelineLayoutCreateInfo layout;
@@ -9054,9 +9380,13 @@ static int trace_layouts_make(const VkDescriptorSetLayout draws[5])
 	outputs[1] = outputs[0];
 	outputs[1].binding = 1;
 	outputs[1].descriptorCount = 1;
+	/* (the work lists: xgpu_vulkan_trace's list) */
+	outputs[2] = outputs[1];
+	outputs[2].binding = 2;
+	outputs[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	info.bindingCount = 2;
+	info.bindingCount = 3;
 	info.pBindings = outputs;
 	if (!check(vkCreateDescriptorSetLayout(vk.device, &info, NULL, &trace.outputs_layout), "vkCreateDescriptorSetLayout"))
 		return 0;
@@ -9064,7 +9394,8 @@ static int trace_layouts_make(const VkDescriptorSetLayout draws[5])
 	sets[5] = trace.outputs_layout;
 	memset(&origin, 0, sizeof(origin));
 	origin.stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
-	origin.size = 2 * sizeof(int32_t);
+	/* (the origin, the list and the lists' room: xgpu_vulkan_trace's) */
+	origin.size = 4 * sizeof(int32_t);
 	memset(&layout, 0, sizeof(layout));
 	layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
 	layout.setLayoutCount = 6;
@@ -9112,12 +9443,16 @@ static void *trace_kernel_make(void *argument)
 	/* (no traceRayEXT: its rays are ray queries) */
 	info.maxPipelineRayRecursionDepth = 0;
 	info.layout = trace.layout;
+	if (pipeline_stats.on)
+		info.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 	if (trace.create_pipelines(vk.device, VK_NULL_HANDLE, vk.pipeline_cache, 1, &info, NULL, &kernel->pipeline) !=
 		VK_SUCCESS)
 	{
 		kernel->pipeline = VK_NULL_HANDLE;
 		goto done;
 	}
+	pipeline_stats_log(kernel->pipeline, xgpu_vulkan_lt_kernel_name(kernel->module) ? xgpu_vulkan_lt_kernel_name(
+		kernel->module) : "raygen");
 	/* (the table: the handle at the first address of the base alignment in
 	it) */
 	memset(&buffer, 0, sizeof(buffer));
@@ -9266,7 +9601,8 @@ static VkDescriptorSet trace_outputs_set(struct xgpu_vulkan_image *const outputs
 {
 	uint64_t serial = vk.serial, completed = completed_serial();
 	VkDescriptorImageInfo images[4];
-	VkWriteDescriptorSet write[2];
+	VkDescriptorBufferInfo lists;
+	VkWriteDescriptorSet write[3];
 	VkDescriptorSetAllocateInfo allocate;
 	VkDescriptorSet set = VK_NULL_HANDLE;
 	int attempt, index;
@@ -9285,16 +9621,18 @@ static VkDescriptorSet trace_outputs_set(struct xgpu_vulkan_image *const outputs
 
 				if (!trace.pools[at].pool)
 				{
-					VkDescriptorPoolSize size;
+					VkDescriptorPoolSize sizes[2];
 					VkDescriptorPoolCreateInfo info;
 
-					size.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-					size.descriptorCount = TRACE_POOL_SETS * 4;
+					sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+					sizes[0].descriptorCount = TRACE_POOL_SETS * 4;
+					sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+					sizes[1].descriptorCount = TRACE_POOL_SETS;
 					memset(&info, 0, sizeof(info));
 					info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 					info.maxSets = TRACE_POOL_SETS;
-					info.poolSizeCount = 1;
-					info.pPoolSizes = &size;
+					info.poolSizeCount = 2;
+					info.pPoolSizes = sizes;
 					if (vkCreateDescriptorPool(vk.device, &info, NULL, &trace.pools[at].pool) != VK_SUCCESS)
 					{
 						trace.pools[at].pool = VK_NULL_HANDLE;
@@ -9344,8 +9682,100 @@ static VkDescriptorSet trace_outputs_set(struct xgpu_vulkan_image *const outputs
 	write[1].dstBinding = 1;
 	write[1].descriptorCount = 1;
 	write[1].pImageInfo = &images[3];
-	vkUpdateDescriptorSets(vk.device, 2, write, 0, NULL);
+	/* (the work lists, or their stand-in: xgpu_vulkan_trace made one) */
+	lists.buffer = trace.list;
+	lists.offset = 0;
+	lists.range = VK_WHOLE_SIZE;
+	write[2] = write[1];
+	write[2].dstBinding = 2;
+	write[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	write[2].pImageInfo = NULL;
+	write[2].pBufferInfo = &lists;
+	vkUpdateDescriptorSets(vk.device, 3, write, 0, NULL);
 	return set;
+}
+
+int xgpu_vulkan_trace_lists(void)
+{
+	return vk.capabilities.ray_reorder && trace.layout && trace.trace_rays_indirect && trace.update_buffer &&
+		trace_raygen_ballots && !trace.list_failed;
+}
+
+/* (xgpu_vulkan_trace's) the work lists with room items (0: the head alone,
+a stand-in), made where they have less (a larger room asked again: the old
+let go of once no submission uses it, as images are) */
+static int trace_list_room(uint32_t room)
+{
+	VkBufferCreateInfo info;
+	VkMemoryRequirements requirements;
+	VkMemoryAllocateFlagsInfo flags;
+	VkMemoryAllocateInfo allocate;
+	VkBufferDeviceAddressInfo address;
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VkDeviceMemory memory = VK_NULL_HANDLE;
+	int type;
+
+	if (trace.list && trace.list_room >= room)
+		return 1;
+	if (trace.list_failed)
+		return 0;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	info.size = ((VkDeviceSize)TRACE_LIST_HEAD + room) * sizeof(uint32_t);
+	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+		VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (vkCreateBuffer(vk.device, &info, NULL, &buffer) != VK_SUCCESS)
+		goto failed;
+	vkGetBufferMemoryRequirements(vk.device, buffer, &requirements);
+	type = memory_type(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+	if (type < 0)
+		goto failed;
+	memset(&flags, 0, sizeof(flags));
+	flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+	flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+	memset(&allocate, 0, sizeof(allocate));
+	allocate.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	allocate.pNext = &flags;
+	allocate.allocationSize = requirements.size;
+	allocate.memoryTypeIndex = (uint32_t)type;
+	if (vkAllocateMemory(vk.device, &allocate, NULL, &memory) != VK_SUCCESS)
+	{
+		memory = VK_NULL_HANDLE;
+		goto failed;
+	}
+	if (vkBindBufferMemory(vk.device, buffer, memory, 0) != VK_SUCCESS)
+		goto failed;
+	/* (the old lists: let go of once the GPU is done with every submission
+	that may use them, this one's last) */
+	if (trace.list)
+	{
+		struct garbage old;
+
+		memset(&old, 0, sizeof(old));
+		old.kind = _garbage_buffer;
+		old.serial = vk.serial;
+		old.buffer = trace.list;
+		old.memory.memory = trace.list_memory;
+		garbage_add(&old);
+		trace.list = VK_NULL_HANDLE;
+	}
+	memset(&address, 0, sizeof(address));
+	address.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+	address.buffer = buffer;
+	trace.list = buffer;
+	trace.list_memory = memory;
+	trace.list_address = trace.buffer_address(vk.device, &address);
+	trace.list_room = room;
+	return 1;
+failed:
+	if (buffer)
+		vkDestroyBuffer(vk.device, buffer, NULL);
+	if (memory)
+		vkFreeMemory(vk.device, memory, NULL);
+	trace.list_failed = 1;
+	host_logf(HOST_LOG_WARN, "vulkan: the raygen kernels' work lists cannot be made: their work launched whole");
+	return 0;
 }
 
 int xgpu_vulkan_trace_ready(VkShaderModule raygen)
@@ -9378,8 +9808,15 @@ int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *work)
 	uint32_t offsets[2], reads = 0, writes = 0;
 	int index;
 
+	int listed = work->list == XGPU_VULKAN_TRACE_FRONT || work->list == XGPU_VULKAN_TRACE_BACK;
+
 	if (!vk.capabilities.ray_reorder || !trace.layout || !work->raygen || !(work->outputs[0] || work->records) ||
-		!work->width || !work->height)
+		work->list > XGPU_VULKAN_TRACE_BACK || (!listed && (!work->width || !work->height)))
+		return 0;
+	/* (a launch over the lists: their room the MARK's that wrote them, on a
+	device that has them) */
+	if (work->list != XGPU_VULKAN_TRACE_RECTANGLE && (!xgpu_vulkan_trace_lists() || !work->room ||
+		(listed && (!trace.list || trace.list_room != work->room))))
 		return 0;
 	for (index = 0; index < 3; index++)
 		if (work->outputs[index] && !work->outputs[index]->sampled)
@@ -9392,6 +9829,10 @@ int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *work)
 	if (!trace.stand_in && !(trace.stand_in = trace_stand_in(XGPU_VULKAN_FORMAT_RGBA16F)))
 		return 0;
 	if (!trace.stand_in_records && !(trace.stand_in_records = trace_stand_in(XGPU_VULKAN_FORMAT_RGBA32_UINT)))
+		return 0;
+	/* (the work lists (a MARK's room), else their stand-in for set 5) */
+	if (!trace_list_room(work->list == XGPU_VULKAN_TRACE_MARK ? work->room : 0) &&
+		(work->list != XGPU_VULKAN_TRACE_RECTANGLE || !trace.list))
 		return 0;
 	/* (the sets a draw of the work would bind: draw_body's) */
 	recording_begin();
@@ -9417,7 +9858,11 @@ int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *work)
 			written[writes++] = work->outputs[index];
 	if (work->records)
 		written[writes++] = work->records;
+	outside_kernel = xgpu_vulkan_lt_kernel_name(work->raygen);
+	if (!outside_kernel)
+		outside_kernel = "raygen";
 	commands = xgpu_vulkan_outside_begin(read, reads, written, writes);
+	outside_kernel = NULL;
 	vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, kernel->pipeline);
 	draws = vk.draw_set;
 	offsets[0] = offsets[1] = (uint32_t)work->uniforms.offset;
@@ -9451,9 +9896,32 @@ int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *work)
 	vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, trace.layout, XGPU_VULKAN_SET_RT_HITS, 1,
 		&hits, 0, NULL);
 	vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, trace.layout, 5, 1, &outputs, 0, NULL);
-	vkCmdPushConstants(commands, trace.layout, VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0, sizeof(work->origin), work->origin);
+	{
+		uint32_t pushed[4];
+
+		memcpy(pushed, work->origin, sizeof(work->origin));
+		pushed[2] = work->list;
+		pushed[3] = work->room;
+		vkCmdPushConstants(commands, trace.layout, VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0, sizeof(pushed), pushed);
+	}
 	memset(&none, 0, sizeof(none));
-	trace.trace_rays(commands, &kernel->raygen, &none, &none, &none, work->width, work->height, 1);
+	if (work->list == XGPU_VULKAN_TRACE_MARK)
+	{
+		/* (the lists emptied: each one's launch a count of 0 by 1 by 1; the
+		kernel's appends add to the counts after) */
+		static const uint32_t head[TRACE_LIST_HEAD] = { 0, 1, 1, 0, 0, 1, 1, 0 };
+
+		trace.update_buffer(commands, trace.list, 0, sizeof(head), head);
+		barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+			VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+	}
+	if (listed)
+		/* (the count the MARK's appends wrote: outside_begin's barrier made
+		them visible to the indirect read) */
+		trace.trace_rays_indirect(commands, &kernel->raygen, &none, &none, &none, trace.list_address +
+			(work->list == XGPU_VULKAN_TRACE_FRONT ? 0u : 4u * sizeof(uint32_t)));
+	else
+		trace.trace_rays(commands, &kernel->raygen, &none, &none, &none, work->width, work->height, 1);
 	xgpu_vulkan_outside_end(commands);
 	kernel->used = vk.serial;
 	/* (the lights written after this are written after it: draw_body's) */
@@ -9485,6 +9953,10 @@ void xgpu_vulkan_draw(const struct xgpu_vulkan_draw *draw)
 	/* (its pass ended: the comparison is outside it) */
 	inspect_after(looked);
 }
+
+/* HALO_VULKAN_HDR_SERIAL (checking display.hdr's reads: each triangle
+ordered after the one before), -1 until read */
+static int hdr_serial = -1;
 
 static void draw_body(const struct xgpu_vulkan_draw *draw)
 {
@@ -9741,7 +10213,11 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 		}
 		draw_times_draw(commands, draw, 0);
 		timing_draw_mark(commands, 0);
-		if (draw->reads_color && getenv("HALO_VULKAN_HDR_SERIAL") && draw->topology == XGPU_VULKAN_TOPOLOGY_TRIANGLES)
+		/* (HALO_VULKAN_HDR_SERIAL read once: not a scan of the environment a
+		draw) */
+		if (draw->reads_color && hdr_serial < 0)
+			hdr_serial = getenv("HALO_VULKAN_HDR_SERIAL") != NULL;
+		if (draw->reads_color && hdr_serial > 0 && draw->topology == XGPU_VULKAN_TOPOLOGY_TRIANGLES)
 		{
 			uint32_t triangle;
 
@@ -9810,6 +10286,7 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 		if (vk.early_work && !vk.passes_recorded)
 			vk.vertex_barrier_unused = 1;
+		timing_early(vk.slot->early, 1);
 		check(vkEndCommandBuffer(vk.slot->early), "vkEndCommandBuffer");
 		buffers[count++] = vk.slot->early;
 	}
@@ -9840,7 +10317,10 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 	info.pCommandBuffers = buffers;
 	info.signalSemaphoreCount = signal_semaphore ? 2 : 1;
 	info.pSignalSemaphores = signals;
+	/* (one at a time with display.frame_generation's presenting thread) */
+	xgpu_vulkan_framegen_queue_lock();
 	check(vkQueueSubmit(vk.queue, 1, &info, VK_NULL_HANDLE), "vkQueueSubmit");
+	xgpu_vulkan_framegen_queue_unlock();
 	vk.slot->ring_end = vk.ring_head;
 	vk.recording = 0;
 	vk.early_recording = 0;
@@ -9904,6 +10384,7 @@ static void swapchain_forget(void)
 
 	if (!vk.swapchain)
 		return;
+	(void)xgpu_vulkan_framegen_presented();
 	vkDeviceWaitIdle(vk.device);
 	for (index = 0; index < vk.swapchain_image_count; index++)
 	{
@@ -10615,6 +11096,11 @@ static int swapchain_make(void)
 	}
 	else if (!vk.paced && vk.present_mode == VK_PRESENT_MODE_FIFO_KHR)
 		info.minImageCount = capabilities.minImageCount > 2 ? capabilities.minImageCount : 2;
+	/* (display.frame_generation: one more, the drawn frame's, held for the
+	presenting thread while the next frame's generated one is acquired) */
+	vk.framegen_images = xgpu_vulkan_framegen_active();
+	if (vk.framegen_images)
+		info.minImageCount++;
 	if (capabilities.maxImageCount && info.minImageCount > capabilities.maxImageCount)
 		info.minImageCount = capabilities.maxImageCount;
 	if (info.minImageCount > 8)
@@ -10640,6 +11126,7 @@ static int swapchain_make(void)
 		swapchain made from it must have it to itself, and the thread's
 		calls on it, display timing's, crashed gamescope's layer on the Steam
 		Deck as the new one was made) */
+		(void)xgpu_vulkan_framegen_presented();
 		xgpu_vulkan_pacing_swapchain(VK_NULL_HANDLE);
 		vkDeviceWaitIdle(vk.device);
 		for (index = 0; index < vk.swapchain_image_count; index++)
@@ -10751,6 +11238,7 @@ void xgpu_vulkan_window_suspend(int suspended)
 		if (!vk.window_suspended && vk.surface_create)
 			host_logf(HOST_LOG_INFO, "vulkan: the app is in the background: the window's surface is let go of");
 		vk.window_suspended = 1;
+		(void)xgpu_vulkan_framegen_presented();
 		vkDeviceWaitIdle(vk.device);
 		surface_forget();
 		xgpu_vulkan_pipeline_cache_save();
@@ -11110,12 +11598,37 @@ static void present_rectangle(const struct xgpu_vulkan_image *image, int turns, 
 	rectangle_turned(turns, window_width, window_height, x, y, width, height);
 }
 
+/* (render thread) display.frame_generation's presenting thread's last
+present done, its result taken as one of this thread's would be */
+static void framegen_presented(void)
+{
+	VkResult result = xgpu_vulkan_framegen_presented();
+
+	if (result == VK_ERROR_SURFACE_LOST_KHR)
+		surface_lost("vkQueuePresentKHR");
+	else if (result == VK_ERROR_OUT_OF_DATE_KHR)
+		vk.swapchain_stale = 1;
+	else if (result != VK_SUBOPTIMAL_KHR)
+		check(result, "vkQueuePresentKHR");
+}
+
 /* the image shown in the window: letterboxed into a swapchain image
 (cleared black), then presented. 0 if nothing is presented: no surface (the
 app in the background, the window not back yet), a swapchain that cannot
-be made; the caller then submits the frame's work itself. */
-static uint64_t present(struct xgpu_vulkan_image *image, int frame)
+be made; the caller then submits the frame's work itself. how:
+PRESENT_LATER, the drawn frame after a generated one
+(display.frame_generation), its present left to the presenting thread,
+which makes it half a frame's interval after the generated one's
+(xgpu_vulkan_framegen.c); PRESENT_ENCODED, an image of the frame's last
+pass already (frame_encoded's), copied as it is; PRESENT_GENERATED, a
+generated frame, counted once presented (host_render_stream_frame_generated:
+the frames shown that the game did not draw, for its frame rates) */
+#define PRESENT_LATER 1
+#define PRESENT_ENCODED 2
+#define PRESENT_GENERATED 4
+static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 {
+	int later = (how & PRESENT_LATER) != 0, encoded = (how & PRESENT_ENCODED) != 0;
 	int trace = host_load_trace_detail_enabled();
 	VkSemaphore acquired;
 	VkCommandBuffer commands;
@@ -11139,7 +11652,7 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame)
 	window_changes();
 	/* (display.output_depth: a 16-bit frame wants a 10-bit swapchain, an
 	8-bit one the 8 bits it had; made again as that changes) */
-	if (image && (image->description.format == XGPU_VULKAN_FORMAT_RGBA16) != vk.deep_wanted)
+	if (image && !encoded && (image->description.format == XGPU_VULKAN_FORMAT_RGBA16) != vk.deep_wanted)
 	{
 		vk.deep_wanted = image->description.format == XGPU_VULKAN_FORMAT_RGBA16;
 		if (vk.swapchain)
@@ -11158,7 +11671,7 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame)
 		if (!swapchain_make())
 			return 0;
 	}
-	if (image && vk.swapchain_turns && vk.rotate)
+	if (image && !encoded && vk.swapchain_turns && vk.rotate)
 	{
 		image = present_turned(image);
 		/* (none if it could not be turned: vk.rotate is let go of) */
@@ -11168,7 +11681,9 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame)
 	which the blit below then copies 1:1) */
 	if (image)
 		present_rectangle(image, turns, &x, &y, &width, &height);
-	if (image && vk.encode && width && height && present_output(image, width, height, &output, &format))
+	if (encoded)
+		copied = 1;
+	else if (image && vk.encode && width && height && present_output(image, width, height, &output, &format))
 	{
 		struct xgpu_vulkan_image *frame_image = image;
 
@@ -11201,8 +11716,12 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame)
 
 		for (;;)
 		{
+			/* (each part one at a time with the presenting thread's present,
+			which may be what frees an image) */
+			xgpu_vulkan_framegen_queue_lock();
 			result = xgpu_vulkan_pacing_acquire(vkAcquireNextImageKHR, vk.device, vk.swapchain, ACQUIRE_PART_NS,
 				acquired, &index);
+			xgpu_vulkan_framegen_queue_unlock();
 			if (result != VK_TIMEOUT && result != VK_NOT_READY)
 				break;
 			waited += ACQUIRE_PART_NS;
@@ -11302,16 +11821,30 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame)
 	info.swapchainCount = 1;
 	info.pSwapchains = &vk.swapchain;
 	info.pImageIndices = &index;
+	/* (display.frame_generation: the drawn frame's present held for the
+	presenting thread, after the generated one's; every other present after
+	the thread's last) */
+	if (later)
+	{
+		xgpu_vulkan_framegen_present_later(vkQueuePresentKHR, vk.queue, &info, serial);
+		host_load_trace("vulkan.present.return", "result=held image=%d", image != NULL);
+		return serial;
+	}
+	framegen_presented();
 	if (trace)
 		host_load_trace("vulkan.queue_present.begin", "");
 	if (fifo)
 		xgpu_vulkan_pacing_display_blocking(1);
+	xgpu_vulkan_framegen_queue_lock();
 	result = xgpu_vulkan_pacing_present(vkQueuePresentKHR, vk.queue, &info, frame, serial);
+	xgpu_vulkan_framegen_queue_unlock();
 	if (fifo)
 		xgpu_vulkan_pacing_display_blocking(0);
 	if (trace)
 		host_load_trace("vulkan.queue_present.end", "result=%d", result);
 	host_load_trace("vulkan.present.return", "result=%d image=%d", result, image != NULL);
+	if ((how & PRESENT_GENERATED) && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR))
+		host_render_stream_frame_generated();
 	if (result == VK_ERROR_SURFACE_LOST_KHR)
 		surface_lost("vkQueuePresentKHR");
 	else if (result == VK_ERROR_OUT_OF_DATE_KHR || (result == VK_SUBOPTIMAL_KHR && swapchain_changed()))
@@ -11918,7 +12451,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_loading_draw(const struct loading_presenta
 void xgpu_vulkan_loading_present(struct xgpu_vulkan_image *image)
 {
 	pass_end();
-	if (!present(image, 0))
+	if (!present(image, 0, 0))
 		xgpu_vulkan_fence();
 	completed_serial();
 	garbage_collect();
@@ -11985,6 +12518,67 @@ static void frames_ahead_update(int present_window)
 		"ahead of the GPU as the stream allows");
 }
 
+/* the frame drawn shown (frame_end's): with display.frame_generation, the
+frame generated before it first (recorded now), then it, held for the
+presenting thread (xgpu_vulkan_framegen.h); its submission's number, 0 if
+nothing was presented */
+/* (display.frame_generation of a display.hdr frame) image through the
+frame's last pass as present draws it (its encoding: HDR10's PQ, or an SDR
+display's curve; at the picture's size in the window), into the pass's
+own image, or image itself where the pass changes nothing; NULL where it
+cannot be: no swapchain yet, or scRGB's (linear light, not the
+display-ready signal NVIDIA's DLSS-FG Programming Guide's "HDR" asks for) */
+static struct xgpu_vulkan_image *frame_encoded(struct xgpu_vulkan_image *image)
+{
+	struct xgpu_vulkan_output output;
+	uint32_t x, y, width, height;
+	uint8_t format;
+
+	if (!image || !vk.swapchain || vk.swapchain_stale || vk.hdr_output == XGPU_HDR_OUTPUT_SCRGB)
+		return NULL;
+	present_rectangle(image, 0, &x, &y, &width, &height);
+	if (!width || !height)
+		return NULL;
+	if (!vk.encode || !present_output(image, width, height, &output, &format))
+		return image->description.width == width && image->description.height == height ? image : NULL;
+	return present_last(image, &output, format);
+}
+
+static uint64_t frame_present(struct xgpu_vulkan_image *image)
+{
+	struct xgpu_vulkan_image *generated = NULL, *drawn = image;
+	uint64_t serial, again;
+	int active = xgpu_vulkan_framegen_active();
+
+	/* (the swapchain's images, one more with it: made again as it comes
+	and goes) */
+	if (active != vk.framegen_images && vk.swapchain)
+		vk.swapchain_stale = 1;
+	/* (not with battery saver's frames shown for several refreshes, nor a
+	turned window's) */
+	if (active && vk.interval <= 1 && !(vk.swapchain_turns && vk.rotate))
+	{
+		struct xgpu_hdr_frame frame;
+
+		xgpu_vulkan_hdr_frame(&frame);
+		generated = xgpu_vulkan_framegen_generate(image, frame.output != XGPU_HDR_OUTPUT_SDR ||
+			(image && xgpu_vulkan_image_description(image)->format == XGPU_VULKAN_FORMAT_RGBA16F), frame_encoded,
+			&drawn);
+	}
+	else
+		(void)xgpu_vulkan_framegen_generate(NULL, 0, NULL, NULL);
+	if (!generated)
+		return present(image, 1, 0);
+	/* (an HDR frame's: both encoded already, the generated one from the
+	encoded frames) */
+	serial = present(generated, 1, PRESENT_GENERATED | (drawn != image ? PRESENT_ENCODED : 0));
+	if (!serial)
+		return 0;
+	xgpu_vulkan_framegen_generated(serial);
+	again = present(drawn, 0, PRESENT_LATER | (drawn != image ? PRESENT_ENCODED : 0));
+	return again ? again : serial;
+}
+
 void xgpu_vulkan_frame_end(struct xgpu_vulkan_image *image, int present_window)
 {
 	uint64_t serial;
@@ -12005,7 +12599,9 @@ void xgpu_vulkan_frame_end(struct xgpu_vulkan_image *image, int present_window)
 	submission, or one of its own; with discards, its last passes' stores
 	chosen as the frame's) */
 	vk.frame_ending = vk.deferred;
-	serial = present_window ? present(image, 1) : 0;
+	serial = present_window ? frame_present(image) : 0;
+	if (!present_window)
+		(void)xgpu_vulkan_framegen_generate(NULL, 0, NULL, NULL);
 	if (!serial)
 		xgpu_vulkan_pacing_unshown();
 	/* (a swap interval of more than one, battery saver's: the frame
@@ -12014,7 +12610,7 @@ void xgpu_vulkan_frame_end(struct xgpu_vulkan_image *image, int present_window)
 	thread, and so the game, waits for the display meanwhile) */
 	for (repeat = 1; serial && repeat < vk.interval && vk.present_mode == VK_PRESENT_MODE_FIFO_KHR; repeat++)
 	{
-		uint64_t again = present(image, 0);
+		uint64_t again = present(image, 0, 0);
 
 		if (!again)
 			break;
@@ -13586,6 +14182,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	VkPhysicalDeviceCustomBorderColorFeaturesEXT available_border;
 	VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT available_cube, cube;
 	VkPhysicalDeviceFeatures2 features;
+	VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR executable_info;
 	VkPhysicalDeviceMultiviewFeatures multiview;
 	VkPhysicalDeviceTimelineSemaphoreFeatures timeline;
 	VkPhysicalDeviceHostQueryResetFeatures query_reset;
@@ -13974,6 +14571,10 @@ static int device_make(const struct xgpu_vulkan_options *options)
 			memset(&ray_pipelines, 0, sizeof(ray_pipelines));
 			ray_pipelines.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
 			ray_pipelines.rayTracingPipeline = VK_TRUE;
+			/* (the launches whose counts the GPU writes: xgpu_vulkan_trace's
+			work lists) */
+			ray_pipelines.rayTracingPipelineTraceRaysIndirect = available_pipelines.rayTracingPipelineTraceRaysIndirect;
+			trace_indirect_enabled = available_pipelines.rayTracingPipelineTraceRaysIndirect == VK_TRUE;
 			memset(&reorder_features, 0, sizeof(reorder_features));
 			reorder_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV;
 			reorder_features.rayTracingInvocationReorder = VK_TRUE;
@@ -13984,6 +14585,17 @@ static int device_make(const struct xgpu_vulkan_options *options)
 			extensions[extension_count++] = VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME;
 			vk.capabilities.ray_reorder = 1;
 		}
+	}
+	/* (HALO_VK_PIPELINE_STATS: pipeline_stats_log) */
+	memset(&executable_info, 0, sizeof(executable_info));
+	executable_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
+	if (getenv("HALO_VK_PIPELINE_STATS") && device_has_extension(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME))
+	{
+		executable_info.pipelineExecutableInfo = VK_TRUE;
+		*chain = &executable_info;
+		chain = &executable_info.pNext;
+		extensions[extension_count++] = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
+		pipeline_stats.on = 1;
 	}
 	/* (display.temporal_aa "dlss": the device's extensions NGX asks for, and
 	buffer addresses, which it uses; nothing of it without its module) */
@@ -14026,6 +14638,14 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	if (vk.hdr_metadata)
 		LOAD(vkSetHdrMetadataEXT)
 #undef LOAD
+	if (pipeline_stats.on)
+	{
+		pipeline_stats.properties = (PFN_vkGetPipelineExecutablePropertiesKHR)vkGetDeviceProcAddr(vk.device,
+			"vkGetPipelineExecutablePropertiesKHR");
+		pipeline_stats.statistics = (PFN_vkGetPipelineExecutableStatisticsKHR)vkGetDeviceProcAddr(vk.device,
+			"vkGetPipelineExecutableStatisticsKHR");
+		pipeline_stats.on = pipeline_stats.properties && pipeline_stats.statistics;
+	}
 	vk.push_textures = push_descriptors && vkCmdPushDescriptorSetKHR != NULL;
 	vkGetDeviceQueue(vk.device, vk.queue_family, 0, &vk.queue);
 	if (vk.capabilities.ray_queries)
@@ -14265,10 +14885,19 @@ debug.vulkan_bar_uploads, on by default; off, neither) */
 		properties11.pNext = &properties12;
 		vkGetPhysicalDeviceProperties2(vk.physical, &properties);
 		vk.capabilities.multiview_views = available11.multiview ? properties11.maxMultiviewViewCount : 0;
+		/* (the work lists' appends: lt/indirect.glsl's work_list_append) */
+		trace_raygen_ballots = (properties11.subgroupSupportedStages & VK_SHADER_STAGE_RAYGEN_BIT_KHR) &&
+			(properties11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) &&
+			!getenv("HALO_VULKAN_NO_SUBGROUPS");
 		vk.capabilities.subgroups = (properties11.subgroupSupportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) &&
 			(properties11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) &&
 			!getenv("HALO_VULKAN_NO_SUBGROUPS");
 		vk.nvidia = properties12.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+		/* (RADV's lowering of ray queries, Mesa 26.3.1 and its main:
+		radv_nir_lower_ray_queries.c's lower_rq_proceed reads the query's
+		initialize it freed; xgpu_vulkan.h's ray_query_proceed_first) */
+		vk.capabilities.ray_query_proceed_first = properties12.driverID == VK_DRIVER_ID_MESA_RADV;
+		xgpu_vulkan_spirv_ray_query_proceed_first(vk.capabilities.ray_query_proceed_first);
 		/* (the problem report's GPU line: which of the GPUs listed was
 		chosen first, where the driver's long text cannot cut it off) */
 		if (vk.adapter_missing[0])
@@ -14964,6 +15593,20 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 		pacing.statistics = options->statistics;
 		xgpu_vulkan_pacing_start(&pacing);
 	}
+	/* (display.frame_generation: its presenting thread, not in VR, whose
+	headset paces its frames) */
+#ifndef HALO_VR
+	{
+		struct xgpu_vulkan_framegen_device framegen;
+
+		memset(&framegen, 0, sizeof(framegen));
+		framegen.device = vk.device;
+		framegen.get_device_proc_addr = vkGetDeviceProcAddr;
+		framegen.timeline = vk.timeline;
+		xgpu_vulkan_framegen_mode(options->frame_generation);
+		xgpu_vulkan_framegen_start(&framegen);
+	}
+#endif
 #ifndef HALO_VR
 	/* (always: two timestamps a frame, for a report's GPU time) */
 	vk.frame_timing = 1;
@@ -15125,6 +15768,7 @@ void xgpu_vulkan_shutdown(void)
 	loading_art_hd_free(&vk.loading_art);
 	if (vk.recording)
 		xgpu_vulkan_fence();
+	xgpu_vulkan_framegen_stop();
 	vkDeviceWaitIdle(vk.device);
 	/* (the pictures' threads done with what they read back) */
 	readbacks_stop();
@@ -15143,6 +15787,7 @@ void xgpu_vulkan_initialize_undo(void)
 	it) */
 	if (vk.device)
 	{
+		xgpu_vulkan_framegen_stop();
 		vkDeviceWaitIdle(vk.device);
 		xgpu_vulkan_pacing_stop();
 		xgpu_vulkan_rt_destroy();

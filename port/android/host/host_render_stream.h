@@ -363,6 +363,13 @@ int host_render_stream_open(uint32_t ring);
 void host_render_stream_submit(uint32_t flags);
 /* returns once the host has released up to position */
 void host_render_stream_wait(uint32_t position);
+/* (display.step_in_wait) a step of the game's clock the next wait for the
+display may wake for (cost 0: none); whether the last wait woke for it,
+once; the rest of the wait after a frame woken so, whether it woke again
+(host_render_stream.c) */
+void host_render_stream_step(int left_microseconds, unsigned int whole_microseconds, unsigned int cost_microseconds);
+int host_render_stream_step_woken(void);
+int host_render_stream_step_wait(void);
 /* ends the render thread after the records submitted (at exit) */
 void host_render_stream_close(void);
 /* tells the backend the process is ending (host_exit) */
@@ -404,6 +411,13 @@ recording's, whose memory after the pipelines' states may be no table) */
 uint32_t host_render_stream_frame_playing(void);
 void host_render_stream_gpu_frame(uint32_t frame, uint64_t nanoseconds);
 void host_render_stream_gpu_frames(int on);
+/* (display.frame_generation) a frame the backend generated presented
+(render thread, or its presenting thread), and the guest's read of the
+running count of them, modulo 2^32 (guest_host.h's import): the frames
+shown that the game did not draw, for its frame rates (the performance
+overlay, display.stats_log, debug.frame_log) */
+void host_render_stream_frame_generated(void);
+unsigned int host_render_stream_frames_generated(void);
 
 /* ---------- pacing by the display (frame_pacing.h)
 
