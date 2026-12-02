@@ -140,6 +140,9 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            ("lt_e1_di_reservoir_level_store_raygen_spirv", "e1.frag",
             ["LT_DI", "LT_DI_RESERVOIR", "LT_DI_LEVEL", "LT_DI_LAUNCH", "STORE_DIRECT"]),
            ("lt_e1_di_shade_store_spirv", "e1.frag", ["LT_DI", "LT_DI_SHADE", "STORE_DIRECT"]),
+           # (the objects' reach the store's difference rays are culled by, built each frame before the store's pixels
+           # read it: lt/store.glsl's STORE_REACH_BUILD, xgpu_vulkan_lt.c's lt_reach_build)
+           ("lt_e1_di_reach_spirv", "e1.frag", ["LT_DI", "STORE_DIRECT", "STORE_REACH_BUILD"]),
            # (the lighting at a reduced resolution: xgpu_vulkan_lt.c's lt_scaled)
            ("lt_scale_down_spirv", "scale.frag", ["DOWN"]), ("lt_scale_up_spirv", "scale.frag", ["UP"]),
            # (the material pass's targets at the lighting's pixels: lt_scaled)
@@ -183,7 +186,9 @@ def kernel_name(source: str, defines=()) -> str:
         return source.replace(".frag", "_indirect_combine_store.frag" if "STORE_COMBINE" in defines else
                               "_indirect.frag")
     if "LT_DI" in defines:
-        store = "_store" if "STORE_DIRECT" in defines else ""
+        if "STORE_REACH_BUILD" in defines:
+            return source.replace(".frag", "_di_reach.frag")
+        store ="_store" if "STORE_DIRECT" in defines else ""
         for define in ("LT_DI_SHADE", "LT_DI_TRACE"):
             if define in defines:
                 return source.replace(".frag", f"_di_{define[6:].lower()}{store}.rgen")

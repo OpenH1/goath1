@@ -156,7 +156,13 @@ for each scene), each texture slot's and each mesh's; ~/dev/rt2-scene-records.md
 _Static_assert(XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM == SCENE_INSTANCES_MOST && XGPU_WORLD_RT_TEXTURES == SCENE_TEXTURE_SLOTS &&
 	XGPU_STREAM_WORLD_AO_MESHES == SCENE_MESHES,
 	"lt/scene_records.glsl's layout is the hit table's");
-#define RT_HIT_DATA (RT_HIT_SCENE + SCENE_RECORDS_WORDS(RT_SCENES))
+/* (then the objects' reach's occluders, a list for each scene: its count,
+then each sphere's centre and radius as floats, RT_OCCLUDERS_MOST at most:
+xgpu_vulkan_rt_occluders_at, lt/store.glsl's reach_build) */
+#define RT_OCCLUDERS_MOST 8192u
+#define RT_OCCLUDER_COPY (1u + 4u * RT_OCCLUDERS_MOST)
+#define RT_HIT_OCCLUDERS (RT_HIT_SCENE + SCENE_RECORDS_WORDS(RT_SCENES))
+#define RT_HIT_DATA (RT_HIT_OCCLUDERS + RT_SCENES * RT_OCCLUDER_COPY)
 /* (the emitters' lists made in turn: one is made again only once the GPU
 is done with every frame that read it) */
 #define RT_EMITTER_LISTS 4
@@ -280,6 +286,15 @@ struct rt_mesh
 	struct rt_buffer corners;
 	uint32_t node_count;
 	float (*inverses)[3][4];
+	/* (the objects' reach, xgpu_vulkan_rt_occluders_at) a large one's
+	clusters' bounding spheres in its own space (NULL: its own sphere
+	alone); a skinned one's each node's rest vertices' sphere (w < 0: no
+	vertex of it), and whether a weight lies outside [0, 1] (its blend then
+	not within its nodes' hull: no bound) */
+	float (*clusters)[4];
+	uint32_t cluster_count;
+	float (*node_spheres)[4];
+	int skin_unbounded;
 	/* (an indexed one with alpha-tested triangles, where the device has
 	opacity micromaps: rt_omm_*) its micromap: RT_OMM_WANTED until its
 	maps are found (its vertices' map coordinates and those triangles'
@@ -1123,6 +1138,8 @@ static void rt_meshes_release(void)
 		free(mesh->positions);
 		free(mesh->indices);
 		free(mesh->inverses);
+		free(mesh->clusters);
+		free(mesh->node_spheres);
 		free(mesh->emitter_materials);
 		free(mesh);
 		rt.meshes[id] = NULL;
@@ -1234,6 +1251,8 @@ void xgpu_vulkan_rt_mesh_release(uint32_t id)
 	free(mesh->positions);
 	free(mesh->indices);
 	free(mesh->inverses);
+	free(mesh->clusters);
+	free(mesh->node_spheres);
 	free(mesh->emitter_materials);
 	free(mesh);
 	rt.meshes[id] = NULL;
@@ -1271,6 +1290,139 @@ static void rt_mesh_bounds(struct rt_mesh *mesh, const float *points, uint32_t c
 		most = fmaxf(most, x * x + y * y + z * z);
 	}
 	mesh->radius = sqrtf(most);
+}
+
+/* a large mesh's clusters (the objects' reach): one sphere a mesh bounds
+nothing near it where the mesh is large (b30's ring overhead spans the
+sky), so a mesh whose sphere's radius is past RT_CLUSTER_RADIUS is cut in
+clusters of its triangles (by their centres' median along their box's
+longest side, the widest cluster first) until each is within it, or holds
+RT_CLUSTER_FEWEST triangles, or there are RT_CLUSTERS_MOST; each one's
+sphere bounds every corner of its triangles, so their union bounds the
+mesh's every point. Positions three floats a vertex, indices three a
+triangle (NULL: positions three corners a triangle in turn) */
+#define RT_CLUSTER_RADIUS 8.0f
+#define RT_CLUSTER_FEWEST 8u
+#define RT_CLUSTERS_MOST 128u
+static const float *rt_cluster_centres;
+static int rt_cluster_axis;
+
+static int rt_cluster_order(const void *a, const void *b)
+{
+	float x = rt_cluster_centres[*(const uint32_t *)a * 3u + (uint32_t)rt_cluster_axis];
+	float y = rt_cluster_centres[*(const uint32_t *)b * 3u + (uint32_t)rt_cluster_axis];
+
+	return x < y ? -1 : x > y ? 1 : 0;
+}
+
+static const float *rt_corner(const float *positions, const uint32_t *indices, uint32_t triangle, uint32_t k)
+{
+	return positions + (size_t)(indices ? indices[triangle * 3u + k] : triangle * 3u + k) * 3u;
+}
+
+/* a cluster's sphere (its corners' box's centre, the farthest corner) */
+static void rt_cluster_sphere(const float *positions, const uint32_t *indices, const uint32_t *order, uint32_t count,
+	float sphere[4])
+{
+	float low[3] = { INFINITY, INFINITY, INFINITY }, high[3] = { -INFINITY, -INFINITY, -INFINITY }, most = 0.0f;
+	uint32_t index, k, axis;
+
+	for (index = 0; index < count; index++)
+	{
+		for (k = 0; k < 3u; k++)
+		{
+			const float *p = rt_corner(positions, indices, order[index], k);
+
+			for (axis = 0; axis < 3u; axis++)
+			{
+				low[axis] = fminf(low[axis], p[axis]);
+				high[axis] = fmaxf(high[axis], p[axis]);
+			}
+		}
+	}
+	for (axis = 0; axis < 3u; axis++)
+		sphere[axis] = 0.5f * (low[axis] + high[axis]);
+	for (index = 0; index < count; index++)
+	{
+		for (k = 0; k < 3u; k++)
+		{
+			const float *p = rt_corner(positions, indices, order[index], k);
+			float x = p[0] - sphere[0], y = p[1] - sphere[1], z = p[2] - sphere[2];
+
+			most = fmaxf(most, x * x + y * y + z * z);
+		}
+	}
+	sphere[3] = sqrtf(most) * 1.0001f + 1.0e-4f;
+}
+
+static void rt_mesh_clusters(struct rt_mesh *mesh, const float *positions, const uint32_t *indices, uint32_t count)
+{
+	uint32_t *order, first[RT_CLUSTERS_MOST], counts[RT_CLUSTERS_MOST], clusters = 1, index, k, axis;
+	float spheres[RT_CLUSTERS_MOST][4], *centres;
+
+	if (mesh->radius <= RT_CLUSTER_RADIUS || count < 2u * RT_CLUSTER_FEWEST)
+		return;
+	order = malloc((size_t)count * 4u);
+	centres = malloc((size_t)count * 12u);
+	if (!order || !centres)
+	{
+		free(order);
+		free(centres);
+		return;
+	}
+	for (index = 0; index < count; index++)
+	{
+		order[index] = index;
+		for (axis = 0; axis < 3u; axis++)
+		{
+			centres[index * 3u + axis] = 0.0f;
+			for (k = 0; k < 3u; k++)
+				centres[index * 3u + axis] += rt_corner(positions, indices, index, k)[axis] / 3.0f;
+		}
+	}
+	first[0] = 0;
+	counts[0] = count;
+	rt_cluster_sphere(positions, indices, order, count, spheres[0]);
+	while (clusters < RT_CLUSTERS_MOST)
+	{
+		uint32_t widest = RT_CLUSTERS_MOST, half;
+		float low[3] = { INFINITY, INFINITY, INFINITY }, high[3] = { -INFINITY, -INFINITY, -INFINITY };
+
+		for (index = 0; index < clusters; index++)
+		{
+			if (spheres[index][3] > RT_CLUSTER_RADIUS && counts[index] >= 2u * RT_CLUSTER_FEWEST &&
+				(widest == RT_CLUSTERS_MOST || spheres[index][3] > spheres[widest][3]))
+				widest = index;
+		}
+		if (widest == RT_CLUSTERS_MOST)
+			break;
+		for (index = 0; index < counts[widest]; index++)
+		{
+			for (axis = 0; axis < 3u; axis++)
+			{
+				low[axis] = fminf(low[axis], centres[order[first[widest] + index] * 3u + axis]);
+				high[axis] = fmaxf(high[axis], centres[order[first[widest] + index] * 3u + axis]);
+			}
+		}
+		rt_cluster_axis = high[0] - low[0] >= high[1] - low[1] && high[0] - low[0] >= high[2] - low[2] ? 0 :
+			high[1] - low[1] >= high[2] - low[2] ? 1 : 2;
+		rt_cluster_centres = centres;
+		qsort(order + first[widest], counts[widest], 4u, rt_cluster_order);
+		half = counts[widest] / 2u;
+		first[clusters] = first[widest] + half;
+		counts[clusters] = counts[widest] - half;
+		counts[widest] = half;
+		rt_cluster_sphere(positions, indices, order + first[widest], counts[widest], spheres[widest]);
+		rt_cluster_sphere(positions, indices, order + first[clusters], counts[clusters], spheres[clusters]);
+		clusters++;
+	}
+	free(order);
+	free(centres);
+	mesh->clusters = malloc((size_t)clusters * sizeof(*mesh->clusters));
+	if (!mesh->clusters)
+		return;
+	memcpy(mesh->clusters, spheres, (size_t)clusters * sizeof(*mesh->clusters));
+	mesh->cluster_count = clusters;
 }
 
 /* (the scene's facts let go of with a map: below) */
@@ -1312,6 +1464,7 @@ void xgpu_vulkan_rt_mesh(uint32_t id, uint32_t count, const float *triangles)
 	memcpy(mesh->triangles, triangles, (size_t)count * 36u);
 	mesh->count = count;
 	rt_mesh_bounds(mesh, triangles, count * 3u);
+	rt_mesh_clusters(mesh, triangles, NULL, count);
 	rt.meshes[id] = mesh;
 	rt.meshes_serial++;
 	rt.pending++;
@@ -1531,6 +1684,8 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 		free(mesh);
 		return;
 	}
+	if (!skinned)
+		rt_mesh_clusters(mesh, positions, indices, triangle_count);
 	/* (a material once a map: the GPU may be reading it) */
 	for (index = 0; index < header->material_count; index++)
 	{
@@ -2013,6 +2168,11 @@ bits; its first texel the 22 above, so 4M texels at most) */
 #define RT_STORE_TEXEL_BYTES 96u
 #define RT_STORE_MOST_R 1023u
 #define RT_STORE_MOST_TEXELS (1u << 22)
+/* the objects' reach past the store's texels and their kept half
+(lt/store.glsl's reach_at): a header, REACH_TILES_MOST tiles' spheres, six
+faces of four vec4s (sixteen cells) each */
+#define RT_STORE_REACH_TILES 32768u
+#define RT_STORE_REACH_BYTES ((VkDeviceSize)(1u + RT_STORE_REACH_TILES + RT_STORE_REACH_TILES * 24u) * 16u)
 /* (one world spacing, the lightmap's sizes not known) the most
 subdivisions a triangle takes: its texels at most 2,145, a 1.3 km
 backdrop triangle ~20 m a texel; never reached by the playable world's
@@ -2257,7 +2417,7 @@ uint32_t xgpu_vulkan_rt_store(uint32_t most, int shown, uint64_t *made)
 	free(longest);
 	free(texel);
 	header[0] = first && first <= most ? rt_hit_room(count) : 0u;
-	if (!header[0] || !rt_buffer_make((VkDeviceSize)first * RT_STORE_TEXEL_BYTES * 2u,
+	if (!header[0] || !rt_buffer_make((VkDeviceSize)first * RT_STORE_TEXEL_BYTES * 2u + RT_STORE_REACH_BYTES,
 		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &rt.store))
 	{
 		free(words);
@@ -3557,6 +3717,170 @@ uint32_t xgpu_vulkan_rt_emitter_slots_at(void)
 	return block;
 }
 
+/* ---------- the objects' reach (lt/store.glsl's reach_build, reach_may_meet)
+
+Every instance a ray through the objects alone can meet (its mask, its
+kind, in RT_REACH_KINDS) as spheres that hold all of its geometry this
+frame: a rigid mesh's sphere (or its clusters', rt_mesh_clusters) by its
+transform, its radius by the transform's largest stretch; a skinned one's
+from its nodes' spheres at rest each by the skinning transform the object
+was last skinned in (its structure's pose: a vertex blends two of its
+nodes' images by a weight in [0, 1], so it lies in the hull of their
+spheres, and so in the sphere about them all), then by its transform. One
+that cannot be bounded (a skinned object not posed yet, a weight outside
+[0, 1], more than RT_OCCLUDERS_MOST spheres) makes the list one sphere
+over everything: every ray is traced, as before. The bounds come from the
+very triangles and transforms the scene is built from, not the game's
+bounding spheres (a tag's radius, a designer's number with no promise to
+hold every vertex) */
+#define RT_REACH_KINDS (XGPU_WORLD_AO_INSTANCE_OBJECT | XGPU_WORLD_AO_INSTANCE_PLAYER | XGPU_WORLD_AO_INSTANCE_SHADOWLESS)
+
+/* the largest stretch of a transform's linear part: its longest column
+where the columns are at right angles (a rotation and scale), else the
+Frobenius norm (a bound on any) */
+static float rt_stretch(const float m[3][4])
+{
+	float c[3][3], norms[3], most = 0.0f, all = 0.0f;
+	int i, j, square = 1;
+
+	for (j = 0; j < 3; j++)
+	{
+		for (i = 0; i < 3; i++)
+			c[j][i] = m[i][j];
+		norms[j] = sqrtf(c[j][0] * c[j][0] + c[j][1] * c[j][1] + c[j][2] * c[j][2]);
+		most = fmaxf(most, norms[j]);
+		all += norms[j] * norms[j];
+	}
+	for (i = 0; i < 3; i++)
+	{
+		for (j = i + 1; j < 3; j++)
+		{
+			if (fabsf(c[i][0] * c[j][0] + c[i][1] * c[j][1] + c[i][2] * c[j][2]) > 1.0e-3f * norms[i] * norms[j])
+				square = 0;
+		}
+	}
+	return (square ? most * 1.001f : sqrtf(all)) + 1.0e-6f;
+}
+
+static void rt_sphere_by(const float m[3][4], const float in[4], float out[4])
+{
+	float centre[3];
+	int row;
+
+	for (row = 0; row < 3; row++)
+		centre[row] = m[row][0] * in[0] + m[row][1] * in[1] + m[row][2] * in[2] + m[row][3];
+	memcpy(out, centre, sizeof(centre));
+	out[3] = in[3] * rt_stretch(m);
+}
+
+/* a skinned instance's sphere in its own space as posed (FALSE: none) */
+static int rt_skinned_sphere(const struct xgpu_world_ao_instance *given, const struct rt_mesh *mesh, float sphere[4])
+{
+	const struct rt_skinned *object = given->pad ? rt_skinned_find(given->pad) : NULL;
+	float posed[64][4], low[3] = { INFINITY, INFINITY, INFINITY }, high[3] = { -INFINITY, -INFINITY, -INFINITY };
+	float most = 0.0f;
+	uint32_t node, count = 0, axis;
+
+	if (!object || object->mesh != given->mesh || !object->built || !object->node_count || !mesh->node_spheres ||
+		mesh->skin_unbounded)
+		return 0;
+	for (node = 0; node < 64u; node++)
+	{
+		if (mesh->node_spheres[node][3] < 0.0f)
+			continue;
+		/* (a node past its pose's: the skinning's first, rt_skin's) */
+		rt_sphere_by(object->last[node < object->node_count && node < XGPU_WORLD_RT_POSE_NODES ? node : 0],
+			mesh->node_spheres[node], posed[count]);
+		for (axis = 0; axis < 3u; axis++)
+		{
+			low[axis] = fminf(low[axis], posed[count][axis] - posed[count][3]);
+			high[axis] = fmaxf(high[axis], posed[count][axis] + posed[count][3]);
+		}
+		count++;
+	}
+	if (!count)
+		return 0;
+	for (axis = 0; axis < 3u; axis++)
+		sphere[axis] = 0.5f * (low[axis] + high[axis]);
+	for (node = 0; node < count; node++)
+	{
+		float x = posed[node][0] - sphere[0], y = posed[node][1] - sphere[1], z = posed[node][2] - sphere[2];
+
+		most = fmaxf(most, sqrtf(x * x + y * y + z * z) + posed[node][3]);
+	}
+	sphere[3] = most * 1.0001f + 1.0e-4f;
+	return isfinite(sphere[0]) && isfinite(sphere[1]) && isfinite(sphere[2]) && isfinite(sphere[3]);
+}
+
+uint32_t xgpu_vulkan_rt_occluders_at(void)
+{
+	static float spheres[RT_OCCLUDERS_MOST][4];
+	uint32_t count = 0, index, block;
+	int whole = 0;
+
+	if (!rt.ready || !rt.hit_words || rt.current < 0 || rt.current >= (int)RT_SCENES)
+		return 0;
+	block = RT_HIT_OCCLUDERS + (uint32_t)rt.current * RT_OCCLUDER_COPY;
+	for (index = 0; index < rt.given_count && !whole; index++)
+	{
+		const struct xgpu_world_ao_instance *given = &rt.given[index];
+		const struct rt_mesh *mesh = given->mesh < XGPU_STREAM_WORLD_AO_MESHES ? rt.meshes[given->mesh] : NULL;
+		uint32_t k;
+
+		if (!(given->kind & RT_REACH_KINDS) || rt.built_of[index] == RT_NOT_BUILT || !mesh)
+			continue;
+		if (mesh->skinned)
+		{
+			float local[4];
+
+			if (count >= RT_OCCLUDERS_MOST || !rt_skinned_sphere(given, mesh, local))
+			{
+				whole = 1;
+				break;
+			}
+			rt_sphere_by(given->transform, local, spheres[count++]);
+			continue;
+		}
+		if (!mesh->clusters)
+		{
+			float local[4] = { mesh->centre[0], mesh->centre[1], mesh->centre[2], mesh->radius * 1.0001f + 1.0e-4f };
+
+			if (count >= RT_OCCLUDERS_MOST)
+			{
+				whole = 1;
+				break;
+			}
+			rt_sphere_by(given->transform, local, spheres[count++]);
+			continue;
+		}
+		for (k = 0; k < mesh->cluster_count; k++)
+		{
+			if (count >= RT_OCCLUDERS_MOST)
+			{
+				whole = 1;
+				break;
+			}
+			rt_sphere_by(given->transform, mesh->clusters[k], spheres[count++]);
+		}
+	}
+	if (whole)
+	{
+		spheres[0][0] = spheres[0][1] = spheres[0][2] = 0.0f;
+		spheres[0][3] = 1.0e30f;
+		count = 1;
+	}
+	rt_hit_write(block, &count, 1);
+	if (count)
+		rt_hit_write(block + 1u, spheres, count * 4u);
+	{
+		static uint32_t logged;
+
+		if (logged++ % 600u == 0u)
+			host_logf(HOST_LOG_INFO, "vulkan: the objects' reach: %u spheres%s", count, whole ? " (one over all)" : "");
+	}
+	return block;
+}
+
 VkDescriptorSetLayout xgpu_vulkan_rt_hit_layout(void)
 {
 	return rt.ready ? rt.hit_layout : VK_NULL_HANDLE;
@@ -3878,6 +4202,72 @@ static int rt_skinned_mesh_keep(struct rt_mesh *mesh, const float *positions, co
 		words[index * 5u + 4u] = skin[index * 2u + 1u];
 	}
 	memcpy((uint32_t *)rt.rests.mapped + rt.rests_used, words, (size_t)mesh->vertex_count * 20u);
+	/* (the objects' reach: each node's vertices' sphere at rest, a vertex
+	each of its two nodes' as the skinning reads them (index at most 63);
+	its weight outside [0, 1]: no bound) */
+	mesh->node_spheres = malloc(64u * sizeof(*mesh->node_spheres));
+	if (mesh->node_spheres)
+	{
+		float low[64][3], high[64][3];
+		uint32_t node, axis, slot;
+
+		for (node = 0; node < 64u; node++)
+		{
+			for (axis = 0; axis < 3u; axis++)
+			{
+				low[node][axis] = INFINITY;
+				high[node][axis] = -INFINITY;
+			}
+			mesh->node_spheres[node][0] = mesh->node_spheres[node][1] = mesh->node_spheres[node][2] = 0.0f;
+			mesh->node_spheres[node][3] = 0.0f;
+		}
+		for (index = 0; index < mesh->vertex_count; index++)
+		{
+			float weight;
+
+			memcpy(&weight, &skin[index * 2u + 1u], 4);
+			if (!(weight >= 0.0f && weight <= 1.0f))
+				mesh->skin_unbounded = 1;
+			for (slot = 0; slot < 2u; slot++)
+			{
+				node = (skin[index * 2u] >> (8u * slot)) & 0xFFu;
+				node = node < 63u ? node : 63u;
+				for (axis = 0; axis < 3u; axis++)
+				{
+					low[node][axis] = fminf(low[node][axis], positions[index * 3u + axis]);
+					high[node][axis] = fmaxf(high[node][axis], positions[index * 3u + axis]);
+				}
+			}
+		}
+		for (node = 0; node < 64u; node++)
+		{
+			float most = 0.0f;
+
+			if (!(low[node][0] <= high[node][0]))
+			{
+				mesh->node_spheres[node][3] = -1.0f;
+				continue;
+			}
+			for (axis = 0; axis < 3u; axis++)
+				mesh->node_spheres[node][axis] = 0.5f * (low[node][axis] + high[node][axis]);
+			for (index = 0; index < mesh->vertex_count; index++)
+			{
+				for (slot = 0; slot < 2u; slot++)
+				{
+					uint32_t at = (skin[index * 2u] >> (8u * slot)) & 0xFFu;
+					float x, y, z;
+
+					if ((at < 63u ? at : 63u) != node)
+						continue;
+					x = positions[index * 3u] - mesh->node_spheres[node][0];
+					y = positions[index * 3u + 1u] - mesh->node_spheres[node][1];
+					z = positions[index * 3u + 2u] - mesh->node_spheres[node][2];
+					most = fmaxf(most, x * x + y * y + z * z);
+				}
+			}
+			mesh->node_spheres[node][3] = sqrtf(most) * 1.0001f + 1.0e-4f;
+		}
+	}
 	mesh->rest_at = rt.rests_used;
 	rt.rests_used += mesh->vertex_count * 5u;
 	mesh->skinned = 1;

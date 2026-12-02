@@ -2473,6 +2473,9 @@ bool store_bounce(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, uint owner, out vec3
     vec3 origin = ray_origin(p, n);
     vec2 cone = vec2(pixel_wide(p), lobe_spread(max(dot(d, shaded), 0.0) / RESTIR_PI, 1.0));
     uint mask = pixel_mask(owner);
+    // (none where its ray provably meets no object: lt/store.glsl's reach_may_meet)
+    if (!reach_may_meet(pixel, origin, d, live ? SUN_REACH : BOUNCE_REACH))
+        return true;
     // (the two rays through one call: one copy of trace's code for the shader compiler)
     Hit moved, still;
     for (int k = 0; k < 2; k++)

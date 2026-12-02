@@ -1690,6 +1690,9 @@ vec3 di_store_blocked(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver)
     vec3 blocked = di_light(row, p, n, shaded, xi, receiver) / chance;
     if (di_ray_t <= 0.0 || all(equal(blocked, vec3(0.0))))
         return vec3(0.0);
+    // (none where its ray provably meets no object: lt/store.glsl's reach_may_meet)
+    if (!reach_may_meet(pixel, di_ray_origin, di_ray_d, di_ray_t))
+        return vec3(0.0);
     // (the two walks through one call: one copy of its code for the shader compiler)
     for (int k = 0; k < 2; k++)
     {
@@ -1801,6 +1804,12 @@ void di_main(ivec2 pixel)
 void main()
 {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
+#ifdef STORE_REACH_BUILD
+    // (the objects' reach's draws: lt/store.glsl's reach_build)
+    result = vec4(0.0);
+    reach_build(pixel);
+    return;
+#endif
 #endif
     // (the reservoirs' draws (RESERVOIR) a kernel of their own, e1_di_reservoir.frag (LT_DI_RESERVOIR), the level's
     // light sources' (the left part) one more, e1_di_reservoir_level.frag (LT_DI_LEVEL: its kind a constant, so the

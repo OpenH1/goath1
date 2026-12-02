@@ -418,6 +418,10 @@ static struct
 	the passes and the kernels above the chosen ones: lt_di_store_select) */
 	int di_store;
 	VkShaderModule di_plain[5], di_stored[5];
+	/* (the store's: the objects' reach's draws, their pass and targets,
+	lt_reach_build) */
+	struct xgpu_vulkan_pipeline_description di_reach_pass;
+	struct xgpu_vulkan_image *reach_targets[2];
 	struct xgpu_vulkan_image *di_records;
 	uint32_t guides_valid;
 	int32_t guide_corners[4];
@@ -700,6 +704,9 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		LT_RQ_KERNEL("e1_di_reservoir_level_store.frag", lt_e1_di_reservoir_level_store_spirv),
 		LT_RQ_KERNEL("e1_di_reservoir_level_store.rgen", lt_e1_di_reservoir_level_store_raygen_spirv),
 		LT_RQ_KERNEL("e1_di_shade_store.rgen", lt_e1_di_shade_store_spirv),
+		/* (the objects' reach the store's difference rays are culled by: lt/store.glsl's STORE_REACH_BUILD,
+		lt_reach_build) */
+		LT_RQ_KERNEL("e1_di_reach.frag", lt_e1_di_reach_spirv),
 		/* (the lighting at a reduced resolution: lt_scaled) */
 		{ "scale_down.frag", lt_scale_down_spirv, sizeof(lt_scale_down_spirv) / sizeof(uint32_t) },
 		{ "scale_up.frag", lt_scale_up_spirv, sizeof(lt_scale_up_spirv) / sizeof(uint32_t) },
@@ -924,7 +931,7 @@ static void lt_restart(void)
 {
 	struct xgpu_vulkan_image **images[] = { &lt.means[0], &lt.means[1], &lt.previous, &lt.dump, &lt.table,
 		&lt.reservoirs[0], &lt.reservoirs[1], &lt.final, &lt.forward_table, &lt.emitter_visibility, &lt.low_inputs,
-		&lt.low_guides, &lt.full, &lt.di_grid_image, &lt.di_records };
+		&lt.low_guides, &lt.full, &lt.di_grid_image, &lt.di_records, &lt.reach_targets[0], &lt.reach_targets[1] };
 	size_t index;
 
 	xgpu_vulkan_rt_bounce_set(NULL);
@@ -1067,6 +1074,9 @@ static int lt_shaders(void)
 		lt.di_stored[3] = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel("e1_di_shade_store.rgen") :
 			VK_NULL_HANDLE;
 	}
+	lt.di_reach_pass = lt.pass;
+	lt.di_reach_pass.pixel_shader = xgpu_vulkan_lt_kernel("e1_di_reach.frag");
+	lt.di_reach_pass.color_format = XGPU_VULKAN_FORMAT_RGBA16F;
 	lt.di_prepared = 0;
 	/* (the main draws with the guide's extra output: the direct diffuse
 	light, xgpu_vulkan_lt.h's format) */
@@ -2806,6 +2816,50 @@ static void lt_reservoir_draw(struct xgpu_vulkan_image *into, const int32_t rect
 	lt_pass_draw(into, rectangle, uniforms, params, pass, inputs, history, previous, guides, reservoirs);
 }
 
+/* the objects' reach (lt/store.glsl's STORE_REACH_BUILD), where the light
+store's kernels are drawn: before the store's pixels read it this frame
+(the level's reservoirs, then the bounce), the tiles' spheres, then their
+faces' cells from the occluders' spheres of the scene this frame
+(xgpu_vulkan_rt_occluders_at). Two draws into two targets, so the second
+is a pass after the first (its writes seen). Not drawn (no occluders' list,
+a window past the reach's tiles): the pixels find another frame's stamp
+and trace as before */
+#define LT_REACH_TILE 16
+#define LT_REACH_TILES_MOST 32768
+static void lt_reach_build(const struct xgpu_world_ao_pass *pass, const struct lt_params *params,
+	struct xgpu_vulkan_image *inputs, struct xgpu_vulkan_image *history)
+{
+	int32_t width = pass->corners[2] - pass->corners[0], height = pass->corners[3] - pass->corners[1];
+	int32_t across = (width + LT_REACH_TILE - 1) / LT_REACH_TILE, down = (height + LT_REACH_TILE - 1) / LT_REACH_TILE;
+	int32_t rectangle[4] = { 0, 0, 0, 0 };
+	struct lt_params reach = *params;
+	uint32_t list;
+	int index;
+
+	if (!lt.di_reach_pass.pixel_shader || across <= 0 || down <= 0 || across * down > LT_REACH_TILES_MOST)
+		return;
+	list = xgpu_vulkan_rt_occluders_at();
+	if (!list)
+		return;
+	for (index = 0; index < 2; index++)
+	{
+		lt.reach_targets[index] = lt_image_with(lt.reach_targets[index], XGPU_VULKAN_FORMAT_RGBA16F,
+			(uint32_t)(6 * across), (uint32_t)down, 0);
+		if (!lt.reach_targets[index])
+			return;
+	}
+	reach.control[2] = (int32_t)list;
+	reach.control[3] = 0;
+	for (index = 0; index < 2; index++)
+	{
+		reach.control[1] = index + 1;
+		rectangle[2] = index ? 6 * across : across;
+		rectangle[3] = down;
+		lt_pass_draw(lt.reach_targets[index], rectangle, pass, &reach, &lt.di_reach_pass, inputs, history, lt.previous,
+			lt.guides, NULL);
+	}
+}
+
 /* the unified light's main draw over rectangle of into (lt/di.glsl's main;
 with params' LT_GUIDES, the direct guide into direct and the materials'
 three into materials) as its two raygen kernels, where the device runs them
@@ -4195,6 +4249,9 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 					third[1] = rectangle[1];
 					third[2] = rectangle[2] + 2 * (int32_t)size->width;
 					third[3] = rectangle[3];
+					/* (the light store's: the objects' reach its pixels' difference rays are culled by) */
+					if (lt.di_level_pass.pixel_shader == lt.di_stored[1] && lt.di_stored[1])
+						lt_reach_build(pass, &reservoir_params, inputs, history);
 					lt_reservoir_draw(reservoirs, rectangle, pass, &reservoir_params, &lt.di_level_pass,
 						lt.di_level_launch, inputs, history, lt.previous, lt.guides, before);
 					lt_reservoir_draw(reservoirs, right, pass, &reservoir_params, &lt.di_reservoir_pass,

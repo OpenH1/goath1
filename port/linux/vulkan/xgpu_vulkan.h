@@ -1109,6 +1109,9 @@ scene's copy in the hit table: each slot of the emitters' list its
 instance's transform, row-major 3x4, and its built id at word 12), made
 here; its word (0 none) */
 uint32_t xgpu_vulkan_rt_emitter_slots_at(void);
+/* the objects' reach's occluders this frame (xgpu_vulkan_rt.c, lt/store.glsl's reach_build): their list's word in
+the hit table, 0 none */
+uint32_t xgpu_vulkan_rt_occluders_at(void);
 /* (xgpu_vulkan_stream.c's, for xgpu_vulkan_rt.c) the skinning's compute
 shader (xgpu_spirv.h's xgpu_spirv_rt_skin: its words, which the caller
 frees; 0 none), of XGPU_VULKAN_RT_SKIN_GROUP invocations a group */

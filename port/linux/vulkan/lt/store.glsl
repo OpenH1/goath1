@@ -67,7 +67,7 @@
 // (the store's words only in the kernels that read it, STORE_TAG, and the direct light's store kernels,
 // STORE_DIRECT: with it off, the others are as before it)
 #if defined(STORE_TAG) || defined(STORE_DIRECT)
-#ifdef LT_PART_STORE
+#if defined(LT_PART_STORE) || defined(STORE_REACH_BUILD)
 layout(set = 4, binding = 7, std430) restrict buffer LightStore
 #else
 layout(set = 4, binding = 7, std430) restrict readonly buffer LightStore
@@ -259,6 +259,188 @@ bool store_indirect(uint triangle, vec2 bary, vec3 n, vec3 s, out vec3 e)
     return true;
 }
 #endif
+#endif
+
+// ---------- the objects' reach (the difference terms' cull: lt/di.glsl's di_store_blocked, lt/indirect.glsl's
+// store_bounce)
+//
+// The store's pixels trace one ray through the objects alone each (the difference terms: what an object takes from,
+// or adds to, the still world's light the store holds). Where that ray meets no object and passes through none, its
+// sample is 0 and nothing more is traced; so where it provably cannot meet one, it is not traced: the same result as
+// tracing it, not an estimate of it. The proof is a bound per screen tile and direction. Each instance a ray through
+// the objects can meet (its ray mask in RT_MASK_OBJECTS) lies inside a sphere (xgpu_vulkan_rt.c's
+// xgpu_vulkan_rt_occluders: its mesh's bounding sphere by its transform, a large mesh's clusters' spheres, a skinned
+// one's from its nodes' spheres as it is posed), and each REACH_TILE square of pixels inside a sphere about its points.
+// For a ray from a point o of the tile's sphere (centre t, radius tau) along d that meets a point y of an object's
+// sphere (centre c, radius r): y - o = (c - t) + delta, |delta| <= r + tau, so the angle between d and c - t is at most
+// asin((r + tau) / |c - t|), and |y - o| is at least |c - t| - r - tau. The directions are the cube's faces in
+// REACH_CELLS x REACH_CELLS cells each (gnomonic: a cell is bounded by great circles, so it lies in the cap about its
+// centre's direction through its farthest corner); a cell holds the least such distance of every object whose cone
+// meets the cell's cap (REACH_FAR: no object that way). A ray from the tile's sphere whose cell's distance is past its
+// t_max meets no object: it is not traced. The light's own reach needs no list: the ray's t_max (the segment to its
+// light point, or the bounce's reach) is its reach. Built each frame before the store's pixels read it (lt/di.glsl's
+// STORE_REACH_BUILD draws, xgpu_vulkan_lt.c's lt_reach_build), in the store's buffer past its texels and their kept
+// half: a header (the frame's stamp, the tiles across and down), each tile's sphere (w < 0: no point), then each
+// tile's faces' cells (a vec4 four cells). A pixel whose header is another frame's, or whose ray starts outside its
+// tile's sphere, traces as before
+#if defined(STORE_DIRECT) || defined(STORE_BOUNCE)
+#define REACH_TILE 16
+#define REACH_CELLS 4
+#define REACH_TILES_MOST 32768u
+#define REACH_FAR 3.0e38
+
+// the reach's first vec4 in the store's buffer (past its texels and their kept half)
+uint reach_at()
+{
+    return STORE_TEXEL_QUADS * table.words[STORE_HEADER + 3u] * 2u;
+}
+
+// a direction's face (0 +x, 1 -x, 2 +y, 3 -y, 4 +z, 5 -z) and its cell there
+int reach_cell(vec3 d, out int face)
+{
+    vec3 a = abs(d);
+    int axis = a.x >= a.y && a.x >= a.z ? 0 : a.y >= a.z ? 1 : 2;
+    face = 2 * axis + (d[axis] < 0.0 ? 1 : 0);
+    vec2 uv = (axis == 0 ? d.yz : axis == 1 ? d.xz : d.xy) / a[axis];
+    ivec2 cell = clamp(ivec2(floor((uv + 1.0) * (0.5 * float(REACH_CELLS)))), ivec2(0), ivec2(REACH_CELLS - 1));
+    return cell.y * REACH_CELLS + cell.x;
+}
+
+// whether a ray through the objects alone from o along d (unit) as far as t_max may meet one (false: provably none),
+// at a pixel the store lights
+bool reach_may_meet(ivec2 pixel, vec3 o, vec3 d, float t_max)
+{
+    if (table.words[STORE_HEADER] == 0u)
+        return true;
+    uint at = reach_at();
+    vec4 head = store.texels[at];
+    ivec2 tiles = ivec2(head.yz);
+    ivec2 tile = (pixel - pass.corners.xy) / REACH_TILE;
+    if (floatBitsToUint(head.x) != floatBitsToUint(pass.history.y) || any(lessThan(tile, ivec2(0))) ||
+        any(greaterThanEqual(tile, tiles)))
+        return true;
+    uint index = uint(tile.y * tiles.x + tile.x);
+    vec4 sphere = store.texels[at + 1u + index];
+    if (!(sphere.w >= 0.0) || distance(o, sphere.xyz) > sphere.w)
+        return true;
+    int face, cell = reach_cell(d, face);
+    float least = store.texels[at + 1u + REACH_TILES_MOST + (index * 6u + uint(face)) * uint(REACH_CELLS) +
+        uint(cell / 4)][cell % 4];
+    return t_max >= least;
+}
+#endif
+
+#ifdef STORE_REACH_BUILD
+// the reach's draws (pass.control.y 1: the tiles' spheres, a fragment a tile; 2: the cells, a fragment a tile's face,
+// x the tile's x * 6 + the face; pass.control.z the occluders' word in the hit table: their count, then each sphere's
+// centre and radius as floats). A tile's points are its structure pixels' (the store's pixels are of those), its
+// sphere their box's, a little wider (a ray starts off its surface by ray_lift; one that starts outside it anyway
+// traces)
+void reach_build(ivec2 fragment)
+{
+    uint at = reach_at();
+    ivec2 size = pass.corners.zw - pass.corners.xy;
+    ivec2 tiles = (size + REACH_TILE - 1) / REACH_TILE;
+    if (table.words[STORE_HEADER] == 0u || tiles.x * tiles.y > int(REACH_TILES_MOST))
+        return;
+    if (pass.control.y == 1)
+    {
+        if (any(greaterThanEqual(fragment, tiles)))
+            return;
+        if (fragment == ivec2(0))
+            store.texels[at] = vec4(pass.history.y, float(tiles.x), float(tiles.y), 0.0);
+        vec3 low = vec3(REACH_FAR), high = vec3(-REACH_FAR);
+        float most = 0.0;
+        ivec2 base = pass.corners.xy + fragment * REACH_TILE;
+        for (int y = 0; y < REACH_TILE; y++)
+        {
+            for (int x = 0; x < REACH_TILE; x++)
+            {
+                ivec2 pixel = base + ivec2(x, y);
+                if (any(greaterThanEqual(pixel, pass.corners.zw)))
+                    continue;
+                uvec4 words = texelFetch(inputs, pixel, 0);
+                if ((words.y & INPUT_PRESENT) == 0u || words.w != 0u)
+                    continue;
+                vec3 p = pixel_point(pixel, words);
+                low = min(low, p);
+                high = max(high, p);
+                most = max(most, uintBitsToFloat(words.z));
+            }
+        }
+        uint index = uint(fragment.y * tiles.x + fragment.x);
+        store.texels[at + 1u + index] = all(lessThanEqual(low, high)) ?
+            vec4(0.5 * (low + high), 0.5 * distance(low, high) + 0.01 + 0.002 * most) : vec4(0.0, 0.0, 0.0, -1.0);
+        return;
+    }
+    ivec2 tile = ivec2(fragment.x / 6, fragment.y);
+    int face = fragment.x - 6 * tile.x;
+    if (any(greaterThanEqual(tile, tiles)))
+        return;
+    uint index = uint(tile.y * tiles.x + tile.x);
+    vec4 sphere = store.texels[at + 1u + index];
+    float least[REACH_CELLS * REACH_CELLS];
+    for (int c = 0; c < REACH_CELLS * REACH_CELLS; c++)
+        least[c] = REACH_FAR;
+    if (sphere.w >= 0.0)
+    {
+        // the face's axis and its two others (reach_cell's order); each cell's centre's direction and the cosine and
+        // sine of its cap's radius (to its farthest corner), a little wider for rounding
+        int axis = face / 2;
+        vec3 e = vec3(0.0), u = vec3(0.0), v = vec3(0.0);
+        e[axis] = (face & 1) != 0 ? -1.0 : 1.0;
+        u[axis == 0 ? 1 : 0] = 1.0;
+        v[axis == 2 ? 1 : 2] = 1.0;
+        vec3 centres[REACH_CELLS * REACH_CELLS];
+        vec2 caps[REACH_CELLS * REACH_CELLS];
+        const float step = 2.0 / float(REACH_CELLS);
+        for (int c = 0; c < REACH_CELLS * REACH_CELLS; c++)
+        {
+            vec2 lo = vec2(-1.0) + step * vec2(c % REACH_CELLS, c / REACH_CELLS), mid = lo + 0.5 * step;
+            vec3 m = normalize(e + u * mid.x + v * mid.y);
+            float least_cos = 1.0;
+            for (int k = 0; k < 4; k++)
+            {
+                vec2 corner = lo + step * vec2(k & 1, k >> 1);
+                least_cos = min(least_cos, dot(m, normalize(e + u * corner.x + v * corner.y)));
+            }
+            least_cos = clamp(least_cos - 1.0e-3, -1.0, 1.0);
+            centres[c] = m;
+            caps[c] = vec2(least_cos, sqrt(max(1.0 - least_cos * least_cos, 0.0)));
+        }
+        // (the whole face within the cap about its axis: 54.74 degrees, cos 1 / sqrt(3), a little wider)
+        const float face_cos = 0.5767, face_sin = 0.8170;
+        uint list = uint(pass.control.z), count = list != 0u ? table.words[list] : 0u;
+        for (uint i = 0u; i < count; i++)
+        {
+            uint w = list + 1u + 4u * i;
+            vec4 o = uintBitsToFloat(uvec4(table.words[w], table.words[w + 1u], table.words[w + 2u],
+                table.words[w + 3u]));
+            vec3 to = o.xyz - sphere.xyz;
+            float far = length(to), reach = (o.w + sphere.w) * 1.001 + 1.0e-3;
+            if (!(far > reach))
+            {
+                // (the tile's sphere and the object's meet: every direction, from the start)
+                for (int c = 0; c < REACH_CELLS * REACH_CELLS; c++)
+                    least[c] = 0.0;
+                continue;
+            }
+            vec3 a = to / far;
+            float s = reach / far, cs = sqrt(max(1.0 - s * s, 0.0)), near = far - reach;
+            // (the cone meets the face's cap: the angle from a to its axis at most alpha + the cap's)
+            if (dot(a, e) < cs * face_cos - s * face_sin - 1.0e-3)
+                continue;
+            for (int c = 0; c < REACH_CELLS * REACH_CELLS; c++)
+            {
+                if (dot(a, centres[c]) >= cs * caps[c].x - s * caps[c].y - 1.0e-3)
+                    least[c] = min(least[c], near);
+            }
+        }
+    }
+    uint first = at + 1u + REACH_TILES_MOST + (index * 6u + uint(face)) * uint(REACH_CELLS);
+    for (int q = 0; q < REACH_CELLS; q++)
+        store.texels[first + uint(q)] = vec4(least[4 * q], least[4 * q + 1], least[4 * q + 2], least[4 * q + 3]);
+}
 #endif
 
 #ifdef STORE_TAG
