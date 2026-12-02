@@ -1681,6 +1681,7 @@ static struct
 	struct xgpu_vulkan_image *lt_glass;
 	/* the sky map (xgpu_vulkan_lt_sky_set) */
 	struct xgpu_vulkan_image *lt_sky;
+	struct xgpu_vulkan_image *occlusion_sky_dbg;
 	uint64_t occlusion_serial, occlusion_world_number;
 	/* the window's display (any thread, atomic: HDR on, its SDR white's
 	and its headroom's bits, and whether they changed since the render
@@ -8273,6 +8274,7 @@ twin, every object triangle a candidate (the last two) */
 /* display.ambient_occlusion "world"'s set, as a draw that lights by the
 occlusion binds it: the last one, where it is of the same field and
 submission, else one written now */
+void xgpu_vulkan_sky_trace_dbg(const char *what, int flags);
 static VkDescriptorSet occlusion_set(void)
 {
 	VkDescriptorImageInfo field_image, table_image, scenery_image, objects_image, pixels_image, shadows_image, bounce_image;
@@ -8330,6 +8332,7 @@ static VkDescriptorSet occlusion_set(void)
 		return VK_NULL_HANDLE;
 	vk.occlusion_serial = vk.serial;
 	vk.occlusion_world_number = xgpu_vulkan_world_ao_number();
+	vk.occlusion_sky_dbg = lt_sky;
 	memset(&field_image, 0, sizeof(field_image));
 	field_image.sampler = xgpu_vulkan_world_ao_sampler();
 	field_image.imageView = field->sampled;
@@ -8470,6 +8473,21 @@ void xgpu_vulkan_lt_glass_set(struct xgpu_vulkan_image *image)
 		return;
 	vk.lt_glass = image;
 	xgpu_vulkan_world_ao_touch();
+}
+
+void xgpu_vulkan_sky_trace_dbg(const char *what, int flags)
+{
+	static long lines;
+	const struct xgpu_vulkan_image *bound = vk.occlusion_sky_dbg;
+
+	if (!getenv("HALO_SKY_TRACE") || lines++ > 400000)
+		return;
+	host_logf(HOST_LOG_INFO, "skytrace %s flags=%x serial=%llu setserial=%llu num=%llu setnum=%llu lt_sky=%p(%u) "
+		"set=%p setsky=%p(%u) bound=%p", what, flags, (unsigned long long)vk.serial,
+		(unsigned long long)vk.occlusion_serial, (unsigned long long)xgpu_vulkan_world_ao_number(),
+		(unsigned long long)vk.occlusion_world_number, (void *)vk.lt_sky,
+		vk.lt_sky ? vk.lt_sky->description.width : 0u, (void *)vk.occlusion_set, (const void *)bound,
+		bound ? bound->description.width : 0u, (void *)vk.bound.occlusion);
 }
 
 void xgpu_vulkan_lt_sky_set(struct xgpu_vulkan_image *image)
@@ -9841,6 +9859,7 @@ int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *work)
 	occlusion = occlusion_set();
 	hits = xgpu_vulkan_rt_hit_set();
 	outputs = trace_outputs_set(work->outputs, work->records);
+	xgpu_vulkan_sky_trace_dbg("launch", 0);
 	if (!occlusion || !hits || !outputs)
 		return 0;
 	/* (what it reads, which the passes before it wrote, and writes) */
