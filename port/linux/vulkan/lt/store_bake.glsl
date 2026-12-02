@@ -157,7 +157,23 @@ void store_main(ivec2 texel)
         Hit hit = trace(lifted + flat_n * store_lift, d, SUN_REACH, -1, false, RT_MASK_STRUCTURE,
             vec2(wide, lobe_spread(max(dot(d, shaded), 0.0) / 3.14159265, 1.0)));
         if (!hit.hit)
+#if defined(SKYDBG_CONST)
+            value += vec3(5.0);
+#elif defined(SKYDBG_W)
+            value += vec3(float(textureSize(sky_map, 0).x) / 200.0, 0.0, 0.0);
+#elif defined(SKYDBG_W1)
+            value += textureSize(sky_map, 0).x == 1 ? vec3(5.0) : vec3(0.0);
+#elif defined(SKYDBG_RAW)
+            value += 100.0 * sky_radiance(d);
+#elif defined(SKYDBG_MADE)
+            value += sky_made() ? vec3(5.0) : vec3(0.0);
+#elif defined(SKYDBG_ON)
+            value += sky_light_on() ? vec3(5.0) : vec3(0.0);
+#elif defined(SKYDBG_REAL)
+            value += real_sky() ? vec3(5.0) : vec3(0.0);
+#else
             value += real_sky() ? hit.through * sky_light_along(d) : vec3(0.0);
+#endif
         else if (hit.stored == -2)
             back = true;
         else if (hit.attributes)

@@ -10163,7 +10163,10 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 
 		if (!occlusion)
 			return;
-		if (vk.bound.occlusion != occlusion)
+		static int rebind = -1;
+		if (rebind < 0)
+			rebind = getenv("HALO_SKYDBG_REBIND") != NULL;
+		if (vk.bound.occlusion != occlusion || rebind)
 		{
 			vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout,
 				XGPU_VULKAN_SET_OCCLUSION, 1, &occlusion, 0, NULL);

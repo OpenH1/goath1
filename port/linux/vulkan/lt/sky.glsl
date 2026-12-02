@@ -163,7 +163,13 @@ bool sky_light_on()
 // sky is a light, else none
 vec3 sky_light(vec3 d)
 {
+#if defined(SKYX_ALL) || (defined(SKYX_CACHE) && defined(LT_PART_CACHE)) || (defined(SKYX_STORE) && defined(LT_PART_STORE)) || (defined(SKYX_HITS) && !defined(LT_PART_CACHE) && !defined(LT_PART_STORE))
+    return 100.0 * (sky_light_on() ? sky_radiance(d) : vec3(0.0));
+#elif defined(SKYX_RAW)
+    return 100.0 * sky_radiance(d);
+#else
     return sky_light_on() ? sky_radiance(d) : vec3(0.0);
+#endif
 }
 
 // the density over solid angle of a direction in a texel of luminance leaf, the map's mean luminance root (the top
