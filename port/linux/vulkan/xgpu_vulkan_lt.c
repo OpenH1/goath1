@@ -642,6 +642,13 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		LT_RQ_KERNEL("e1_indirect_specular.frag", lt_indirect_specular_spirv),
 		LT_RQ_KERNEL("e1_indirect_cache.frag", lt_indirect_cache_spirv),
 		LT_RQ_KERNEL("e1_indirect_cache_atomic.frag", lt_indirect_cache_atomic_spirv),
+		/* (the bounce, the reflections and the grid reading the light store: lt/indirect.glsl's STORE_READ) */
+		LT_RQ_KERNEL("e1_indirect_grid_store.frag", lt_indirect_grid_store_spirv),
+		LT_RQ_KERNEL("e1_indirect_bounce_store.frag", lt_indirect_bounce_store_spirv),
+		LT_RQ_KERNEL("e1_indirect_specular_store.frag", lt_indirect_specular_store_spirv),
+		LT_RQ_KERNEL("e1_indirect_grid_store.rgen", lt_indirect_grid_store_raygen_spirv),
+		LT_RQ_KERNEL("e1_indirect_bounce_store.rgen", lt_indirect_bounce_store_raygen_spirv),
+		LT_RQ_KERNEL("e1_indirect_specular_store.rgen", lt_indirect_specular_store_raygen_spirv),
 		/* (the cache's update for the light store's paths: lt/indirect.glsl's STORE_PATHS) */
 		LT_RQ_KERNEL("e1_indirect_cache_paths.frag", lt_indirect_cache_paths_spirv),
 		LT_RQ_KERNEL("e1_indirect_cache_paths_atomic.frag", lt_indirect_cache_paths_atomic_spirv),

@@ -78,6 +78,17 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            # xgpu_vulkan_lt_indirect.c's indirect_launch)
            ("lt_indirect_grid_raygen_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID", "LT_RAYGEN"]),
            ("lt_indirect_specular_raygen_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR", "LT_RAYGEN"]),
+           # (the same parts reading the light store where it is on (HALO_LT_STORE=1): their hits tagged with its
+           # triangle, lt/indirect.glsl's STORE_READ; off, the kernels above, as before it)
+           ("lt_indirect_grid_store_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID", "STORE_READ"]),
+           ("lt_indirect_bounce_store_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE", "STORE_READ"]),
+           ("lt_indirect_specular_store_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR", "STORE_READ"]),
+           ("lt_indirect_grid_store_raygen_spirv", "e1.frag",
+            ["LT_INDIRECT", "LT_PART_GRID", "STORE_READ", "LT_RAYGEN"]),
+           ("lt_indirect_bounce_store_raygen_spirv", "e1.frag",
+            ["LT_INDIRECT", "LT_PART_BOUNCE", "STORE_READ", "LT_RAYGEN", "LT_REORDER"]),
+           ("lt_indirect_specular_store_raygen_spirv", "e1.frag",
+            ["LT_INDIRECT", "LT_PART_SPECULAR", "STORE_READ", "LT_RAYGEN"]),
            # (the same where the device adds floats atomically: xgpu_vulkan_lt_indirect.c's, lt/indirect_cache.glsl's
            # cache_add)
            ("lt_indirect_cache_atomic_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE", "CACHE_FLOAT_ATOMICS"]),
@@ -135,7 +146,7 @@ def kernel_name(source: str, defines=()) -> str:
         for define in defines:
             if define.startswith("LT_PART_"):
                 atomic = "_atomic" if "CACHE_FLOAT_ATOMICS" in defines else ""
-                paths = "_paths" if "STORE_PATHS" in defines else ""
+                paths = "_paths" if "STORE_PATHS" in defines else "_store" if "STORE_READ" in defines else ""
                 stage = ".rgen" if "LT_RAYGEN" in defines else ".frag"
                 return source.replace(".frag", f"_indirect_{define[8:].lower()}{paths}{atomic}{stage}")
         return source.replace(".frag", "_indirect.frag")
