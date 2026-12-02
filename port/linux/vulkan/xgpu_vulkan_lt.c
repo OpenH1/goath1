@@ -1777,22 +1777,21 @@ static struct
 static int lt_lamp_was_count[4];
 static uint32_t lt_lamp_next_key;
 
-/* (the frame before's lamps in a grid, for lt_lamp_keys_make: a lamp
-found is one of its owner's within its reach of its middle, so only the
-cells about that reach need be looked in. The cells are cubes of the
-largest reach of this frame's lamps (so a lamp's reach spans at most two a
-side, one more each way for the rounding of the cells' bounds); an open-
-addressed table of (owner, cell) to the first lamp of the frame before in
-it (4 slots a lamp, -1 empty), and each lamp's next in its cell, in the
-list's order. A middle that is not finite is in no cell: no lamp is ever
-nearer it than its reach, as no lamp was. Of the lamps in those cells, the
-nearest within the reach is found, the first in the list's order where two
-are as near, as the walk of the whole list found it: the same keys, in a
-time of the lamps, not of their square. A lamp whose reach or middle is
-not finite, or so large in cells that they cannot be counted, walks its
-owner's lamps as before) */
-#define LT_LAMP_CELL_SLOTS (4 * LT_OBJECT_LAMPS)
-
+/* (lt_lamp_keys_make's search, without walking every lamp of the frame
+before for each of this frame's. A lamp's match is the one of its owner's
+nearest it, within its reach, the first in the list's order where two are
+as near (the walk of the whole list kept the first strictly nearer). The
+frame before's lamps are sorted by owner, then along x (then by their
+place in the list); a lamp's search starts where its own x falls among its
+owner's and goes out both ways, and stops a way where the square of the x
+difference alone is more than the nearest found so far: the squared
+distance, a sum of non-negative squares each rounded up or down as the
+numbers go, is never less than its x term, and that term only grows going
+out from the lamp's x, so no lamp past it is as near. The lamps found are
+those the whole walk found: the same keys. A lamp of the frame before whose
+x is not finite is never as near as a reach (its distance is not a number
+or infinite) and is left out; a lamp whose middle or reach is not finite
+walks its owner's lamps as before) */
 static float lt_lamp_distance2(const float a[3], const float b[3])
 {
 	float d2 = 0.0f;
@@ -1807,48 +1806,56 @@ static float lt_lamp_distance2(const float a[3], const float b[3])
 	return d2;
 }
 
-static unsigned lt_lamp_cell_slot(uint32_t owner, const int32_t cell[3])
-{
-	uint32_t hash = owner * 0x9e3779b1u;
+static int lt_lamp_sorted_window;
 
-	hash = (hash ^ (uint32_t)cell[0]) * 0x85ebca77u;
-	hash = (hash ^ (uint32_t)cell[1]) * 0xc2b2ae3du;
-	hash = (hash ^ (uint32_t)cell[2]) * 0x27d4eb2fu;
-	return (hash ^ hash >> 15) & (LT_LAMP_CELL_SLOTS - 1);
+static int lt_lamp_sorted_order(const void *a, const void *b)
+{
+	int x = *(const int *)a, y = *(const int *)b;
+	uint32_t owner_x = lt_lamp_was[lt_lamp_sorted_window][x].owner, owner_y = lt_lamp_was[lt_lamp_sorted_window][y].owner;
+	float at_x = lt_lamp_was[lt_lamp_sorted_window][x].middle[0], at_y = lt_lamp_was[lt_lamp_sorted_window][y].middle[0];
+
+	if (owner_x != owner_y)
+		return owner_x < owner_y ? -1 : 1;
+	if (at_x != at_y)
+		return at_x < at_y ? -1 : 1;
+	return x - y;
 }
 
-/* (a point's cell along each axis, of side size: 0 where it has none) */
-static int lt_lamp_cell_of(const float point[3], float size, int32_t cell[3])
-{
-	int axis;
-
-	for (axis = 0; axis < 3; axis++)
-	{
-		float at = floorf(point[axis] / size);
-
-		if (!(at > -1.0e9f && at < 1.0e9f))
-			return 0;
-		cell[axis] = (int32_t)at;
-	}
-	return 1;
-}
+/* (a candidate weighed: the nearer, or as near and earlier in the list) */
+#define LT_LAMP_WEIGH(was) \
+	do \
+	{ \
+		float d2_ = lt_lamp_distance2(middle, lt_lamp_was[window][was].middle); \
+		\
+		if (d2_ < best || (d2_ == best && found >= 0 && (was) < found)) \
+		{ \
+			best = d2_; \
+			found = (was); \
+		} \
+	} while (0)
 
 static void lt_lamp_keys_make(int window, const struct xgpu_vulkan_lt_object_lamp *lamps, int count)
 {
 	static unsigned char taken[LT_OBJECT_LAMPS];
-	static float middles[LT_OBJECT_LAMPS][3], reaches[LT_OBJECT_LAMPS];
-	static int cell_first[LT_LAMP_CELL_SLOTS], cell_next[LT_OBJECT_LAMPS];
-	static uint32_t cell_owner[LT_LAMP_CELL_SLOTS];
-	static int32_t cell_at[LT_LAMP_CELL_SLOTS][3];
-	int lamp, was, axis, was_count = lt_lamp_was_count[window];
-	float size = 0.0f;
+	static float middles[LT_OBJECT_LAMPS][3];
+	static int sorted[LT_OBJECT_LAMPS];
+	int lamp, was, axis, was_count = lt_lamp_was_count[window], sorted_count = 0;
 
 	memset(taken, 0, sizeof(taken));
-	memset(cell_first, 0xff, sizeof(cell_first));
+	for (was = 0; was < was_count; was++)
+	{
+		if (isfinite(lt_lamp_was[window][was].middle[0]))
+			sorted[sorted_count++] = was;
+	}
+	lt_lamp_sorted_window = window;
+	qsort(sorted, (size_t)sorted_count, sizeof(sorted[0]), lt_lamp_sorted_order);
 	for (lamp = 0; lamp < count; lamp++)
 	{
 		const float *c = lamps[lamp].corners;
-		float reach = 0.0f;
+		const float *middle = middles[lamp];
+		uint32_t owner = lamps[lamp].owner;
+		float reach = 0.0f, best;
+		int found = -1;
 
 		for (axis = 0; axis < 3; axis++)
 		{
@@ -1857,84 +1864,60 @@ static void lt_lamp_keys_make(int window, const struct xgpu_vulkan_lt_object_lam
 			middles[lamp][axis] = (c[axis] + c[3 + axis] + c[6 + axis]) / 3.0f;
 			reach += e1 * e1 + e2 * e2;
 		}
-		reaches[lamp] = sqrtf(reach) + LT_LAMP_REACH;
-		if (reaches[lamp] > size && reaches[lamp] < INFINITY)
-			size = reaches[lamp];
-	}
-	/* (from the last lamp to the first, each put before its cell's: each
-	cell's in the list's order) */
-	for (was = was_count - 1; was >= 0 && size > 0.0f; was--)
-	{
-		uint32_t owner = lt_lamp_was[window][was].owner;
-		int32_t cell[3];
-		unsigned slot;
-
-		cell_next[was] = -1;
-		if (!lt_lamp_cell_of(lt_lamp_was[window][was].middle, size, cell))
-			continue;
-		slot = lt_lamp_cell_slot(owner, cell);
-		while (cell_first[slot] >= 0 && (cell_owner[slot] != owner || memcmp(cell_at[slot], cell, sizeof(cell))))
-			slot = (slot + 1) & (LT_LAMP_CELL_SLOTS - 1);
-		cell_owner[slot] = owner;
-		memcpy(cell_at[slot], cell, sizeof(cell));
-		cell_next[was] = cell_first[slot];
-		cell_first[slot] = was;
-	}
-	for (lamp = 0; lamp < count; lamp++)
-	{
-		const float *middle = middles[lamp];
-		float reach = reaches[lamp], best = reach * reach, low_corner[3], high_corner[3];
-		int32_t low[3], high[3], cell[3];
-		int found = -1;
-
-		for (axis = 0; axis < 3; axis++)
+		reach = sqrtf(reach) + LT_LAMP_REACH;
+		best = reach * reach;
+		if (isfinite(middle[0]) && isfinite(best))
 		{
-			low_corner[axis] = middle[axis] - reach;
-			high_corner[axis] = middle[axis] + reach;
-		}
-		if (size > 0.0f && reach <= size && lt_lamp_cell_of(low_corner, size, low) &&
-			lt_lamp_cell_of(high_corner, size, high))
-		{
-			for (cell[0] = low[0] - 1; cell[0] <= high[0] + 1; cell[0]++)
-				for (cell[1] = low[1] - 1; cell[1] <= high[1] + 1; cell[1]++)
-					for (cell[2] = low[2] - 1; cell[2] <= high[2] + 1; cell[2]++)
-					{
-						unsigned slot = lt_lamp_cell_slot(lamps[lamp].owner, cell);
+			int low = 0, high = sorted_count, first, at;
 
-						while (cell_first[slot] >= 0 &&
-							(cell_owner[slot] != lamps[lamp].owner || memcmp(cell_at[slot], cell, sizeof(cell))))
-						{
-							slot = (slot + 1) & (LT_LAMP_CELL_SLOTS - 1);
-						}
-						for (was = cell_first[slot]; was >= 0; was = cell_next[was])
-						{
-							float d2;
+			/* (the owner's run, and the first of it at or past the lamp's x) */
+			while (low < high)
+			{
+				int mid = (low + high) / 2;
 
-							if (taken[was])
-								continue;
-							d2 = lt_lamp_distance2(middle, lt_lamp_was[window][was].middle);
-							if (d2 < best || (d2 == best && found >= 0 && was < found))
-							{
-								best = d2;
-								found = was;
-							}
-						}
-					}
+				if (lt_lamp_was[window][sorted[mid]].owner < owner)
+					low = mid + 1;
+				else
+					high = mid;
+			}
+			first = low;
+			high = sorted_count;
+			while (low < high)
+			{
+				int mid = (low + high) / 2;
+				uint32_t mid_owner = lt_lamp_was[window][sorted[mid]].owner;
+
+				if (mid_owner < owner || (mid_owner == owner && lt_lamp_was[window][sorted[mid]].middle[0] < middle[0]))
+					low = mid + 1;
+				else
+					high = mid;
+			}
+			for (at = low; at < sorted_count && lt_lamp_was[window][sorted[at]].owner == owner; at++)
+			{
+				float d = middle[0] - lt_lamp_was[window][sorted[at]].middle[0];
+
+				if (d * d > best)
+					break;
+				if (!taken[sorted[at]])
+					LT_LAMP_WEIGH(sorted[at]);
+			}
+			for (at = low - 1; at >= first; at--)
+			{
+				float d = middle[0] - lt_lamp_was[window][sorted[at]].middle[0];
+
+				if (d * d > best)
+					break;
+				if (!taken[sorted[at]])
+					LT_LAMP_WEIGH(sorted[at]);
+			}
 		}
 		else
 		{
 			for (was = 0; was < was_count; was++)
 			{
-				float d2;
-
-				if (taken[was] || lt_lamp_was[window][was].owner != lamps[lamp].owner)
+				if (taken[was] || lt_lamp_was[window][was].owner != owner)
 					continue;
-				d2 = lt_lamp_distance2(middle, lt_lamp_was[window][was].middle);
-				if (d2 < best)
-				{
-					best = d2;
-					found = was;
-				}
+				LT_LAMP_WEIGH(was);
 			}
 		}
 		if (found >= 0)
@@ -1950,6 +1933,7 @@ static void lt_lamp_keys_make(int window, const struct xgpu_vulkan_lt_object_lam
 	lt_lamp_key_count[window] = count;
 	lt_lamp_was_count[window] = count;
 }
+#undef LT_LAMP_WEIGH
 
 /* (the default; HALO_LT_DI=old off: each window's lamps the frame before as they were,
 and their keys (owner, index in the world), for the halves matched by
