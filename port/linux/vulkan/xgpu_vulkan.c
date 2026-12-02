@@ -8483,7 +8483,7 @@ void xgpu_vulkan_sky_trace_dbg(const char *what, int flags)
 	if (!getenv("HALO_SKY_TRACE") || lines++ > 400000)
 		return;
 	fprintf(stderr, "skytrace %s flags=%x serial=%llu setserial=%llu num=%llu setnum=%llu lt_sky=%p(%u) "
-		"set=%p setsky=%p(%u) bound=%p", what, flags, (unsigned long long)vk.serial,
+		"set=%p setsky=%p(%u) bound=%p\n", what, flags, (unsigned long long)vk.serial,
 		(unsigned long long)vk.occlusion_serial, (unsigned long long)xgpu_vulkan_world_ao_number(),
 		(unsigned long long)vk.occlusion_world_number, (void *)vk.lt_sky,
 		vk.lt_sky ? vk.lt_sky->description.width : 0u, (void *)vk.occlusion_set, (const void *)bound,
