@@ -146,28 +146,50 @@ struct Hit
 // indirect_specular_wave, where the device runs raygen kernels; ~/dev/rt2-round3-plan.md lever 1, the main direct
 // light's split, lt/di.glsl's di_wave_*)
 // A part's light is a sum of terms, some f x the light a shadow ray lets through (lit_through: the suns', the sky's).
-// The shading kernel draws the part as the one kernel does but keeps up to WAVE_RECORDS of those terms as records (f
-// by the factors its caller multiplies it by after, wave_scale, and the ray) and leaves them out of its sums; the
-// rays' kernel walks the records' rays and adds f x through into the sums (the record's slot says which), then
-// finishes the part's outputs from them as the one kernel did. A term past WAVE_RECORDS, or one whose ray the record
-// cannot hold, is traced where it is, as before. The same terms, summed in another order (and f x the factors after
+// The shading kernel draws the part as the one kernel does but keeps up to wave_room of those terms as records (f by
+// the factors its caller multiplies it by after, wave_scale, and the ray) and leaves them out of its sums; the rays'
+// kernel walks the records' rays and adds f x through into the sums (the record's slot says which), then finishes
+// the part's outputs from them as the one kernel did. A term past wave_room, or one whose ray the record cannot hold,
+// is traced where it is, as before. The same terms, summed in another order (and f x the factors after
 // it multiplied in another order): the same light to float rounding.
 // A term whose f is not finite: the one kernel's sum was then not finite, and its caller's test made the whole sum 0;
 // wave_bad says so, and the caller drops the records it kept since its sum began (wave_drop), as it drops the sum.
 // Records (the main direct light's image, xgpu_vulkan_lt.c's lt.di_records, which the part's draw writes and reads
-// after the direct light's are done with it; at least 3 windows wide and 3 high of inputs), at a pixel's texel j
-// (wave_at): 0 and 1 the part's head (its sums without the records' terms, its counts: the part's own), record k at
-// 2 + 3 k: the ray's origin and length; its direction, its mask (bits 0-7), slot (8-10), receiver (bit 11: the
+// after the direct light's are done with it; at least 3 windows wide and 3 high of inputs): a launch texel's
+// wave_stride texels one after the other in the image's rows (wave_at: the launch's texels in their rows' order, the
+// image's whole room shared out, so a launch smaller than the inputs (the light grid's) keeps more records a texel),
+// at its texel j: 0 to wave_head - 1 the part's head (its sums without the records' terms, its counts: the part's
+// own), record k at wave_head + 3 k: the ray's origin and length; its direction, its mask (bits 0-7), slot (8-10), receiver (bit 11: the
 // pixel's, else -1) and the owner's high 16 bits (12-27); f (its rgb, float bits), the carrier (bits 0-23) and the
 // owner's low 8 bits (24-31). An owner or carrier past 24 bits (none, 0xffffffff) is kept as 0xffffff, which no
 // instance's custom index has (an object's owner is its datum index plus one, world_rt.c), so it matches none as
 // before (lt/di.glsl's DI_WAVE_NONE)
-#define WAVE_RECORDS 2
+#define WAVE_RECORDS 6
 #define WAVE_NONE 0xffffffu
 #if defined(LT_WAVE_SHADE) || defined(LT_WAVE_TRACE)
+// (the launch's row width, a launch texel's texels, its head's, its records' room, the image's row width)
+int wave_width = 1, wave_stride = 0, wave_head = 0, wave_room = 0, wave_image_width = 1;
+
+// the layout for a launch of width x height texels (its texels' coordinates from 0) and a head of head texels: the
+// image's room shared out, at most WAVE_RECORDS records a texel. Both kernels find the same from the same sizes
+void wave_setup(int width, int height, int head)
+{
+#ifdef LT_WAVE_SHADE
+    ivec2 image = imageSize(wave_records_out);
+#else
+    ivec2 image = textureSize(wave_records, 0);
+#endif
+    wave_width = width;
+    wave_head = head;
+    wave_image_width = image.x;
+    wave_room = clamp((image.x * image.y / max(width * height, 1) - head) / 3, 0, WAVE_RECORDS);
+    wave_stride = head + 3 * wave_room;
+}
+
 ivec2 wave_at(ivec2 pixel, int j)
 {
-    return pixel + ivec2(j % 3, j / 3) * textureSize(inputs, 0);
+    int i = (pixel.y * wave_width + pixel.x) * wave_stride + j;
+    return ivec2(i % wave_image_width, i / wave_image_width);
 }
 #endif
 
@@ -186,12 +208,13 @@ uint wave_slot = 0u;
 vec3 lit_through(vec3 f, vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint carrier, uint mask)
 {
 #ifdef LT_WAVE_SHADE
-    if (wave_on && wave_count < WAVE_RECORDS && (receiver == -1 || receiver == wave_receiver) && mask <= 255u)
+    if (wave_on && wave_count < wave_room && (receiver == -1 || receiver == wave_receiver) && mask <= 255u &&
+        t_max > 0.0)
     {
         if (any(isnan(f)) || any(isinf(f)))
             wave_bad = true;
         uint o = min(owner, WAVE_NONE), c = min(carrier, WAVE_NONE);
-        int at = 2 + 3 * wave_count;
+        int at = wave_head + 3 * wave_count;
         imageStore(wave_records_out, wave_at(wave_pixel, at), uvec4(floatBitsToUint(origin), floatBitsToUint(t_max)));
         imageStore(wave_records_out, wave_at(wave_pixel, at + 1), uvec4(floatBitsToUint(d),
             mask | (wave_slot << 8) | (receiver == -1 ? 0u : 2048u) | ((o >> 8) << 12)));
@@ -231,8 +254,9 @@ bool wave_drop(vec3 sum, int mark)
 // record k's term at pixel (receiver the pixel's): f x the light its ray lets through, and its slot
 vec3 wave_term(ivec2 pixel, int k, int receiver, out uint slot)
 {
-    uvec4 a = texelFetch(wave_records, wave_at(pixel, 2 + 3 * k), 0), b = texelFetch(wave_records,
-        wave_at(pixel, 3 + 3 * k), 0), c = texelFetch(wave_records, wave_at(pixel, 4 + 3 * k), 0);
+    int at = wave_head + 3 * k;
+    uvec4 a = texelFetch(wave_records, wave_at(pixel, at), 0), b = texelFetch(wave_records, wave_at(pixel, at + 1), 0),
+        c = texelFetch(wave_records, wave_at(pixel, at + 2), 0);
     slot = (b.w >> 8) & 7u;
     uint owner = ((b.w >> 12) << 8) | (c.w >> 24);
     return uintBitsToFloat(c.xyz) * through_from(uintBitsToFloat(a.xyz), uintBitsToFloat(b.xyz), uintBitsToFloat(a.w),
@@ -960,6 +984,10 @@ vec3 hit_path(vec3 origin, vec3 d, float t_max, int skip, uint mask, vec2 cone, 
     first = hit;
     if (!hit.attributes)
         return !hit.hit && real_sky() ? hit.through * sky_light_along(d) : vec3(0.0);
+#ifdef LT_WAVE_SHADE
+    // (the hit's kept terms (its narrow suns', hit_cached) by the factors its light takes here)
+    wave_scale = hit.through * hit.albedo;
+#endif
     return hit.through * hit.albedo * hit_cached(hit, pixel, salt);
 }
 
@@ -1378,7 +1406,7 @@ void wave_specular_keep(uint exit, vec3 shine, vec3 sum, int hits, int escaped, 
 {
     wave_exit = exit;
     imageStore(wave_records_out, wave_at(wave_pixel, 0), uvec4(floatBitsToUint(shine), exit | (uint(wave_count) << 2) |
-        (uint(hits) << 4) | (uint(escaped) << 12) | (uint(empty) << 20)));
+        (uint(hits) << 5) | (uint(escaped) << 13) | (uint(empty) << 21)));
     imageStore(wave_records_out, wave_at(wave_pixel, 1), uvec4(floatBitsToUint(sum), floatBitsToUint(far)));
 }
 #endif
@@ -2501,6 +2529,25 @@ float grid_distance(float s, float near, float far)
 }
 
 // GRID's cell (its texel): e0 and live; e1 and the count into bounce_history
+// (grid_main as two kernels, LT_WAVE_SHADE then LT_WAVE_TRACE: its kept terms' slots, the face's direct light's and
+// the indirect ray's hit's)
+#define WAVE_FRONT 3u
+#define WAVE_INDIRECT 4u
+#define WAVE_GRID_HEAD 3
+#ifdef LT_WAVE_SHADE
+// the head (wave_exit 1): the cell's means and count after this frame's light without the kept terms (each mean
+// unclamped: the rays' kernel adds the terms' share, 1 / count of their light, and clamps as grid_main does), the
+// face's normal and whether the cache held the point (known), the indirect ray escaped, its side was -n
+void wave_grid_keep(vec3 mean0, vec3 mean1, float mean_sky, float count, vec3 n, bool known, bool escaped, bool flip)
+{
+    wave_exit = 1u;
+    imageStore(wave_records_out, wave_at(wave_pixel, 0), uvec4(floatBitsToUint(mean0), floatBitsToUint(count)));
+    imageStore(wave_records_out, wave_at(wave_pixel, 1), uvec4(floatBitsToUint(mean1), floatBitsToUint(mean_sky)));
+    imageStore(wave_records_out, wave_at(wave_pixel, 2), uvec4(floatBitsToUint(n), 1u | (uint(wave_count) << 2) |
+        (known ? 32u : 0u) | (escaped ? 64u : 0u) | (flip ? 128u : 0u)));
+}
+#endif
+
 vec4 grid_main(ivec2 texel, out vec4 moments)
 {
     moments = vec4(0.0);
@@ -2618,6 +2665,12 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
             return vec4(max(mean0, vec3(0.0)), max(mean_sky, 0.0));
         }
     }
+    // (the shading kernel's kept terms (LT_WAVE_SHADE): the face's direct light's (front's) and the indirect ray's
+    // hit's (indirect's), each sum's own from its start, dropped with it where it is not finite)
+    int mark_front = 0, mark_indirect = 0;
+#ifdef LT_WAVE_SHADE
+    wave_on = true;
+#endif
     for (int face = 0; face < 2; face++)
     {
         if (face == 1 && known)
@@ -2629,20 +2682,31 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
             d = cosine_direction(side, vec2(random(h), random(h)));
             cone = vec2(0.0, lobe_spread(max(dot(d, side), 0.0) / 3.14159265, 1.0));
         }
+#ifdef LT_WAVE_SHADE
+        wave_slot = face == 0 ? WAVE_FRONT : WAVE_INDIRECT;
+        wave_scale = vec3(1.0);
+#endif
+        if (face == 0)
+            mark_front = wave_mark();
+        else
+            mark_indirect = wave_mark();
         Hit at = here;
         vec3 got = hit_path(p, d, SUN_REACH, -1, MASK_SHADOW, cone, face == 0, texel, face == 0 ? 31.0 : 33.0, h, at);
         if (face == 0)
+        {
             front = got;
+            // (front's records dropped here, before the indirect's are kept after them)
+            if (wave_drop(front, mark_front))
+                front = vec3(0.0);
+        }
         else
         {
             indirect = got;
             escaped = !at.hit;
+            if (wave_drop(indirect, mark_indirect))
+                indirect = vec3(0.0);
         }
     }
-    if (any(isnan(front)) || any(isinf(front)))
-        front = vec3(0.0);
-    if (any(isnan(indirect)) || any(isinf(indirect)))
-        indirect = vec3(0.0);
     vec3 e = front + (known ? air_e0 : indirect);
     vec3 e1 = 3.0 * luminance_of(front) * n + (known ? air_e1 : 3.0 * luminance_of(indirect) * side);
     // (the light the fog's colour is relative to, lt/fog.glsl's fog_step_scatter: the same quantity as its reference
@@ -2654,6 +2718,9 @@ vec4 grid_main(ivec2 texel, out vec4 moments)
     mean0 += (e - mean0) / count;
     mean1 += (e1 - mean1) / count;
     mean_sky += (sky - mean_sky) / count;
+#ifdef LT_WAVE_SHADE
+    wave_grid_keep(mean0, mean1, mean_sky, count, n, known, escaped, side != n);
+#endif
     moments = vec4(mean1, count);
     return vec4(max(mean0, vec3(0.0)), max(mean_sky, 0.0));
 }
@@ -2971,18 +3038,38 @@ void main()
 
 #endif
 
+#if defined(LT_WAVE_SHADE) || defined(LT_WAVE_TRACE)
+// (the part's launch and head: the reflections' over the inputs' pixels, the light grid's over its cells)
+void wave_layout()
+{
+#ifdef LT_PART_GRID
+    wave_setup(GRID_WIDTH, GRID_HEIGHT * GRID_DEPTH, WAVE_GRID_HEAD);
+#else
+    wave_setup(textureSize(inputs, 0).x, textureSize(inputs, 0).y, 2);
+#endif
+}
+#endif
+
 #ifdef LT_WAVE_SHADE
-// LT_WAVE_SHADE (with LT_PART_SPECULAR, e1_indirect_specular_shade.rgen): the reflections' draw's shading kernel, the
-// same main, its terms kept where it can (lit_through); where specular_main kept its head (wave_exit), its outputs are
-// the rays' kernel's, else its own here (a pixel without a surface or a lobe)
+// LT_WAVE_SHADE (with LT_PART_SPECULAR or LT_PART_GRID: e1_indirect_<part>_shade.rgen): the part's shading kernel,
+// the same main, its terms kept where it can (lit_through); where the part kept its head (wave_exit), its outputs
+// are the rays' kernel's, else its own here (the reflections at a pixel without a surface or a lobe; a grid cell
+// hidden, or out of its turn)
 void main()
 {
     raygen_pixel = wave_pixel = raygen_origin.origin + ivec2(gl_LaunchIDEXT.xy);
+    wave_layout();
     result = bounce_history = guide_2 = vec4(0.0);
     indirect_main();
     if (wave_exit != 0u)
         return;
-    // (the head's exit 0: the image's texels are another draw's before, so it is written whatever the pixel)
+    // (the head's exit 0: the image's texels are another draw's before, so it is written whatever the texel; the
+    // exit is the reflections' head's first texel's w, the grid's third's)
+#ifdef LT_PART_GRID
+    imageStore(wave_records_out, wave_at(wave_pixel, 2), uvec4(0u));
+    imageStore(raygen_out[0], raygen_pixel, result);
+    imageStore(raygen_out[1], raygen_pixel, bounce_history);
+#else
     imageStore(wave_records_out, wave_at(wave_pixel, 0), uvec4(0u));
     imageStore(raygen_out[0], raygen_pixel, result);
     if ((pass.control.w & GUIDES) != 0)
@@ -2990,10 +3077,46 @@ void main()
         imageStore(raygen_out[1], raygen_pixel, bounce_history);
         imageStore(raygen_out[2], raygen_pixel, guide_2);
     }
+#endif
 }
 #endif
 
-#ifdef LT_WAVE_TRACE
+#if defined(LT_WAVE_TRACE) && defined(LT_PART_GRID)
+// LT_WAVE_TRACE with LT_PART_GRID (e1_indirect_grid_trace.rgen): the light grid's rays' kernel. At a cell whose head
+// the shading kernel kept: each record's term into the face's light e, its e1 and its sky (the front's: e, 3 lum n,
+// lum; the indirect's: e, 3 lum side, lum where it escaped, as grid_main sums them), their share of the means (1 /
+// count: grid_main's mean0 += (e - mean0) / count, linear in e), then grid_main's clamps
+void main()
+{
+    ivec2 texel = raygen_origin.origin + ivec2(gl_LaunchIDEXT.xy);
+    wave_layout();
+    uvec4 t2 = texelFetch(wave_records, wave_at(texel, 2), 0);
+    if ((t2.w & 3u) == 0u)
+        return;
+    vec4 t0 = uintBitsToFloat(texelFetch(wave_records, wave_at(texel, 0), 0)),
+        t1 = uintBitsToFloat(texelFetch(wave_records, wave_at(texel, 1), 0));
+    vec3 n = uintBitsToFloat(t2.xyz), side = (t2.w & 128u) != 0u ? -n : n;
+    bool escaped = (t2.w & 64u) != 0u;
+    int count = int((t2.w >> 2) & 7u);
+    vec3 e = vec3(0.0), e1 = vec3(0.0);
+    float sky = 0.0;
+    for (int k = 0; k < WAVE_RECORDS; k++)
+    {
+        if (k >= count)
+            break;
+        uint slot;
+        vec3 v = wave_term(texel, k, -1, slot);
+        e += v;
+        e1 += 3.0 * luminance_of(v) * (slot == WAVE_FRONT ? n : side);
+        if (slot == WAVE_FRONT || escaped)
+            sky += luminance_of(v);
+    }
+    vec3 mean0 = t0.rgb + e / t0.w, mean1 = t1.rgb + e1 / t0.w;
+    float mean_sky = t1.w + sky / t0.w;
+    imageStore(raygen_out[0], texel, vec4(max(mean0, vec3(0.0)), max(mean_sky, 0.0)));
+    imageStore(raygen_out[1], texel, vec4(mean1, t0.w));
+}
+#elif defined(LT_WAVE_TRACE)
 // LT_WAVE_TRACE (with LT_PART_SPECULAR, e1_indirect_specular_trace.rgen): the reflections' rays' kernel. At a pixel
 // whose head the shading kernel kept: each record's term added to its slot's sum (a sky term counted escaped where
 // its light is not 0 and finite, as specular_main counts its own), then specular_main's tail: the result and the
@@ -3001,13 +3124,14 @@ void main()
 void main()
 {
     ivec2 pixel = raygen_origin.origin + ivec2(gl_LaunchIDEXT.xy);
+    wave_layout();
     uvec4 h0 = texelFetch(wave_records, wave_at(pixel, 0), 0), h1 = texelFetch(wave_records, wave_at(pixel, 1), 0);
     uint exit = h0.w & 3u;
     if (exit == 0u)
         return;
     vec3 shine = uintBitsToFloat(h0.xyz), sum = uintBitsToFloat(h1.xyz);
-    int count = int((h0.w >> 2) & 3u), hits = int((h0.w >> 4) & 255u), escaped = int((h0.w >> 12) & 255u),
-        empty = int((h0.w >> 20) & 255u);
+    int count = int((h0.w >> 2) & 7u), hits = int((h0.w >> 5) & 255u), escaped = int((h0.w >> 13) & 255u),
+        empty = int((h0.w >> 21) & 255u);
     for (int k = 0; k < WAVE_RECORDS; k++)
     {
         if (k >= count)

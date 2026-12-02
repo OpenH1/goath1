@@ -192,6 +192,8 @@ static struct
 	shadow rays, where the device runs them; none elsewhere:
 	indirect_specular_wave) */
 	VkShaderModule specular_shade, specular_trace;
+	/* (and the light grid's: indirect_grid) */
+	VkShaderModule grid_shade, grid_trace;
 	VkSampler sampler;
 	/* the draws' pipelines' common part (indirect_pipeline's) */
 	struct xgpu_vulkan_pipeline_description base;
@@ -648,6 +650,11 @@ void xgpu_vulkan_lt_indirect_prepare(int mode, int fold)
 		(void)xgpu_vulkan_trace_ready(indirect.specular_shade);
 		(void)xgpu_vulkan_trace_ready(indirect.specular_trace);
 	}
+	if (indirect.grid_shade && indirect.grid_trace)
+	{
+		(void)xgpu_vulkan_trace_ready(indirect.grid_shade);
+		(void)xgpu_vulkan_trace_ready(indirect.grid_trace);
+	}
 	/* (forward glass's mirror rays, xgpu_vulkan_lt_indirect_glass: any
 	frame may draw glass) */
 	{
@@ -718,6 +725,10 @@ its start again draws the game's frames, not what the last play left) */
 		VK_NULL_HANDLE;
 	indirect.specular_trace = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel("e1_indirect_specular_trace.rgen") :
 		VK_NULL_HANDLE;
+	indirect.grid_shade = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel("e1_indirect_grid_shade.rgen") :
+		VK_NULL_HANDLE;
+	indirect.grid_trace = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel("e1_indirect_grid_trace.rgen") :
+		VK_NULL_HANDLE;
 	if (!indirect.sampler)
 	{
 		memset(&sampler, 0, sizeof(sampler));
@@ -784,12 +795,13 @@ static struct xgpu_vulkan_image *indirect_bounce_image(struct xgpu_vulkan_image 
 	return indirect_image_of(image, format, width, height, XGPU_VULKAN_USAGE_STORAGE);
 }
 
-/* ... one the reflections write (their target, their guides): written by
-their raygen kernels too, where the device has them (indirect_specular_wave) */
-static struct xgpu_vulkan_image *indirect_specular_image(struct xgpu_vulkan_image *image, uint8_t format,
+/* ... one the reflections or the light grid write (their targets, the
+reflections' guides): written by their raygen kernels too, where the device
+has them (indirect_wave) */
+static struct xgpu_vulkan_image *indirect_wave_image(struct xgpu_vulkan_image *image, uint8_t format,
 	uint32_t width, uint32_t height)
 {
-	return indirect_image_of(image, format, width, height, indirect.specular_shade && indirect.specular_trace ?
+	return indirect_image_of(image, format, width, height, indirect.specular_shade || indirect.grid_shade ?
 		XGPU_VULKAN_USAGE_STORAGE : 0);
 }
 
@@ -933,41 +945,52 @@ static int indirect_storage(struct xgpu_vulkan_image *image)
 	return image && (xgpu_vulkan_image_description(image)->usage & XGPU_VULKAN_USAGE_STORAGE);
 }
 
-/* the reflections' draw over rectangle of into (its flags' mode,
-SPECULAR_RAY; with GUIDES, the direct guide into second and the indirect
-into third) as two raygen kernels, where the device runs them
+/* an indirect part's draw over rectangle of into (with second and third
+outputs where it has them) as two raygen kernels, shade_kernel then
+trace_kernel (launch: its launch's texels, which lt/indirect.glsl's
+wave_layout counts; head: its head's texels a texel). The reflections'
+(indirect_specular_wave: their flags' mode, SPECULAR_RAY; with GUIDES, the
+direct guide into second and the indirect into third) as two raygen kernels, where the device runs them
 (~/dev/rt2-round3-plan.md lever 1, the main direct light's split): the
 shading kernel (lt/indirect.glsl's LT_WAVE_SHADE) draws specular_main but
 keeps the terms whose shadow rays are the suns' and the sky's (lit_through:
 up to WAVE_RECORDS a pixel, the rest traced where they are) as records in
 the direct light's records image (xgpu_vulkan_lt_records, which the direct
 light is done with by now); the rays' kernel (LT_WAVE_TRACE) walks them,
-adds their light and writes the outputs. The same light, to float rounding.
-FALSE where it does not draw it (no raygen kernels, one not made yet: both
+adds their light and writes the outputs; the light grid's the same way
+(indirect_grid: grid_main's face and indirect terms). The same light, to
+float rounding. FALSE where it does not draw it (no raygen kernels, one not made yet: both
 made before either draws; the glass's mirror rays; the lean light
 transport, whose kernels these are not; an image without storage), and the
 caller draws it as before, every output written again */
-static int indirect_specular_wave(struct xgpu_vulkan_image *into, struct xgpu_vulkan_image *second,
-	struct xgpu_vulkan_image *third, const int32_t rectangle[4], const struct xgpu_vulkan_lt_indirect_frame *frame,
-	int flags, int cap, struct xgpu_vulkan_image *const textures[6], const float parameters[4][4])
+static int indirect_wave(VkShaderModule shade_kernel, VkShaderModule trace_kernel, uint32_t launch, uint32_t head,
+	struct xgpu_vulkan_image *into, struct xgpu_vulkan_image *second, struct xgpu_vulkan_image *third,
+	const int32_t rectangle[4], const struct xgpu_vulkan_lt_indirect_frame *frame, int flags, int cap,
+	struct xgpu_vulkan_image *const textures[6], const float parameters[4][4])
 {
+	const struct xgpu_vulkan_image_description *room;
 	struct xgpu_vulkan_image *records;
 	struct xgpu_vulkan_trace work;
 	int32_t control[4];
 	int shade, trace;
 
-	if (!indirect.specular_shade || !indirect.specular_trace || (flags & INDIRECT_GLASS) || xgpu_vulkan_lt_lean() ||
+	if (!shade_kernel || !trace_kernel || (flags & INDIRECT_GLASS) || xgpu_vulkan_lt_lean() ||
 		rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
 		return 0;
 	/* (both asked, so that each is made) */
-	shade = xgpu_vulkan_trace_ready(indirect.specular_shade);
-	trace = xgpu_vulkan_trace_ready(indirect.specular_trace);
+	shade = xgpu_vulkan_trace_ready(shade_kernel);
+	trace = xgpu_vulkan_trace_ready(trace_kernel);
 	if (!shade || !trace || !indirect_storage(into) || (second && !indirect_storage(second)) ||
 		(third && !indirect_storage(third)))
 		return 0;
-	/* (its pixels are the inputs': texture 0, lt/indirect.glsl's wave_at) */
+	/* (the direct light's records, made for the inputs (texture 0); room
+	for the head and a record at each of the launch's texels at least:
+	lt/indirect.glsl's wave_setup) */
 	records = xgpu_vulkan_lt_records(textures[0] ? textures[0] : frame->inputs);
 	if (!records)
+		return 0;
+	room = xgpu_vulkan_image_description(records);
+	if ((uint64_t)room->width * room->height < (uint64_t)launch * (head + 3))
 		return 0;
 	memset(&work, 0, sizeof(work));
 	if (!indirect_inputs(frame, flags, cap, textures, parameters, work.textures, &work.uniforms, control))
@@ -980,18 +1003,31 @@ static int indirect_specular_wave(struct xgpu_vulkan_image *into, struct xgpu_vu
 	work.outputs[1] = second;
 	work.outputs[2] = third;
 	/* (the shading: its records; the outputs of a pixel it keeps none for) */
-	work.raygen = indirect.specular_shade;
+	work.raygen = shade_kernel;
 	work.records = records;
 	if (!xgpu_vulkan_trace(&work))
 		return 0;
 	/* (the rays: the outputs of the rest; the records its texture 6,
 	lt/e1.frag's wave_records) */
-	work.raygen = indirect.specular_trace;
+	work.raygen = trace_kernel;
 	work.records = NULL;
 	work.textures[6].kind = XGPU_VULKAN_IMAGE_2D;
 	work.textures[6].sampler = indirect.sampler;
 	work.textures[6].image = records;
 	return xgpu_vulkan_trace(&work);
+}
+
+/* the reflections' (lt/indirect.glsl's wave_layout: over the inputs' pixels,
+a head of 2 texels) */
+static int indirect_specular_wave(struct xgpu_vulkan_image *into, struct xgpu_vulkan_image *second,
+	struct xgpu_vulkan_image *third, const int32_t rectangle[4], const struct xgpu_vulkan_lt_indirect_frame *frame,
+	int flags, int cap, struct xgpu_vulkan_image *const textures[6], const float parameters[4][4])
+{
+	const struct xgpu_vulkan_image_description *size = xgpu_vulkan_image_description(textures[0] ? textures[0] :
+		frame->inputs);
+
+	return indirect_wave(indirect.specular_shade, indirect.specular_trace, size->width * size->height, 2, into, second,
+		third, rectangle, frame, flags, cap, textures, parameters);
 }
 
 static void indirect_parameters(const struct xgpu_vulkan_lt_indirect_frame *frame, float parameters[4][4])
@@ -1360,8 +1396,10 @@ static void indirect_grid(const struct xgpu_vulkan_lt_indirect_frame *frame, con
 	float counted[4][4];
 	int index;
 
-	indirect.grid_e0 = indirect_image(indirect.grid_e0, XGPU_VULKAN_FORMAT_RGBA32F, XGPU_LT_GRID_WIDTH, cells_high);
-	indirect.grid_e1 = indirect_image(indirect.grid_e1, XGPU_VULKAN_FORMAT_RGBA32F, XGPU_LT_GRID_WIDTH, cells_high);
+	indirect.grid_e0 = indirect_wave_image(indirect.grid_e0, XGPU_VULKAN_FORMAT_RGBA32F, XGPU_LT_GRID_WIDTH,
+		cells_high);
+	indirect.grid_e1 = indirect_wave_image(indirect.grid_e1, XGPU_VULKAN_FORMAT_RGBA32F, XGPU_LT_GRID_WIDTH,
+		cells_high);
 	for (index = 0; index < 2; index++)
 	{
 		if (!indirect.grids[index])
@@ -1382,10 +1420,19 @@ static void indirect_grid(const struct xgpu_vulkan_lt_indirect_frame *frame, con
 		struct xgpu_vulkan_image *textures[6] = { frame->inputs, NULL,
 			frame->previous_inputs, frame->guides, frame->table, indirect.grids[indirect.grid_current] };
 
-		xgpu_vulkan_set_motion_target(indirect.grid_e1, indirect.grid_e0);
-		indirect_pass(indirect.grid_e0, cells, frame, indirect_draw_flags(INDIRECT_DRAW_GRID, shape, NULL, NULL) |
-			(reset || !indirect.grid_valid ? INDIRECT_RESET : 0), frame->cap, textures, counted);
-		xgpu_vulkan_set_motion_target(NULL, NULL);
+		int flags = indirect_draw_flags(INDIRECT_DRAW_GRID, shape, NULL, NULL) |
+			(reset || !indirect.grid_valid ? INDIRECT_RESET : 0);
+
+		/* (as two raygen kernels where the device runs them: indirect_wave,
+		over the cells, a head of 3 texels (lt/indirect.glsl's
+		WAVE_GRID_HEAD)) */
+		if (!indirect_wave(indirect.grid_shade, indirect.grid_trace, XGPU_LT_GRID_WIDTH * cells_high, 3,
+			indirect.grid_e0, indirect.grid_e1, NULL, cells, frame, flags, frame->cap, textures, counted))
+		{
+			xgpu_vulkan_set_motion_target(indirect.grid_e1, indirect.grid_e0);
+			indirect_pass(indirect.grid_e0, cells, frame, flags, frame->cap, textures, counted);
+			xgpu_vulkan_set_motion_target(NULL, NULL);
+		}
 	}
 	{
 		struct xgpu_vulkan_image *textures[6] = { frame->inputs, indirect.grid_e0, NULL, NULL, NULL, indirect.grid_e1 };
@@ -1518,7 +1565,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 		}
 	}
 	if (indirect.reflections)
-		indirect.specular_raw = indirect_specular_image(indirect.specular_raw, XGPU_VULKAN_FORMAT_RGBA16F, width,
+		indirect.specular_raw = indirect_wave_image(indirect.specular_raw, XGPU_VULKAN_FORMAT_RGBA16F, width,
 			height);
 	/* (the denoisers' guides, xgpu_vulkan_lt.h: the bounce's at its half
 	resolution (ReSTIR GI's at the lighting's), the reflections' at the
@@ -1529,7 +1576,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 		indirect.guides[0] = indirect_bounce_image(indirect.guides[0], XGPU_VULKAN_FORMAT_RGBA16F,
 			shape.restir ? width : half_width, shape.restir ? height : half_height);
 		for (index = 1; index < XGPU_VULKAN_LT_INDIRECT_GUIDES && indirect.reflections; index++)
-			indirect.guides[index] = indirect_specular_image(indirect.guides[index], XGPU_VULKAN_FORMAT_RGBA16F, width,
+			indirect.guides[index] = indirect_wave_image(indirect.guides[index], XGPU_VULKAN_FORMAT_RGBA16F, width,
 				height);
 		/* (each pipeline with them made, else the draw as it was: a draw is
 		never left out for its guides) */

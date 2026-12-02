@@ -70,6 +70,9 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            # lt/indirect.glsl's LT_WAVE_SHADE, LT_WAVE_TRACE, xgpu_vulkan_lt_indirect.c's indirect_specular_wave)
            ("lt_indirect_specular_shade_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR", "LT_WAVE_SHADE"]),
            ("lt_indirect_specular_trace_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR", "LT_WAVE_TRACE"]),
+           # (and the light grid's: xgpu_vulkan_lt_indirect.c's indirect_grid_wave)
+           ("lt_indirect_grid_shade_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID", "LT_WAVE_SHADE"]),
+           ("lt_indirect_grid_trace_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID", "LT_WAVE_TRACE"]),
            ("lt_indirect_specular_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR"]),
            ("lt_indirect_cache_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE"]),
            # (the same where the device adds floats atomically: xgpu_vulkan_lt_indirect.c's, lt/indirect_cache.glsl's

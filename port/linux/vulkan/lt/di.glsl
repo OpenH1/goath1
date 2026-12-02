@@ -1601,6 +1601,11 @@ bool di_hit_on()
 // Split by the radiance cache's layers (lt/indirect_cache.glsl): the level's light sources (the list's kind 0) the
 // static light, returned; the dynamic lights, the flashlight and the objects' lamps (kind 1 and the heroes) the
 // dynamic, in dynamic. di_hit_light is their sum: the same samples in the same order
+#ifdef LT_WAVE_SHADE
+// (lt/indirect.glsl's: f x the light a ray lets through, kept as a record where the shading kernel can)
+vec3 lit_through(vec3 f, vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint carrier, uint mask);
+#endif
+
 vec3 di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout uint h, out vec3 dynamic)
 {
     vec3 lit = vec3(0.0);
@@ -1653,8 +1658,15 @@ vec3 di_hit_layers(vec3 p, vec3 n, vec3 shaded, int receiver, float wide, inout 
             di_ray_carrier, di_ray_mask, k == 0 ? 0 : 1, random(h));
         continue;
 #endif
+#ifdef LT_WAVE_SHADE
+        // (an indirect part's shading kernel: the pick's term kept where it can, f x its estimate's weight by the ray
+        // (di_through's, the last di_light's; none, di_ray_t 0: its 1))
+        vec3 add = di_ray_t <= 0.0 ? (k >= 2 ? f / density : f * w) : lit_through(k >= 2 ? f / density : f * w,
+            di_ray_origin, di_ray_d, di_ray_t, di_ray_receiver, di_ray_owner, di_ray_carrier, di_ray_mask);
+#else
         vec3 seen = di_through();
         vec3 add = k >= 2 ? f * seen / density : f * seen * w;
+#endif
         if (k == 0)
             lit += add;
         else
