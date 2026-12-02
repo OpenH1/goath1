@@ -30,6 +30,12 @@
 #define LT_DI_WAVE
 #extension GL_EXT_ray_tracing : require
 #endif
+// (an indirect part's draw as two raygen kernels, its shading and its shadow rays: lt/indirect.glsl's LT_WAVE_SHADE
+// and LT_WAVE_TRACE)
+#if defined(LT_WAVE_SHADE) || defined(LT_WAVE_TRACE)
+#define LT_WAVE
+#extension GL_EXT_ray_tracing : require
+#endif
 
 #include "camera.glsl"
 #include "gradient_pixel.glsl"
@@ -368,7 +374,7 @@ layout(set = 4, binding = 4) uniform samplerCube gels[GELS];
 #define SKY_MAP
 #include "sky.glsl"
 
-#ifdef LT_RAYGEN
+#if defined(LT_RAYGEN) || defined(LT_WAVE)
 // (the raygen kernel's outputs: lt/indirect.glsl's main stores them into its targets, set 5's storage images (written
 // without a format: each the target's own), its launch's origin in their pixels pushed)
 vec4 result, bounce_history, guide_2;
@@ -377,6 +383,12 @@ layout(push_constant) uniform RaygenOrigin
 {
     ivec2 origin;
 } raygen_origin;
+#ifdef LT_WAVE
+// (LT_WAVE: the shading kernel's records (RGBA32_UINT, set 5's binding 1), which the rays' kernel reads as its
+// texture 6: lt/indirect.glsl's wave_*)
+layout(set = 5, binding = 1) uniform writeonly uimage2D wave_records_out;
+layout(set = 1, binding = 6) uniform usampler2D wave_records;
+#endif
 #elif defined(LT_DI_WAVE)
 // (the unified direct light's two kernels' outputs, lt/di.glsl's di_wave_*: set 5's storage images, written without a
 // format (each the target's own), as the bounce's raygen kernel's above; binding 1 the shading's records (RGBA32_UINT),

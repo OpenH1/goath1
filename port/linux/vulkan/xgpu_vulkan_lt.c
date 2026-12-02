@@ -403,6 +403,10 @@ static struct
 	elsewhere, and the shading's records for the rays' kernel: lt_di_wave) */
 	VkShaderModule di_shade, di_trace;
 	struct xgpu_vulkan_image *di_records;
+	/* (the reservoirs' draws' raygen kernels, NULL elsewhere: the level's
+	light sources' shading, the dynamic lights' shading, the rays of either:
+	lt_di_reservoir_wave) */
+	VkShaderModule di_reservoir_level_shade, di_reservoir_shade, di_reservoir_trace;
 	uint32_t guides_valid;
 	int32_t guide_corners[4];
 } lt = { -1 };
@@ -626,6 +630,15 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		lt/di.glsl's LT_DI_SHADE, LT_DI_TRACE, lt_di_wave) */
 		{ "e1_di_shade.rgen", lt_e1_di_shade_spirv, sizeof(lt_e1_di_shade_spirv) / sizeof(uint32_t) },
 		{ "e1_di_trace.rgen", lt_e1_di_trace_spirv, sizeof(lt_e1_di_trace_spirv) / sizeof(uint32_t) },
+		/* (its reservoirs' draws as raygen kernels, the shading (the level's
+		light sources', the dynamic lights') and the rays: lt/di.glsl's
+		DI_RESERVOIR_SHADE, DI_RESERVOIR_TRACE, lt_di_reservoir_wave) */
+		{ "e1_di_reservoir_level_shade.rgen", lt_e1_di_reservoir_level_shade_spirv,
+			sizeof(lt_e1_di_reservoir_level_shade_spirv) / sizeof(uint32_t) },
+		{ "e1_di_reservoir_shade.rgen", lt_e1_di_reservoir_shade_spirv,
+			sizeof(lt_e1_di_reservoir_shade_spirv) / sizeof(uint32_t) },
+		{ "e1_di_reservoir_trace.rgen", lt_e1_di_reservoir_trace_spirv,
+			sizeof(lt_e1_di_reservoir_trace_spirv) / sizeof(uint32_t) },
 		/* (the lean light transport's set, HALO_LT_LEAN=1: LT_LEAN, each
 		taken in its <name>.frag's place, xgpu_vulkan_lt_lean) */
 		{ "e1_indirect_lean.frag", lt_indirect_lean_spirv, sizeof(lt_indirect_lean_spirv) / sizeof(uint32_t) },
@@ -900,6 +913,13 @@ static int lt_shaders(void)
 		xgpu_vulkan_capabilities(&capabilities);
 		lt.di_shade = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel("e1_di_shade.rgen") : VK_NULL_HANDLE;
 		lt.di_trace = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel("e1_di_trace.rgen") : VK_NULL_HANDLE;
+		/* (and its reservoirs': lt_di_reservoir_wave) */
+		lt.di_reservoir_level_shade = capabilities.ray_reorder ?
+			xgpu_vulkan_lt_kernel("e1_di_reservoir_level_shade.rgen") : VK_NULL_HANDLE;
+		lt.di_reservoir_shade = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel("e1_di_reservoir_shade.rgen") :
+			VK_NULL_HANDLE;
+		lt.di_reservoir_trace = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel("e1_di_reservoir_trace.rgen") :
+			VK_NULL_HANDLE;
 	}
 	lt.di_prepared = 0;
 	/* (the main draws with the guide's extra output: the direct diffuse
@@ -996,6 +1016,12 @@ write them (lt_di_wave) */
 static uint8_t lt_wave_usage(void)
 {
 	return lt.di_shade && lt.di_trace ? XGPU_VULKAN_USAGE_STORAGE : 0;
+}
+
+/* (lt_di_reservoir_wave's) whether the reservoirs' raygen kernels are here */
+static int lt_di_reservoir_kernels(void)
+{
+	return lt.di_reservoir_level_shade && lt.di_reservoir_shade && lt.di_reservoir_trace;
 }
 
 /* a cells' texel of the clusters' slice (xgpu.h) */
@@ -2591,6 +2617,37 @@ static int lt_storage(struct xgpu_vulkan_image *image)
 	return image && (xgpu_vulkan_image_description(image)->usage & XGPU_VULKAN_USAGE_STORAGE);
 }
 
+/* the main draw's records (and the reservoirs' draws', and the indirect
+parts', in turn: lt/di.glsl's di_pending_keep, lt/indirect.glsl's wave_*),
+lt.di_records, for inputs of size: a pixel's 9 texels (lt/di.glsl's
+di_wave_at: 3 windows wide, 3 high). Each user writes the texels it reads
+before it reads them, one after the other, so one image serves all; made
+only larger (to the largest inputs asked), so that users at two sizes (the
+direct light at a reduced resolution, the reflections at the lighting's)
+never make it again each frame. FALSE where it cannot be made */
+static int lt_di_records(const struct xgpu_vulkan_image_description *size)
+{
+	uint32_t width = 3 * size->width, height = 3 * size->height;
+
+	if (lt.di_records)
+	{
+		const struct xgpu_vulkan_image_description *has = xgpu_vulkan_image_description(lt.di_records);
+
+		if (has->width >= width && has->height >= height)
+			return 1;
+		width = has->width > width ? has->width : width;
+		height = has->height > height ? has->height : height;
+	}
+	lt.di_records = lt_image_with(lt.di_records, XGPU_VULKAN_FORMAT_RGBA32_UINT, width, height,
+		XGPU_VULKAN_USAGE_STORAGE);
+	return lt.di_records != NULL;
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_lt_records(const struct xgpu_vulkan_image *inputs)
+{
+	return inputs && lt_di_records(xgpu_vulkan_image_description(inputs)) ? lt.di_records : NULL;
+}
+
 /* the unified light's main draw over rectangle of into (lt/di.glsl's main;
 with params' LT_GUIDES, the direct guide into direct and the materials'
 three into materials) as its two raygen kernels, where the device runs them
@@ -2627,10 +2684,7 @@ static int lt_di_wave(struct xgpu_vulkan_image *into, struct xgpu_vulkan_image *
 	for (index = 0; guided && index < 4; index++)
 		if (!lt_storage(index ? materials[index - 1] : direct))
 			return 0;
-	/* (a pixel's 9 texels, lt/di.glsl's di_wave_at: 3 windows wide, 3 high) */
-	lt.di_records = lt_image_with(lt.di_records, XGPU_VULKAN_FORMAT_RGBA32_UINT, 3 * size->width, 3 * size->height,
-		XGPU_VULKAN_USAGE_STORAGE);
-	if (!lt.di_records)
+	if (!lt_di_records(size))
 		return 0;
 	memset(&work, 0, sizeof(work));
 	if (!lt_pass_inputs(work.textures, &work.uniforms, pass, params, inputs, history, previous, guides, reservoirs))
@@ -2658,6 +2712,73 @@ static int lt_di_wave(struct xgpu_vulkan_image *into, struct xgpu_vulkan_image *
 	work.textures[6].sampler = lt.sampler;
 	work.textures[6].image = lt.di_records;
 	return xgpu_vulkan_trace(&work);
+}
+
+/* the unified light's reservoirs' draws into reservoirs (lt/di.glsl's main
+with LT_DI_RESERVOIR: the level's light sources' over windows[0], the
+dynamic lights' over windows[1], their heroes over windows[2]; before the
+frame before's) as raygen kernels, where the device runs them
+(~/dev/rt2-round3-plan.md lever 1, the main draw's split, lt_di_wave): each
+kind's shading kernel (DI_RESERVOIR_SHADE) draws RIS, the history and the
+merge's targets, and keeps its two rays (the fresh pick's shadow ray, the
+history's validation ray) and the merge's inputs as records; the rays'
+kernel (DI_RESERVOIR_TRACE) walks them and merges. The records are the main
+draw's (lt.di_records): the level's kind, the dynamic lights', then the main
+draw each write them before they read them, one after the other, so one
+image serves all three (no memory of their own). The same reservoirs as the
+draws', bit for bit (lt/di.glsl's di_pending_keep). FALSE where it does not
+draw them (no raygen kernels; one not made yet: all three made before any
+draws; an image without storage), and the caller draws them as before,
+every window written again */
+static int lt_di_reservoir_wave(struct xgpu_vulkan_image *reservoirs, const int32_t *const windows[3],
+	const struct xgpu_world_ao_pass *pass, const struct lt_params *params, struct xgpu_vulkan_image *inputs,
+	struct xgpu_vulkan_image *history, struct xgpu_vulkan_image *previous, struct xgpu_vulkan_image *guides,
+	struct xgpu_vulkan_image *before)
+{
+	VkShaderModule shades[3];
+	struct xgpu_vulkan_trace work;
+	int level, shade, trace, index;
+
+	if (!lt_di_reservoir_kernels() || windows[0][2] <= windows[0][0] || windows[0][3] <= windows[0][1])
+		return 0;
+	/* (all three asked, so that each is made) */
+	level = xgpu_vulkan_trace_ready(lt.di_reservoir_level_shade);
+	shade = xgpu_vulkan_trace_ready(lt.di_reservoir_shade);
+	trace = xgpu_vulkan_trace_ready(lt.di_reservoir_trace);
+	if (!level || !shade || !trace || !lt_storage(reservoirs) || !lt_di_records(xgpu_vulkan_image_description(inputs)))
+		return 0;
+	memset(&work, 0, sizeof(work));
+	if (!lt_pass_inputs(work.textures, &work.uniforms, pass, params, inputs, history, previous, guides, before))
+		return 0;
+	shades[0] = lt.di_reservoir_level_shade;
+	shades[1] = shades[2] = lt.di_reservoir_shade;
+	work.outputs[0] = reservoirs;
+	for (index = 0; index < 3; index++)
+	{
+		work.origin[0] = windows[index][0];
+		work.origin[1] = windows[index][1];
+		work.width = (uint32_t)(windows[index][2] - windows[index][0]);
+		work.height = (uint32_t)(windows[index][3] - windows[index][1]);
+		/* (the shading: its records; the reservoir itself where it has no
+		rays: a pixel without a surface, the heroes' window) */
+		work.raygen = shades[index];
+		work.records = lt.di_records;
+		memset(&work.textures[6], 0, sizeof(work.textures[6]));
+		if (!xgpu_vulkan_trace(&work))
+			return 0;
+		/* (the rays and the merge, but in the heroes' window, which has
+		none: the records its texture 6, lt/e1.frag's wave_records) */
+		if (index == 2)
+			break;
+		work.raygen = lt.di_reservoir_trace;
+		work.records = NULL;
+		work.textures[6].kind = XGPU_VULKAN_IMAGE_2D;
+		work.textures[6].sampler = lt.sampler;
+		work.textures[6].image = lt.di_records;
+		if (!xgpu_vulkan_trace(&work))
+			return 0;
+	}
+	return 1;
 }
 
 /* a half float's value (visibility shares: 0 to 1) */
@@ -3691,6 +3812,13 @@ static void lt_prepare(int mode)
 		(void)xgpu_vulkan_trace_ready(lt.di_shade);
 		(void)xgpu_vulkan_trace_ready(lt.di_trace);
 	}
+	/* (and its reservoirs': lt_di_reservoir_wave) */
+	if (di && lt_di_reservoir_kernels())
+	{
+		(void)xgpu_vulkan_trace_ready(lt.di_reservoir_level_shade);
+		(void)xgpu_vulkan_trace_ready(lt.di_reservoir_shade);
+		(void)xgpu_vulkan_trace_ready(lt.di_reservoir_trace);
+	}
 	xgpu_vulkan_lt_sky_prepare();
 	/* (with the guides: DLSS Ray Reconstruction's, the guide views') */
 	if (lt.guides_on)
@@ -3885,11 +4013,17 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 		{
 			struct lt_params reservoir_params = params;
 			struct xgpu_vulkan_image *before;
+			/* (storage too where the unified light's raygen kernels may
+			write them, lt_di_reservoir_wave: asked whatever this frame
+			draws, so that the images are never made again for it) */
+			uint8_t usage = lt_di_reservoir_kernels() ? XGPU_VULKAN_USAGE_STORAGE : 0;
 
 			/* (three windows wide: the unified light's third part each
 			pixel's dynamic heroes, lt/di.glsl's kind 2) */
-			lt.reservoirs[0] = lt_image(lt.reservoirs[0], XGPU_VULKAN_FORMAT_RGBA32F, 3 * size->width, size->height);
-			lt.reservoirs[1] = lt_image(lt.reservoirs[1], XGPU_VULKAN_FORMAT_RGBA32F, 3 * size->width, size->height);
+			lt.reservoirs[0] = lt_image_with(lt.reservoirs[0], XGPU_VULKAN_FORMAT_RGBA32F, 3 * size->width,
+				size->height, usage);
+			lt.reservoirs[1] = lt_image_with(lt.reservoirs[1], XGPU_VULKAN_FORMAT_RGBA32F, 3 * size->width,
+				size->height, usage);
 			if (lt.reservoirs[0] && lt.reservoirs[1])
 			{
 				before = lt.reservoirs[lt.reservoir_current];
@@ -3928,6 +4062,7 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 					sources', the middle the dynamic lights', the right each
 					pixel's dynamic heroes) */
 					int32_t right[4], third[4];
+					const int32_t *const windows[3] = { rectangle, right, third };
 
 					right[0] = rectangle[0] + (int32_t)size->width;
 					right[1] = rectangle[1];
@@ -3937,12 +4072,16 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 					third[1] = rectangle[1];
 					third[2] = rectangle[2] + 2 * (int32_t)size->width;
 					third[3] = rectangle[3];
-					lt_pass_draw(reservoirs, rectangle, pass, &reservoir_params, &lt.di_level_pass, inputs, history,
-						lt.previous, lt.guides, before);
-					lt_pass_draw(reservoirs, right, pass, &reservoir_params, &lt.di_reservoir_pass, inputs, history,
-						lt.previous, lt.guides, before);
-					lt_pass_draw(reservoirs, third, pass, &reservoir_params, &lt.di_reservoir_pass, inputs, history,
-						lt.previous, lt.guides, before);
+					if (!lt_di_reservoir_wave(reservoirs, windows, pass, &reservoir_params, inputs, history,
+						lt.previous, lt.guides, before))
+					{
+						lt_pass_draw(reservoirs, rectangle, pass, &reservoir_params, &lt.di_level_pass, inputs,
+							history, lt.previous, lt.guides, before);
+						lt_pass_draw(reservoirs, right, pass, &reservoir_params, &lt.di_reservoir_pass, inputs,
+							history, lt.previous, lt.guides, before);
+						lt_pass_draw(reservoirs, third, pass, &reservoir_params, &lt.di_reservoir_pass, inputs,
+							history, lt.previous, lt.guides, before);
+					}
 					params.di[0] |= LT_DI_REUSE;
 				}
 			}

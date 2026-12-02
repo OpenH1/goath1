@@ -142,6 +142,104 @@ struct Hit
     int owner;
 };
 
+// ---------- a part's draw as two kernels (LT_WAVE_SHADE, then LT_WAVE_TRACE: xgpu_vulkan_lt_indirect.c's
+// indirect_specular_wave, where the device runs raygen kernels; ~/dev/rt2-round3-plan.md lever 1, the main direct
+// light's split, lt/di.glsl's di_wave_*)
+// A part's light is a sum of terms, some f x the light a shadow ray lets through (lit_through: the suns', the sky's).
+// The shading kernel draws the part as the one kernel does but keeps up to WAVE_RECORDS of those terms as records (f
+// by the factors its caller multiplies it by after, wave_scale, and the ray) and leaves them out of its sums; the
+// rays' kernel walks the records' rays and adds f x through into the sums (the record's slot says which), then
+// finishes the part's outputs from them as the one kernel did. A term past WAVE_RECORDS, or one whose ray the record
+// cannot hold, is traced where it is, as before. The same terms, summed in another order (and f x the factors after
+// it multiplied in another order): the same light to float rounding.
+// A term whose f is not finite: the one kernel's sum was then not finite, and its caller's test made the whole sum 0;
+// wave_bad says so, and the caller drops the records it kept since its sum began (wave_drop), as it drops the sum.
+// Records (the main direct light's image, xgpu_vulkan_lt.c's lt.di_records, which the part's draw writes and reads
+// after the direct light's are done with it; at least 3 windows wide and 3 high of inputs), at a pixel's texel j
+// (wave_at): 0 and 1 the part's head (its sums without the records' terms, its counts: the part's own), record k at
+// 2 + 3 k: the ray's origin and length; its direction, its mask (bits 0-7), slot (8-10), receiver (bit 11: the
+// pixel's, else -1) and the owner's high 16 bits (12-27); f (its rgb, float bits), the carrier (bits 0-23) and the
+// owner's low 8 bits (24-31). An owner or carrier past 24 bits (none, 0xffffffff) is kept as 0xffffff, which no
+// instance's custom index has (an object's owner is its datum index plus one, world_rt.c), so it matches none as
+// before (lt/di.glsl's DI_WAVE_NONE)
+#define WAVE_RECORDS 2
+#define WAVE_NONE 0xffffffu
+#if defined(LT_WAVE_SHADE) || defined(LT_WAVE_TRACE)
+ivec2 wave_at(ivec2 pixel, int j)
+{
+    return pixel + ivec2(j % 3, j / 3) * textureSize(inputs, 0);
+}
+#endif
+
+#ifdef LT_WAVE_SHADE
+// (the shading kernel's pixel, whether the terms are kept now, the records so far, the factor and slot a kept term
+// takes, the pixel's receiver (the receiver bit's), whether a kept term's f was not finite)
+ivec2 wave_pixel;
+bool wave_on = false, wave_bad = false;
+int wave_count = 0, wave_receiver = -1;
+vec3 wave_scale = vec3(1.0);
+uint wave_slot = 0u;
+#endif
+
+// f x the light the ray from origin along d to t_max lets through (lt/e1.frag's through_from): in the shading
+// kernel, where the term is kept, a record and 0 (its light the rays' kernel's)
+vec3 lit_through(vec3 f, vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint carrier, uint mask)
+{
+#ifdef LT_WAVE_SHADE
+    if (wave_on && wave_count < WAVE_RECORDS && (receiver == -1 || receiver == wave_receiver) && mask <= 255u)
+    {
+        if (any(isnan(f)) || any(isinf(f)))
+            wave_bad = true;
+        uint o = min(owner, WAVE_NONE), c = min(carrier, WAVE_NONE);
+        int at = 2 + 3 * wave_count;
+        imageStore(wave_records_out, wave_at(wave_pixel, at), uvec4(floatBitsToUint(origin), floatBitsToUint(t_max)));
+        imageStore(wave_records_out, wave_at(wave_pixel, at + 1), uvec4(floatBitsToUint(d),
+            mask | (wave_slot << 8) | (receiver == -1 ? 0u : 2048u) | ((o >> 8) << 12)));
+        imageStore(wave_records_out, wave_at(wave_pixel, at + 2), uvec4(floatBitsToUint(f * wave_scale),
+            c | ((o & 255u) << 24)));
+        wave_count++;
+        return vec3(0.0);
+    }
+#endif
+    return f * through_from(origin, d, t_max, receiver, owner, carrier, mask);
+}
+
+// (a sum's start, wave_mark, and its drop where it is not finite, wave_drop: the records it kept since dropped too)
+int wave_mark()
+{
+#ifdef LT_WAVE_SHADE
+    wave_bad = false;
+    return wave_count;
+#else
+    return 0;
+#endif
+}
+
+bool wave_drop(vec3 sum, int mark)
+{
+    bool drop = any(isnan(sum)) || any(isinf(sum));
+#ifdef LT_WAVE_SHADE
+    drop = drop || wave_bad;
+    if (drop)
+        wave_count = mark;
+    wave_bad = false;
+#endif
+    return drop;
+}
+
+#ifdef LT_WAVE_TRACE
+// record k's term at pixel (receiver the pixel's): f x the light its ray lets through, and its slot
+vec3 wave_term(ivec2 pixel, int k, int receiver, out uint slot)
+{
+    uvec4 a = texelFetch(wave_records, wave_at(pixel, 2 + 3 * k), 0), b = texelFetch(wave_records,
+        wave_at(pixel, 3 + 3 * k), 0), c = texelFetch(wave_records, wave_at(pixel, 4 + 3 * k), 0);
+    slot = (b.w >> 8) & 7u;
+    uint owner = ((b.w >> 12) << 8) | (c.w >> 24);
+    return uintBitsToFloat(c.xyz) * through_from(uintBitsToFloat(a.xyz), uintBitsToFloat(b.xyz), uintBitsToFloat(a.w),
+        (b.w & 2048u) != 0u ? receiver : -1, owner, c.w & WAVE_NONE, b.w & 255u);
+}
+#endif
+
 void frame_about(vec3 n, out vec3 t, out vec3 b)
 {
     float s = n.z >= 0.0 ? 1.0 : -1.0, a = -1.0 / (s + n.z), c = n.x * n.y * a;
@@ -717,7 +815,7 @@ vec3 suns_rows(vec3 p, vec3 n, vec3 shaded, ivec2 pixel, float salt, int rows)
         vec2 around = r2 > 0.0 ? disk * inversesqrt(r2) : vec2(0.0);
         vec3 d = normalize(f * c + (left * around.x + up * around.y) * sine);
         if (dot(n, d) > 0.0)
-            light += t4.rgb * axis * through_by(origin, d, SUN_REACH, -1, 0xffffffffu, RT_MASK_SUN);
+            light += lit_through(t4.rgb * axis, origin, d, SUN_REACH, -1, 0xffffffffu, 0xffffffffu, RT_MASK_SUN);
     }
     return light;
 }
@@ -1120,6 +1218,8 @@ float ggx_widened(float alpha, float r, float d)
 vec3 direct_specular(vec3 p, vec3 n, vec3 normal, vec3 v, float alpha, int receiver, ivec2 pixel, inout uint h)
 {
     vec3 spec = vec3(0.0);
+    // (the shading kernel's kept terms: the shine's, LT_WAVE_SHADE)
+    int mark = wave_mark();
     if (pass.control.y != 0 && (pass.lights.z & LIGHTS_FLASHLIGHT) != 0)
     {
         vec3 to = pass.lamp.xyz - p;
@@ -1181,10 +1281,10 @@ vec3 direct_specular(vec3 p, vec3 n, vec3 normal, vec3 v, float alpha, int recei
         if (lobe * luminance_of(t4.rgb) * cosine <= 1.0e-4)
             continue;
         // (the sun's blockers: not an object that casts no shadow, e1.frag's RT_MASK_DYNAMIC)
-        spec += t4.rgb * cosine * lobe * through_by(origin, t1.xyz, SUN_REACH, -1, 0xffffffffu,
+        spec += lit_through(t4.rgb * cosine * lobe, origin, t1.xyz, SUN_REACH, -1, 0xffffffffu, 0xffffffffu,
             RT_MASK_STRUCTURE | RT_MASK_DYNAMIC);
     }
-    if (any(isnan(spec)) || any(isinf(spec)))
+    if (wave_drop(spec, mark))
         spec = vec3(0.0);
     return spec;
 }
@@ -1197,8 +1297,9 @@ vec3 direct_specular(vec3 p, vec3 n, vec3 normal, vec3 v, float alpha, int recei
 // compose's miss, xgpu_spirv.c's lt_reflection_texel)
 vec3 reflection_radiance(Hit hit, ivec2 pixel, float salt, inout uint h)
 {
+    int mark = wave_mark();
     vec3 radiance = hit.emission + hit.glow + hit.albedo * hit_cached(hit, pixel, salt);
-    return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
+    return wave_drop(radiance, mark) ? vec3(0.0) : radiance;
 }
 
 // the sky a reflection's ray sees where it leaves the scene (linear radiance along -l): the sky the game draws, the
@@ -1216,7 +1317,7 @@ vec3 sky_escaped(vec3 origin, vec3 l, uint mask)
     vec3 sky = sky_radiance(l);
     if (dot(sky, sky) <= 0.0)
         return vec3(0.0);
-    return sky * through_by(origin, l, SUN_REACH, -1, 0xffffffffu, mask);
+    return lit_through(sky, origin, l, SUN_REACH, -1, 0xffffffffu, 0xffffffffu, mask);
 }
 
 // the light a glass's mirror ray's hit sends back, from the noise-free terms alone: the glass is drawn after the
@@ -1260,6 +1361,27 @@ vec3 glass_hit_radiance(Hit hit)
 // its hit distance: GUIDE_FAR where the reflection is the environment's, a miss or a lobe too rough to trace; 0 no
 // lobe))
 vec4 guide_specular_direct = vec4(0.0), guide_specular_indirect = vec4(0.0);
+
+// (specular_main as two kernels, LT_WAVE_SHADE then LT_WAVE_TRACE: its kept terms' slots, the shine's, the rays'
+// hits', the sky's (a ray that leaves the scene: escaped where its light is not 0))
+#define WAVE_SHINE 0u
+#define WAVE_SUM 1u
+#define WAVE_SKY 2u
+#ifdef LT_WAVE_SHADE
+// (how specular_main ended, its head (wave_specular_keep) to be written: 0 its outputs its own, the shading kernel's;
+// 1 the shine alone (a lobe too rough to trace); 2 the rays')
+uint wave_exit = 0u;
+
+// the head: its exit, the shine and the rays' sum without the kept terms, the rays' counts (the escaped ones without
+// the kept sky terms') and the hits' distance (far: the guide's)
+void wave_specular_keep(uint exit, vec3 shine, vec3 sum, int hits, int escaped, int empty, float far)
+{
+    wave_exit = exit;
+    imageStore(wave_records_out, wave_at(wave_pixel, 0), uvec4(floatBitsToUint(shine), exit | (uint(wave_count) << 2) |
+        (uint(hits) << 4) | (uint(escaped) << 12) | (uint(empty) << 20)));
+    imageStore(wave_records_out, wave_at(wave_pixel, 1), uvec4(floatBitsToUint(sum), floatBitsToUint(far)));
+}
+#endif
 
 // GLASS (at a forward glass draw, xgpu_vulkan_lt_indirect_glass): the reflection of the glass drawn at the pixel,
 // from its own surface. The glass's layer (bound at guides: xgpu_spirv.c's glass_layer_words) holds its world point
@@ -1332,12 +1454,23 @@ vec4 specular_main(ivec2 pixel)
             alpha2 += min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.5);
         }
         alpha = max(sqrt(alpha2), 1.0e-3);
+#ifdef LT_WAVE_SHADE
+        // (the shine's kept terms, its narrow suns')
+        wave_on = true;
+        wave_slot = WAVE_SHINE;
+        wave_scale = vec3(1.0);
+#endif
         shine = direct_specular(p, n, normal, v, alpha, int(owner), pixel, hs);
         guide_specular_direct = vec4(shine, 1.0);
         guide_specular_indirect = vec4(0.0, 0.0, 0.0, GUIDE_FAR);
         // (our denoiser's rough lobe: no ray, the cube map for the scene (a miss) and the lights' shine)
         if ((roughness > ROUGH_TRACED && !sampled) || (pass.control.w & SHINE_ONLY) != 0)
+        {
+#ifdef LT_WAVE_SHADE
+            wave_specular_keep(1u, shine, vec3(0.0), 0, 0, 0, 0.0);
+#endif
             return vec4(shine, 0.0);
+        }
     }
     // (a surface this smooth, Halo's own without a roughness map among them: its mirror ray, the same each frame,
     // no noise; its texture's level prefilters the hit)
@@ -1381,6 +1514,12 @@ vec4 specular_main(ivec2 pixel)
         // (a ray that meets nothing within the reach: the sky where it leaves the scene, sky_escaped)
         if (!hit.hit)
         {
+#ifdef LT_WAVE_SHADE
+            // (a kept sky term: the rays' kernel counts it escaped where its light is not 0, as below)
+            wave_slot = WAVE_SKY;
+            wave_scale = hit.through * weight;
+            wave_bad = false;
+#endif
             vec3 sky = sky_escaped(origin, l, mask) * hit.through;
             if (dot(sky, sky) > 0.0 && !(any(isnan(sky)) || any(isinf(sky))))
             {
@@ -1392,12 +1531,18 @@ vec4 specular_main(ivec2 pixel)
         }
         if (!hit.attributes)
             continue;
+        float fade = 1.0 - smoothstep(SPECULAR_REACH * SPECULAR_FADE, SPECULAR_REACH, hit.t);
+#ifdef LT_WAVE_SHADE
+        // (the hit's kept terms (its narrow suns', hit_cached) into the sum by the factors radiance takes below)
+        wave_slot = WAVE_SUM;
+        wave_scale = hit.albedo * hit.through * (fade * weight);
+#endif
+        int mark = wave_mark();
         // (the glass's: its noise-free terms, glass_hit_radiance; the opaque reflections', denoised after)
         vec3 radiance = (glass ? glass_hit_radiance(hit) : reflection_radiance(hit, pixel, 10.0 + 17.0 * float(k), h)) *
             hit.through;
-        if (any(isnan(radiance)) || any(isinf(radiance)))
+        if (wave_drop(radiance, mark))
             radiance = vec3(0.0);
-        float fade = 1.0 - smoothstep(SPECULAR_REACH * SPECULAR_FADE, SPECULAR_REACH, hit.t);
         sum += radiance * (fade * weight);
         share += fade;
         distance += hit.t;
@@ -1405,6 +1550,9 @@ vec4 specular_main(ivec2 pixel)
     }
     if (glass)
         return vec4(sum, share);
+#ifdef LT_WAVE_SHADE
+    wave_specular_keep(2u, shine, sum, hits, escaped, empty, hits > 0 ? max(distance / float(hits), 1.0e-3) : GUIDE_FAR);
+#endif
     // (the radiance the mean of the rays that met the scene or the sky, a sampled lobe's weighing 0 among them; the
     // distance the scene's hits' mean, GUIDE_FAR where only the sky (or a weight of 0) was met (DLSS RR's sky): the
     // coverage's count, SPEC_HISTORY, keeps the share of the rays that met neither (a ray that met nothing within the
@@ -2613,7 +2761,8 @@ vec4 grid_copy(ivec2 texel)
 #define LT_PART
 #endif
 
-#ifdef LT_RAYGEN
+#ifndef LT_WAVE_TRACE
+#if defined(LT_RAYGEN) || defined(LT_WAVE_SHADE)
 // (the raygen kernel's: its launch's texel, in the target's pixels; its main at the end of this file)
 ivec2 raygen_pixel;
 void indirect_main()
@@ -2819,6 +2968,79 @@ void main()
 #endif
     result = vec4(0.0);
 }
+
+#endif
+
+#ifdef LT_WAVE_SHADE
+// LT_WAVE_SHADE (with LT_PART_SPECULAR, e1_indirect_specular_shade.rgen): the reflections' draw's shading kernel, the
+// same main, its terms kept where it can (lit_through); where specular_main kept its head (wave_exit), its outputs are
+// the rays' kernel's, else its own here (a pixel without a surface or a lobe)
+void main()
+{
+    raygen_pixel = wave_pixel = raygen_origin.origin + ivec2(gl_LaunchIDEXT.xy);
+    result = bounce_history = guide_2 = vec4(0.0);
+    indirect_main();
+    if (wave_exit != 0u)
+        return;
+    // (the head's exit 0: the image's texels are another draw's before, so it is written whatever the pixel)
+    imageStore(wave_records_out, wave_at(wave_pixel, 0), uvec4(0u));
+    imageStore(raygen_out[0], raygen_pixel, result);
+    if ((pass.control.w & GUIDES) != 0)
+    {
+        imageStore(raygen_out[1], raygen_pixel, bounce_history);
+        imageStore(raygen_out[2], raygen_pixel, guide_2);
+    }
+}
+#endif
+
+#ifdef LT_WAVE_TRACE
+// LT_WAVE_TRACE (with LT_PART_SPECULAR, e1_indirect_specular_trace.rgen): the reflections' rays' kernel. At a pixel
+// whose head the shading kernel kept: each record's term added to its slot's sum (a sky term counted escaped where
+// its light is not 0 and finite, as specular_main counts its own), then specular_main's tail: the result and the
+// guides from the shine and the rays' mean
+void main()
+{
+    ivec2 pixel = raygen_origin.origin + ivec2(gl_LaunchIDEXT.xy);
+    uvec4 h0 = texelFetch(wave_records, wave_at(pixel, 0), 0), h1 = texelFetch(wave_records, wave_at(pixel, 1), 0);
+    uint exit = h0.w & 3u;
+    if (exit == 0u)
+        return;
+    vec3 shine = uintBitsToFloat(h0.xyz), sum = uintBitsToFloat(h1.xyz);
+    int count = int((h0.w >> 2) & 3u), hits = int((h0.w >> 4) & 255u), escaped = int((h0.w >> 12) & 255u),
+        empty = int((h0.w >> 20) & 255u);
+    for (int k = 0; k < WAVE_RECORDS; k++)
+    {
+        if (k >= count)
+            break;
+        uint slot;
+        vec3 v = wave_term(pixel, k, -1, slot);
+        if (slot == WAVE_SHINE)
+            shine += v;
+        else if (slot == WAVE_SUM)
+            sum += v;
+        else if (dot(v, v) > 0.0 && !(any(isnan(v)) || any(isinf(v))))
+        {
+            sum += v;
+            escaped++;
+        }
+    }
+    vec4 direct = vec4(shine, 1.0), indirect = vec4(0.0, 0.0, 0.0, GUIDE_FAR);
+    result = vec4(shine, 0.0);
+    int met = hits + escaped + empty;
+    if (exit == 2u && met > 0)
+    {
+        float far = uintBitsToFloat(h1.w);
+        indirect = vec4(sum / float(met), far);
+        result = vec4(sum / float(met) + shine, far);
+    }
+    imageStore(raygen_out[0], pixel, result);
+    if ((pass.control.w & GUIDES) != 0)
+    {
+        imageStore(raygen_out[1], pixel, direct);
+        imageStore(raygen_out[2], pixel, indirect);
+    }
+}
+#endif
 
 #ifdef LT_RAYGEN
 // LT_RAYGEN (with LT_PART_BOUNCE, tools/vulkan_lt_shaders.py's e1_indirect_bounce.rgen): the bounce's kernel as a

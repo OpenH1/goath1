@@ -62,6 +62,12 @@ sources alone (port/assets/emitters): those are fitted to the bake's own
 light, which the contrast would bend a second time */
 /* the lean light transport's kernels in effect (HALO_LT_LEAN=1) */
 int xgpu_vulkan_lt_lean(void);
+/* the shading kernels' records for the rays' kernels after them (an
+RGBA32_UINT image at least 3 x inputs' width and 3 x its height, a pixel's 9
+texels: lt/indirect.glsl's wave_at), the direct light's, which the indirect
+parts' raygen kernels write again after it (xgpu_vulkan_lt_indirect.c's
+indirect_specular_wave); NULL where it cannot be had */
+struct xgpu_vulkan_image *xgpu_vulkan_lt_records(const struct xgpu_vulkan_image *inputs);
 int xgpu_vulkan_lt_live(void);
 /* the pre-pass's twins' guides (xgpu_spirv.h's C1), which the pass reads
 for the shaded normal */
