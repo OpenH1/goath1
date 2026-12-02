@@ -1028,12 +1028,14 @@ float reflection_strength(ivec2 pixel, uint owner, vec3 p, float c, bool roughne
             rayQueryConfirmIntersectionEXT(q);
     if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
         return 0.0;
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
-    uint record = mesh << 2, attributes = table.words[record + 1u];
+    uint sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true));
+    uint record = (sbt & (HIT_MESHES - 1u)) << 2, attributes = table.words[record + 1u];
     if (attributes == 0u)
         return 0.0;
-    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) +
-        (rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? table.words[record + 3u] : 0u);
+    // (a cluster's copy's triangle as its mesh numbers it: lt/e1.frag's hit_copy)
+    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
+    hit_copy(sbt, primitive);
+    primitive += rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? table.words[record + 3u] : 0u;
     uint corners = table.words[record] + primitive * 3u;
     uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
     uint material = (material_word >> ((primitive & 1u) << 4)) & 0xFFFFu;

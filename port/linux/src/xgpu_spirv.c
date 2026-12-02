@@ -49,7 +49,7 @@ enum
 	OP_IMAGE_SAMPLE_IMPLICIT_LOD = 87, OP_IMAGE_SAMPLE_EXPLICIT_LOD = 88, OP_IMAGE_FETCH = 95, OP_IMAGE_READ = 98, OP_IMAGE_WRITE = 99, OP_IMAGE = 100, OP_IMAGE_QUERY_SIZE_LOD = 103,
 	OP_CONVERT_F_TO_S = 110, OP_CONVERT_S_TO_F = 111, OP_BITCAST = 124,
 	OP_F_NEGATE = 127, OP_I_ADD = 128, OP_F_ADD = 129, OP_I_SUB = 130, OP_F_SUB = 131, OP_I_MUL = 132, OP_F_MUL = 133,
-	OP_F_DIV = 136, OP_VECTOR_TIMES_SCALAR = 142, OP_DOT = 148,
+	OP_U_DIV = 134, OP_F_DIV = 136, OP_U_MOD = 137, OP_VECTOR_TIMES_SCALAR = 142, OP_DOT = 148,
 	OP_LOGICAL_NOT_EQUAL = 165, OP_LOGICAL_OR = 166, OP_LOGICAL_AND = 167, OP_LOGICAL_NOT = 168, OP_SELECT = 169,
 	OP_I_EQUAL = 170, OP_I_NOT_EQUAL = 171, OP_S_LESS_THAN = 177,
 	OP_F_ORD_EQUAL = 180, OP_F_UNORD_NOT_EQUAL = 183, OP_F_ORD_LESS_THAN = 184, OP_F_ORD_GREATER_THAN = 186,
@@ -7628,6 +7628,26 @@ static unsigned int uadd(struct module *m, unsigned int a, unsigned int b)
 	return op2(m, OP_I_ADD, m->t_uint, a, b);
 }
 
+/* a ray query's hit's (which: candidate or committed) triangle as its
+mesh (its record's) numbers it in its geometry: a cluster's copy's
+(xgpu_vulkan_rt.c's rt_cluster: its instance's shader binding table
+offset's bits from XGPU_SPIRV_RT_HIT_COPY_SHIFT not 0; its mesh's every
+triangle alpha-tested, n of them a copy) the primitive modulo n, the
+triangle its copy's own instance met; another's the primitive (n 1 there,
+never 0, which the modulo leaves undefined, then not taken) */
+static unsigned int rt_hit_primitive(struct module *m, unsigned int query, unsigned int which, unsigned int record)
+{
+	unsigned int copy = unot_zero(m, op2(m, OP_SHIFT_RIGHT_LOGICAL, m->t_uint,
+		op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SHADER_BINDING_TABLE_RECORD_OFFSET, m->t_uint, query, which),
+		constant_uint(m, XGPU_SPIRV_RT_HIT_COPY_SHIFT)));
+	unsigned int primitive = op2(m, OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX, m->t_uint, query, which);
+	unsigned int n = op2(m, OP_U_DIV, m->t_uint, op2(m, OP_I_SUB, m->t_uint, rt_hit_word(m, uadd(m, record,
+		constant_uint(m, 1))), rt_hit_word(m, record)), constant_uint(m, 3));
+
+	return op3(m, OP_SELECT, m->t_uint, copy, op2(m, OP_U_MOD, m->t_uint, primitive, op3(m, OP_SELECT, m->t_uint, copy, n,
+		constant_uint(m, 1))), primitive);
+}
+
 /* whether a ray query's candidate is taken: condition (the caller's: not
 the pixel's own, or the caster's) or the structure's (structure: its
 custom index 0, which no owner skips), where its alpha map passes; the
@@ -7647,8 +7667,7 @@ static unsigned int rt_candidate_commits(struct module *m, struct words *locals,
 	mesh = uand(m, op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SHADER_BINDING_TABLE_RECORD_OFFSET, m->t_uint, query,
 		candidate), constant_uint(m, XGPU_SPIRV_RT_HIT_MESHES - 1));
 	record = op2(m, OP_SHIFT_LEFT_LOGICAL, m->t_uint, mesh, constant_uint(m, 2));
-	primitive = uadd(m, op2(m, OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX, m->t_uint, query, candidate),
-		rt_hit_word(m, uadd(m, record, constant_uint(m, 3))));
+	primitive = uadd(m, rt_hit_primitive(m, query, candidate, record), rt_hit_word(m, uadd(m, record, constant_uint(m, 3))));
 	corners = uadd(m, rt_hit_word(m, record), op2(m, OP_I_MUL, m->t_uint, primitive, constant_uint(m, 3)));
 	attributes = rt_hit_word(m, uadd(m, record, constant_uint(m, 1)));
 	material_word = rt_hit_word(m, uadd(m, rt_hit_word(m, uadd(m, record, constant_uint(m, 2))),
@@ -7847,7 +7866,7 @@ static unsigned int rt_reflection_texel(struct module *m, struct pixel_state *st
 	t = op2(m, OP_RAY_QUERY_GET_INTERSECTION_T, m->t_float, query, committed);
 	geometry = op2(m, OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX, m->t_uint, query, committed);
 	/* (an alpha-tested triangle's index past the opaque ones) */
-	primitive = uadd(m, op2(m, OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX, m->t_uint, query, committed),
+	primitive = uadd(m, rt_hit_primitive(m, query, committed, record),
 		op3(m, OP_SELECT, m->t_uint, op2(m, OP_I_EQUAL, m->t_bool, geometry, constant_uint(m, 1)),
 		rt_hit_word(m, uadd(m, record, constant_uint(m, 3))), constant_uint(m, 0)));
 	corners = uadd(m, rt_hit_word(m, record), op2(m, OP_I_MUL, m->t_uint, primitive, constant_uint(m, 3)));
@@ -9360,8 +9379,8 @@ static void rt_bounce_hit(struct module *m, unsigned int query, unsigned int d, 
 	data; read as mesh 0's first words, in range, and taken as a grey wall
 	facing the ray) */
 	has_data = unot_zero(m, rt_hit_word(m, record));
-	primitive = op3(m, OP_SELECT, m->t_uint, has_data, uadd(m, op2(m, OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX,
-		m->t_uint, query, committed), op3(m, OP_SELECT, m->t_uint, alpha_tested, rt_hit_word(m, uadd(m, record,
+	primitive = op3(m, OP_SELECT, m->t_uint, has_data, uadd(m, rt_hit_primitive(m, query, committed, record),
+		op3(m, OP_SELECT, m->t_uint, alpha_tested, rt_hit_word(m, uadd(m, record,
 		constant_uint(m, 3))), constant_uint(m, 0))), constant_uint(m, 0));
 	corners = uadd(m, rt_hit_word(m, record), op2(m, OP_I_MUL, m->t_uint, primitive, constant_uint(m, 3)));
 	attributes = rt_hit_word(m, uadd(m, record, constant_uint(m, 1)));
@@ -9388,7 +9407,10 @@ static void rt_bounce_hit(struct module *m, unsigned int query, unsigned int d, 
 	st = fadd(m, 2, fadd(m, 2, uv[0], fscale(m, 2, fsub(m, 2, uv[1], uv[0]), bx)), fscale(m, 2, fsub(m, 2, uv[2], uv[0]), by));
 	nobj = fadd(m, 3, fadd(m, 3, normals[0], fscale(m, 3, fsub(m, 3, normals[1], normals[0]), bx)),
 		fscale(m, 3, fsub(m, 3, normals[2], normals[0]), by));
-	/* (the object's space to the world's: its matrix's first three columns) */
+	/* (the object's space to the world's: its matrix's first three columns;
+	never a cluster's copy's, whose clusters are made only while the
+	light-transport pass is on, which this pass is not drawn with:
+	xgpu_vulkan_rt.c's rt_clusters_update) */
 	matrix = op2(m, RT_BOUNCE_OP_GET_OBJECT_TO_WORLD, type2(m, RT_BOUNCE_OP_TYPE_MATRIX, m->t_v3, 4), query, committed);
 	for (corner = 0; corner < 3; corner++)
 		columns[corner] = op2(m, OP_COMPOSITE_EXTRACT, m->t_v3, matrix, (unsigned int)corner);

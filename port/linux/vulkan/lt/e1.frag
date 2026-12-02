@@ -354,6 +354,45 @@ layout(set = 4, binding = 0, std430) readonly buffer HitTable
     uint words[];
 } table;
 layout(set = 4, binding = 1) uniform sampler2D hit_textures[HIT_TEXTURES];
+
+// a cluster's copies (xgpu_vulkan_rt.c's rt_cluster: the structure's static copies of one mesh whose every triangle is
+// alpha-tested, merged into one instance in the world, copy after copy, each copy's triangles numbered as its mesh's):
+// its instance's shader binding table offset its mesh's id, and from bit HIT_COPY_SHIFT its slot plus 1 (0 an instance
+// of its mesh alone). From HIT_CLUSTERS each mesh's HIT_CLUSTER_SLOTS slots' words, each the word of its cluster's
+// copies' transforms: each copy's own instance's (row-major 3x4, HIT_COPY_WORDS words a copy). xgpu_vulkan.h's
+// XGPU_VULKAN_RT_HIT_CLUSTERS, _CLUSTER_SLOTS, _COPY_SHIFT and _COPY_WORDS
+#define HIT_COPY_SHIFT 12
+#define HIT_COPY_WORDS 12u
+#define HIT_CLUSTER_SLOTS 4u
+#define HIT_CLUSTERS 1011712u
+
+// a hit's triangle as its mesh numbers it in its geometry (primitive: the query's, made its mesh's), and the copy it is
+// of plus 1 (0: its instance is its mesh's own). A cluster's mesh has no opaque triangles (its record's word 3 is 0)
+// and its triangles are n a copy, so its primitive p is copy p / n's triangle p - (p / n) * n: the triangle the copy's
+// own instance met, exactly
+uint hit_copy(uint sbt, inout uint primitive)
+{
+    if ((sbt >> HIT_COPY_SHIFT) == 0u)
+        return 0u;
+    uint record = (sbt & (HIT_MESHES - 1u)) << 2;
+    uint n = (table.words[record + 1u] - table.words[record]) / 3u;
+    uint copy = primitive / n;
+    primitive -= copy * n;
+    return copy + 1u;
+}
+
+// a cluster's copy's transform (sbt its instance's offset, copy hit_copy's): the very floats its own instance's was,
+// as rayQueryGetIntersectionObjectToWorldEXT gives an instance's (4 columns of 3)
+mat4x3 copy_to_world(uint sbt, uint copy)
+{
+    uint at = table.words[HIT_CLUSTERS + (sbt & (HIT_MESHES - 1u)) * HIT_CLUSTER_SLOTS + (sbt >> HIT_COPY_SHIFT) - 1u] +
+        (copy - 1u) * HIT_COPY_WORDS;
+    mat4x3 m;
+    for (int row = 0; row < 3; row++)
+        for (int column = 0; column < 4; column++)
+            m[column][row] = uintBitsToFloat(table.words[at + uint(row * 4 + column)]);
+    return m;
+}
 // (the lights' gels: each a gel's cube map, as the game's gel pass projects it (xgpu_vulkan.h's XGPU_VULKAN_RT_GELS,
 // a light table row's texel 6's z its entry plus 1); a white cube where none)
 #define GELS 8
@@ -464,9 +503,11 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 // a geometry-1 candidate's material: its record's place in the hit table
 uint candidate_material(rayQueryEXT q)
 {
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
-    uint record = mesh << 2;
-    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
+    uint sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false));
+    uint record = (sbt & (HIT_MESHES - 1u)) << 2;
+    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false));
+    hit_copy(sbt, primitive);
+    primitive += table.words[record + 3u];
     uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
     return HIT_MATERIALS + (((material_word >> ((primitive & 1u) << 4)) & 0xFFFFu) << 4);
 }
@@ -476,13 +517,16 @@ uint candidate_material(rayQueryEXT q)
 // material is (material_hit_cone)
 vec4 candidate_texel(rayQueryEXT q, vec3 d, vec2 cone, uint at)
 {
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
-    uint record = mesh << 2;
-    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
+    uint sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false));
+    uint record = (sbt & (HIT_MESHES - 1u)) << 2;
+    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false));
+    // (a cluster's copy's: its triangle and transform its own instance's, hit_copy)
+    uint copy = hit_copy(sbt, primitive);
+    primitive += table.words[record + 3u];
     uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
     // (its positions after its triangles' materials: xgpu_vulkan_rt.c's mesh data, lt/material.glsl's hit_surface)
     uint positions = table.words[record + 2u] + ((attributes - table.words[record]) / 3u + 1u) / 2u;
-    mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
+    mat4x3 to_world = copy != 0u ? copy_to_world(sbt, copy) : rayQueryGetIntersectionObjectToWorldEXT(q, false);
     vec2 uv[3];
     vec3 position[3];
     for (int corner = 0; corner < 3; corner++)

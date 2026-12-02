@@ -827,6 +827,17 @@ the input attachment is binding 0) */
 #define XGPU_VULKAN_SET_RT_HITS 4
 #define XGPU_VULKAN_BINDING_RT_HIT_TABLE 0
 #define XGPU_VULKAN_BINDING_RT_HIT_TEXTURES 1
+/* (a cluster's instance, the static copies of one mesh merged
+(xgpu_vulkan_rt.c's rt_cluster): its shader binding table offset its
+mesh's id, and from bit XGPU_VULKAN_RT_COPY_SHIFT its slot plus 1, one of
+XGPU_VULKAN_RT_CLUSTER_SLOTS a mesh has; from the hit table's word
+XGPU_VULKAN_RT_HIT_CLUSTERS, each mesh's slots' words, each the word of its
+copies' transforms (row-major 3x4, XGPU_VULKAN_RT_COPY_WORDS words a copy):
+lt/e1.frag's HIT_CLUSTERS, hit_copy) */
+#define XGPU_VULKAN_RT_COPY_SHIFT 12u
+#define XGPU_VULKAN_RT_COPY_WORDS 12u
+#define XGPU_VULKAN_RT_CLUSTER_SLOTS 4u
+#define XGPU_VULKAN_RT_HIT_CLUSTERS 1011712u
 #define XGPU_VULKAN_BINDING_WORLD_SDF 1
 #define XGPU_VULKAN_BINDING_WORLD_AO 2
 #define XGPU_VULKAN_BINDING_WORLD_SDF_TABLE 3
