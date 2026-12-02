@@ -87,6 +87,11 @@ void xgpu_vulkan_lt_fog_screen_ramp(const float ramp[4]);
 read once); the light the surfaces read is then twice as wide, its right
 half the reflections' (xgpu_vulkan_lt_indirect_final) */
 int xgpu_vulkan_lt_indirect_on(void);
+/* (xgpu_vulkan_lt.c's, each frame before the direct light's draws) whether
+this frame's radiance cache draws go to the async compute queue (xgpu_vulkan.h's
+xgpu_vulkan_async_*): where they do, the work drawn so far ends its
+submission, which they wait for */
+int xgpu_vulkan_lt_indirect_async_mark(void);
 /* every pipeline a frame of mode (folded or not) draws asked for, the
 guides' where they are on (xgpu_vulkan_lt_prepare's), where it is on */
 void xgpu_vulkan_lt_indirect_prepare(int mode, int fold);

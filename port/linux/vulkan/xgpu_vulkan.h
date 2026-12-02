@@ -820,6 +820,32 @@ is not yet asked for): a caller whose work is two kernels in turn asks both
 first, so that it never draws the first without the second */
 int xgpu_vulkan_trace_ready(VkShaderModule raygen);
 
+/* Async compute: where the device has a queue family with compute and no
+graphics (NVIDIA's, AMD's), a queue of it beside the main one, so work that
+fills little of the GPU runs beside the main queue's work of the same frame
+(never the next frame's: the main queue's work after it waits for it).
+Every buffer and image is then shared by both families (concurrent), so no
+ownership moves between them. xgpu_vulkan_async_after ends the submission
+being recorded: the next batch waits for it (and so for everything before
+it). xgpu_vulkan_async_begin ends the submission again (the work recorded
+between the two, which runs beside the batch, does not wait for it) and
+opens the batch: xgpu_vulkan_trace records into it from then on, each
+launch after the one before it. xgpu_vulkan_async_end submits it, and the
+next submission waits for it. The batch reads what the work before the
+mark wrote, and nothing the work between the mark and the batch writes;
+that work in turn reads and writes nothing the batch writes. Off by default:
+HALO_VULKAN_ASYNC=1 makes the queue (xgpu_vulkan.c's async_family_find);
+HALO_LT_ASYNC=0 (read on each reload) leaves it unused, HALO_LT_ASYNC=main
+launches the same kernel on the main queue (xgpu_vulkan_async_use). */
+int xgpu_vulkan_async_on(void);
+void xgpu_vulkan_async_use(int use);
+void xgpu_vulkan_async_after(void);
+int xgpu_vulkan_async_begin(void);
+void xgpu_vulkan_async_end(void);
+/* (the families' sharing of a buffer or an image being made: concurrent
+where there is an async queue) */
+void xgpu_vulkan_buffer_shared(VkBufferCreateInfo *info);
+
 /* display.ambient_occlusion "world" (xgpu_vulkan_world_ao.c, xgpu_stream.h's
 struct xgpu_world_ao_block), which the draws lighting by it read
 (xgpu_vulkan_draw's ambient_occlusion) in the pipeline layout's set

@@ -1177,6 +1177,10 @@ struct slot
 	uint64_t serial;
 	VkCommandPool pool;
 	VkCommandBuffer main, early;
+	/* (where there is an async queue) the batch recorded with this
+	submission, which the submission waits for (xgpu_vulkan_async_end) */
+	VkCommandPool async_pool;
+	VkCommandBuffer async;
 	VkDescriptorPool *descriptor_pools;
 	uint32_t descriptor_pool_count, descriptor_pool_used;
 	/* the pools allocated from since they were reset */
@@ -1311,6 +1315,19 @@ static struct
 	VkDevice device;
 	VkQueue queue;
 	uint32_t queue_family, timestamp_bits;
+	/* async compute (xgpu_vulkan_async_*): the queue of a family with
+	compute and no graphics (none: VK_NULL_HANDLE), its family and its
+	timestamps' valid bits; used (xgpu_vulkan_async_use); the families a
+	shared buffer or image names */
+	VkQueue async_queue;
+	uint32_t async_family, async_timestamp_bits, shared_families[2];
+	int async_used;
+	/* its timeline (the batches' numbers), the last batch's number, the
+	number the next submission waits for (0 none), the submission the next
+	batch waits for (0 none marked), the batch open and its commands begun */
+	VkSemaphore async_timeline;
+	uint64_t async_value, async_wait, async_after;
+	int async_open, async_recording;
 	/* the chosen device's place among those the loader lists (physical_choose) */
 	uint32_t gpu_index, gpu_count;
 	/* an NVIDIA or AMD adapter Windows lists that Vulkan does not (#1283;
@@ -2061,7 +2078,7 @@ static int buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host, Vk
 	info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	info.size = size;
 	info.usage = usage;
-	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	xgpu_vulkan_buffer_shared(&info);
 	if (!check(vkCreateBuffer(vk.device, &info, NULL, buffer), "vkCreateBuffer"))
 		return 0;
 	vkGetBufferMemoryRequirements(vk.device, *buffer, &requirements);
@@ -2522,6 +2539,9 @@ static void recording_begin(void)
 	slot->serial = vk.serial;
 	slot->ring_end = 0;
 	vkResetCommandPool(vk.device, slot->pool, 0);
+	/* (its batch: done, as the submission that waited for it is) */
+	if (slot->async_pool)
+		vkResetCommandPool(vk.device, slot->async_pool, 0);
 	/* (only the pools sets were allocated from: the others are empty) */
 	if (slot->descriptor_pool_dirty)
 	{
@@ -3918,7 +3938,10 @@ timestamps say little. HALO_VULKAN_TIMING_DRAWS=0 times the passes alone
 #define TIMING_PASS_ROOM 1024
 #define TIMING_LABEL 64
 
-enum { TIMING_START, TIMING_PASS, TIMING_DRAW_BEFORE, TIMING_DRAW_AFTER };
+/* (TIMING_ASYNC: an async batch's end, on its queue: the time the next
+submission's start waited for it past the main queue's work before, a pass
+of its own, timing_async_mark) */
+enum { TIMING_START, TIMING_PASS, TIMING_DRAW_BEFORE, TIMING_DRAW_AFTER, TIMING_ASYNC };
 
 static struct
 {
@@ -4012,6 +4035,22 @@ static void timing_draw_mark(VkCommandBuffer commands, int after)
 		timing_write(commands, TIMING_DRAW_AFTER, timing.draw);
 }
 
+/* an async batch's end into its commands (where its queue has timestamps):
+the timed frame then counts the time the submission after it waited for it
+past the work before that submission, which overlapped it ("async compute
+wait": 0 where the batch was done first); its own work beside the main
+queue's is not a pass. TRUE where it is marked */
+static int timing_async_mark(VkCommandBuffer commands)
+{
+	if (!timing.active || !vk.async_timestamp_bits || timing.pass_count >= TIMING_PASS_ROOM ||
+		!timing_write(commands, TIMING_ASYNC, timing.pass_count))
+		return 0;
+	snprintf(timing.passes[timing.pass_count].label, TIMING_LABEL, "LIGHT TRANSPORT async compute wait");
+	timing.passes[timing.pass_count].width = timing.passes[timing.pass_count].height = 0;
+	timing.pass_count++;
+	return 1;
+}
+
 /* (segments_play) a submission's start (segment NULL, outside 0), or the
 end of a pass (segment) or of work outside passes (outside) */
 static void timing_mark(VkCommandBuffer main, const struct segment *segment, int aside, int outside)
@@ -4059,6 +4098,10 @@ int xgpu_vulkan_timing_wait(double seconds, struct xgpu_vulkan_timing *result)
 {
 	static uint64_t times[TIMING_QUERIES][2];
 	uint64_t mask = vk.timestamp_bits >= 64 ? UINT64_MAX : (UINT64_C(1) << vk.timestamp_bits) - 1, first = 0, previous = 0;
+	/* (the main queue's last timestamp before the last submission's start,
+	and that start: an async batch's wait's span) */
+	uint64_t before_start = 0, last_start = 0;
+	int have_before_start = 0;
 	double period = (double)vk.properties.limits.timestampPeriod * 1e-6, frame = 0.0, waited = 0.0;
 	uint32_t index, pass, draws = 0;
 	int have_first = 0, have_previous = 0;
@@ -4079,7 +4122,8 @@ int xgpu_vulkan_timing_wait(double seconds, struct xgpu_vulkan_timing *result)
 			return 0;
 		for (index = 0; index < timing.used && ready; index++)
 		{
-			if ((timing.marks[index].what == TIMING_START || timing.marks[index].what == TIMING_PASS) && !times[index][1])
+			if ((timing.marks[index].what == TIMING_START || timing.marks[index].what == TIMING_PASS ||
+				timing.marks[index].what == TIMING_ASYNC) && !times[index][1])
 				ready = 0;
 		}
 		if (ready)
@@ -4093,9 +4137,36 @@ int xgpu_vulkan_timing_wait(double seconds, struct xgpu_vulkan_timing *result)
 			waited += 0.0002;
 		}
 	}
-	/* the passes: each from the timestamp before it, in its submission */
+	/* the passes: each from the timestamp before it, in its submission; an
+	async batch's wait (its mark after the start of the submission that
+	waited for it, which recorded it) from the main queue's last timestamp
+	before that start to the batch's end, at most to that start */
 	for (index = 0; index < timing.used; index++)
 	{
+		if (timing.marks[index].what == TIMING_ASYNC)
+		{
+			pass = timing.marks[index].index;
+			timing.results[pass].kind = timing.passes[pass].label;
+			timing.results[pass].width = timing.results[pass].height = 0;
+			timing.results[pass].draws = 0;
+			timing.results[pass].start_ms = timing.results[pass].end_ms = timing.results[pass].ms = 0.0;
+			if (have_before_start)
+			{
+				double before = (double)((before_start - first) & mask) * period;
+				double start = (double)((last_start - first) & mask) * period;
+				double end = (double)((times[index][0] - first) & mask) * period;
+
+				/* (a batch done before the work beside it: no wait) */
+				if (end > before)
+				{
+					timing.results[pass].start_ms = before;
+					timing.results[pass].end_ms = end < start ? end : start;
+					timing.results[pass].ms = timing.results[pass].end_ms - before;
+					frame += timing.results[pass].ms;
+				}
+			}
+			continue;
+		}
 		if (timing.marks[index].what == TIMING_START)
 		{
 			if (!have_first)
@@ -4103,6 +4174,9 @@ int xgpu_vulkan_timing_wait(double seconds, struct xgpu_vulkan_timing *result)
 				first = times[index][0];
 				have_first = 1;
 			}
+			have_before_start = have_previous;
+			before_start = previous;
+			last_start = times[index][0];
 			previous = times[index][0];
 			have_previous = 1;
 			continue;
@@ -4784,6 +4858,14 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 		info.usage = (info.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
 			VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	/* (shared with the async queue's family where there is one:
+	xgpu_vulkan_async_on) */
+	if (vk.async_queue)
+	{
+		info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+		info.queueFamilyIndexCount = 2;
+		info.pQueueFamilyIndices = vk.shared_families;
+	}
 	info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	/* (a target the interlocked draws write as a storage image while the
 	pass draws into it, uncompressed where the device can say so: RADV's
@@ -9132,7 +9214,7 @@ static void *trace_kernel_make(void *argument)
 	buffer.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	buffer.size = trace.base_alignment + stride;
 	buffer.usage = VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-	buffer.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	xgpu_vulkan_buffer_shared(&buffer);
 	if (vkCreateBuffer(vk.device, &buffer, NULL, &kernel->table) != VK_SUCCESS)
 	{
 		kernel->table = VK_NULL_HANDLE;
@@ -9376,6 +9458,35 @@ static struct xgpu_vulkan_image *trace_stand_in(uint8_t format)
 	return xgpu_vulkan_image_create(&description);
 }
 
+/* (xgpu_vulkan_trace's, with an async batch open) its commands: the
+batch's, each launch after the batch's work before it (the batch's own
+order: the main queue's barriers order nothing on its queue); its images
+used by the submission being recorded, which waits for the batch */
+static VkCommandBuffer async_commands(void);
+
+static VkCommandBuffer trace_async_begin(struct xgpu_vulkan_image *const *read, uint32_t read_count,
+	struct xgpu_vulkan_image *const *written, uint32_t written_count)
+{
+	int first = !vk.async_recording;
+	VkCommandBuffer commands = async_commands();
+	uint32_t index;
+
+	for (index = 0; index < read_count + written_count; index++)
+	{
+		struct xgpu_vulkan_image *image = index < read_count ? read[index] : written[index - read_count];
+
+		if (!image)
+			continue;
+		image->used = vk.serial;
+		if (index >= read_count)
+			image_written(image);
+	}
+	if (!first)
+		barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+			VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+	return commands;
+}
+
 int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *work)
 {
 	struct trace_kernel *kernel;
@@ -9425,7 +9536,8 @@ int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *work)
 			written[writes++] = work->outputs[index];
 	if (work->records)
 		written[writes++] = work->records;
-	commands = xgpu_vulkan_outside_begin(read, reads, written, writes);
+	commands = vk.async_open ? trace_async_begin(read, reads, written, writes) :
+		xgpu_vulkan_outside_begin(read, reads, written, writes);
 	vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, kernel->pipeline);
 	draws = vk.draw_set;
 	offsets[0] = offsets[1] = (uint32_t)work->uniforms.offset;
@@ -9437,7 +9549,8 @@ int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *work)
 
 		if (!texture_images(work->textures, images))
 		{
-			xgpu_vulkan_outside_end(commands);
+			if (!vk.async_open)
+				xgpu_vulkan_outside_end(commands);
 			return 0;
 		}
 		memset(sets, 0, sizeof(sets));
@@ -9462,7 +9575,8 @@ int xgpu_vulkan_trace(const struct xgpu_vulkan_trace *work)
 	vkCmdPushConstants(commands, trace.layout, VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0, sizeof(work->origin), work->origin);
 	memset(&none, 0, sizeof(none));
 	trace.trace_rays(commands, &kernel->raygen, &none, &none, &none, work->width, work->height, 1);
-	xgpu_vulkan_outside_end(commands);
+	if (!vk.async_open)
+		xgpu_vulkan_outside_end(commands);
 	kernel->used = vk.serial;
 	/* (the lights written after this are written after it: draw_body's) */
 	vk.lights_block->used = vk.lights_cells->used = vk.serial;
@@ -9799,19 +9913,25 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 
 /* the recording submitted, with the semaphores of a present (VK_NULL_HANDLE:
 none); returns its number */
+static void async_submit(void);
+
 static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 {
 	VkSubmitInfo info;
 	VkTimelineSemaphoreSubmitInfo timeline;
 	VkCommandBuffer buffers[2];
-	VkSemaphore signals[2];
-	uint64_t values[2] = { 0, 0 }, wait_values[1] = { 0 };
-	VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-	uint32_t count = 0;
+	VkSemaphore signals[2], waits[2];
+	uint64_t values[2] = { 0, 0 }, wait_values[2] = { 0, 0 };
+	VkPipelineStageFlags wait_stages[2] = { VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT };
+	uint32_t count = 0, wait_count = 0;
 	uint64_t serial;
 
 	if (!vk.recording)
 		return vk.serial - 1;
+	/* (an async batch still open: submitted first, this submission's work
+	after it) */
+	if (vk.async_open)
+		xgpu_vulkan_async_end();
 	pass_end();
 	if (vk.deferred)
 		segments_play();
@@ -9844,14 +9964,28 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 	timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
 	timeline.signalSemaphoreValueCount = signal_semaphore ? 2 : 1;
 	timeline.pSignalSemaphoreValues = values;
-	timeline.waitSemaphoreValueCount = wait_semaphore ? 1 : 0;
+	if (wait_semaphore)
+	{
+		wait_stages[wait_count] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		waits[wait_count++] = wait_semaphore;
+	}
+	/* (the async batch recorded with it: all of its work after the batch's,
+	xgpu_vulkan_async_end) */
+	if (vk.async_wait)
+	{
+		wait_stages[wait_count] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+		wait_values[wait_count] = vk.async_wait;
+		waits[wait_count++] = vk.async_timeline;
+		vk.async_wait = 0;
+	}
+	timeline.waitSemaphoreValueCount = wait_count;
 	timeline.pWaitSemaphoreValues = wait_values;
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	info.pNext = &timeline;
-	info.waitSemaphoreCount = wait_semaphore ? 1 : 0;
-	info.pWaitSemaphores = &wait_semaphore;
-	info.pWaitDstStageMask = &wait_stage;
+	info.waitSemaphoreCount = wait_count;
+	info.pWaitSemaphores = waits;
+	info.pWaitDstStageMask = wait_stages;
 	info.commandBufferCount = count;
 	info.pCommandBuffers = buffers;
 	info.signalSemaphoreCount = signal_semaphore ? 2 : 1;
@@ -9876,6 +10010,114 @@ uint64_t xgpu_vulkan_fence(void)
 
 	watcher_submitted(fence);
 	return fence;
+}
+
+/* ---------- async compute (xgpu_vulkan.h's xgpu_vulkan_async_*)
+
+A batch is recorded into the async command buffer of the submission being
+recorded as it is (its slot's), and that submission waits for the batch: so
+the slot's reuse (its submission done) finds the batch done too, and what
+the batch uses (its descriptor sets, its bytes of the upload ring, its
+images, its kernels' pipelines) is the submission's, kept until it is done.
+The batch waits for the submission xgpu_vulkan_async_after ended, on the
+timeline. Its memory: a semaphore's signal makes every write before it
+available, its wait visible, so the batch sees what that submission and
+those before it wrote, and the submission after it what the batch wrote. */
+
+int xgpu_vulkan_async_on(void)
+{
+	return vk.async_queue != VK_NULL_HANDLE && vk.async_used;
+}
+
+void xgpu_vulkan_async_use(int use)
+{
+	vk.async_used = use;
+}
+
+void xgpu_vulkan_async_after(void)
+{
+	if (!xgpu_vulkan_async_on() || vk.async_open)
+		return;
+	vk.async_after = xgpu_vulkan_fence();
+}
+
+int xgpu_vulkan_async_begin(void)
+{
+	if (!xgpu_vulkan_async_on() || !vk.async_after)
+		return 0;
+	if (vk.async_open)
+		return 1;
+	/* (the work recorded since the mark: its own submission, which does
+	not wait for the batch) */
+	(void)xgpu_vulkan_fence();
+	vk.async_open = 1;
+	return 1;
+}
+
+static int timing_async_mark(VkCommandBuffer commands);
+
+/* the batch's commands, begun (with the submission's, whose slot holds
+them) */
+static VkCommandBuffer async_commands(void)
+{
+	VkCommandBufferBeginInfo begin;
+
+	recording_begin();
+	if (!vk.async_recording)
+	{
+		memset(&begin, 0, sizeof(begin));
+		begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+		begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		check(vkBeginCommandBuffer(vk.slot->async, &begin), "vkBeginCommandBuffer (async)");
+		vk.async_recording = 1;
+	}
+	return vk.slot->async;
+}
+
+/* (the batch recorded) submitted: after the marked submission, before the
+next submission on the main queue */
+static void async_submit(void)
+{
+	VkTimelineSemaphoreSubmitInfo timeline;
+	VkSubmitInfo info;
+	VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	uint64_t value = vk.async_value + 1;
+
+	timing_async_mark(vk.slot->async);
+	check(vkEndCommandBuffer(vk.slot->async), "vkEndCommandBuffer (async)");
+	memset(&timeline, 0, sizeof(timeline));
+	timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+	timeline.waitSemaphoreValueCount = 1;
+	timeline.pWaitSemaphoreValues = &vk.async_after;
+	timeline.signalSemaphoreValueCount = 1;
+	timeline.pSignalSemaphoreValues = &value;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	info.pNext = &timeline;
+	info.waitSemaphoreCount = 1;
+	info.pWaitSemaphores = &vk.timeline;
+	info.pWaitDstStageMask = &stage;
+	info.commandBufferCount = 1;
+	info.pCommandBuffers = &vk.slot->async;
+	info.signalSemaphoreCount = 1;
+	info.pSignalSemaphores = &vk.async_timeline;
+	if (check(vkQueueSubmit(vk.async_queue, 1, &info, VK_NULL_HANDLE), "vkQueueSubmit (async)"))
+	{
+		vk.async_value = value;
+		vk.async_wait = value;
+	}
+	vk.async_recording = 0;
+	vk.statistics.submissions++;
+}
+
+void xgpu_vulkan_async_end(void)
+{
+	if (!vk.async_open)
+		return;
+	vk.async_open = 0;
+	if (vk.async_recording)
+		async_submit();
+	vk.async_after = 0;
 }
 
 /* the upload ring's bytes the done submissions read, free again */
@@ -13593,6 +13835,52 @@ void xgpu_vulkan_gpus(struct xgpu_stream_gpus *gpus)
 	*gpus = vk.gpus;
 }
 
+/* (device_make's) the async compute queue's family: one with compute and
+no graphics, where the device has one, the work on it a raygen kernel's
+(xgpu_vulkan_trace: capabilities' ray_reorder), the device made by us (not a
+headset's runtime) and HALO_VULKAN_ASYNC=1 (off by default: on the 4090 the
+cache's batch beside the direct light's draws made b30's frame 1.2-1.5 ms
+slower, both sides' kernels held back by the register file, and the cache's
+raygen kernel itself 0.9 ms slower than its draws); FALSE none */
+static int async_family_find(const struct xgpu_vulkan_options *options)
+{
+	VkQueueFamilyProperties families[16];
+	uint32_t count = 16, index;
+	const char *setting = getenv("HALO_VULKAN_ASYNC");
+
+	vk.async_family = UINT32_MAX;
+	if (options->create_device || !vk.capabilities.ray_reorder || !setting || !*setting || !atoi(setting))
+		return 0;
+	vkGetPhysicalDeviceQueueFamilyProperties(vk.physical, &count, families);
+	for (index = 0; index < count; index++)
+	{
+		if (index != vk.queue_family && families[index].queueCount > 0 &&
+			(families[index].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(families[index].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+		{
+			vk.async_family = index;
+			vk.async_timestamp_bits = families[index].timestampValidBits;
+			host_logf(HOST_LOG_INFO, "vulkan: async compute: queue family %u (compute, %u queues) beside family %u",
+				index, families[index].queueCount, vk.queue_family);
+			return 1;
+		}
+	}
+	host_logf(HOST_LOG_INFO, "vulkan: async compute: the device has no family with compute and no graphics");
+	return 0;
+}
+
+void xgpu_vulkan_buffer_shared(VkBufferCreateInfo *info)
+{
+	info->sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	info->queueFamilyIndexCount = 0;
+	info->pQueueFamilyIndices = NULL;
+	if (vk.async_queue)
+	{
+		info->sharingMode = VK_SHARING_MODE_CONCURRENT;
+		info->queueFamilyIndexCount = 2;
+		info->pQueueFamilyIndices = vk.shared_families;
+	}
+}
+
 static int device_make(const struct xgpu_vulkan_options *options)
 {
 	VkPhysicalDeviceFeatures2 available;
@@ -13612,7 +13900,8 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT available_interlock, interlock;
 	VkPhysicalDeviceImageCompressionControlFeaturesEXT available_compression, compression;
 	VkDriverId driver = driver_id();
-	VkDeviceQueueCreateInfo queue;
+	VkDeviceQueueCreateInfo queues[2];
+	int async;
 	VkDeviceCreateInfo info;
 	const char *extensions[40];
 	uint32_t extension_count = 0;
@@ -14017,16 +14306,23 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		}
 	}
 
-	memset(&queue, 0, sizeof(queue));
-	queue.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-	queue.queueFamilyIndex = vk.queue_family;
-	queue.queueCount = 1;
-	queue.pQueuePriorities = &priority;
+	memset(queues, 0, sizeof(queues));
+	queues[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+	queues[0].queueFamilyIndex = vk.queue_family;
+	queues[0].queueCount = 1;
+	queues[0].pQueuePriorities = &priority;
+	/* (and an async compute queue: async_family_find) */
+	async = async_family_find(options);
+	if (async)
+	{
+		queues[1] = queues[0];
+		queues[1].queueFamilyIndex = vk.async_family;
+	}
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
 	info.pNext = &features;
-	info.queueCreateInfoCount = 1;
-	info.pQueueCreateInfos = &queue;
+	info.queueCreateInfoCount = async ? 2 : 1;
+	info.pQueueCreateInfos = queues;
 	info.enabledExtensionCount = extension_count;
 	info.ppEnabledExtensionNames = extensions;
 	if (!check(options->create_device ?
@@ -14044,6 +14340,13 @@ static int device_make(const struct xgpu_vulkan_options *options)
 #undef LOAD
 	vk.push_textures = push_descriptors && vkCmdPushDescriptorSetKHR != NULL;
 	vkGetDeviceQueue(vk.device, vk.queue_family, 0, &vk.queue);
+	vk.async_queue = VK_NULL_HANDLE;
+	if (async)
+	{
+		vkGetDeviceQueue(vk.device, vk.async_family, 0, &vk.async_queue);
+		vk.shared_families[0] = vk.queue_family;
+		vk.shared_families[1] = vk.async_family;
+	}
 	if (vk.capabilities.ray_queries)
 	{
 		VkPhysicalDeviceAccelerationStructurePropertiesKHR structure_properties;
@@ -14956,6 +15259,13 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	if (!device_make(options))
 		return 0;
 	discards_choose();
+	/* (no async queue where the passes are recorded in segments: what
+	waits for what is then the segments' play's) */
+	if (vk.async_queue && vk.deferred)
+	{
+		host_logf(HOST_LOG_INFO, "vulkan: async compute: not used with discards (HALO_VULKAN_DISCARDS)");
+		vk.async_queue = VK_NULL_HANDLE;
+	}
 	memset(&type, 0, sizeof(type));
 	type.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
 	type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
@@ -14965,6 +15275,12 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	semaphore.pNext = &type;
 	if (!check(vkCreateSemaphore(vk.device, &semaphore, NULL, &vk.timeline), "vkCreateSemaphore"))
 		return 0;
+	if (vk.async_queue && !check(vkCreateSemaphore(vk.device, &semaphore, NULL, &vk.async_timeline),
+		"vkCreateSemaphore (async)"))
+		vk.async_queue = VK_NULL_HANDLE;
+	vk.async_used = vk.async_queue != VK_NULL_HANDLE;
+	vk.async_value = vk.async_wait = vk.async_after = 0;
+	vk.async_open = vk.async_recording = 0;
 	semaphore.pNext = NULL;
 	vk.low_latency = (uint32_t)(options->low_latency >= 0 && options->low_latency <= 4 ? options->low_latency : 0);
 	if (vk.present_wait || vk.display_timing)
@@ -15006,6 +15322,22 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 			return 0;
 		vk.slots[index].main = buffers[0];
 		vk.slots[index].early = buffers[1];
+		vk.slots[index].async_pool = VK_NULL_HANDLE;
+		vk.slots[index].async = VK_NULL_HANDLE;
+		if (vk.async_queue)
+		{
+			VkCommandPoolCreateInfo async = pool;
+
+			async.queueFamilyIndex = vk.async_family;
+			if (!check(vkCreateCommandPool(vk.device, &async, NULL, &vk.slots[index].async_pool),
+				"vkCreateCommandPool (async)"))
+				return 0;
+			allocate.commandPool = vk.slots[index].async_pool;
+			allocate.commandBufferCount = 1;
+			if (!check(vkAllocateCommandBuffers(vk.device, &allocate, &vk.slots[index].async),
+				"vkAllocateCommandBuffers (async)"))
+				return 0;
+		}
 		if (vk.surface_create)
 			vkCreateSemaphore(vk.device, &semaphore, NULL, &vk.acquired[index]);
 	}

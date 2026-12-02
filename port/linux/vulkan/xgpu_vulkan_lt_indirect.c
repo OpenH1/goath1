@@ -188,6 +188,15 @@ static struct
 	the device reorders its threads (lt/indirect.glsl's LT_RAYGEN,
 	xgpu_vulkan_trace; none elsewhere: the bounce a draw, as before) */
 	VkShaderModule bounce_raygen;
+	/* the cache's draws as a raygen kernel (lt/indirect.glsl's LT_RAYGEN
+	with LT_PART_CACHE), launched on the async compute queue where the
+	device has one (indirect_cache_frame); and the frame's mark before the
+	direct light's draws (xgpu_vulkan_lt_indirect_async_mark) */
+	VkShaderModule cache_raygen;
+	int async_marked;
+	/* (HALO_LT_ASYNC=main, measuring: that kernel launched on the main
+	queue, no batch) */
+	int cache_raygen_main;
 	VkSampler sampler;
 	/* the draws' pipelines' common part (indirect_pipeline's) */
 	struct xgpu_vulkan_pipeline_description base;
@@ -326,6 +335,11 @@ static void indirect_settings(void)
 	resolution's blocks, upsampled, as the denoiser's fold has it) */
 	given = getenv("HALO_LT_RESTIR");
 	indirect.restir = !given || strcmp(given, "0");
+	/* (HALO_LT_ASYNC=0, measuring: the async compute queue unused, the
+	cache's draws drawn on the main queue as before) */
+	given = getenv("HALO_LT_ASYNC");
+	indirect.cache_raygen_main = given && !strcmp(given, "main");
+	xgpu_vulkan_async_use((!given || strcmp(given, "0")) && !indirect.cache_raygen_main);
 	if (getenv("HALO_LT_INDIRECT") || getenv("HALO_LT_SPECULAR"))
 		host_logf(HOST_LOG_WARN, "vulkan: light transport: indirect %d (only %d, cache %d), reflections %d (checking)",
 			indirect.indirect, indirect.only, indirect.cache, indirect.reflections);
@@ -711,6 +725,8 @@ its start again draws the game's frames, not what the last play left) */
 	indirect.parts[INDIRECT_PART_CACHE] = xgpu_vulkan_lt_kernel(capabilities.float_atomics ?
 		"e1_indirect_cache_atomic.frag" : "e1_indirect_cache.frag");
 	indirect.bounce_raygen = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel("e1_indirect_bounce.rgen") : VK_NULL_HANDLE;
+	indirect.cache_raygen = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel(capabilities.float_atomics ?
+		"e1_indirect_cache_atomic.rgen" : "e1_indirect_cache.rgen") : VK_NULL_HANDLE;
 	if (!indirect.sampler)
 	{
 		memset(&sampler, 0, sizeof(sampler));
@@ -1164,6 +1180,51 @@ static void indirect_light_tree(const struct xgpu_vulkan_lt_indirect_frame *fram
 	indirect.tree_redo = !drawn;
 }
 
+/* one of the cache's draws (indirect_pass's, into the next of its targets):
+with *async, its raygen kernel's launch into the async batch (the same main,
+lt/indirect.glsl's LT_RAYGEN, its thread a pixel of the draw's rectangle);
+where that cannot be launched, the batch ended (submitted as it is: the
+draws after it, this one too, after it on the main queue) and *async 0 */
+static int indirect_cache_pass(int *async, const int32_t rectangle[4], const struct xgpu_vulkan_lt_indirect_frame *frame,
+	int flags, int cap, struct xgpu_vulkan_image *const textures[6], const float parameters[4][4])
+{
+	struct xgpu_vulkan_image *into = indirect_cache_target();
+
+	if (*async)
+	{
+		struct xgpu_vulkan_trace work;
+		int32_t control[4];
+
+		memset(&work, 0, sizeof(work));
+		work.raygen = indirect.cache_raygen;
+		work.outputs[0] = into;
+		work.origin[0] = rectangle[0];
+		work.origin[1] = rectangle[1];
+		work.width = (uint32_t)(rectangle[2] - rectangle[0]);
+		work.height = (uint32_t)(rectangle[3] - rectangle[1]);
+		if (indirect_inputs(frame, flags, cap, textures, parameters, work.textures, &work.uniforms, control) &&
+			xgpu_vulkan_trace(&work))
+			return 1;
+		if (*async == 1)
+			xgpu_vulkan_async_end();
+		*async = 0;
+	}
+	return indirect_pass(into, rectangle, frame, flags, cap, textures, parameters);
+}
+
+int xgpu_vulkan_lt_indirect_async_mark(void)
+{
+	struct xgpu_vulkan_capabilities capabilities;
+
+	indirect_settings();
+	xgpu_vulkan_capabilities(&capabilities);
+	indirect.async_marked = indirect.indirect && indirect.cache && indirect.made && indirect.cache_raygen &&
+		capabilities.fragment_stores && xgpu_vulkan_async_on() && xgpu_vulkan_trace_ready(indirect.cache_raygen);
+	if (indirect.async_marked)
+		xgpu_vulkan_async_after();
+	return indirect.async_marked;
+}
+
 /* the radiance cache's frame (lt/indirect_cache.glsl), before the bounce
 reads it: the kept half copied (a checkpoint) or put back, the cache
 cleared where it starts again, then the update's paths and the resolve.
@@ -1172,6 +1233,8 @@ buffer cannot have it (the hits then read no cache) */
 static int indirect_cache_frame(const struct xgpu_vulkan_lt_indirect_frame *frame, const struct indirect_shape *shape,
 	int reset, const float parameters[4][4])
 {
+	/* (the frame marked for the async queue, its kernel's pipeline made) */
+	int async = indirect.async_marked && indirect.cache_raygen && xgpu_vulkan_trace_ready(indirect.cache_raygen);
 	/* (two texels a path: its open-air vertex's and its surface path's,
 	lt/indirect.glsl's cache_update_main) */
 	static const int32_t paths[4] = { 0, 0, INDIRECT_CACHE_PATH_SIDE, 2 * INDIRECT_CACHE_PATH_SIDE };
@@ -1189,32 +1252,44 @@ static int indirect_cache_frame(const struct xgpu_vulkan_lt_indirect_frame *fram
 		indirect.cache_had = indirect.cache_valid = indirect.cache_kept = 0;
 		return 0;
 	}
+	indirect.async_marked = 0;
 	if (!indirect.cache_had)
 	{
-		/* (a new buffer: nothing in it yet, its kept half neither) */
+		/* (a new buffer: nothing in it yet, its kept half neither; made by
+		the work beside the batch, so none this frame) */
+		async = 0;
 		indirect.cache_had = 1;
 		indirect.cache_valid = indirect.cache_kept = indirect.cache_put = 0;
 	}
+	/* (on the async queue only where its targets were had before this
+	frame: a target made now is made by the work beside the batch) */
+	async = async && indirect.cache_targets[0] && indirect.cache_targets[1];
 	for (index = 0; index < 2; index++)
 	{
-		indirect.cache_targets[index] = indirect_image(indirect.cache_targets[index], XGPU_VULKAN_FORMAT_RGBA16F,
+		indirect.cache_targets[index] = indirect_bounce_image(indirect.cache_targets[index], XGPU_VULKAN_FORMAT_RGBA16F,
 			INDIRECT_CACHE_PATH_SIDE, 2 * INDIRECT_CACHE_PATH_SIDE);
 		if (!indirect.cache_targets[index])
 			return 0;
 	}
+	/* (the batch: after the work before the mark, beside the direct light's
+	draws; the bounce's draws after it) */
+	async = async && xgpu_vulkan_async_begin();
+	/* (HALO_LT_ASYNC=main: the raygen kernel on the main queue, 2) */
+	if (!async && indirect.cache_raygen_main && indirect.cache_raygen && xgpu_vulkan_trace_ready(indirect.cache_raygen))
+		async = 2;
 	{
 		struct xgpu_vulkan_image *textures[6] = { frame->inputs, NULL, frame->previous_inputs, frame->guides,
 			frame->table, NULL };
 
 		if (indirect.cache_put && indirect.cache_kept)
-			indirect_pass(indirect_cache_target(), buckets, frame,
+			indirect_cache_pass(&async, buckets, frame,
 				indirect_draw_flags(INDIRECT_DRAW_CACHE_KEEP, shape, NULL, NULL) | INDIRECT_RESET, frame->cap, textures,
 				parameters);
 		indirect.cache_put = 0;
 		if (reset || !indirect.cache_valid)
 		{
 			/* (the open-air clipmap's stamps with it: indirect_air) */
-			if (indirect_pass(indirect_cache_target(), buckets, frame,
+			if (indirect_cache_pass(&async, buckets, frame,
 				indirect_draw_flags(INDIRECT_DRAW_CACHE_CLEAR, shape, NULL, NULL), frame->cap, textures, parameters) &&
 				indirect.air_made)
 				indirect.air_cleared = indirect.air_made;
@@ -1222,7 +1297,7 @@ static int indirect_cache_frame(const struct xgpu_vulkan_lt_indirect_frame *fram
 		}
 		if (indirect.cache_keep)
 		{
-			indirect_pass(indirect_cache_target(), buckets, frame,
+			indirect_cache_pass(&async, buckets, frame,
 				indirect_draw_flags(INDIRECT_DRAW_CACHE_KEEP, shape, NULL, NULL), frame->cap, textures, parameters);
 			indirect.cache_kept = 1;
 		}
@@ -1236,13 +1311,15 @@ static int indirect_cache_frame(const struct xgpu_vulkan_lt_indirect_frame *fram
 
 			if (!materials)
 				update[1] = update[5] = NULL;
-			indirect_pass(indirect_cache_target(), paths, frame,
+			indirect_cache_pass(&async, paths, frame,
 				indirect_draw_flags(INDIRECT_DRAW_CACHE_UPDATE, shape, NULL, NULL) | materials, frame->cap, update,
 				parameters);
 		}
-		indirect.air_drawn = indirect_pass(indirect_cache_target(), buckets, frame,
+		indirect.air_drawn = indirect_cache_pass(&async, buckets, frame,
 			indirect_draw_flags(INDIRECT_DRAW_CACHE_RESOLVE, shape, NULL, NULL), frame->cap, textures, parameters);
 	}
+	if (async == 1)
+		xgpu_vulkan_async_end();
 	return 1;
 }
 

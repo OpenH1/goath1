@@ -639,7 +639,8 @@ static int rt_buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host,
 	info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	info.size = size;
 	info.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	/* (shared with the async queue's family where there is one) */
+	xgpu_vulkan_buffer_shared(&info);
 	if (rt.create_buffer(rt.device, &info, NULL, &buffer->buffer) != VK_SUCCESS)
 		return 0;
 	rt.requirements(rt.device, buffer->buffer, &requirements);

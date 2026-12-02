@@ -72,6 +72,11 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            # (the same where the device adds floats atomically: xgpu_vulkan_lt_indirect.c's, lt/indirect_cache.glsl's
            # cache_add)
            ("lt_indirect_cache_atomic_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE", "CACHE_FLOAT_ATOMICS"]),
+           # (the cache's draws as a raygen kernel, launched on the device's async compute queue beside the direct
+           # light's draws: xgpu_vulkan_lt_indirect.c's indirect_cache_frame, xgpu_vulkan.c's xgpu_vulkan_async_*)
+           ("lt_indirect_cache_raygen_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE", "LT_RAYGEN"]),
+           ("lt_indirect_cache_atomic_raygen_spirv", "e1.frag",
+            ["LT_INDIRECT", "LT_PART_CACHE", "CACHE_FLOAT_ATOMICS", "LT_RAYGEN"]),
            # (the unified direct light, the default; HALO_LT_DI=old off: lt/di.glsl's main)
            ("lt_e1_di_spirv", "e1.frag", ["LT_DI"]),
            # (its reservoirs' draws: lt/di.glsl's LT_DI_RESERVOIR)

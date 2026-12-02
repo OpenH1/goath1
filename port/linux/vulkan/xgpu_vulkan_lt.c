@@ -620,6 +620,12 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "e1_indirect_cache.frag", lt_indirect_cache_spirv, sizeof(lt_indirect_cache_spirv) / sizeof(uint32_t) },
 		{ "e1_indirect_cache_atomic.frag", lt_indirect_cache_atomic_spirv,
 			sizeof(lt_indirect_cache_atomic_spirv) / sizeof(uint32_t) },
+		/* (the cache's draws as a raygen kernel, on the async compute queue:
+		xgpu_vulkan_lt_indirect.c's indirect_cache_frame) */
+		{ "e1_indirect_cache.rgen", lt_indirect_cache_raygen_spirv,
+			sizeof(lt_indirect_cache_raygen_spirv) / sizeof(uint32_t) },
+		{ "e1_indirect_cache_atomic.rgen", lt_indirect_cache_atomic_raygen_spirv,
+			sizeof(lt_indirect_cache_atomic_raygen_spirv) / sizeof(uint32_t) },
 		/* (the unified direct light: lt/di.glsl) */
 		{ "e1_di.frag", lt_e1_di_spirv, sizeof(lt_e1_di_spirv) / sizeof(uint32_t) },
 		/* (its reservoirs' draws: lt/di.glsl's LT_DI_RESERVOIR) */
@@ -3901,6 +3907,13 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 	tree_corner, tree_emitter_material) */
 	params.owners[2] = xgpu_vulkan_rt_instances_at();
 	params.owners[3] = xgpu_vulkan_rt_emitter_slots_at();
+	/* (the async compute queue's mark: everything drawn so far (the
+	pre-pass's inputs, the material pass, the scene, the sky, the light
+	table and grid) is what the radiance cache's draws on that queue read;
+	they then run beside the direct light's draws below, which neither read
+	nor write the cache, and the bounce waits for them:
+	xgpu_vulkan_lt_indirect_async_mark, xgpu_vulkan.h's xgpu_vulkan_async_*) */
+	(void)xgpu_vulkan_lt_indirect_async_mark();
 	/* (W2's reservoirs: RIS and the temporal reuse, from the last frame's,
 	which the main draw then reuses spatially; the left half the dynamic
 	lights', the right half the level's light sources' (lt/e1.frag's
