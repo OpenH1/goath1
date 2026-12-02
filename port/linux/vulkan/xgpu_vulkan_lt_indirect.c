@@ -1923,7 +1923,8 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 	reads the cache as the last frame left it), which the cache's update
 	and the hits after read, and whether it is shown, which splits the
 	update's paths) */
-	indirect_store_frame(frame, &shape, parameters);
+	if (!getenv("HALO_SKYDBG_STORE_LAST"))
+		indirect_store_frame(frame, &shape, parameters);
 	if (indirect.cache && !indirect_cache_frame(frame, &shape, reset, parameters))
 		indirect.cache_valid = 0;
 	/* (the clipmap read by the draws after only where this frame's resolve
@@ -2092,6 +2093,8 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_indirect_draw(const struct xgpu_vulkan_
 		indirect.kept.output_corners = NULL;
 		indirect.kept_valid = 1;
 	}
+	if (getenv("HALO_SKYDBG_STORE_LAST"))
+		indirect_store_frame(frame, &shape, parameters);
 	indirect.current ^= 1;
 	xgpu_vulkan_pass_owner(NULL);
 	indirect.frames++;
