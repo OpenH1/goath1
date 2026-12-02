@@ -1777,86 +1777,169 @@ static struct
 static int lt_lamp_was_count[4];
 static uint32_t lt_lamp_next_key;
 
-/* (the frame before's lamps grouped by owner, for lt_lamp_keys_make: an
-open-addressed table of owners (4 slots a lamp, -1 empty), each slot's
-first lamp, and each lamp's next of the same owner, in the list's order.
-A lamp's search walks its owner's lamps alone, in the same order as a walk
-of the whole list that skips the others' (which it did), so the same lamp
-is found: the same keys, in a time of the lamps, not of their square) */
-#define LT_LAMP_OWNER_SLOTS (4 * LT_OBJECT_LAMPS)
+/* (the frame before's lamps in a grid, for lt_lamp_keys_make: a lamp
+found is one of its owner's within its reach of its middle, so only the
+cells about that reach need be looked in. The cells are cubes of the
+largest reach of this frame's lamps (so a lamp's reach spans at most two a
+side, one more each way for the rounding of the cells' bounds); an open-
+addressed table of (owner, cell) to the first lamp of the frame before in
+it (4 slots a lamp, -1 empty), and each lamp's next in its cell, in the
+list's order. A middle that is not finite is in no cell: no lamp is ever
+nearer it than its reach, as no lamp was. Of the lamps in those cells, the
+nearest within the reach is found, the first in the list's order where two
+are as near, as the walk of the whole list found it: the same keys, in a
+time of the lamps, not of their square. A lamp whose reach or middle is
+not finite, or so large in cells that they cannot be counted, walks its
+owner's lamps as before) */
+#define LT_LAMP_CELL_SLOTS (4 * LT_OBJECT_LAMPS)
 
-static unsigned lt_lamp_owner_slot(uint32_t owner)
+static float lt_lamp_distance2(const float a[3], const float b[3])
 {
-	return (owner * 0x9e3779b1u) >> 21 & (LT_LAMP_OWNER_SLOTS - 1);
+	float d2 = 0.0f;
+	int axis;
+
+	for (axis = 0; axis < 3; axis++)
+	{
+		float d = a[axis] - b[axis];
+
+		d2 += d * d;
+	}
+	return d2;
+}
+
+static unsigned lt_lamp_cell_slot(uint32_t owner, const int32_t cell[3])
+{
+	uint32_t hash = owner * 0x9e3779b1u;
+
+	hash = (hash ^ (uint32_t)cell[0]) * 0x85ebca77u;
+	hash = (hash ^ (uint32_t)cell[1]) * 0xc2b2ae3du;
+	hash = (hash ^ (uint32_t)cell[2]) * 0x27d4eb2fu;
+	return (hash ^ hash >> 15) & (LT_LAMP_CELL_SLOTS - 1);
+}
+
+/* (a point's cell along each axis, of side size: 0 where it has none) */
+static int lt_lamp_cell_of(const float point[3], float size, int32_t cell[3])
+{
+	int axis;
+
+	for (axis = 0; axis < 3; axis++)
+	{
+		float at = floorf(point[axis] / size);
+
+		if (!(at > -1.0e9f && at < 1.0e9f))
+			return 0;
+		cell[axis] = (int32_t)at;
+	}
+	return 1;
 }
 
 static void lt_lamp_keys_make(int window, const struct xgpu_vulkan_lt_object_lamp *lamps, int count)
 {
 	static unsigned char taken[LT_OBJECT_LAMPS];
-	static float middles[LT_OBJECT_LAMPS][3];
-	static int owner_first[LT_LAMP_OWNER_SLOTS], same_next[LT_OBJECT_LAMPS];
-	static uint32_t owner_of[LT_LAMP_OWNER_SLOTS];
-	int lamp, was, axis;
+	static float middles[LT_OBJECT_LAMPS][3], reaches[LT_OBJECT_LAMPS];
+	static int cell_first[LT_LAMP_CELL_SLOTS], cell_next[LT_OBJECT_LAMPS];
+	static uint32_t cell_owner[LT_LAMP_CELL_SLOTS];
+	static int32_t cell_at[LT_LAMP_CELL_SLOTS][3];
+	int lamp, was, axis, was_count = lt_lamp_was_count[window];
+	float size = 0.0f;
 
 	memset(taken, 0, sizeof(taken));
-	memset(owner_first, 0xff, sizeof(owner_first));
-	/* (from the last lamp to the first, each put before its owner's: each
-	owner's chain in the list's order) */
-	for (was = lt_lamp_was_count[window] - 1; was >= 0; was--)
-	{
-		uint32_t owner = lt_lamp_was[window][was].owner;
-		unsigned slot = lt_lamp_owner_slot(owner);
-
-		while (owner_first[slot] >= 0 && owner_of[slot] != owner)
-			slot = (slot + 1) & (LT_LAMP_OWNER_SLOTS - 1);
-		owner_of[slot] = owner;
-		same_next[was] = owner_first[slot];
-		owner_first[slot] = was;
-	}
+	memset(cell_first, 0xff, sizeof(cell_first));
 	for (lamp = 0; lamp < count; lamp++)
 	{
 		const float *c = lamps[lamp].corners;
-		float middle[3], reach = 0.0f, best;
-		int found = -1;
+		float reach = 0.0f;
 
 		for (axis = 0; axis < 3; axis++)
 		{
 			float e1 = c[3 + axis] - c[axis], e2 = c[6 + axis] - c[axis];
 
-			middle[axis] = (c[axis] + c[3 + axis] + c[6 + axis]) / 3.0f;
+			middles[lamp][axis] = (c[axis] + c[3 + axis] + c[6 + axis]) / 3.0f;
 			reach += e1 * e1 + e2 * e2;
 		}
-		reach = sqrtf(reach) + LT_LAMP_REACH;
-		best = reach * reach;
-		{
-			unsigned slot = lt_lamp_owner_slot(lamps[lamp].owner);
+		reaches[lamp] = sqrtf(reach) + LT_LAMP_REACH;
+		if (reaches[lamp] > size && reaches[lamp] < INFINITY)
+			size = reaches[lamp];
+	}
+	/* (from the last lamp to the first, each put before its cell's: each
+	cell's in the list's order) */
+	for (was = was_count - 1; was >= 0 && size > 0.0f; was--)
+	{
+		uint32_t owner = lt_lamp_was[window][was].owner;
+		int32_t cell[3];
+		unsigned slot;
 
-			while (owner_first[slot] >= 0 && owner_of[slot] != lamps[lamp].owner)
-				slot = (slot + 1) & (LT_LAMP_OWNER_SLOTS - 1);
-			was = owner_first[slot];
+		cell_next[was] = -1;
+		if (!lt_lamp_cell_of(lt_lamp_was[window][was].middle, size, cell))
+			continue;
+		slot = lt_lamp_cell_slot(owner, cell);
+		while (cell_first[slot] >= 0 && (cell_owner[slot] != owner || memcmp(cell_at[slot], cell, sizeof(cell))))
+			slot = (slot + 1) & (LT_LAMP_CELL_SLOTS - 1);
+		cell_owner[slot] = owner;
+		memcpy(cell_at[slot], cell, sizeof(cell));
+		cell_next[was] = cell_first[slot];
+		cell_first[slot] = was;
+	}
+	for (lamp = 0; lamp < count; lamp++)
+	{
+		const float *middle = middles[lamp];
+		float reach = reaches[lamp], best = reach * reach, low_corner[3], high_corner[3];
+		int32_t low[3], high[3], cell[3];
+		int found = -1;
+
+		for (axis = 0; axis < 3; axis++)
+		{
+			low_corner[axis] = middle[axis] - reach;
+			high_corner[axis] = middle[axis] + reach;
 		}
-		for (; was >= 0; was = same_next[was])
+		if (size > 0.0f && reach <= size && lt_lamp_cell_of(low_corner, size, low) &&
+			lt_lamp_cell_of(high_corner, size, high))
 		{
-			float d2 = 0.0f;
+			for (cell[0] = low[0] - 1; cell[0] <= high[0] + 1; cell[0]++)
+				for (cell[1] = low[1] - 1; cell[1] <= high[1] + 1; cell[1]++)
+					for (cell[2] = low[2] - 1; cell[2] <= high[2] + 1; cell[2]++)
+					{
+						unsigned slot = lt_lamp_cell_slot(lamps[lamp].owner, cell);
 
-			if (taken[was])
-				continue;
-			for (axis = 0; axis < 3; axis++)
-			{
-				float d = middle[axis] - lt_lamp_was[window][was].middle[axis];
+						while (cell_first[slot] >= 0 &&
+							(cell_owner[slot] != lamps[lamp].owner || memcmp(cell_at[slot], cell, sizeof(cell))))
+						{
+							slot = (slot + 1) & (LT_LAMP_CELL_SLOTS - 1);
+						}
+						for (was = cell_first[slot]; was >= 0; was = cell_next[was])
+						{
+							float d2;
 
-				d2 += d * d;
-			}
-			if (d2 < best)
+							if (taken[was])
+								continue;
+							d2 = lt_lamp_distance2(middle, lt_lamp_was[window][was].middle);
+							if (d2 < best || (d2 == best && found >= 0 && was < found))
+							{
+								best = d2;
+								found = was;
+							}
+						}
+					}
+		}
+		else
+		{
+			for (was = 0; was < was_count; was++)
 			{
-				best = d2;
-				found = was;
+				float d2;
+
+				if (taken[was] || lt_lamp_was[window][was].owner != lamps[lamp].owner)
+					continue;
+				d2 = lt_lamp_distance2(middle, lt_lamp_was[window][was].middle);
+				if (d2 < best)
+				{
+					best = d2;
+					found = was;
+				}
 			}
 		}
 		if (found >= 0)
 			taken[found] = 1;
 		lt_lamp_keys[window][lamp] = found >= 0 ? lt_lamp_was[window][found].key : ++lt_lamp_next_key;
-		memcpy(middles[lamp], middle, sizeof(middle));
 	}
 	for (lamp = 0; lamp < count; lamp++)
 	{
