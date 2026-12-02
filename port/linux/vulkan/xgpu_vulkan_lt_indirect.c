@@ -119,10 +119,11 @@ history), with COMBINE the spatial reuse and the pixel's estimate */
 #define INDIRECT_TREE_MATERIALS 5u
 /* (a visibility test's rays: lt/light_tree.glsl's TREE_RAYS) */
 #define INDIRECT_TREE_RAYS 6u
-/* (the leaves' power table: its scan's steps and its guide, lt/light_tree.glsl's
-TREE_SCAN and TREE_GUIDE) */
+/* (the leaves' alias table: the powers' scan's steps, the split's steps and
+the buckets, lt/light_tree.glsl's TREE_SCAN, TREE_SPLIT and TREE_ALIAS) */
 #define INDIRECT_TREE_SCAN 7u
-#define INDIRECT_TREE_GUIDE 8u
+#define INDIRECT_TREE_SPLIT 8u
+#define INDIRECT_TREE_ALIAS 10u
 /* (each leaf's triangle evaluated once, before the materials' sums and
 the leaves read it: lt/light_tree.glsl's TREE_EMIT) */
 #define INDIRECT_TREE_EMIT 9u
@@ -966,11 +967,12 @@ static void indirect_light_tree(const struct xgpu_vulkan_lt_indirect_frame *fram
 		return;
 	while (padded < count)
 		padded *= 2;
-	/* (the header, the codes' halves, the nodes, the material table, the
-	map from the list's emitters to their leaves, then the power table: its
-	sums' two halves and its guide, 16-byte aligned) */
+	/* (the header, the alias table's buckets, the nodes, the material
+	table, the map from the list's emitters to their leaves, then the power
+	table's sums' two halves and the split's two halves of pairs, 16-byte
+	aligned) */
 	bytes = ((uint64_t)INDIRECT_TREE_HEADER + 4u * (uint64_t)padded + INDIRECT_TREE_NODE_WORDS * 2u * (uint64_t)count +
-		XGPU_WORLD_RT_MATERIALS + count + 3u + 3u * (uint64_t)padded) * 4u;
+		XGPU_WORLD_RT_MATERIALS + count + 3u + 6u * (uint64_t)padded) * 4u;
 	if (!xgpu_vulkan_rt_light_tree(bytes))
 		return;
 	for (index = 0; index < 2; index++)
@@ -998,11 +1000,13 @@ static void indirect_light_tree(const struct xgpu_vulkan_lt_indirect_frame *fram
 	indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_MATERIALS, 0, list, padded, 0,
 		count < XGPU_WORLD_RT_MATERIALS ? count : XGPU_WORLD_RT_MATERIALS);
 	indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_LEAVES, 0, list, padded, 0, count);
-	/* (the leaves' power table the samples draw from: the scan's log2 P
-	steps, then the guide) */
+	/* (the leaves' alias table the samples draw from: the powers' scan's
+	log2 P steps (their total), the split's log2 P + 1, then the buckets) */
 	for (k = 0; (2u << k) <= padded; k++)
 		indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_SCAN, 0, list, padded, k, padded);
-	indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_GUIDE, 0, list, padded, 0, count);
+	for (k = 0; (1u << k) <= padded; k++)
+		indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_SPLIT, 0, list, padded, k, padded);
+	indirect_tree_pass(frame, shape, parameters, INDIRECT_TREE_ALIAS, 0, list, padded, 0, padded);
 }
 
 /* the radiance cache's frame (lt/indirect_cache.glsl), before the bounce
