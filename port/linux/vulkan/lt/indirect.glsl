@@ -193,7 +193,18 @@ ivec2 wave_at(ivec2 pixel, int j)
 }
 #endif
 
+// (the kept terms' slots: specular_main's shine, its rays' hits' (and the bounce's hits'), its sky's (a ray that
+// leaves the scene: escaped where its light is not 0); grid_main's face's direct light and its indirect ray's hit's)
+#define WAVE_SHINE 0u
+#define WAVE_SUM 1u
+#define WAVE_SKY 2u
+#define WAVE_FRONT 3u
+#define WAVE_INDIRECT 4u
+
 #ifdef LT_WAVE_SHADE
+// (how the part ended, its head to be written: 0 its outputs its own, the shading kernel's; else the part's head's
+// (specular_main's: 1 the shine alone, a lobe too rough to trace, 2 the rays'; the grid's and the bounce's 1))
+uint wave_exit = 0u;
 // (the shading kernel's pixel, whether the terms are kept now, the records so far, the factor and slot a kept term
 // takes, the pixel's receiver (the receiver bit's), whether a kept term's f was not finite)
 ivec2 wave_pixel;
@@ -1044,6 +1055,14 @@ uint block_hash(ivec2 block)
 // (GUIDES: the bounce's mean hit distance over its rays that met the scene, GUIDE_FAR where none did, 0 no surface;
 // bounce_main's)
 float bounce_hit_distance = 0.0;
+#ifdef LT_WAVE_SHADE
+// (bounce_main as two kernels: its rays' sum without the kept terms (its hits' narrow suns', hit_cached), its rays'
+// count; the history's mean after this frame's sample without them and its count (the main's): the head,
+// wave_bounce_keep)
+vec3 wave_bounce_sum = vec3(0.0), wave_bounce_mean = vec3(0.0);
+int wave_bounce_rays = 1;
+float wave_bounce_count = 1.0;
+#endif
 
 vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool found)
 {
@@ -1070,6 +1089,13 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
     vec3 e = vec3(0.0), origin = first_person(owner) ? pass.camera[0].xyz : ray_origin(p, n);
     uint h = seed(pixel, 11u);
     float hit_sum = 0.0, hit_count = 0.0;
+    // (the shading kernel's kept terms (LT_WAVE_SHADE): the hits', hit_path's scale; dropped with e where it is not
+    // finite)
+#ifdef LT_WAVE_SHADE
+    wave_on = true;
+    wave_slot = WAVE_SUM;
+#endif
+    int mark = wave_mark();
     for (int k = 0; k < rays; k++)
     {
         vec3 d = cosine_direction(shaded, stratified(pixel, 5.0 + 17.0 * float(k)));
@@ -1098,12 +1124,36 @@ vec4 bounce_main(ivec2 block, out vec3 p, out vec3 n, out uint owner, out bool f
             hit_count += 1.0;
         }
     }
+#ifdef LT_WAVE_SHADE
+    wave_bounce_sum = e;
+    wave_bounce_rays = rays;
+#endif
     e /= float(rays);
-    if (any(isnan(e)) || any(isinf(e)))
+    if (wave_drop(e, mark))
+    {
         e = vec3(0.0);
+#ifdef LT_WAVE_SHADE
+        wave_bounce_sum = vec3(0.0);
+#endif
+    }
     bounce_hit_distance = hit_count > 0.0 ? hit_sum / hit_count : GUIDE_FAR;
     return vec4(e, 1.0 + float(block_hash(block)) + 1024.0 * float(which));
 }
+
+#ifdef LT_WAVE_SHADE
+// the bounce's head (wave_exit 1): its rays' sum without the kept terms, the records' and the rays' counts; its code
+// (result's a) and hit distance (the guide's); the history's mean without the kept terms and its count
+void wave_bounce_keep(float code)
+{
+    wave_exit = 1u;
+    imageStore(wave_records_out, wave_at(wave_pixel, 0), uvec4(floatBitsToUint(wave_bounce_sum),
+        1u | (uint(wave_count) << 2) | (uint(wave_bounce_rays) << 5)));
+    imageStore(wave_records_out, wave_at(wave_pixel, 1), uvec4(floatBitsToUint(code),
+        floatBitsToUint(bounce_hit_distance), 0u, 0u));
+    imageStore(wave_records_out, wave_at(wave_pixel, 2), uvec4(floatBitsToUint(wave_bounce_mean),
+        floatBitsToUint(wave_bounce_count)));
+}
+#endif
 
 // MATERIALS: the pixel's own surface's diffuse and specular albedos as the material pass drew them (lt/material_draw.frag;
 // at a reduced lighting resolution their point copies at its pixels); false where it drew none there (its diffuse's
@@ -1390,16 +1440,7 @@ vec3 glass_hit_radiance(Hit hit)
 // lobe))
 vec4 guide_specular_direct = vec4(0.0), guide_specular_indirect = vec4(0.0);
 
-// (specular_main as two kernels, LT_WAVE_SHADE then LT_WAVE_TRACE: its kept terms' slots, the shine's, the rays'
-// hits', the sky's (a ray that leaves the scene: escaped where its light is not 0))
-#define WAVE_SHINE 0u
-#define WAVE_SUM 1u
-#define WAVE_SKY 2u
 #ifdef LT_WAVE_SHADE
-// (how specular_main ended, its head (wave_specular_keep) to be written: 0 its outputs its own, the shading kernel's;
-// 1 the shine alone (a lobe too rough to trace); 2 the rays')
-uint wave_exit = 0u;
-
 // the head: its exit, the shine and the rays' sum without the kept terms, the rays' counts (the escaped ones without
 // the kept sky terms') and the hits' distance (far: the guide's)
 void wave_specular_keep(uint exit, vec3 shine, vec3 sum, int hits, int escaped, int empty, float far)
@@ -2531,8 +2572,6 @@ float grid_distance(float s, float near, float far)
 // GRID's cell (its texel): e0 and live; e1 and the count into bounce_history
 // (grid_main as two kernels, LT_WAVE_SHADE then LT_WAVE_TRACE: its kept terms' slots, the face's direct light's and
 // the indirect ray's hit's)
-#define WAVE_FRONT 3u
-#define WAVE_INDIRECT 4u
 #define WAVE_GRID_HEAD 3
 #ifdef LT_WAVE_SHADE
 // the head (wave_exit 1): the cell's means and count after this frame's light without the kept terms (each mean
@@ -2905,6 +2944,10 @@ void main()
             count = min(count + 1.0, max(pass.indirect[3].x, 1.0));
             mean += (result.rgb - mean) / count;
             bounce_history = vec4(mean, result.a + 8192.0 * count);
+#ifdef LT_WAVE_SHADE
+            wave_bounce_mean = mean;
+            wave_bounce_count = count;
+#endif
         }
         // (the guide, the indirect diffuse at half resolution: this frame's sample and its hit distance, after the
         // history where the pass has one, else in its place)
@@ -2916,6 +2959,10 @@ void main()
             else
                 bounce_history = guide;
         }
+#ifdef LT_WAVE_SHADE
+        if (found)
+            wave_bounce_keep(result.a);
+#endif
 #endif
         return;
     }
@@ -3042,8 +3089,11 @@ void main()
 // (the part's launch and head: the reflections' over the inputs' pixels, the light grid's over its cells)
 void wave_layout()
 {
-#ifdef LT_PART_GRID
+#if defined(LT_PART_GRID)
     wave_setup(GRID_WIDTH, GRID_HEIGHT * GRID_DEPTH, WAVE_GRID_HEAD);
+#elif defined(LT_PART_BOUNCE)
+    // (the bounce's over its target's texels, the half resolution's blocks)
+    wave_setup(imageSize(raygen_out[0]).x, imageSize(raygen_out[0]).y, 3);
 #else
     wave_setup(textureSize(inputs, 0).x, textureSize(inputs, 0).y, 2);
 #endif
@@ -3065,10 +3115,19 @@ void main()
         return;
     // (the head's exit 0: the image's texels are another draw's before, so it is written whatever the texel; the
     // exit is the reflections' head's first texel's w, the grid's third's)
-#ifdef LT_PART_GRID
+#if defined(LT_PART_GRID)
     imageStore(wave_records_out, wave_at(wave_pixel, 2), uvec4(0u));
     imageStore(raygen_out[0], raygen_pixel, result);
     imageStore(raygen_out[1], raygen_pixel, bounce_history);
+#elif defined(LT_PART_BOUNCE)
+    // (the bounce's outputs as its raygen kernel's main stores them)
+    int flags = pass.control.w;
+    imageStore(wave_records_out, wave_at(wave_pixel, 0), uvec4(0u));
+    imageStore(raygen_out[0], raygen_pixel, result);
+    if ((flags & (BOUNCE_HISTORY | RESTIR | GUIDES)) != 0)
+        imageStore(raygen_out[1], raygen_pixel, bounce_history);
+    if ((flags & GUIDES) != 0 && (flags & BOUNCE_HISTORY) != 0)
+        imageStore(raygen_out[2], raygen_pixel, guide_2);
 #else
     imageStore(wave_records_out, wave_at(wave_pixel, 0), uvec4(0u));
     imageStore(raygen_out[0], raygen_pixel, result);
@@ -3081,7 +3140,51 @@ void main()
 }
 #endif
 
-#if defined(LT_WAVE_TRACE) && defined(LT_PART_GRID)
+#if defined(LT_WAVE_TRACE) && defined(LT_PART_BOUNCE)
+// LT_WAVE_TRACE with LT_PART_BOUNCE (e1_indirect_bounce_trace.rgen): the bounce's rays' kernel. At a block whose head
+// the shading kernel kept: its records' terms into its rays' sum, e their mean (bounce_main's), then the main's
+// outputs: the history's mean with the terms' share (1 / count of their mean: its mean += (e - mean) / count, linear
+// in e) and the guide
+void main()
+{
+    ivec2 block = raygen_origin.origin + ivec2(gl_LaunchIDEXT.xy);
+    wave_layout();
+    uvec4 t0 = texelFetch(wave_records, wave_at(block, 0), 0);
+    if ((t0.w & 3u) == 0u)
+        return;
+    uvec4 t1 = texelFetch(wave_records, wave_at(block, 1), 0);
+    vec4 t2 = uintBitsToFloat(texelFetch(wave_records, wave_at(block, 2), 0));
+    int count = int((t0.w >> 2) & 7u);
+    float rays = float(t0.w >> 5), code = uintBitsToFloat(t1.x);
+    vec3 kept = vec3(0.0);
+    for (int k = 0; k < WAVE_RECORDS; k++)
+    {
+        if (k >= count)
+            break;
+        uint slot;
+        kept += wave_term(block, k, -1, slot);
+    }
+    vec3 e = (uintBitsToFloat(t0.xyz) + kept) / rays;
+    int flags = pass.control.w;
+    result = vec4(e, code);
+    bounce_history = guide_2 = vec4(0.0);
+    if ((flags & BOUNCE_HISTORY) != 0)
+        bounce_history = vec4(t2.rgb + kept / rays / t2.w, code + 8192.0 * t2.w);
+    if ((flags & GUIDES) != 0)
+    {
+        vec4 guide = vec4(e, uintBitsToFloat(t1.y));
+        if ((flags & BOUNCE_HISTORY) != 0)
+            guide_2 = guide;
+        else
+            bounce_history = guide;
+    }
+    imageStore(raygen_out[0], block, result);
+    if ((flags & (BOUNCE_HISTORY | RESTIR | GUIDES)) != 0)
+        imageStore(raygen_out[1], block, bounce_history);
+    if ((flags & GUIDES) != 0 && (flags & BOUNCE_HISTORY) != 0)
+        imageStore(raygen_out[2], block, guide_2);
+}
+#elif defined(LT_WAVE_TRACE) && defined(LT_PART_GRID)
 // LT_WAVE_TRACE with LT_PART_GRID (e1_indirect_grid_trace.rgen): the light grid's rays' kernel. At a cell whose head
 // the shading kernel kept: each record's term into the face's light e, its e1 and its sky (the front's: e, 3 lum n,
 // lum; the indirect's: e, 3 lum side, lum where it escaped, as grid_main sums them), their share of the means (1 /
@@ -3166,7 +3269,7 @@ void main()
 }
 #endif
 
-#ifdef LT_RAYGEN
+#if defined(LT_RAYGEN) && !defined(LT_WAVE_SHADE)
 // LT_RAYGEN (with LT_PART_BOUNCE, tools/vulkan_lt_shaders.py's e1_indirect_bounce.rgen): the bounce's kernel as a
 // ray-tracing pipeline's raygen shader (xgpu_vulkan.c's xgpu_vulkan_trace), a launch's thread a texel of the
 // fragment kernel's draw: the same main, its outputs stored where the draw's targets are (set 5: the target, the

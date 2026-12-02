@@ -192,8 +192,8 @@ static struct
 	shadow rays, where the device runs them; none elsewhere:
 	indirect_specular_wave) */
 	VkShaderModule specular_shade, specular_trace;
-	/* (and the light grid's: indirect_grid) */
-	VkShaderModule grid_shade, grid_trace;
+	/* (and the light grid's: indirect_grid; the bounce's: indirect_bounce) */
+	VkShaderModule grid_shade, grid_trace, bounce_shade, bounce_trace;
 	VkSampler sampler;
 	/* the draws' pipelines' common part (indirect_pipeline's) */
 	struct xgpu_vulkan_pipeline_description base;
@@ -655,6 +655,11 @@ void xgpu_vulkan_lt_indirect_prepare(int mode, int fold)
 		(void)xgpu_vulkan_trace_ready(indirect.grid_shade);
 		(void)xgpu_vulkan_trace_ready(indirect.grid_trace);
 	}
+	if (indirect.bounce_shade && indirect.bounce_trace)
+	{
+		(void)xgpu_vulkan_trace_ready(indirect.bounce_shade);
+		(void)xgpu_vulkan_trace_ready(indirect.bounce_trace);
+	}
 	/* (forward glass's mirror rays, xgpu_vulkan_lt_indirect_glass: any
 	frame may draw glass) */
 	{
@@ -728,6 +733,10 @@ its start again draws the game's frames, not what the last play left) */
 	indirect.grid_shade = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel("e1_indirect_grid_shade.rgen") :
 		VK_NULL_HANDLE;
 	indirect.grid_trace = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel("e1_indirect_grid_trace.rgen") :
+		VK_NULL_HANDLE;
+	indirect.bounce_shade = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel("e1_indirect_bounce_shade.rgen") :
+		VK_NULL_HANDLE;
+	indirect.bounce_trace = capabilities.ray_reorder ? xgpu_vulkan_lt_kernel("e1_indirect_bounce_trace.rgen") :
 		VK_NULL_HANDLE;
 	if (!indirect.sampler)
 	{
@@ -904,10 +913,23 @@ else NULL): where the device reorders a ray-tracing pipeline's threads, its
 raygen kernel (lt/indirect.glsl's LT_RAYGEN: the same main, its threads put
 in the order of their rays' hits before the hits are shaded), else (and
 until that kernel's pipeline is made) the draw as before */
+static int indirect_wave(VkShaderModule shade_kernel, VkShaderModule trace_kernel, uint32_t launch, uint32_t head,
+	struct xgpu_vulkan_image *into, struct xgpu_vulkan_image *second, struct xgpu_vulkan_image *third,
+	const int32_t rectangle[4], const struct xgpu_vulkan_lt_indirect_frame *frame, int flags, int cap,
+	struct xgpu_vulkan_image *const textures[6], const float parameters[4][4]);
+
 static void indirect_bounce(struct xgpu_vulkan_image *into, struct xgpu_vulkan_image *second,
 	struct xgpu_vulkan_image *third, const int32_t rectangle[4], const struct xgpu_vulkan_lt_indirect_frame *frame,
 	int flags, int cap, struct xgpu_vulkan_image *const textures[6], const float parameters[4][4])
 {
+	/* (as two raygen kernels where the device runs them, its shading
+	reordered as the one raygen kernel's (indirect_wave: over its target's
+	texels, a head of 3 texels, lt/indirect.glsl's wave_layout); not ReSTIR
+	GI's, whose estimate is its reservoirs') */
+	if (!(flags & INDIRECT_RESTIR) && into && indirect_wave(indirect.bounce_shade, indirect.bounce_trace,
+		xgpu_vulkan_image_description(into)->width * xgpu_vulkan_image_description(into)->height, 3, into, second,
+		third, rectangle, frame, flags, cap, textures, parameters))
+		return;
 	if (indirect.bounce_raygen && rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1])
 	{
 		struct xgpu_vulkan_trace work;
@@ -974,8 +996,8 @@ static int indirect_wave(VkShaderModule shade_kernel, VkShaderModule trace_kerne
 	int32_t control[4];
 	int shade, trace;
 
-	if (!shade_kernel || !trace_kernel || (flags & INDIRECT_GLASS) || xgpu_vulkan_lt_lean() ||
-		rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
+	if (!shade_kernel || !trace_kernel || xgpu_vulkan_lt_lean() || rectangle[2] <= rectangle[0] ||
+		rectangle[3] <= rectangle[1])
 		return 0;
 	/* (both asked, so that each is made) */
 	shade = xgpu_vulkan_trace_ready(shade_kernel);
@@ -1026,6 +1048,9 @@ static int indirect_specular_wave(struct xgpu_vulkan_image *into, struct xgpu_vu
 	const struct xgpu_vulkan_image_description *size = xgpu_vulkan_image_description(textures[0] ? textures[0] :
 		frame->inputs);
 
+	/* (not the glass's mirror rays) */
+	if (flags & INDIRECT_GLASS)
+		return 0;
 	return indirect_wave(indirect.specular_shade, indirect.specular_trace, size->width * size->height, 2, into, second,
 		third, rectangle, frame, flags, cap, textures, parameters);
 }

@@ -73,6 +73,9 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []), ("lt_e1_spirv", "e1.frag", [])
            # (and the light grid's: xgpu_vulkan_lt_indirect.c's indirect_grid_wave)
            ("lt_indirect_grid_shade_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID", "LT_WAVE_SHADE"]),
            ("lt_indirect_grid_trace_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_GRID", "LT_WAVE_TRACE"]),
+           # (and the bounce's, its shading reordered by its rays' hits as its raygen kernel's: indirect_bounce)
+           ("lt_indirect_bounce_shade_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE", "LT_RAYGEN", "LT_WAVE_SHADE"]),
+           ("lt_indirect_bounce_trace_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_BOUNCE", "LT_WAVE_TRACE"]),
            ("lt_indirect_specular_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_SPECULAR"]),
            ("lt_indirect_cache_spirv", "e1.frag", ["LT_INDIRECT", "LT_PART_CACHE"]),
            # (the same where the device adds floats atomically: xgpu_vulkan_lt_indirect.c's, lt/indirect_cache.glsl's
