@@ -288,6 +288,116 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
     int taken;
     bool missed = false;
     rayQueryEXT q;
+#ifdef LT_SELF_CONTINUE
+    // (an object's opaque geometry stops the ray in the hardware, as the structure's does: where the nearest hit is
+    // the skipped object's, the walk goes on from just past it (lt/e1.frag's ray_past), again while the nearest is
+    // the skipped one's, as the scene's twin's walk passed its triangles over as they came. A nearest hit not the
+    // skipped object's is the walk's with its triangles passed over, as none of theirs is nearer. Once past one, the
+    // tint is taken again over the whole way to the hit by the walk with the opaque geometry culled (below), where any
+    // walk met a tinting candidate: a walk past a hit reports again what one before it reported past its hit)
+    float t_min = 0.0;
+    bool past = false, tinted = false;
+    for (;;)
+    {
+        hit.through = vec3(1.0);
+        farthest = -1.0;
+        t0 = t1 = 0.0;
+        through0 = through1 = vec3(1.0);
+        taken = 0;
+        // (RAY_WALK: lt/e1.frag's, RADV's own shape on RADV)
+        RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, mask, origin, t_min, d, t_max))
+        {
+            int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
+            if (skip >= 0 && candidate != 0 && candidate == skip)
+                continue;
+            // (a candidate past the nearest hit committed so far lies past the hit found in the end, which is no
+            // farther: it tints nothing, and its map is not read)
+            float past = rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT ?
+                rayQueryGetIntersectionTEXT(q, true) : uintBitsToFloat(0x7f800000u);
+            vec3 through;
+            if (candidate_taken(q, d, cone, true, true, past, through))
+                rayQueryConfirmIntersectionEXT(q);
+            else
+            {
+                float t = rayQueryGetIntersectionTEXT(q, false);
+                if (any(lessThan(through, vec3(1.0))) || any(greaterThan(through, vec3(1.0))))
+                {
+                    hit.through *= through;
+                    farthest = max(farthest, t);
+                    if (taken == 0)
+                    {
+                        t0 = t;
+                        through0 = through;
+                    }
+                    else if (taken == 1)
+                    {
+                        t1 = t;
+                        through1 = through;
+                    }
+                    taken++;
+                }
+            }
+        }
+        tinted = tinted || taken > 0;
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+        {
+            missed = true;
+            break;
+        }
+        int nearest = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+        if (skip < 0 || nearest == 0 || nearest != skip)
+            break;
+        t_min = ray_past(rayQueryGetIntersectionTEXT(q, true));
+        past = true;
+        if (!(t_min < t_max))
+        {
+            missed = true;
+            break;
+        }
+    }
+    Committed c;
+    uint order = 0u;
+    // (the way the tint is taken over: to the hit, or the whole ray where it met nothing)
+    float end = t_max;
+    bool again_walk = past && tinted;
+    if (!missed)
+    {
+        hit.hit = true;
+        hit.t = rayQueryGetIntersectionTEXT(q, true);
+        end = hit.t;
+        // (a transparent surface met past the hit, before the hit was found: the product again, of those short of
+        // it) (as the walk again to the hit would: those at most as far as it)
+        if (!past && farthest > hit.t && taken <= 2)
+            hit.through = (t0 <= hit.t ? through0 : vec3(1.0)) * (taken > 1 && t1 <= hit.t ? through1 : vec3(1.0));
+        else if (!past && farthest > hit.t)
+            again_walk = true;
+    }
+    if (again_walk)
+    {
+        hit.through = vec3(1.0);
+        rayQueryEXT again;
+        RAY_WALK(again, rayQueryInitializeEXT(again, scene, gl_RayFlagsCullOpaqueEXT, mask, origin, 0.0, d, end))
+        {
+            int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(again, false);
+            vec3 through;
+            if (skip < 0 || candidate == 0 || candidate != skip)
+            {
+                candidate_taken(again, d, cone, false, true, uintBitsToFloat(0x7f800000u), through);
+                hit.through *= through;
+            }
+        }
+    }
+    if (!missed)
+    {
+        // (the hit read out of the query: what follows reads it alone, so the queries end here)
+        c = hit_committed(q);
+        order = trace_order(c);
+    }
+#ifdef LT_REORDER
+    // (the threads put in their hits' order, the misses' too: trace_order)
+    reorderThreadNV(order, TRACE_ORDER_BITS);
+#endif
+#else
     // (an object's opaque geometry stops the ray in the hardware, as the structure's does: where the nearest hit is
     // the skipped object's, the walk is made again in the scene's twin, every object triangle a candidate, the skipped
     // one's passed over as they come (lt/e1.frag's visible_through); a nearest hit not the skipped object's is the
@@ -377,6 +487,7 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
 #ifdef LT_REORDER
     // (the threads put in their hits' order, the misses' too: trace_order)
     reorderThreadNV(order, TRACE_ORDER_BITS);
+#endif
 #endif
     if (missed)
         return hit;

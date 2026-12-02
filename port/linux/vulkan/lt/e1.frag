@@ -361,7 +361,8 @@ layout(set = 1, binding = 4) uniform sampler2D light_table;
 layout(set = 1, binding = 5) uniform sampler2D reservoirs;
 layout(set = 3, binding = 8) uniform accelerationStructureEXT scene;
 // (its twin, every object triangle a candidate: walked again where a hit was an object left out; xgpu_vulkan_rt.c's
-// rt.candidates)
+// rt.candidates. Declared with LT_SELF_CONTINUE too, which reads it not, so that a kernel of either kind binds the
+// same set)
 layout(set = 3, binding = 15) uniform accelerationStructureEXT scene_candidates;
 layout(set = 4, binding = 0, std430) readonly buffer HitTable
 {
@@ -528,6 +529,16 @@ vec4 candidate_texel(rayQueryEXT q, vec3 d, vec2 cone, uint at)
     return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx * scale, dy * scale);
 }
 
+// where a walk goes on past a hit at t on an object it leaves out (lt/e1.frag's visible_through, lt/indirect.glsl's
+// trace): the next float after t, the least distance past it. The same ray meets the same triangle at the same t, and
+// a hit is reported only at t_min or beyond (VkRayQuery's [t_min, t_max]), so that hit is passed and nothing nearer
+// than the next float is; t only grows, so the walks end. (A triangle not left out at the very same t as one left out
+// may be passed with it: two surfaces in one place)
+float ray_past(float t)
+{
+    return uintBitsToFloat(floatBitsToUint(t) + 1u);
+}
+
 // a candidate taken: an opaque one; an alpha-tested one where its alpha map passes (xgpu_spirv.c's
 // rt_candidate_commits), so a grate or a leaf cuts out as the raster's alpha test at the same footprint; never a
 // transparent one (the structure's glass and water: its light is tinted, candidate_through)
@@ -594,6 +605,78 @@ bool candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, bool test, bool tint, flo
 // The first surface it is blocked by ends the walk (gl_RayFlagsTerminateOnFirstHitEXT: any one blocks it, which is
 // nearest does not matter, and the transparent ones met before it are 0 all the same). tint false: whether it is
 // clear alone (visible_from's), the transparent surfaces' light not read
+// LT_SELF_CONTINUE (off; tools/vulkan_lt_shaders.py builds no kernel with it: a workbench A/B by hot-loaded
+// kernels): the walk goes on past a left-out object's hit instead of the twin's walk (ray_past)
+#ifdef LT_SELF_CONTINUE
+// The objects' opaque geometry stops a ray in the hardware, as the structure's does (xgpu_vulkan_rt.c's
+// rt_instance_of), so the objects left out are left out after the walk: where the hit it ends on is one of theirs
+// (any hit: the first walk stops at the first opaque one it meets, not the nearest), the segment is walked again for
+// its nearest hit, and on past each one of theirs (ray_past) until a hit not theirs blocks it or nothing does. This
+// is what the scene's twin's walk was (each of their triangles passed over as it came): the light of an object's own
+// lamps through its own body (the Warthog's, ~/dev/rt2-deletion-test.md) is kept, as its owner and carrier are among
+// those left out. The first walk is exact where it ends on nothing (it met no opaque surface, so no candidate was
+// skipped but those left out) or on a surface taken (any blocks it). After a hit left out, the transparent surfaces'
+// light (tint) is taken by one walk more over the whole segment with the opaque geometry culled (as lt/indirect.glsl's
+// trace does), since the walks past it report again a candidate one of them reported past its hit
+float visible_through(vec3 origin, vec3 d, float t_max, int receiver, uint owner, uint carrier, uint mask,
+    bool tint, out vec3 through)
+{
+    vec3 unit = normalize(d);
+    vec2 cone = vec2(pixel_wide(origin), 0.0);
+    rayQueryEXT q;
+    float t_min = 0.0;
+    bool past = false;
+    through = vec3(1.0);
+    for (;;)
+    {
+        vec3 met = vec3(1.0);
+        RAY_WALK(q, rayQueryInitializeEXT(q, scene, past ? 0u : gl_RayFlagsTerminateOnFirstHitEXT, mask, origin,
+            t_min, d, t_max))
+        {
+            int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
+            bool taken = candidate == 0 ||
+                (uint(candidate) != owner && uint(candidate) != carrier && candidate != receiver);
+            if (!taken)
+                continue;
+            vec3 let_through;
+            if (candidate_taken(q, unit, cone, true, tint && !past, uintBitsToFloat(0x7f800000u), let_through))
+                rayQueryConfirmIntersectionEXT(q);
+            else
+                met *= let_through;
+        }
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+        {
+            through = met;
+            break;
+        }
+        int hit = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+        if (hit == 0 || (uint(hit) != owner && uint(hit) != carrier && hit != receiver))
+        {
+            through = vec3(0.0);
+            return 0.0;
+        }
+        // (one left out: the first walk's hit any, so the segment again from its start for the nearest; a nearest
+        // one's, on past it)
+        t_min = past ? ray_past(rayQueryGetIntersectionTEXT(q, true)) : 0.0;
+        past = true;
+        if (!(t_min < t_max))
+            break;
+    }
+    if (past && tint)
+    {
+        rayQueryEXT again;
+        RAY_WALK(again, rayQueryInitializeEXT(again, scene, gl_RayFlagsCullOpaqueEXT, mask, origin, 0.0, d, t_max))
+        {
+            int candidate = rayQueryGetIntersectionInstanceCustomIndexEXT(again, false);
+            vec3 let_through;
+            if (candidate == 0 || (uint(candidate) != owner && uint(candidate) != carrier && candidate != receiver))
+            {
+                candidate_taken(again, unit, cone, false, true, uintBitsToFloat(0x7f800000u), let_through);
+                through *= let_through;
+            }
+        }
+    }
+#else
 // The objects' opaque geometry stops a ray in the hardware, as the structure's does (xgpu_vulkan_rt.c's
 // rt_instance_of), so the objects left out are left out after the walk: where the hit it ends on is one of theirs,
 // the walk is made again in the scene's twin, whose object triangles are every one a candidate (scene_candidates), each
@@ -633,6 +716,7 @@ float visible_through(vec3 origin, vec3 d, float t_max, int receiver, uint owner
             return 0.0;
         }
     }
+#endif
     // (the weapon's pixel, its ray from the eye: the world shadows it where it shadows the eye, and the weapon and
     // hands shadow it where they stand between its own point and where the ray ends (the light's point, or along the
     // sun's direction): their own instances alone, as placed in the world where they are drawn (world_rt.c). Its
