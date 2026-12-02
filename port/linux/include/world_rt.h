@@ -199,7 +199,9 @@ struct world_rt_source_material
 triangles opaque, the rest alpha-tested; left_out the transparent ones not
 in it), and where the arrays are given (room for the counts a call without
 them gave) its vertices, triangles' corners and materials (of its own
-materials, below) */
+materials, below); triangle_surfaces (given or NULL, the structure's alone)
+each triangle's surface in its BSP's surfaces (world_rt_source_structure_
+clusters) */
 struct world_rt_source_mesh
 {
 	long vertex_count, triangle_count, opaque_count, material_count, left_out;
@@ -207,16 +209,22 @@ struct world_rt_source_mesh
 	unsigned long (*triangles)[3];
 	unsigned short *triangle_materials;
 	struct world_rt_source_material *materials;
+	long *triangle_surfaces;
 };
 
 /* a mesh as drawn as the renderer takes it (halo_world_rt_mesh; as
 xgpu_stream.h's struct xgpu_world_rt_mesh, _vertex, _material, laid out
 alike): the header, then the positions, corners, vertices, triangles'
-materials (two bytes each, padded to four) and the materials named first */
+materials (two bytes each, padded to four) and the materials named first;
+then, where clusters (bytes) is not 0 (a structure's), its cluster sets
+(world_rt_source_structure_clusters): their count, a visibility row's words
+W, each triangle's set (two bytes each, padded to four), then count rows of
+W words (xgpu_stream.h's struct xgpu_world_rt_mesh's clusters) */
 struct world_rt_mesh_header
 {
 	unsigned int vertex_count, triangle_count, opaque_count, material_count;
-	unsigned int pad[4];
+	unsigned int clusters;
+	unsigned int pad[3];
 };
 struct world_rt_vertex
 {
@@ -391,6 +399,16 @@ long world_rt_source_structure_mesh(short bsp_index, struct world_rt_source_mesh
 /* the same with every transparent surface after (their materials and
 triangles last: lt_emitters.c's glowing surfaces) */
 long world_rt_source_structure_mesh_all(short bsp_index, struct world_rt_source_mesh *mesh);
+/* the BSP's cluster sets of count triangles (surfaces: each one's surface,
+world_rt_source_mesh's triangle_surfaces): a surface is in every cluster
+whose subclusters list it (structure_visibility.c's walk), so a triangle's
+place is its SET of clusters; each triangle's set in sets (0xFFFF: in no
+cluster), and the sets' visibility, row r bit e where some cluster of set e
+is in the PVS (the BSP's cluster_data) of some cluster of set r, in rows of
+*row_words words (rows NULL: none written; room its words). The sets'
+count (0: none, or more than 0xFFFF, or past room) */
+long world_rt_source_structure_clusters(short bsp_index, long const *surfaces, long count, unsigned short *sets,
+	unsigned int *rows, long room, long *row_words);
 /* the detail a definition's model is drawn at (an object's, at its size on
 the screen; object_index -1 a view model's, the first-person weapon's or
 hands'), as render_model chooses it (models.c, display.model_detail's

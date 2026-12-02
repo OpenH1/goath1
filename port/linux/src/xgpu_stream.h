@@ -2042,10 +2042,17 @@ through it tinted by its transmission) */
 #define XGPU_WORLD_RT_VERTICES (1u << 20)
 #define XGPU_WORLD_RT_MATERIALS 4096u
 #define XGPU_WORLD_RT_TEXTURES 512u
+/* (clusters: where not 0, a structure's (never a skinned mesh's) cluster
+sets after its materials, that many bytes: their count S, a visibility
+row's words W, each triangle's set (uint16_t, padded to four bytes; 0xFFFF
+in no cluster), then S rows of W words, row r bit e where set r's clusters
+see set e's (port/linux/include/world_rt.h's world_rt_source_structure_
+clusters; lt/scene_records.glsl's SCENE_MESH_PVS)) */
 struct xgpu_world_rt_mesh
 {
 	uint32_t vertex_count, triangle_count, opaque_count, material_count;
-	uint32_t pad[4];
+	uint32_t clusters;
+	uint32_t pad[3];
 };
 /* a vertex's attributes (24 bytes): its texture coordinates (the base
 map's, unscaled), its normal and tangent (octahedral, two snorm16: x low),

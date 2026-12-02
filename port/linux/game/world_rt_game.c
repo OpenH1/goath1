@@ -35,6 +35,7 @@ nodes. Read only; render-only.
 #include "game/game.h"
 #include "math/periodic_functions.h"
 #include "structures/structure_bsp_definitions.h"
+#include "structures/structures.h"
 #include "tag_files/tag_groups.h"
 #include "cache/cache_files.h"
 #include "bitmaps/bitmap_group.h"
@@ -893,6 +894,247 @@ long world_rt_source_structure_mesh_all(short bsp_index, struct world_rt_source_
 	return structure_mesh(bsp_index, mesh, FALSE);
 }
 
+/* ---------- the structure's clusters (world_rt_source_structure_clusters)
+
+A cluster's and a subcluster's fields as structure_visibility.c's walk reads
+them (its structure_visibility_cluster, _subcluster: the subclusters at 0x34,
+each surface index a long), which struct structure_cluster leaves unnamed */
+struct world_rt_cluster_layout
+{
+	short sky_index, fog_designator, background_sound_palette_index, sound_environment_palette_index;
+	short weather_palette_index, transition_structure_bsp_index, first_runtime_decal_index;
+	word runtime_decal_count;
+	long unused[6];
+	struct tag_block predicted_resources;
+	struct tag_block subclusters;
+	word first_lens_flare_marker_index, lens_flare_marker_count;
+	struct tag_block surface_indices, mirrors, portal_indices;
+};
+typedef char world_rt_cluster_layout_size_assert[
+	sizeof(struct world_rt_cluster_layout) == sizeof(struct structure_cluster) ? 1 : -1];
+typedef char world_rt_cluster_layout_subclusters_assert[
+	offsetof(struct world_rt_cluster_layout, subclusters) == 0x34 ? 1 : -1];
+struct world_rt_subcluster_layout
+{
+	real_rectangle3d world_bounds;
+	struct tag_block surface_indices;
+};
+typedef char world_rt_subcluster_layout_size_assert[sizeof(struct world_rt_subcluster_layout) == 0x24 ? 1 : -1];
+
+/* (a cluster set's hash: its clusters' indices, FNV-1a) */
+static unsigned long cluster_set_hash(long const *clusters, long count)
+{
+	unsigned long hash = 2166136261UL;
+	long index;
+
+	for (index = 0; index < count; index++)
+		hash = (hash ^ (unsigned long)clusters[index]) * 16777619UL;
+	return hash;
+}
+
+long world_rt_source_structure_clusters(short bsp_index, long const *surfaces, long count, unsigned short *sets,
+	unsigned int *rows, long room, long *row_words)
+{
+	struct structure_bsp *structure_bsp;
+	long cluster_count, surface_count, cluster_words, set_count = 0, slot_count, index, total = 0, words;
+	long *first = NULL, *members = NULL, *cursor = NULL, *set_first = NULL, *set_length = NULL, *slots = NULL;
+	unsigned long *pvs = NULL, *seen = NULL, *in_set = NULL;
+	long result = 0;
+
+	*row_words = 0;
+	if (bsp_index < 0 || bsp_index != world_rt_source_bsp() || !surfaces || count <= 0 || !sets)
+		return 0;
+	structure_bsp = global_structure_bsp_get();
+	if (!structure_bsp || !structure_bsp->clusters.address || !structure_bsp->surfaces.address)
+		return 0;
+	cluster_count = structure_bsp->clusters.count;
+	surface_count = structure_bsp->surfaces.count;
+	if (cluster_count <= 0 || cluster_count > MAXIMUM_CLUSTERS_PER_STRUCTURE || surface_count <= 0 ||
+		structure_bsp->cluster_data.size < cluster_count * (long)BIT_VECTOR_SIZE_IN_BYTES(cluster_count))
+		return 0;
+	cluster_words = BIT_VECTOR_SIZE_IN_LONGS(cluster_count);
+	/* (each surface's clusters: counted, placed, then sorted and each once) */
+	first = calloc((size_t)surface_count + 1, sizeof(*first));
+	cursor = malloc(sizeof(*cursor) * (size_t)surface_count);
+	if (!first || !cursor)
+		goto done;
+	for (index = 0; index < cluster_count * 2; index++)
+	{
+		long cluster = index % cluster_count, subcluster_index;
+		struct world_rt_cluster_layout const *cluster_data = TAG_BLOCK_GET_ELEMENT(&structure_bsp->clusters, cluster,
+			struct world_rt_cluster_layout);
+
+		if (index == cluster_count)
+		{
+			/* (the counts made places) */
+			long surface;
+
+			for (surface = 0; surface < surface_count; surface++)
+			{
+				first[surface + 1] += first[surface];
+				cursor[surface] = first[surface];
+			}
+			total = first[surface_count];
+			members = malloc(sizeof(*members) * (size_t)(total > 0 ? total : 1));
+			if (!members)
+				goto done;
+		}
+		if (!cluster_data->subclusters.address)
+			continue;
+		for (subcluster_index = 0; subcluster_index < cluster_data->subclusters.count; subcluster_index++)
+		{
+			struct world_rt_subcluster_layout const *subcluster = TAG_BLOCK_GET_ELEMENT(&cluster_data->subclusters,
+				subcluster_index, struct world_rt_subcluster_layout);
+			long const *indices = (long const *)subcluster->surface_indices.address;
+			long listed;
+
+			for (listed = 0; indices && listed < subcluster->surface_indices.count; listed++)
+			{
+				/* (structure_visibility.c's walk skips one past the surfaces) */
+				if ((unsigned long)indices[listed] >= (unsigned long)surface_count)
+					continue;
+				if (index < cluster_count)
+					first[indices[listed] + 1]++;
+				else
+					members[cursor[indices[listed]]++] = cluster;
+			}
+		}
+	}
+	for (index = 0; index < surface_count; index++)
+	{
+		long *list = members + first[index], length = first[index + 1] - first[index], a, b, kept = 0;
+
+		/* (a few clusters a surface: an insertion sort) */
+		for (a = 1; a < length; a++)
+		{
+			long value = list[a];
+
+			for (b = a; b > 0 && list[b - 1] > value; b--)
+				list[b] = list[b - 1];
+			list[b] = value;
+		}
+		for (a = 0; a < length; a++)
+			if (!kept || list[kept - 1] != list[a])
+				list[kept++] = list[a];
+		/* (its length now its clusters' count, each once) */
+		cursor[index] = kept;
+	}
+	/* (the sets: one for each list of clusters the triangles' surfaces have) */
+	for (slot_count = 1; slot_count < 2 * count; slot_count <<= 1)
+		;
+	slots = malloc(sizeof(*slots) * (size_t)slot_count);
+	set_first = malloc(sizeof(*set_first) * (size_t)count);
+	set_length = malloc(sizeof(*set_length) * (size_t)count);
+	if (!slots || !set_first || !set_length)
+		goto done;
+	for (index = 0; index < slot_count; index++)
+		slots[index] = -1;
+	for (index = 0; index < count; index++)
+	{
+		long surface = surfaces[index], *list, length;
+		unsigned long slot;
+
+		sets[index] = 0xFFFF;
+		if (surface < 0 || surface >= surface_count || !cursor[surface])
+			continue;
+		list = members + first[surface];
+		length = cursor[surface];
+		for (slot = cluster_set_hash(list, length) & (unsigned long)(slot_count - 1); slots[slot] >= 0;
+			slot = (slot + 1) & (unsigned long)(slot_count - 1))
+		{
+			long set = slots[slot];
+
+			if (set_length[set] == length && !memcmp(members + set_first[set], list, sizeof(*list) * (size_t)length))
+				break;
+		}
+		if (slots[slot] < 0)
+		{
+			/* (0xFFFF is "in no cluster": one set fewer than the bits hold) */
+			if (set_count >= 0xFFFF)
+				goto done;
+			slots[slot] = set_count;
+			set_first[set_count] = first[surface];
+			set_length[set_count] = length;
+			set_count++;
+		}
+		sets[index] = (unsigned short)slots[slot];
+	}
+	if (!set_count)
+		goto done;
+	words = (set_count + 31) / 32;
+	*row_words = words;
+	if (!rows)
+	{
+		result = set_count;
+		goto done;
+	}
+	if (set_count * words > room)
+		goto done;
+	/* (each cluster's PVS, itself in it whatever the data say: a cluster sees itself; then each set's clusters'
+	PVS together, and its clusters, as bit rows over the clusters) */
+	pvs = calloc((size_t)cluster_count * (size_t)cluster_words, sizeof(*pvs));
+	seen = calloc((size_t)set_count * (size_t)cluster_words, sizeof(*seen));
+	in_set = calloc((size_t)set_count * (size_t)cluster_words, sizeof(*in_set));
+	if (!pvs || !seen || !in_set)
+		goto done;
+	for (index = 0; index < cluster_count; index++)
+	{
+		unsigned long *data = structure_bsp_get_cluster_pvs(structure_bsp, (short)index);
+		long other;
+
+		for (other = 0; other < cluster_count; other++)
+		{
+			if (other == index || BIT_VECTOR_TEST_FLAG(data, other))
+				pvs[index * cluster_words + (other >> 5)] |= 1UL << (other & 31);
+		}
+	}
+	for (index = 0; index < set_count; index++)
+	{
+		long k, word;
+
+		for (k = 0; k < set_length[index]; k++)
+		{
+			long cluster = members[set_first[index] + k];
+
+			in_set[index * cluster_words + (cluster >> 5)] |= 1UL << (cluster & 31);
+			for (word = 0; word < cluster_words; word++)
+				seen[index * cluster_words + word] |= pvs[cluster * cluster_words + word];
+		}
+	}
+	for (index = 0; index < set_count; index++)
+	{
+		long other, word;
+
+		for (word = 0; word < words; word++)
+			rows[index * words + word] = 0;
+		for (other = 0; other < set_count; other++)
+		{
+			for (word = 0; word < cluster_words; word++)
+			{
+				if (seen[index * cluster_words + word] & in_set[other * cluster_words + word])
+				{
+					rows[index * words + (other >> 5)] |= 1u << (other & 31);
+					break;
+				}
+			}
+		}
+	}
+	result = set_count;
+done:
+	free(first);
+	free(members);
+	free(cursor);
+	free(set_first);
+	free(set_length);
+	free(slots);
+	free(pvs);
+	free(seen);
+	free(in_set);
+	if (!result)
+		*row_words = 0;
+	return result;
+}
+
 /* (the structure's render surfaces: the opaque, then the alpha-tested, then
 the transparent; traced, the scene's, those that block nothing left out,
 else every one: lt_emitters.c's glowing surfaces) */
@@ -1003,6 +1245,8 @@ static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, b
 								(unsigned long)(first_vertex + surface->vertex_indices[corner]);
 						}
 						mesh->triangle_materials[mesh->triangle_count] = (unsigned short)mesh->material_count;
+						if (mesh->triangle_surfaces)
+							mesh->triangle_surfaces[mesh->triangle_count] = material->first_surface_index + surface_index;
 					}
 					mesh->triangle_count++;
 				}

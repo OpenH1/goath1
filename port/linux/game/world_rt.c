@@ -1094,6 +1094,61 @@ static unsigned long world_rt_blob(struct world_rt_source_mesh const *mesh)
 	return made_at + (unsigned long)count * sizeof(struct world_rt_material);
 }
 
+/* the structure's cluster sets after a blob of size bytes (world_rt_blob's,
+the structure's mesh: count triangles, surfaces each one's surface; struct
+world_rt_mesh_header's clusters): its size with them, or size as it was
+where the BSP has none (logged once a BSP) */
+static unsigned long world_rt_blob_clusters(unsigned long size, short bsp_index, long const *surfaces, long count)
+{
+	unsigned short *sets = malloc(sizeof(*sets) * (size_t)count);
+	unsigned int *rows = NULL;
+	long set_count = 0, row_words = 0;
+	unsigned long sets_bytes = ((unsigned long)count * 2 + 3) & ~3UL, section, whole;
+
+	if (sets)
+		set_count = world_rt_source_structure_clusters(bsp_index, surfaces, count, sets, NULL, 0, &row_words);
+	if (set_count > 0 && row_words > 0)
+	{
+		rows = malloc(sizeof(*rows) * (size_t)set_count * (size_t)row_words);
+		if (!rows || world_rt_source_structure_clusters(bsp_index, surfaces, count, sets, rows,
+			set_count * row_words, &row_words) != set_count)
+			set_count = 0;
+	}
+	section = 8 + sets_bytes + (unsigned long)set_count * (unsigned long)row_words * 4;
+	whole = size + section;
+	if (set_count > 0 && whole > world_rt.blob_capacity)
+	{
+		unsigned char *grown = realloc(world_rt.blob, whole);
+
+		if (grown)
+		{
+			world_rt.blob = grown;
+			world_rt.blob_capacity = whole;
+		}
+		else
+			set_count = 0;
+	}
+	if (set_count > 0)
+	{
+		unsigned int counts[2] = { (unsigned int)set_count, (unsigned int)row_words };
+		struct world_rt_mesh_header *header = (struct world_rt_mesh_header *)world_rt.blob;
+
+		memcpy(world_rt.blob + size, counts, 8);
+		memset(world_rt.blob + size + 8, 0, sets_bytes);
+		memcpy(world_rt.blob + size + 8, sets, (size_t)count * 2);
+		memcpy(world_rt.blob + size + 8 + sets_bytes, rows, (size_t)set_count * (size_t)row_words * 4);
+		header->clusters = (unsigned int)section;
+		platform_log("world ao: the ray-traced scene's structure, BSP %d: %ld cluster sets (%ld KB of visibility)",
+			(int)bsp_index, set_count, (long)((unsigned long)set_count * (unsigned long)row_words * 4 / 1024));
+		size = whole;
+	}
+	else
+		platform_log("world ao: the ray-traced scene's structure, BSP %d: no cluster sets", (int)bsp_index);
+	free(sets);
+	free(rows);
+	return size;
+}
+
 /* a source mesh's arrays for its counts (FALSE: no room); and let go of */
 static int world_rt_source_mesh_make(struct world_rt_source_mesh *mesh)
 {
@@ -1110,6 +1165,7 @@ static void world_rt_source_mesh_free(struct world_rt_source_mesh *mesh)
 	free(mesh->triangles);
 	free(mesh->triangle_materials);
 	free(mesh->materials);
+	free(mesh->triangle_surfaces);
 	memset(mesh, 0, sizeof(*mesh));
 }
 
@@ -1139,8 +1195,12 @@ static void world_rt_structure_render(void)
 		world_rt_source_mesh_free(&mesh);
 		return;
 	}
+	/* (each triangle's surface: its cluster sets, world_rt_blob_clusters) */
+	mesh.triangle_surfaces = malloc(sizeof(*mesh.triangle_surfaces) * (size_t)expected);
 	count = world_rt_source_structure_mesh(bsp_index, &mesh);
 	size = count == expected ? world_rt_blob(&mesh) : 0;
+	if (size && mesh.triangle_surfaces)
+		size = world_rt_blob_clusters(size, bsp_index, mesh.triangle_surfaces, count);
 	id = size ? world_rt_id_take() : 0;
 	if (!id)
 	{

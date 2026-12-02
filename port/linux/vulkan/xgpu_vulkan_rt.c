@@ -156,6 +156,9 @@ for each scene), each texture slot's and each mesh's; ~/dev/rt2-scene-records.md
 _Static_assert(XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM == SCENE_INSTANCES_MOST && XGPU_WORLD_RT_TEXTURES == SCENE_TEXTURE_SLOTS &&
 	XGPU_STREAM_WORLD_AO_MESHES == SCENE_MESHES,
 	"lt/scene_records.glsl's layout is the hit table's");
+/* (lt/light_tree.glsl's LT_PVS reads the meshes' records from this word, a
+number of its own until a pass's uniform carries it) */
+_Static_assert(RT_HIT_SCENE == 1097728u, "lt/light_tree.glsl's LT_PVS_SCENE_RECORDS_AT is RT_HIT_SCENE");
 #define RT_HIT_DATA (RT_HIT_SCENE + SCENE_RECORDS_WORDS(RT_SCENES))
 /* (the emitters' lists made in turn: one is made again only once the GPU
 is done with every frame that read it) */
@@ -1386,6 +1389,8 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 	struct rt_mesh *mesh;
 	uint32_t vertex_count, triangle_count, index, record[4], corners_at, attributes_at, materials_at, node_count = 0;
 	const float *inverses = NULL;
+	const uint32_t *clusters = NULL;
+	uint32_t set_count = 0, row_words = 0, scene_mesh[SCENE_MESH_WORDS];
 	uint64_t expected;
 
 	if (!rt.ready || !id || id >= XGPU_STREAM_WORLD_AO_MESHES || rt.meshes[id] || !data || size < sizeof(*header))
@@ -1413,8 +1418,34 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 		inverses = (const float *)((const unsigned char *)data + expected + 4u);
 		expected += 4u + (uint64_t)node_count * 48u;
 	}
+	/* (a structure's cluster sets after its materials: their count, a
+	row's words, each triangle's set, the rows; xgpu_stream.h's clusters) */
+	else if (header->clusters)
+	{
+		uint64_t sets_bytes = ((uint64_t)triangle_count * 2u + 3u) & ~(uint64_t)3u;
+
+		if (header->clusters < 8u || expected + header->clusters > size)
+			return;
+		clusters = (const uint32_t *)((const unsigned char *)data + expected);
+		set_count = clusters[0];
+		row_words = clusters[1];
+		if (!set_count || set_count > 0xFFFFu || row_words != (set_count + 31u) / 32u ||
+			(uint64_t)header->clusters != 8u + sets_bytes + (uint64_t)set_count * row_words * 4u)
+			return;
+		expected += header->clusters;
+	}
 	if (expected != size)
 		return;
+	if (clusters)
+	{
+		const uint16_t *sets = (const uint16_t *)(clusters + 2);
+
+		for (index = 0; index < triangle_count; index++)
+		{
+			if (sets[index] != 0xFFFFu && sets[index] >= set_count)
+				return;
+		}
+	}
 	for (index = 0; index < node_count * 12u; index++)
 	{
 		if (!isfinite(inverses[index]) || fabsf(inverses[index]) > 1.0e6f)
@@ -1508,6 +1539,25 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 	record[2] = materials_at;
 	record[3] = header->opaque_count;
 	rt_hit_write(RT_HIT_MESH + id * 4u, record, 4);
+	/* (its scene record's cluster words: its triangles' sets and their
+	visibility rows, where it has them (lt/scene_records.glsl's
+	SCENE_MESH_CLUSTERS, _PVS, _PVS_ROW); none where they find no room, which
+	the light choice takes as "every emitter may be seen") */
+	memset(scene_mesh, 0, sizeof(scene_mesh));
+	if (clusters)
+	{
+		uint32_t set_words = (triangle_count + 1u) / 2u, rows_words = set_count * row_words;
+		uint32_t at = rt_hit_room(set_words + rows_words);
+
+		if (at)
+		{
+			rt_hit_write(at, clusters + 2, set_words + rows_words);
+			scene_mesh[SCENE_MESH_CLUSTERS] = at;
+			scene_mesh[SCENE_MESH_PVS] = at + set_words;
+			scene_mesh[SCENE_MESH_PVS_ROW] = row_words;
+		}
+	}
+	rt_hit_write(SCENE_MESH_AT + id * SCENE_MESH_WORDS, scene_mesh, SCENE_MESH_WORDS);
 	/* (a skinned one: its rest vertices for the skinning, its corners kept
 	for its objects' builds; no structure of its own) */
 	if (skinned && !rt_skinned_mesh_keep(mesh, positions, (const uint32_t *)(materials + header->material_count),

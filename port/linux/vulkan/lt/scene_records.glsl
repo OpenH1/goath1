@@ -54,10 +54,17 @@
 #define SCENE_MESH_OFFSET (SCENE_TEXTURE_OFFSET + SCENE_TEXTURE_SLOTS * SCENE_TEXTURE_WORDS)
 // word 0: the word of its triangles' BSP clusters in the hit table's data, 16 bits a triangle, two to a word (the
 // first low, as the triangles' materials), 0xFFFF unknown; 0 none (gpu-feed lane: the structure is one instance
-// spanning every cluster)
+// spanning every cluster). Each is a cluster set's index (word 1)
 #define SCENE_MESH_CLUSTERS 0u
-// words 1-3: reserved
-#define SCENE_MESH_RESERVED 1u
+// word 1: the word of its cluster sets' visibility in the hit table's data (0 none; gpu-feed lane): a triangle's
+// cluster in word 0 is its cluster SET (a structure surface sits in every cluster whose subclusters list it), and set
+// r sees set e where any cluster of e is in the PVS of any cluster of r (Halo's cluster_data rows, OR'd): bit e of
+// row r, SCENE_MESH_PVS_ROW words a row
+#define SCENE_MESH_PVS 1u
+// word 2: a visibility row's words (gpu-feed lane)
+#define SCENE_MESH_PVS_ROW 2u
+// word 3: reserved
+#define SCENE_MESH_RESERVED 3u
 
 // ---------- SCENE_INSTANCE: one a built instance (rayQueryGet...InstanceIdEXT, the scene's built order), 16 words
 // at SCENE_INSTANCE_OFFSET + copy * SCENE_INSTANCE_COPY + id * SCENE_INSTANCE_WORDS; the current copy's start a

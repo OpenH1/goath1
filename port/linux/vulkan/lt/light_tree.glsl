@@ -796,6 +796,58 @@ float tree_leaf_draw(uint leaf, vec3 p, inout vec2 xi)
     return area > 0.0 ? triangle_draw(c0, e1, e2, area, p, xi) : 1.0;
 }
 
+#ifdef LT_PVS
+// ---------- LT_PVS (off: tools/vulkan_lt_shaders.py builds no kernel with it; a workbench A/B by hot-loaded kernels):
+// the level's light sources' candidates left out where Halo's PVS says their cluster cannot be seen from the
+// receiver's (~/dev/rt2-engine-wishlist.md, the BSP clusters row). Each structure triangle's cluster set and the sets'
+// visibility rows are the hit table's (lt/scene_records.glsl's SCENE_MESH_CLUSTERS, _PVS, _PVS_ROW: the game's
+// world_rt_source_structure_clusters). A candidate left out is one whose target is 0 (its RIS weight 0: the reservoir
+// still counts it), which is exact where its light at the receiver is 0: the PVS holds every cluster any point of the
+// receiver's cluster can see, so a light source in no cluster of it has no straight line to the receiver
+// (where the scene's records start in the hit table: xgpu_vulkan_rt.c's RT_HIT_SCENE, which asserts it is this word;
+// no pass's uniform carries it to the kernels yet)
+#define LT_PVS_SCENE_RECORDS_AT 1097728u
+#define SCENE_RECORDS_AT LT_PVS_SCENE_RECORDS_AT
+#include "scene_records.glsl"
+
+// a triangle's cluster set in its mesh ((mesh + 1) << 16 | set; 0: the mesh has none, or the triangle is in no cluster)
+uint pvs_of(uint mesh, uint triangle)
+{
+    uint at = table.words[SCENE_MESH_AT + mesh * SCENE_MESH_WORDS + SCENE_MESH_CLUSTERS];
+    if (at == 0u)
+        return 0u;
+    uint set = (table.words[at + (triangle >> 1)] >> ((triangle & 1u) << 4)) & 0xFFFFu;
+    return set == 0xFFFFu ? 0u : ((mesh + 1u) << 16) | set;
+}
+
+// the receiver's visibility row (its word in the hit table; 0 none: every leaf may be seen) and its mesh, from
+// a receiver's pvs_of (0 not known: an object's hit, a point in the air, a pixel; lt/indirect.glsl's hit_layers): once a
+// receiver, not once a candidate
+uint pvs_row = 0u, pvs_mesh = 0u;
+void pvs_receive(uint receiver)
+{
+    pvs_row = 0u;
+    if (receiver == 0u)
+        return;
+    pvs_mesh = (receiver >> 16) - 1u;
+    uint record = SCENE_MESH_AT + pvs_mesh * SCENE_MESH_WORDS;
+    pvs_row = table.words[record + SCENE_MESH_PVS] + (receiver & 0xFFFFu) * table.words[record + SCENE_MESH_PVS_ROW];
+}
+
+// whether a leaf's light may reach the receiver: false only where both are triangles of one mesh with cluster sets
+// (the BSP's) and the receiver's set's visibility row has not the leaf's set's bit
+bool pvs_may_see(uint leaf)
+{
+    if (pvs_row == 0u)
+        return true;
+    uint entry = ltree.words[4] + 8u + ltree.words[tree_at(leaf) + 12u] * TREE_EMITTER_WORDS;
+    uint mesh = table.words[entry + 9u], triangle = table.words[entry + 10u];
+    uint at = table.words[SCENE_MESH_AT + mesh * SCENE_MESH_WORDS + SCENE_MESH_CLUSTERS];
+    uint s = at != 0u ? (table.words[at + (triangle >> 1)] >> ((triangle & 1u) << 4)) & 0xFFFFu : 0xFFFFu;
+    return mesh != pvs_mesh || s == 0xFFFFu || ((table.words[pvs_row + (s >> 5)] >> (s & 31u)) & 1u) != 0u;
+}
+#endif
+
 // the density over xi of a leaf's point at xi as tree_leaf_draw draws it for p
 float tree_leaf_density(uint leaf, vec3 p, vec2 xi)
 {

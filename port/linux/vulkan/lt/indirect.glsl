@@ -143,6 +143,11 @@ struct Hit
     vec3 p, n, shaded, albedo, emission, glow, through;
     int owner;
 };
+#ifdef LT_PVS
+// (the cluster set of the last hit trace or air_hit made, lt/light_tree.glsl's pvs_of (0 not known), which hit_layers
+// lights it with: a global, not a Hit's word, which put the cache update's kernel past the compiler's 168 registers)
+uint pvs_traced = 0u;
+#endif
 
 // a point in the air as a hit (the light grid's cell's point, the cache's open-air point): a plane there facing n, a
 // footprint of side wide, nothing of its own (albedo 1: its direct light as it is), no instance
@@ -159,6 +164,9 @@ Hit air_hit(vec3 p, vec3 n, float wide)
     here.through = vec3(1.0);
     here.owner = -1;
     here.n = here.shaded = n;
+#ifdef LT_PVS
+    pvs_traced = 0u;
+#endif
     return here;
 }
 
@@ -280,6 +288,9 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
     hit.p = hit.n = hit.shaded = hit.albedo = hit.emission = hit.glow = vec3(0.0);
     hit.through = vec3(1.0);
     hit.owner = 0;
+#ifdef LT_PVS
+    pvs_traced = 0u;
+#endif
     // (the tinting candidates taken, the first two of them each its distance and light kept: where one lies past the
     // hit found in the end, the product again of those short of it from these, without a second walk; only where more
     // than two were taken is the ray traced again)
@@ -390,6 +401,9 @@ Hit trace(vec3 origin, vec3 d, float t_max, int skip, bool reflection, uint mask
     hit.attributes = true;
     uint primitive = c.primitive + (c.geometry == 1 ? table.words[record + 3u] : 0u);
     uint corners = table.words[record] + primitive * 3u;
+#ifdef LT_PVS
+    pvs_traced = pvs_of(mesh, primitive);
+#endif
     uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
     uint at = HIT_MATERIALS + (((material_word >> ((primitive & 1u) << 4)) & 0xFFFFu) << 4);
     vec2 b = c.barycentrics;
@@ -799,6 +813,10 @@ vec3 hit_layers(Hit hit, ivec2 pixel, float salt, inout uint h, out vec3 dynamic
 {
     vec3 lit = vec3(0.0);
     dynamic = narrow = vec3(0.0);
+#ifdef LT_PVS
+    // (the receiver's cluster set for its candidates, for this hit alone)
+    pvs_receive(pvs_traced);
+#endif
     if (di_hit_on())
     {
         one_begin();
@@ -808,6 +826,9 @@ vec3 hit_layers(Hit hit, ivec2 pixel, float salt, inout uint h, out vec3 dynamic
         if ((hit_kinds & HIT_NARROW) != 0)
             suns_rows_one(hit.p, hit.n, hit.shaded, pixel, salt + 1.0, SUNS_NARROW, 2, h);
         one_end(lit, dynamic, narrow);
+#ifdef LT_PVS
+        pvs_receive(0u);
+#endif
         return lit;
     }
     // (never reached with the unified light (the block above returns), but kept, and why: di_hit_on() is uniform, so

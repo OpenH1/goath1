@@ -936,6 +936,11 @@ DiReservoir di_ris(vec3 p, vec3 n, vec3 shaded, int receiver, int kind, inout ui
             xi = vec2(random(h), random(h));
             if (leaf < 0)
                 continue;
+#ifdef LT_PVS
+            // (its light cannot reach the receiver's clusters: its target 0, lt/light_tree.glsl's pvs_may_see)
+            if (!pvs_may_see(uint(leaf)))
+                continue;
+#endif
             // (its point by the solid angle its triangle fills: the leaf's chance by the point's density)
             chance *= tree_leaf_draw(uint(leaf), p, xi) * float(from_tree) / count;
             if (!(chance > 0.0))
