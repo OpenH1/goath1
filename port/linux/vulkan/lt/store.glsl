@@ -184,6 +184,24 @@ bool store_pixel(ivec2 pixel, uvec4 words, out uint triangle, out vec2 bary, out
     if (words.w != 0u || table.words[STORE_HEADER] == 0u || store_mesh == 0u)
         return false;
     vec3 eye = pass.camera[0].xyz, d = pixel_ray(pixel, words.w);
+#ifdef CEILING_EYE
+    // (rt2 ceiling test, #1717: no eye ray; the triangle a visibility pass would write stood in for by a coherent
+    // made-up one, its normal read as the ray's path reads it, turned to the eye. The picture is wrong)
+    {
+        uint triangles = max(table.words[STORE_HEADER + 2u], 1u);
+        uint record = store_mesh << 2, attributes = table.words[record + 1u];
+        triangle = (uint(pixel.x >> 3) * 7919u + uint(pixel.y >> 3) * 104729u) % triangles;
+        bary = fract(vec2(pixel) / 8.0) * 0.5;
+        vec3 w = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+        for (int corner = 0; corner < 3; corner++)
+            normal += w[corner] * unfold(unpackSnorm2x16(table.words[attributes +
+                table.words[table.words[record] + triangle * 3u + uint(corner)] * 6u + 2u]));
+        normal = normalize(normal);
+        if (dot(normal, d) > 0.0)
+            normal = -normal;
+        return true;
+    }
+#endif
     float distance = uintBitsToFloat(words.z), tolerance = 0.02 * distance + 0.02;
     float start = max(distance - tolerance, 0.0);
     rayQueryEXT q;

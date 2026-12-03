@@ -1655,6 +1655,10 @@ bool di_store_pixel(ivec2 pixel, uvec4 words, vec3 shaded, out vec3 e)
 // where objects block, so the pixels pay one draw and one ray, the RIS's candidates (1.1 ms of b30's frame) none
 vec3 di_store_blocked(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, int receiver)
 {
+#ifdef CEILING_MOVERS
+    // (rt2 ceiling test, #1717: no objects' difference rays)
+    return vec3(0.0);
+#endif
     uint h = seed(pixel, 11u);
     float tree = tree_power() / (TREE_PI * TREE_PI), groups = pass.di_power.x;
     float share = tree > 0.0 ? (groups > 0.0 ? tree / (tree + groups) : 1.0) : 0.0;

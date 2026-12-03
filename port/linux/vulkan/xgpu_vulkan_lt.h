@@ -40,6 +40,8 @@ enum
 DENOISE while it sends its light lists (display.ray_traced_lighting:
 xgpu_vulkan_lt_lights_on), OFF until it does and once it says it is off */
 int xgpu_vulkan_lt_mode(void);
+/* (rt2 ceiling test, #1717: whether HALO_LT_CEILING's comma list names cut) */
+int xgpu_vulkan_lt_ceiling(const char *cut);
 /* the sky map, the visible sky as the scene's sky light
 (xgpu_vulkan_lt_sky.c): the faces the sky was drawn into this frame and
 each face's right, up and forward (the stream's sky_capture; NULL none);

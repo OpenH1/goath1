@@ -1139,6 +1139,12 @@ float reflection_strength(ivec2 pixel, uint owner, vec3 p, float c, bool roughne
     vec3 drawn_diffuse, drawn_specular;
     if (!roughness_wanted && drawn_material(pixel, drawn_diffuse, drawn_specular))
         return luminance_of(drawn_specular);
+#ifdef CEILING_EYE
+    // (rt2 ceiling test, #1717: no eye ray)
+    if (drawn_material(pixel, drawn_diffuse, drawn_specular))
+        return luminance_of(drawn_specular);
+    return 0.0;
+#endif
     vec3 eye = pass.camera[0].xyz, d = p - eye;
     float distance = length(d), tolerance = 0.02 * distance + 0.02;
     d /= max(distance, 1.0e-6);
@@ -2466,6 +2472,10 @@ bool store_bounce(ivec2 pixel, vec3 p, vec3 n, vec3 shaded, uint owner, out vec3
         cache_query_parts(p, n, dynamic, dynamic_lit, held);
         e += dynamic;
     }
+#ifdef CEILING_MOVERS
+    // (rt2 ceiling test, #1717: no objects' difference rays)
+    return true;
+#endif
     vec3 d = cosine_direction(shaded, stratified(pixel, 5.0));
     if (dot(d, n) <= 0.0)
         return true;

@@ -441,6 +441,17 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_table_halves(int32_t lights[4])
 	return lt.forward_table;
 }
 
+int xgpu_vulkan_lt_ceiling(const char *cut)
+{
+	const char *given = getenv("HALO_LT_CEILING"), *at;
+	size_t length = strlen(cut);
+
+	for (at = given ? strstr(given, cut) : NULL; at; at = strstr(at + 1, cut))
+		if ((at == given || at[-1] == ',') && (at[length] == ',' || !at[length]))
+			return 1;
+	return 0;
+}
+
 int xgpu_vulkan_lt_live(void)
 {
 	return xgpu_vulkan_lt_mode() && lt.live;
@@ -4016,17 +4027,20 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 		lt_none_why = "its pipeline not made";
 		return 1;
 	}
+	xgpu_vulkan_pass_owner("RT BUILD");
 	if (!xgpu_vulkan_rt_build())
 	{
 		lt_none_why = xgpu_vulkan_rt_ready() ? "no scene built (no instances given, or no room)" :
 			"no ray tracing";
 		return 1;
 	}
+	xgpu_vulkan_pass_owner("LT SKY");
 	/* (the visible sky's map, from its draws this frame: before every
 	kernel that reads it; its tables made whole at a cut, the history begun
 	again as below) */
 	sky_whole = xgpu_vulkan_lt_sky_frame(!lt.kind_off[LT_KIND_SCALE_DOME] && lt.sky_light,
 		!lt.previous_valid || pass->history[0] == 0.0f);
+	xgpu_vulkan_pass_owner("LT SETUP");
 	lt_none_why = "an empty window or its images not made";
 	size = xgpu_vulkan_image_description(inputs);
 	for (axis = 0; axis < 2; axis++)
@@ -4195,8 +4209,9 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 					third[1] = rectangle[1];
 					third[2] = rectangle[2] + 2 * (int32_t)size->width;
 					third[3] = rectangle[3];
-					lt_reservoir_draw(reservoirs, rectangle, pass, &reservoir_params, &lt.di_level_pass,
-						lt.di_level_launch, inputs, history, lt.previous, lt.guides, before);
+					if (!xgpu_vulkan_lt_ceiling("level"))
+						lt_reservoir_draw(reservoirs, rectangle, pass, &reservoir_params, &lt.di_level_pass,
+							lt.di_level_launch, inputs, history, lt.previous, lt.guides, before);
 					lt_reservoir_draw(reservoirs, right, pass, &reservoir_params, &lt.di_reservoir_pass,
 						lt.di_reservoir_launch, inputs, history, lt.previous, lt.guides, before);
 					lt_reservoir_draw(reservoirs, third, pass, &reservoir_params, &lt.di_reservoir_pass,
