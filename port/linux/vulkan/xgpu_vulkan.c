@@ -4925,6 +4925,7 @@ static void transient_clear(struct xgpu_vulkan_image *image, uint32_t layers)
 
 static void resolve_light_prepare(const struct xgpu_vulkan_image *multisampled);
 static int resolve_in_light(struct xgpu_vulkan_image *multisampled);
+static int format_has(VkFormat format, int buffer, VkFormatFeatureFlags features);
 
 struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_image_description *description)
 {
