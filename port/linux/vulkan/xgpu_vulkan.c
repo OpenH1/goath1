@@ -4985,6 +4985,13 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 	/* (or by a raygen kernel: xgpu_vulkan_trace) */
 	if ((description->usage & XGPU_VULKAN_USAGE_STORAGE) && vk.capabilities.ray_reorder)
 		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+	/* (or by compute kernels, on every device: lt2's. Not by
+	XGPU_VULKAN_USAGE_STORAGE alone, which asks for it only where the device
+	has raygen kernels: an AMD GPU's lt2 images were made without it, every
+	write of lt2's then into the stand-ins, the world drawn black) */
+	if ((description->usage & XGPU_VULKAN_USAGE_COMPUTE) && format_has(info.format, 0,
+		VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
 	/* (with discards, where the device has lazily allocated memory: a
 	multisampled target is an attachment alone, transient) */
 	image->transient = vk.transient && description->samples > 1 && (description->usage & XGPU_VULKAN_USAGE_TARGET) &&
@@ -14290,6 +14297,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	VkPhysicalDeviceSubgroupSizeControlFeatures fsr4_subgroups;
 	VkPhysicalDeviceVulkanMemoryModelFeatures fsr4_memory_model;
 	VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures fsr4_subgroup_types;
+	VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures fsr4_layouts;
 	VkPhysicalDeviceBufferDeviceAddressFeatures addresses;
 	VkPhysicalDeviceDescriptorIndexingFeatures indexing;
 	void **chain;
@@ -14686,6 +14694,12 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		memset(&fsr4_subgroup_types, 0, sizeof(fsr4_subgroup_types));
 		fsr4_subgroup_types.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
 		fsr4_subgroup_types.shaderSubgroupExtendedTypes = available12.shaderSubgroupExtendedTypes;
+		/* (AMD's backend's barriers of a depth with a stencil name its depth
+		alone; its descriptor set layouts' bindings are partially bound) */
+		memset(&fsr4_layouts, 0, sizeof(fsr4_layouts));
+		fsr4_layouts.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES;
+		fsr4_layouts.separateDepthStencilLayouts = available12.separateDepthStencilLayouts;
+		fsr4_subgroup_types.pNext = &fsr4_layouts;
 		fsr4_float16.pNext = &fsr4_storage16;
 		fsr4_storage16.pNext = &fsr4_storage8;
 		fsr4_storage8.pNext = &fsr4_dot;
@@ -14693,7 +14707,19 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		fsr4_subgroups.pNext = &fsr4_memory_model;
 		fsr4_memory_model.pNext = &fsr4_subgroup_types;
 		*chain = &fsr4_float16;
-		chain = &fsr4_subgroup_types.pNext;
+		chain = &fsr4_layouts.pNext;
+		/* (the descriptor indexing the ray queries' hit set asks for, where
+		they are on, and partial binding with it; else that alone) */
+		if (vk.capabilities.ray_queries)
+			indexing.descriptorBindingPartiallyBound = available12.descriptorBindingPartiallyBound;
+		else
+		{
+			memset(&indexing, 0, sizeof(indexing));
+			indexing.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+			indexing.descriptorBindingPartiallyBound = available12.descriptorBindingPartiallyBound;
+			*chain = &indexing;
+			chain = &indexing.pNext;
+		}
 		if (fsr4_derivatives_have)
 		{
 			fsr4_derivatives = available_derivatives;
