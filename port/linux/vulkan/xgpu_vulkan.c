@@ -3599,6 +3599,13 @@ static int pass_times_owned(const char *label)
 	return at != label && !*at;
 }
 
+/* (rt2 ceiling test, #1717: the open pass ended, so that what it drew is timed as its owner's) */
+void xgpu_vulkan_pass_owner_end(void)
+{
+	if (host_pass_times && vk.pass_active)
+		pass_end_from("pass owner end");
+}
+
 void xgpu_vulkan_pass_owner(const char *owner)
 {
 	/* (kept only while the passes are timed, by debug.pass_times or for a

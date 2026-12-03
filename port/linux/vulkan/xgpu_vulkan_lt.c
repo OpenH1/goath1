@@ -4027,6 +4027,7 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 		lt_none_why = "its pipeline not made";
 		return 1;
 	}
+	xgpu_vulkan_pass_owner_end();
 	xgpu_vulkan_pass_owner("RT BUILD");
 	if (!xgpu_vulkan_rt_build())
 	{
@@ -4034,12 +4035,14 @@ static int lt_draw_at(struct xgpu_vulkan_image *inputs, const struct xgpu_world_
 			"no ray tracing";
 		return 1;
 	}
+	xgpu_vulkan_pass_owner_end();
 	xgpu_vulkan_pass_owner("LT SKY");
 	/* (the visible sky's map, from its draws this frame: before every
 	kernel that reads it; its tables made whole at a cut, the history begun
 	again as below) */
 	sky_whole = xgpu_vulkan_lt_sky_frame(!lt.kind_off[LT_KIND_SCALE_DOME] && lt.sky_light,
 		!lt.previous_valid || pass->history[0] == 0.0f);
+	xgpu_vulkan_pass_owner_end();
 	xgpu_vulkan_pass_owner("LT SETUP");
 	lt_none_why = "an empty window or its images not made";
 	size = xgpu_vulkan_image_description(inputs);

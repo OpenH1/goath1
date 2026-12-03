@@ -1305,6 +1305,7 @@ unsupported queue or a full query ring omits the sample. Begin/end must
 run on the renderer's thread, with end before the frame's fence. */
 void xgpu_vulkan_gpu_time_begin(void);
 void xgpu_vulkan_gpu_time_end(void);
+void xgpu_vulkan_pass_owner_end(void);
 int xgpu_vulkan_gpu_time_read(double *milliseconds);
 /* the tag (not 0) the frames' interval ending next is read with, and the
 function the frame's end (xgpu_vulkan_frame_end) gives each interval it
