@@ -16,7 +16,7 @@ Only the builds with the ragdolls (HALO_PORT_RAGDOLLS, ragdolls.h).
 #include <stddef.h>
 
 #include "physics_jolt.h"
-#include "jolt_host.h"
+#include "../src/jolt_host.h" /* (port/linux/host/host_jolt.c) */
 
 /* (a ragdoll's bodies cross as they are: the guest's pointer is the guest
 address host_jolt_rig_body holds) */
