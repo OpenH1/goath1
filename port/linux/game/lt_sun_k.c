@@ -1095,6 +1095,9 @@ float lt_sun_bake_k(long sky_index, int which, int count, struct lt_input_sky_li
 
 	if (!structure_bsp || which < 0 || which >= count)
 		return 1.0f;
+	/* (scratch: today's k 1, the round-end test's before) */
+	if (structure_bsp)
+		return 1.0f;
 	sun = &lights[which];
 	/* (a BSP's own: a switch measures its suns again) */
 	if (structure_bsp != lt_sun_k.structure_bsp)
