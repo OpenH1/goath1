@@ -136,7 +136,7 @@ struct lt2_glow_in
 strongest at the view), and the least light (E / pi) a glow's reach goes
 to: the display's least step in linear light, (1 / 255)^2.2, past which its
 light is not seen */
-#define LT2_LAMP_LIGHTS 16
+#define LT2_LAMP_LIGHTS 8
 #define LT2_LAMP_LEAST 5.0773e-6f
 
 /* a frame's inputs: the window's light list (its records, xgpu_vulkan_lt_lights;
@@ -221,6 +221,12 @@ struct lt2_lights
 	luminance (E / pi units) */
 	int lamps_taken;
 	float lamps_strongest;
+	/* the owners whose glows were taken the frame before: one keeps its
+	place against a newcomer up to twice as strong at the eye, so that two
+	near equals do not trade the last place frame by frame (a light
+	switched on and off) */
+	uint32_t lamp_owners[LT2_LAMP_LIGHTS];
+	int lamp_owner_count;
 	/* the whole grid uploaded (the image made again) */
 	int all_dirty;
 };

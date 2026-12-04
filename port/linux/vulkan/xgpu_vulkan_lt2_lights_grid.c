@@ -749,7 +749,8 @@ L A / 4 over the whole sphere (L A / 2 glowing both ways), so in lt2's units
 its light falls under the display's least step (LT2_LAMP_LEAST). The
 strongest LT2_LAMP_LIGHTS at the eye (P over the larger of its distance's
 square and its disk's) taken; the count added to out */
-static int lt2_lamps(const struct lt2_lights_input *input, struct lt2_frame_light *out, int room)
+static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *input, struct lt2_frame_light *out,
+	int room)
 {
 	struct
 	{
@@ -760,7 +761,10 @@ static int lt2_lamps(const struct lt2_lights_input *input, struct lt2_frame_ligh
 	int count = 0, index, k, taken = 0, chosen[LT2_LAMP_LIGHTS];
 
 	if (room <= 0)
+	{
+		lights->lamp_owner_count = 0;
 		return 0;
+	}
 	for (index = 0; input->glows && index < input->glow_count; index++)
 	{
 		const struct lt2_glow_in *glow = &input->glows[index];
@@ -842,6 +846,10 @@ static int lt2_lamps(const struct lt2_lights_input *input, struct lt2_frame_ligh
 			d2 += (groups[index].middle[k] - input->camera[k]) * (groups[index].middle[k] - input->camera[k]);
 		}
 		rank[index] = p / (d2 > r2 ? d2 : r2);
+		for (k = 0; k < lights->lamp_owner_count && lights->lamp_owners[k] != groups[index].owner; k++)
+			;
+		if (k < lights->lamp_owner_count)
+			rank[index] *= 2.0f;
 	}
 	for (taken = 0; taken < LT2_LAMP_LIGHTS && taken < room; taken++)
 	{
@@ -878,7 +886,9 @@ static int lt2_lamps(const struct lt2_lights_input *input, struct lt2_frame_ligh
 		light->id[1] = 0x4c414d50u;
 		light->identified = 1;
 		light->slot = -1;
+		lights->lamp_owners[index] = groups[chosen[index]].owner;
 	}
+	lights->lamp_owner_count = taken;
 	return taken;
 }
 
@@ -977,7 +987,7 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 
 	/* (the changing lights, in their slots) */
 	count = lt2_changing(lights, input, frame);
-	lights->lamps_taken = lt2_lamps(input, frame + count, LT2_LIGHTS_MOST - count);
+	lights->lamps_taken = lt2_lamps(lights, input, frame + count, LT2_LIGHTS_MOST - count);
 	lights->lamps_strongest = 0.0f;
 	for (index = 0; index < lights->lamps_taken; index++)
 	{
