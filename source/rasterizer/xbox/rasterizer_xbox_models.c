@@ -126,7 +126,6 @@ symbols in this file:
 #include "view_fov.h" /* port: port/linux/game/view_fov.c */
 #include "world_ao.h" /* port: port/linux/game/world_ao.c */
 #include "mod_materials.h" /* port: port/linux/game/mod_materials.c */
-#include "lt_lights.h" /* port: port/linux/game/lt_lights.c, the ray-traced lighting */
 /* port: the material pass (structure_render.h; port/linux/game/world_rt.c) */
 int world_rt_material_pass_on(void);
 unsigned long world_rt_material_of(struct shader const *shader, short permutation);
@@ -570,12 +569,17 @@ void rasterizer_model_ambient_reflection_tint(
 
 /* port: the reflection tint a model's reflection is scaled by: the
 object's (object_lights.c's, from the lightmap under it, a stand-in for the
-light the cube map would show); with the ray-traced lighting none (white),
-the traced reflection carrying its own light */
+light the cube map would show), with the ray-traced lighting too. Its
+reflection takes the traced light lifted to the cube maps' art by the
+level's reflection scale (lt2_reflect_scales.comp: classic's cube over the
+traced light), the light of a cube that the object's tint then dims as
+classic dims it: white here left a model's reflection at the cube's full
+brightness wherever it was, a50's sniper at night a mirror of the rock (its
+tint there about 0.25 of brightness and 0.15 of colour) */
 static real_argb_color const *rasterizer_model_reflection_tint(
 	void)
 {
-	return lt_lights_pass_on() ? global_real_argb_white : &local_parameters->lighting.reflection_tint_color;
+	return &local_parameters->lighting.reflection_tint_color;
 }
 
 /* ---------- private code */
