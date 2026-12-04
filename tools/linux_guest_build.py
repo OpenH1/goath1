@@ -379,7 +379,7 @@ def _generate(n: Writer, sln: Any, target: LinuxGuest, config_path: Path, third_
                  # (the SDL beside the executable, or in the release's lib/openh1)
                  + " " + " ".join(SDL_RPATH_LDFLAGS) + " -Wl,--no-undefined"
                  # (Jolt's C++ library, linked in: a player's system needs none)
-                 + " -Wl,-Bstatic -lstdc++ -Wl,-Bdynamic"
+                 + " -Wl,-Bstatic -lstdc++ -Wl,-Bdynamic -static-libgcc"
                  # (posix_trace_marker.c's, which the GPU driver's calls must reach)
                  + "".join(f" -Wl,--export-dynamic-symbol={name}" for name in ("open", "open64", "openat", "openat64"))),
         description=f"{label} LINK $out",
