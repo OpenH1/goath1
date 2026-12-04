@@ -1472,6 +1472,15 @@ static uint32_t recent_from = UINT32_MAX;
 /* (not while the timeline's thumbnails are taken) */
 static int recent_keep = 1;
 
+/* (rt_frames' "halves") the half floats of the frame inspected, read at
+its present where wanted */
+static struct
+{
+	int wanted;
+	uint16_t *values;
+	uint32_t width, height;
+} halves_read;
+
 static void outer_present(void *context, uint32_t back_buffer)
 {
 	if (play.frame >= recent_from && play.frame < inspect.frame && inspect.frame != UINT32_MAX && platform->read_target)
@@ -1486,6 +1495,8 @@ static void outer_present(void *context, uint32_t back_buffer)
 	{
 		if (inspect.pixels_wanted && platform->read_target && !inspect.pixels)
 			inspect.pixels = platform->read_target(back_buffer, &inspect.width, &inspect.height);
+		if (halves_read.wanted && platform->read_halves && !halves_read.values)
+			halves_read.values = platform->read_halves(back_buffer, &halves_read.width, &halves_read.height);
 		if (inspect.ids_active)
 		{
 			inspect.ids = platform->ids_read(back_buffer, &inspect.ids_width, &inspect.ids_height);
@@ -3404,7 +3415,25 @@ static void serve_info(struct text *text)
 		TEXT(text, ",\"rt_frames\"");
 	if (platform->view_read && platform->read_target)
 		TEXT(text, ",\"rt_view\"");
+	if (platform->read_halves && platform->shaders_reload)
+		TEXT(text, ",\"halves\"");
 	TEXT(text, "]");
+	/* (the frames in which the game read a target back: its screenshots,
+	debug.screenshot_at's among them, so that a client finds the frame of a
+	picture the game saved; at most 256) */
+	{
+		uint32_t f, r, listed = 0;
+
+		TEXT(text, ",\"target_reads\":[");
+		for (f = 0; f < recording.frame_count && listed < 256; f++)
+			for (r = recording.frames[f].first; r < recording.frames[f].end; r++)
+				if (recording.records[r].type == XGPU_STREAM_READ_TARGET)
+				{
+					text_printf(text, "%s%u", listed++ ? "," : "", f);
+					break;
+				}
+		TEXT(text, "]");
+	}
 	/* (the kinds of the driver's calls cost's "cpu" counts, if any) */
 	if (platform->calls_watch && platform->call_kinds && platform->call_kinds <= CPU_KINDS_MOST)
 	{
@@ -4049,9 +4078,15 @@ last play's picture kept (and every "every"th), as rt_<n>_<k>.png in dir or inli
 static void serve_rt_frames(struct text *text, const struct request *request)
 {
 	const char *directory = request_string(request, "dir"), *error = NULL;
-	int qoi = request_qoi(request), first = 1;
+	int qoi = request_qoi(request), first = 1, halves = request_true(request, "halves");
+	/* (a hold ended once the bake is whole: tools/lt2_classic_drift.py's bake, made before the measured frames) */
+	int until_baked = request_true(request, "until_baked") && platform->lt2_baked, baked = 0;
 	int inline_reply = request_true(request, "inline") || !directory, compress = request_true(request, "compress");
 	double number, count = 30, held = 0, warm = SEEK_WHOLE_FRAMES, last = 20, every = 0, started = seconds_now();
+	double switch_every = 0;
+	/* (a hold's settings switched in turn: "switch_env"'s '|'-separated sets, one every "switch_every" plays
+	after the first, each without the lighting's restart: lt2's views of one held moment, tools/lt2_classic_drift.py's) */
+	const char *switch_env = request_string(request, "switch_env");
 	struct rt_measure measure;
 	uint32_t n, plays, k, measured_from;
 
@@ -4067,6 +4102,12 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 	request_number(request, "warm", &warm);
 	request_number(request, "last", &last);
 	request_number(request, "every", &every);
+	request_number(request, "switch_every", &switch_every);
+	if (switch_env && (!held || switch_every < 1 || !platform->lt_settings_changed))
+	{
+		reply_error(text, "switch_env: a hold, switch_every 1 or more and a backend whose settings change");
+		return;
+	}
 	plays = held >= 1 ? (uint32_t)held : (uint32_t)(count >= 1 ? count : 1);
 	if (plays > 100000 || (!held && (uint64_t)n + plays > recording.frame_count))
 	{
@@ -4076,6 +4117,12 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 	if (!platform->read_target)
 	{
 		reply_error(text, "this backend reads no pictures");
+		return;
+	}
+	/* (the wanted plays' half floats too, beside their pictures, into dir) */
+	if (halves && (!platform->read_halves || !directory))
+	{
+		reply_error(text, "halves: a backend with half floats and a dir");
 		return;
 	}
 	if (directory)
@@ -4096,6 +4143,38 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 		unsigned char *pixels = NULL;
 		uint32_t width = 0, height = 0;
 
+		/* (with switch_env: the first play and each set's last kept, the next set taken before its first) */
+		if (switch_env)
+		{
+			uint32_t group = (uint32_t)switch_every;
+
+			wanted = k == 1 || (k - 1) % group == 0;
+			if (k > 1 && (k - 2) % group == 0)
+			{
+				const char *at = switch_env;
+				uint32_t index = (k - 2) / group;
+				char set[2048];
+				size_t length;
+
+				while (index-- && at)
+					at = (at = strchr(at, '|')) ? at + 1 : NULL;
+				length = at ? strcspn(at, "|") : 0;
+				if (length >= sizeof(set))
+					length = sizeof(set) - 1;
+				memcpy(set, at ? at : "", length);
+				set[length] = 0;
+				{
+					struct text said = { NULL, 0, 0 };
+
+					error = environment_set(set, &said);
+					free(said.data);
+				}
+				if (error)
+					break;
+				platform->lt_settings_changed();
+			}
+		}
+
 		if (k == 1 || !held)
 		{
 			/* (frame n+k-1 played exactly, after the one before it) */
@@ -4109,7 +4188,12 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 			}
 			else
 			{
-				if ((error = frame_play_as(frame, 0, 0, 1)))
+				free(halves_read.values);
+				halves_read.values = NULL;
+				halves_read.wanted = halves && wanted;
+				error = frame_play_as(frame, 0, 0, 1);
+				halves_read.wanted = 0;
+				if (error)
 					break;
 				pixels = kept.pixels;
 				width = kept.width;
@@ -4117,9 +4201,20 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 			}
 		}
 		else
+		{
+			free(halves_read.values);
+			halves_read.values = NULL;
+			halves_read.wanted = halves && wanted;
 			pixels = hold_play(n, k, wanted || measured, &width, &height);
+			halves_read.wanted = 0;
+		}
 		if (ring->error)
 			error = "the stream stopped";
+		if (until_baked && k < plays && platform->lt2_baked())
+		{
+			baked = 1;
+			plays = k;
+		}
 		if (!pixels)
 		{
 			if (!error && (wanted || measured))
@@ -4146,6 +4241,30 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 					TEXT(text, qoi ? ",\"qoi\":" : ",\"png\":");
 					text_string(text, path);
 				}
+				/* (the half floats as debug.screenshot_halves writes them:
+				"H1HALF16", the width and height, then RGBA halves) */
+				if (halves && halves_read.values)
+				{
+					size_t bytes = (size_t)halves_read.width * halves_read.height * 8;
+					unsigned char *file = malloc(16 + bytes);
+
+					snprintf(path, sizeof(path), "%s/rt_%u_%u.rgba16f", directory, n, k);
+					if (file)
+					{
+						memcpy(file, "H1HALF16", 8);
+						memcpy(file + 8, &halves_read.width, 4);
+						memcpy(file + 12, &halves_read.height, 4);
+						memcpy(file + 16, halves_read.values, bytes);
+						if (file_write(path, file, 16 + bytes))
+						{
+							TEXT(text, ",\"halves\":");
+							text_string(text, path);
+						}
+						free(file);
+					}
+				}
+				else if (halves)
+					TEXT(text, ",\"halves\":null");
 			}
 			TEXT(text, "}");
 		}
@@ -4153,6 +4272,8 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 			free(pixels);
 	}
 	seek_whole = SEEK_WHOLE_FRAMES;
+	free(halves_read.values);
+	halves_read.values = NULL;
 	if (held)
 		play_inexact = 1;
 	if (error)
@@ -4164,6 +4285,11 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 		return;
 	}
 	TEXT(text, "]");
+	/* (lt2's bake whole at the last play, made or read: every reply, where the backend says) */
+	if (platform->lt2_baked)
+		text_printf(text, ",\"baked\":%s", baked || platform->lt2_baked() ? "true" : "false");
+	if (until_baked)
+		text_printf(text, ",\"baked_at\":%u", plays);
 	rt_measure_json(text, &measure, request);
 	text_printf(text, ",\"width\":%u,\"height\":%u,\"ms\":%.1f}", measure.width, measure.height,
 		(seconds_now() - started) * 1000.0);

@@ -380,6 +380,32 @@ still, direct, movers and reflect views at exposure 1), `results.json` (every re
 
 ### Rerunning it
 
+The fast way (the replay mode): each level is recorded once, and lt2 is drawn again from the recording by the
+replay of any later build (lt2 is the host's renderer alone, so a recording made by an older build serves a newer
+one), with classic's pictures kept from the recording runs:
+
+```sh
+python3 tools/lt2_classic_drift.py record --build <ref> [--quick]   # once (again only when the game's side changes)
+python3 tools/lt2_classic_drift.py measure --build <ref> --quick --out DIR   # a50_base_in, b30_door_in, c10_facility
+python3 tools/lt2_classic_drift.py measure --build <ref> --out DIR           # all ten scenes
+```
+
+`record` plays each level's classic and lt2 runs on omarchy as `all` does, with `HALO_RENDER_RECORD` and
+`HALO_RENDER_MARKS=1` (`~/goat-rig/scratch/lt2-drift-replay/rec/<level>`), keeps the game's own pictures of the
+shots and finds each shot's frame in the recordings (the replay's `info` names the frames the game read a picture
+back in: `target_reads`). `measure --build` builds the ref's replay and draws each scene's frame from the lt2
+recording: lt2 as players see it (every frame from the BSP's switch played whole, so the exposure adapts as in the
+game), and the raw views (none, vis, still, direct, movers, reflect: `HALO_TONE_MAP_SKIP=1`, the replay's
+`debug.screenshot_halves`, and `rt_frames`' `"halves"`, the back buffer's half floats), then measures them against
+the kept classic pictures exactly as `measure` does (results.json, table.md, the pictures), each scene's
+`views_check` saying the replay's build, frame and bake. The bake is read from a cache per build
+(`~/goat-rig/scratch/lt2-drift-replay/bake/<key>`, the key a hash of the files that drive the bake but are not in
+its own key: `BAKE_SOURCES`); a level whose bakes are not there yet is baked first by holding each BSP's first
+camera until the bake is whole (`rt_frames`' `"until_baked"`), once per key: no warm runs. The ref must hold the
+replay mode's hooks (#this PR).
+
+The old way, every variant a game run:
+
 ```sh
 python3 tools/lt2_classic_drift.py doors b30                    # a level's thresholds (camera sites)
 python3 tools/lt2_classic_drift.py survey b30 --build <ref> --out DIR   # classic pictures of both sides of each

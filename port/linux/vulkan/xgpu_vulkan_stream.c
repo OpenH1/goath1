@@ -1078,6 +1078,22 @@ unsigned char *xgpu_vulkan_stream_read(uint32_t number, uint32_t *width, uint32_
 	return pixels;
 }
 
+uint16_t *xgpu_vulkan_stream_read_halves(uint32_t number, uint32_t *width, uint32_t *height)
+{
+	struct stream_target *target = target_get(number);
+	uint16_t *halves = NULL;
+
+	if (!target || target->depth || target->format != XGPU_VULKAN_FORMAT_RGBA16F)
+		return NULL;
+	target_resolve(target);
+	*width = target->width;
+	*height = target->height;
+	if (xgpu_vulkan_read_halves(target->image, 0, &halves) > 0)
+		return halves;
+	free(halves);
+	return NULL;
+}
+
 int xgpu_vulkan_stream_shot(uint32_t number, const char *path)
 {
 	uint32_t width, height;
@@ -8286,6 +8302,17 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 		(void)xgpu_vulkan_post_prepare_hdr(depth_image ? XGPU_VULKAN_FORMAT_D24S8 : XGPU_VULKAN_FORMAT_NONE,
 			xgpu_vulkan_image_description(color_image)->samples, 1);
 		return;
+	}
+	/* (debug, HALO_TONE_MAP_SKIP=1: the view left as drawn, as the game
+	leaves it with debug.screenshot_halves, so that a replay of a recording
+	made without that setting reads the view's light at exposure 1, before
+	the tone map: tools/lt2_classic_drift.py's replay; read each time, as
+	the replay's rt_set changes it) */
+	{
+		const char *skip = getenv("HALO_TONE_MAP_SKIP");
+
+		if (skip && atoi(skip))
+			return;
 	}
 	motion.jitter[0] = motion.jitter[1] = 0.0f;
 	xgpu_vulkan_hdr_frame(&frame);
