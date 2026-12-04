@@ -1,0 +1,41 @@
+// LT2_BAKE_EASE.COMP
+//
+// lt2, lane C: the still light shown eased toward the bake's means, texel by texel, while a bake is made in sight (a
+// level's first visit, its file not there): each texel's shown lamps and gather (lt/lt2_still.glsl's layer 6) moved
+// toward its means by own.ease.x of the way this frame (1 - exp(-dt / tau)), so a round's bounces, the smoothing's last
+// step and a region baked again come in over a fraction of a second, not in one frame. A texel with no shown light of
+// this bake's (layer 6's epoch not own.ease.y: its first sample, a new lattice) takes its means at once: never a dark
+// frame. One within LT2_BAKE_EASE_SNAP of its means takes them, so the easing ends exactly on the bake. A texel not held
+// keeps what it showed. own.work as lt/lt2_bake.comp's.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 work; vec4 ease;
+#include "lt2_common.glsl"
+#include "lt2_still.glsl"
+#include "lt2_bake.glsl"
+
+// (the share of the light within which the shown light takes the means: below half floats' step at the eased rate)
+#define LT2_BAKE_EASE_SNAP 0.02
+
+layout(local_size_x = 64) in;
+
+void main()
+{
+    uint t;
+    if (!lt2_bake_texel(own.work.x, own.work.y, own.work.z, t) || !lt2_bake_held(t))
+        return;
+    vec4 q0 = lt2_bake_quad(t, 0u), q3 = lt2_bake_quad(t, 3u);
+    vec3 lamps = q0.rgb / q0.w, gather = q3.w > 0.0 ? q3.rgb / q3.w : vec3(0.0);
+    if (any(isnan(lamps)) || any(isinf(lamps)) || any(isnan(gather)) || any(isinf(gather)))
+        return;
+    vec3 shown_lamps, shown_gather;
+    uint epoch = floatBitsToUint(own.ease.y);
+    if (lt2_bake_shown(t, epoch, shown_lamps, shown_gather))
+    {
+        vec3 a = mix(shown_lamps, lamps, own.ease.x), b = mix(shown_gather, gather, own.ease.x);
+        lamps = all(lessThanEqual(abs(a - lamps), LT2_BAKE_EASE_SNAP * max(a, lamps) + 1.0e-6)) ? lamps : a;
+        gather = all(lessThanEqual(abs(b - gather), LT2_BAKE_EASE_SNAP * max(b, gather) + 1.0e-6)) ? gather : b;
+    }
+    lt2_bake_put(t, 6u, uintBitsToFloat(uvec4(packHalf2x16(lamps.rg), packHalf2x16(vec2(lamps.b, gather.r)),
+        packHalf2x16(gather.gb), epoch)));
+}

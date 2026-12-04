@@ -8,8 +8,11 @@
 // of the still light. While a whole bake is under way, once every texel has a sample, its means so far (lt2_still_shown:
 // the lamps' light at once, the bounces as its rounds add them). Elsewhere (an object, the sky, a triangle with no
 // texels, no bake to show) zeros: a 0. No rays: a few reads of the hit table and of nine texels' words a pixel.
+// While a bake is made in sight (a level's first visit) the light shown is the texels' eased one (lt/lt2_bake_ease.comp:
+// own.ease.x its epoch, 0 none), so the bake's rounds and its last step come in over a fraction of a second.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 ease;
 #include "lt2_common.glsl"
 #include "lt2_still.glsl"
 
@@ -26,6 +29,7 @@ void main()
     if (vis.kind == LT2_VIS_KIND_STRUCTURE && lt2_still_shown(vis.mesh) &&
         lt2_bake_read(vis.triangle, vis.bary.yz, false, s))
     {
+        lt2_bake_eased(vis.triangle, vis.bary.yz, own.ease.x, s);
         // (the triangle's interpolated normal and point, from the hit table: the structure's instance is at the
         // world's own place, xgpu_vulkan_rt.c's rt_store_structure, so its normals and positions are the world's)
         uint triangles = table.words[LT2_BAKE_HEADER + 2u], record = vis.mesh << 2;

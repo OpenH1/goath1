@@ -8,7 +8,7 @@
 // rt_store_*: each triangle of the structure's mesh a lattice of R + 1 points a side, its points at barycentrics
 // (i / R, j / R), R by its lightmap texel's side; the triangles' table in the hit table, its header at word 0, mesh
 // 0's record: the table's word, the mesh, its triangles, its texels; a triangle's word its first texel << 10 | R),
-// its texels in lt2's own buffer (LT2_BUFFER_OWN_STILL), 24 words a texel, six vec4s:
+// its texels in lt2's own buffer (LT2_BUFFER_OWN_STILL), 28 words a texel, seven vec4s:
 //   0  the still lamps' direct light (E / pi at the triangle's interpolated normal, shadowed by the still world):
 //      rgb its sum, w the samples' count
 //   1  its dominant direction's sum (each sample's luminance times its unit direction toward the light: the
@@ -23,6 +23,9 @@
 //   5  what the bake's own rays read at their hits: a round's frozen whole light at the texel's interpolated normal
 //      (lamps, suns, gather; w 1 where held then, 0 none: lt/lt2_bake_freeze.comp), or, in the bake's last step, its
 //      gather's mean (the smoothing's input)
+//   6  the light the still image shows while it eases toward the means (lt/lt2_bake_ease.comp: a bake made in sight):
+//      x, y, z the lamps' and the gather's means as shown, half floats in pairs (lamps rg, lamps b and gather r, gather
+//      gb), w the epoch they are of (uint bits: a new lattice's, or a file's, none of this one's)
 // A texel's light is its sums over their counts (one read from the disk cache has counts of 1). A texel whose samples
 // met a back face more than half the time is inside the sealed structure: never read.
 //
@@ -39,7 +42,7 @@
 
 #define LT2_BAKE_HEADER 0u
 #define LT2_BAKE_SUNS_HELD 4
-#define LT2_BAKE_TEXEL_WORDS 24u
+#define LT2_BAKE_TEXEL_WORDS 28u
 #define LT2_BAKE_MOST_R 1023u
 
 vec4 lt2_bake_quad(uint t, uint q)
@@ -98,6 +101,17 @@ bool lt2_bake_held(uint t)
 {
     vec4 a = lt2_bake_quad(t, 0u), b = lt2_bake_quad(t, 1u);
     return a.w > 0.0 && 2.0 * b.w <= a.w;
+}
+
+// a texel's lamps' and gather's means as the still image shows them while it eases (layer 6), false where it holds
+// none of epoch's
+bool lt2_bake_shown(uint t, uint epoch, out vec3 lamps, out vec3 gather)
+{
+    uvec4 w = floatBitsToUint(lt2_bake_quad(t, 6u));
+    vec2 a = unpackHalf2x16(w.x), b = unpackHalf2x16(w.y), c = unpackHalf2x16(w.z);
+    lamps = vec3(a, b.x);
+    gather = vec3(b.y, c);
+    return w.w == epoch && epoch != 0u;
 }
 
 // the bake's light at a point of a triangle: its texels' means interpolated over the held ones and renormalized (as
@@ -160,6 +174,57 @@ bool lt2_bake_read(uint triangle, vec2 bary, bool bounce, out Lt2Still s)
         s.moment /= gathered;
     }
     return true;
+}
+
+// the bake's light at a point of a triangle as the still image shows it while it eases (epoch: lt/lt2_bake_ease.comp's;
+// 0 the means themselves): s, lt2_bake_read's, its lamps and gather the texels' shown ones interpolated as it
+// interpolates their means (a texel with none of epoch's, its means), the lamps' direction and the gather's moment
+// scaled with them, so the light keeps its shape and eases in strength and colour
+void lt2_bake_eased(uint triangle, vec2 bary, uint epoch, inout Lt2Still s)
+{
+    if (epoch == 0u)
+        return;
+    uint table_at = table.words[LT2_BAKE_HEADER];
+    uint at[3];
+    vec3 w;
+    if (table_at == 0u || triangle >= table.words[LT2_BAKE_HEADER + 2u] ||
+        !lt2_bake_corners(table.words[table_at + triangle], bary, at, w))
+        return;
+    vec3 lamps = vec3(0.0), gather = vec3(0.0);
+    float weights = 0.0, gathered = 0.0;
+    for (int k = 0; k < 3; k++)
+    {
+        if (!(w[k] > 0.0) || !lt2_bake_held(at[k]))
+            continue;
+        vec4 q0 = lt2_bake_quad(at[k], 0u), q1 = lt2_bake_quad(at[k], 1u), q3 = lt2_bake_quad(at[k], 3u);
+        if (any(isinf(q0)) || any(isnan(q0)) || any(isinf(q1)) || any(isnan(q1)) || any(isinf(q3)) || any(isnan(q3)))
+            continue;
+        vec3 l, g;
+        if (!lt2_bake_shown(at[k], epoch, l, g))
+        {
+            l = q0.rgb / q0.w;
+            g = q3.w > 0.0 ? q3.rgb / q3.w : vec3(0.0);
+        }
+        lamps += w[k] * l;
+        weights += w[k];
+        if (q3.w > 0.0)
+        {
+            gather += w[k] * g;
+            gathered += w[k];
+        }
+    }
+    if (!(weights > 0.0))
+        return;
+    lamps /= weights;
+    gather = gathered > 0.0 ? gather / gathered : vec3(0.0);
+    vec3 lum = vec3(0.2126, 0.7152, 0.0722);
+    float before = dot(s.lamps, lum), after = dot(lamps, lum);
+    s.direction *= before > 0.0 ? after / before : 0.0;
+    s.lamps = lamps;
+    before = dot(s.gather, lum);
+    after = dot(gather, lum);
+    s.moment *= before > 0.0 ? after / before : 0.0;
+    s.gather = gather;
 }
 
 // the bake's frozen light at a point of a triangle (layer 5: a round's whole still light at the texels' interpolated

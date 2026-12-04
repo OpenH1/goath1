@@ -124,8 +124,14 @@ the sky and the bounce by one cosine ray more, not its direct light alone
 (lt/lt2_bake.comp's lt2_bake_hit_light) */
 #define LT2_BAKE_VERSION 7u
 /* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's) */
-#define LT2_BAKE_TEXEL_BYTES 96u
+#define LT2_BAKE_TEXEL_BYTES 112u
 #define LT2_BAKE_SUNS 8
+/* (the still light shown while a bake is made in sight eased toward its
+means, lt/lt2_bake_ease.comp: its time constant, and how long the easing
+goes on once the bake is whole, past which the shown light is the means
+exactly: its snap's share reached from any step by then) */
+#define LT2_BAKE_EASE_SECONDS 0.35f
+#define LT2_BAKE_EASE_TAIL_SECONDS 3.0f
 #define LT2_BAKE_LAMPS_AT (4u + LT2_BAKE_SUNS * 16u)
 #define LT2_BAKE_LAMP_TRIANGLE 0u
 #define LT2_BAKE_LAMP_STILL 3u
@@ -284,6 +290,13 @@ static struct
 	int said_waiting, said_baking;
 	/* the bake's kernels' stamp it was begun with (xgpu_vulkan_lt2_kernels_stamp) */
 	unsigned kernels_stamp;
+	/* the easing of the light shown while a bake is made in sight (a
+	level's first visit): the epoch of the texels' shown light (layer 6;
+	one more each new lattice and each file read, so a texel's shown light
+	of another is never read), the seconds it goes on (the tail once
+	whole), this frame's share of the way (0: not easing) */
+	uint32_t ease_epoch;
+	float ease_left, ease_share;
 } bake;
 
 static uint32_t lamp_words[LT2_BAKE_LAMP_WORDS];
@@ -1457,6 +1470,8 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 		bake.boxes_count = bake.boxes_all = 0;
 		bake.said_waiting = 0;
 		bake.differ = bake.shown = bake.seed = 0;
+		bake.ease_epoch = bake.ease_epoch + 1u ? bake.ease_epoch + 1u : 1u;
+		bake.ease_left = 0.0f;
 		if (!xgpu_vulkan_rt_store_info(&bake.mesh, &bake.triangles, bake.geometry))
 		{
 			bake.state = LT2_BAKE_NONE;
@@ -1596,6 +1611,57 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 	every texel of them sampled) */
 	row[3] = (uint32_t)(bake.present && (bake.loading == 2 || ((bake.state == LT2_BAKE_STARTING ||
 		bake.state == LT2_BAKE_BAKING) && !bake.list_mode)));
+	/* (the light shown eased toward the bake's means while a whole bake is
+	made in sight, and LT2_BAKE_EASE_TAIL_SECONDS after it is whole (its
+	last round, its smoothing): no step in the light as the bake lands. A
+	bake read from its file is shown at once, as it was: a file landing
+	ends the easing, lt2_bake_eased_off) */
+	{
+		float delta = frame->delta > 0.0f ? (frame->delta < 0.1f ? frame->delta : 0.1f) : 0.0f;
+
+		if (bake.present && !bake.list_mode && bake.loading != 2 &&
+			(bake.state == LT2_BAKE_STARTING || bake.state == LT2_BAKE_BAKING))
+			bake.ease_left = LT2_BAKE_EASE_TAIL_SECONDS;
+		else if (bake.ease_left > 0.0f)
+			bake.ease_left -= delta;
+		bake.ease_share = bake.present && bake.ease_left > 0.0f ?
+			1.0f - expf(-delta / LT2_BAKE_EASE_SECONDS) : 0.0f;
+		/* (a frame of no time: the shown light kept, still read) */
+		if (bake.present && bake.ease_left > 0.0f && !(bake.ease_share > 0.0f))
+			bake.ease_share = 1.0e-9f;
+	}
+}
+
+/* a bake read from its file: shown at once, no easing (a cached level's
+light as it always was); its texels' shown light of no epoch now */
+static void lt2_bake_eased_off(void)
+{
+	bake.ease_left = bake.ease_share = 0.0f;
+	bake.ease_epoch = bake.ease_epoch + 1u ? bake.ease_epoch + 1u : 1u;
+}
+
+/* the texels' shown light moved toward their means (lt/lt2_bake_ease.comp) */
+static void lt2_bake_ease(struct xgpu_vulkan_lt2_frame *frame)
+{
+	struct
+	{
+		uint32_t work[4];
+		float ease[4];
+	} own;
+	uint32_t groups[3], blocks = (bake.count + 63u) / 64u;
+	int written = LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL);
+
+	if (!(bake.ease_share > 0.0f) || !bake.count)
+		return;
+	memset(&own, 0, sizeof(own));
+	own.work[1] = bake.count;
+	own.ease[0] = bake.ease_share;
+	memcpy(&own.ease[1], &bake.ease_epoch, sizeof(bake.ease_epoch));
+	groups[0] = blocks < LT2_BAKE_ROW_GROUPS ? blocks : LT2_BAKE_ROW_GROUPS;
+	groups[1] = (blocks + LT2_BAKE_ROW_GROUPS - 1u) / LT2_BAKE_ROW_GROUPS;
+	groups[2] = 1;
+	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_bake_ease.comp", groups, &own, sizeof(own), &written, 1))
+		bake.ease_share = 0.0f;
 }
 
 void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
@@ -1622,6 +1688,7 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
 				LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL)))
 			{
 				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: %u texels read from %s", bake.count, loader.path);
+				lt2_bake_eased_off();
 				bake.refreeze = 1;
 				bake.state = LT2_BAKE_WHOLE;
 				bake.serial++;
@@ -1676,6 +1743,7 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
 		}
 		if (bake.state == LT2_BAKE_WHOLE && bake.save_pending)
 			lt2_bake_save(frame);
+		lt2_bake_ease(frame);
 	}
 
 	bake.still = xgpu_vulkan_lt2_image(bake.still, XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
@@ -1687,8 +1755,13 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
 	groups[0] = (uint32_t)(frame->rectangle[2] - frame->rectangle[0] + 7) / 8;
 	groups[1] = (uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8;
 	groups[2] = 1;
-	if (xgpu_vulkan_lt2_dispatch(frame, "lt2_still.comp", groups, NULL, 0, written, 2))
-		frame->still = bake.still;
+	{
+		/* (the shown light eased: its epoch, 0 the means themselves) */
+		uint32_t own[4] = { bake.present && bake.ease_share > 0.0f ? bake.ease_epoch : 0u, 0u, 0u, 0u };
+
+		if (xgpu_vulkan_lt2_dispatch(frame, "lt2_still.comp", groups, own, sizeof(own), written, 2))
+			frame->still = bake.still;
+	}
 }
 
 void xgpu_vulkan_lt2_bake_prepare(void)
@@ -1696,6 +1769,7 @@ void xgpu_vulkan_lt2_bake_prepare(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_still.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_clear.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_ease.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_freeze.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_smooth.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_pack.comp");
