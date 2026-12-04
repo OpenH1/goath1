@@ -74,10 +74,12 @@
 // a row wider than this (its angular diameter, radians) is the sky's dome (the bounce's: lt/e1.frag's DOME_DIAMETER)
 #define LT2_SUN_DOME_DIAMETER 3.2
 
-// (lt/e1.frag's masks: the direct light's shadow rays meet the structure, the objects and the viewer's body; the suns'
-// leave out the objects that cast no shadow; the first-person weapon and hands alone)
+// (the masks: the direct light's shadow rays meet the structure, the objects and the viewer's body, the suns' too,
+// the objects that cast no shadow among them (XGPU_WORLD_AO_INSTANCE_SHADOWLESS: b30's trees): their "does not cast
+// shadow" is the game's dynamic shadow's alone, their sun shadows the lightmap's, which lt2 has none of, so its rays
+// must cast them; the first-person weapon and hands alone)
 #define LT2_MASK_SHADOW 0x1Bu
-#define LT2_MASK_SUN 0x0Bu
+#define LT2_MASK_SUN 0x1Bu
 #define LT2_MASK_FIRST_PERSON 0x04u
 #define LT2_SUN_REACH 4096.0
 // (an instance a ray leaves out: none; the structure's is 0, which no ray leaves out)

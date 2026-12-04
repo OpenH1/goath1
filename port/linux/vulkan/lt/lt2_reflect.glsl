@@ -106,8 +106,9 @@ vec4 lt2_reflect_debug(vec3 colour, vec3 specular)
 // body too: a mirror shows the player); from the weapon's pixels, which start inside that body, not the body
 #define LT2_MASK_REFLECTIONS 0x1Bu
 #define LT2_MASK_AO 0x13u
-// (the suns' shadow rays: the structure, the objects, the viewer's body; not a shadowless object: RT_MASK_SUN)
-#define LT2_MASK_SUN 0x0Bu
+// (the suns' shadow rays: the structure, the objects, the viewer's body, and the shadowless objects, whose sun shadows
+// were the lightmap's: lt2_direct.glsl's LT2_MASK_SUN)
+#define LT2_MASK_SUN 0x1Bu
 // how far a reflection's ray and a sun's shadow ray go (world units): past any BSP, so one ray decides a hit or the
 // sky (lt/e1.frag's SUN_REACH)
 #define LT2_REFLECT_REACH 4096.0
