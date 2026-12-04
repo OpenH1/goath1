@@ -4399,6 +4399,8 @@ struct observer_result const *render_interpolation_camera(
 		blended_views[local_player_index] = *blended;
 		drawn_views[local_player_index] = *direct;
 		drawn_views_valid[local_player_index] = TRUE;
+		/* (debug.network_test_view: as it is drawn) */
+		network_test_view_drawn(local_player_index, &direct->position, &direct->forward);
 	}
 	return direct;
 }
