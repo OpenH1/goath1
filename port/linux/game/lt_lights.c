@@ -507,6 +507,9 @@ static void lt_sun_angles(short sky_index, long light_index, real_euler_angles2d
 /* the sky's part: the sky lights.json takes, whether the level is lit live,
 its lights (their directions as render_sky.c aims its lens flare) and its
 outdoor ambient radiosity */
+/* (lt_lights_structure_bsp_loaded's: the sky's lights gathered alone) */
+static boolean lt_sky_lights_only;
+
 static void lt_gather_sky(struct lt_inputs *in)
 {
 	struct scenario *scenario = global_scenario_get();
@@ -525,7 +528,10 @@ static void lt_gather_sky(struct lt_inputs *in)
 		return;
 	in->has_sky = TRUE;
 	in->sky_index = sky_index;
-	in->live = lt_lights_real_sky();
+	/* (not while a BSP loads: lt_lights_real_sky asks the level's emitters,
+	which read the rasterizer's globals, not there yet at the map's first
+	load; the sky's lights alone are wanted then) */
+	in->live = lt_sky_lights_only ? FALSE : lt_lights_real_sky();
 	block = (struct tag_block const *)(sky + LT_SKY_LIGHTS_OFFSET);
 	for (index = 0; block->address && index < block->count && index < XGPU_STREAM_LT_LIGHTS_MAXIMUM; index++)
 	{
@@ -1615,7 +1621,9 @@ void lt_lights_structure_bsp_loaded(void)
 		return;
 	memset(&in, 0, sizeof(in));
 	in.version = LT_INPUTS_VERSION;
+	lt_sky_lights_only = TRUE;
 	lt_gather_sky(&in);
+	lt_sky_lights_only = FALSE;
 }
 
 /* ---------- the objects' sun shadows */
