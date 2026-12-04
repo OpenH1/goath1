@@ -32,7 +32,8 @@ def _record(folder, ragdolls):
                                             HALO_DEMO_RECORD="true", HALO_RAGDOLLS=str(ragdolls).lower(),
                                             HALO_RAGDOLLS_DEBUG="1")
     assert status == 0, output[-4000:]
-    demos = sorted(path for path in (folder / "save").rglob("*") if path.is_file() and "demos" in path.parts)
+    # (in paths.data's demos/: port/linux/src/demo_files.c)
+    demos = sorted(folder.rglob("*.demo"))
     assert demos, f"no demo recorded\n{output[-4000:]}"
     return max(demos, key=lambda path: path.stat().st_size), output + debug
 
