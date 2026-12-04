@@ -1,58 +1,70 @@
 # SPDX-FileCopyrightText: 2026 BirchWoodGod
 # SPDX-FileCopyrightText: 2026 The Chupathingy contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Ragdolls (port/linux/game/ragdolls.c, display.ragdolls) and Jolt Physics
-(port/third_party/jolt, port/linux/game/physics_jolt.cpp), with a build and
-the stock maps (HALO_DETERMINISM_BINARY, HALO_DETERMINISM_MAPS, as
-tools/test_determinism.py; the maps runner's nightly): Blood Gulch with two
-split screen players, the second killed every four seconds
-(debug.network_test_kill): a game recorded with ragdolls off replays tick
-for tick with them on (and ragdolls are made), and one recorded on replays
-with them off.
+"""Ragdolls (port/linux/game/ragdolls.c, display.ragdolls) and Jolt Physics in the host
+(port/third_party/jolt, port/linux/host/physics_jolt.cpp), drawing only: a local game with bots on Blood Gulch
+(debug.network_test "local:", as tools/test_bots.py plays it), in which the bots kill and die, recorded as a demo
+(docs/demos.md) with ragdolls off plays back with them on with every one of its hashes as recorded (and ragdolls are
+made), and one recorded with them on plays back with them off alike. Needs bloodgulch.map in assets/maps and a Linux
+build.
+
+Chupathingy's test (tools/test_ragdolls.py, as of fccdb7691) replayed its input record with ragdolls on and off;
+GOAT H1's demos hold the game state's hash three times a second, which a playback checks.
 """
-import os
 import re
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_bots  # noqa: E402
+
+MAP = "bloodgulch"
+SECONDS = 45
+PLAYBACK = re.compile(r"demos: the playback of \S+ ended at tick (\d+) \(([^)]*)\): (\d+) ticks played, (\d+) hashes "
+                      r"as recorded(, but it parted from the recording)?")
+STARTED = re.compile(r"ragdolls: \S+ \(\S+\) started")
 
 
-def test_ragdolls_on_and_off_replay_alike(tmp_path):
-    """the same game, ragdolls off and on: identical tick for tick"""
-    import pytest
-    import test_determinism as determinism
+def _record(folder, ragdolls):
+    """a local game with bots recorded, ragdolls on or off: (its demo, its output)"""
+    folder.mkdir()
+    status, output, debug = test_bots._play(folder, f"local:{MAP}:slayer", SECONDS, HALO_BOTS=6,
+                                            HALO_DEMO_RECORD="true", HALO_RAGDOLLS=str(ragdolls).lower(),
+                                            HALO_RAGDOLLS_DEBUG="1")
+    assert status == 0, output[-4000:]
+    demos = sorted(path for path in (folder / "save").rglob("*") if path.is_file() and "demos" in path.parts)
+    assert demos, f"no demo recorded\n{output[-4000:]}"
+    return max(demos, key=lambda path: path.stat().st_size), output + debug
 
-    binary = os.environ.get("HALO_DETERMINISM_BINARY")
-    maps = os.environ.get("HALO_DETERMINISM_MAPS")
-    if not binary or not maps or not os.path.exists(binary) or \
-            not os.path.exists(os.path.join(maps, f"{determinism.DEFAULT_MAP}.map")):
-        pytest.skip("no build or maps (HALO_DETERMINISM_BINARY, HALO_DETERMINISM_MAPS)")
-    work = str(tmp_path)
-    # (two split screen players, the host killing the second every four
-    # seconds on the game's clock: deaths for ragdolls to be made of)
-    deaths = {"HALO_NETWORK_TEST_KILL": "4"}
-    off = {"HALO_RAGDOLLS": "false", **deaths}
-    on = {"HALO_RAGDOLLS": "true", "HALO_RAGDOLLS_DEBUG": "1", **deaths}
-    ticks = determinism.DEFAULT_TICKS
-    game_map = determinism.DEFAULT_MAP
-    players = 2
-    inputs_off = os.path.join(work, "off.bin")
-    inputs_on = os.path.join(work, "on.bin")
-    runs = {
-        "record-off": determinism.play(binary, maps, work, "record-off", "record", inputs_off, game_map, ticks, 1, players,
-                                       extra_env=off),
-        "replay-on": determinism.play(binary, maps, work, "replay-on", "replay", inputs_off, game_map, ticks, 1, players,
-                                      extra_env=on),
-        "record-on": determinism.play(binary, maps, work, "record-on", "record", inputs_on, game_map, ticks, 1, players,
-                                      extra_env=on),
-        "replay-off": determinism.play(binary, maps, work, "replay-off", "replay", inputs_on, game_map, ticks, 1, players,
-                                       extra_env=off),
-    }
-    hashes = {name: determinism.read_hashes(path) for name, path in runs.items()}
-    with open(os.path.join(work, "replay-on", "out.log"), errors="replace") as output:
-        assert re.search(r"ragdolls: \S+ \(\S+\) started", output.read()), "no ragdoll was made"
-    problems = determinism.compare("record-off", hashes["record-off"], "replay-on", hashes["replay-on"])
-    problems += determinism.compare("record-on", hashes["record-on"], "replay-off", hashes["replay-off"])
-    assert not problems, "\n".join(problems)
+
+def _play(folder, demo, ragdolls):
+    """the demo played to its end, ragdolls on or off: its output"""
+    folder.mkdir()
+    status, output, debug = test_bots._play(folder, "", SECONDS + 30, HALO_DEMO_PLAY=str(demo),
+                                            HALO_DEMO_QUIT="1", HALO_DEMO_RECORD="false",
+                                            HALO_RAGDOLLS=str(ragdolls).lower(), HALO_RAGDOLLS_DEBUG="1",
+                                            HALO_TEST_INPUT="")
+    assert status == 0, output[-4000:]
+    return output + debug
+
+
+def _alike(output):
+    match = PLAYBACK.search(output)
+    assert match, f"the demo's playback did not end\n{output[-4000:]}"
+    assert not match.group(5), match.group(0)
+    assert int(match.group(4)) > 0, match.group(0)
+    return match
+
+
+def test_ragdolls_on_and_off_play_alike(tmp_path):
+    """a game recorded with ragdolls off plays back with them on, and one recorded on plays back off: every hash as
+    recorded, and ragdolls made where they are on"""
+    test_bots._game(MAP)
+    demo_off, recorded_off = _record(tmp_path / "record-off", False)
+    assert not STARTED.search(recorded_off)
+    played_on = _play(tmp_path / "play-on", demo_off, True)
+    _alike(played_on)
+    assert STARTED.search(played_on), "no ragdoll was made"
+    demo_on, recorded_on = _record(tmp_path / "record-on", True)
+    assert STARTED.search(recorded_on), "no ragdoll was made"
+    _alike(_play(tmp_path / "play-off", demo_on, False))
