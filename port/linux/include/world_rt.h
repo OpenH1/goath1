@@ -151,9 +151,14 @@ twice white) */
 position (the mesh's space), normal, tangent and binormal, its base map's
 coordinates, its lightmap's (the level's, two shorts of 1/32767), and its
 nodes and the first's weight (a model's) */
+/* (incident: a structure vertex's lightmap vertex's incident radiosity
+vector, world space, as the lightmap pass's vertex shader reads it: its
+direction the light's dominant one, its length squared how much of the
+light comes from it; 0 none) */
 struct world_rt_source_vertex
 {
 	float position[3], normal[3], tangent[3], binormal[3], uv[2];
+	float incident[3];
 	short lightmap_uv[2];
 	short nodes[2];
 	float weight;

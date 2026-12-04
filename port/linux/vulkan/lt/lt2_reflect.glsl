@@ -24,9 +24,10 @@
 // A reflection's ray and the light its hit sends back, with no history, cache or second bounce:
 // - its hit's material: lt/material.glsl's evaluation (an environment or a model shader, at the ray cone's
 //   footprint), else the hit table's approximate reading (lt/indirect.glsl's hit_material_approximate, copied);
-// - its light: the still light on the structure (lt2_still_anchored_at: the BSP's lightmap there, which holds every
-//   still light, the suns' direct with it; the bake's where it has none, with no ray), the probes' on an object (lt2_probe_at; the structure's too where the bake holds none of
-//   it) with the suns' direct light by one shadow ray each, its emission and glow, and the changing lights lane D
+// - its light: the still light on the structure (the BSP's lightmap there times its incident shading, as lane C's
+//   anchored still light: every still light, the suns' direct with it; the bake's where it has none, with no ray),
+//   the probes' on an object (lt2_probe_at; the structure's too where the bake holds none of it) with the suns'
+//   direct light by one shadow ray each, its emission and glow, and the changing lights lane D
 //   lists there (at most 6, a shadow ray each: lt2_changing_at);
 // - a ray that meets nothing: the sky map's radiance along it (lt/sky.glsl's, read from LT2_IMAGE_SKY).
 // The transparent surfaces the ray passes tint what it brings back (lt/e1.frag's candidate_through), and the frame's
@@ -46,6 +47,11 @@
 #define LT2_REFLECT_FULL_MIRRORS (LT2_IMAGE_OWN_REFLECT + 3)
 // (the upsample's reads of the reflections, lt2_reflect_mirror_at and lt2_reflect_low: lt2_reflect_mirror.glsl)
 #include "lt2_reflect_mirror.glsl"
+// (the anchor's, at the lighting's resolution, lt2_reflect_pixel.glsl: the traced image, RGBA32F, rgb an anchored
+// pixel's traced radiance, a its material plus 1 (0 not anchored: the selection clears it); the surface's mean,
+// RGBA16F, rgb the mean traced radiance of its material's pixels about it, a 1 where known)
+#define LT2_REFLECT_TRACED (LT2_IMAGE_OWN_REFLECT + 4)
+#define LT2_REFLECT_AROUND (LT2_IMAGE_OWN_REFLECT + 5)
 #define LT2_REFLECT_GLASS_LAYER (LT2_IMAGE_OWN_REFLECT + 1)
 #define LT2_REFLECT_GLASS_LIGHT (LT2_IMAGE_OWN_REFLECT + 2)
 // the lane row's flags: the suns' direct light at a hit (one shadow ray a sun), the suns' shine at the pixel
@@ -591,10 +597,10 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
     else
         lt2_material_approximate(HIT_MATERIALS + (material << 4), st, albedo, emission);
 
-    // (its light: the still light on the structure (the custom index 0): the lightmap's there, anchored as the
-    // pixels' own still light is (lane C's lt2_still_anchored_at: the art's light, as the probes' rays take it), the
-    // bake's where it has no lightmap (and with the anchor off, HALO_LT2_REFLECT_ANCHOR=0, the bake's alone, as
-    // before); else, or where neither holds it, the probes)
+    // (its light: the still light on the structure (the custom index 0): classic's there, the lightmap's times the
+    // lightmap pass's incident shading at the hit's bump normal, as the pixels' own anchored still light is (lane C's
+    // lt2_still_lightmap_at and lt2_still_incident: the art's light), the bake's where it has no lightmap (and with the
+    // anchor off, HALO_LT2_REFLECT_ANCHOR=0, the bake's alone, as before); else, or where neither holds it, the probes)
     vec3 e = vec3(0.0);
     bool lit = false;
     if (c.custom == 0)
@@ -602,9 +608,14 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
         uint mesh = c.sbt & (HIT_MESHES - 1u);
         uint triangle = c.primitive + (c.geometry == 1 ? table.words[(mesh << 2) + 3u] : 0u);
         vec3 at = vec3(1.0 - c.barycentrics.x - c.barycentrics.y, c.barycentrics);
-        lit = (pass.lane[LT2_LANE_REFLECT].z & LT2_REFLECT_ANCHOR) != 0u ?
-            lt2_still_anchored_at(mesh, triangle, at, interpolated, shaded, e) :
-            lt2_still_whole_at(mesh, triangle, at, interpolated, shaded, e);
+        if ((pass.lane[LT2_LANE_REFLECT].z & LT2_REFLECT_ANCHOR) != 0u && lt2_still_anchor_on() &&
+            mesh == pass.lane[LT2_LANE_STILL].z && lt2_still_lightmap_at(mesh, triangle, at, e))
+        {
+            e *= lt2_still_incident(mesh, triangle, at, shaded);
+            lit = true;
+        }
+        else
+            lit = lt2_still_whole_at(mesh, triangle, at, interpolated, shaded, e);
     }
     bool baked = lit;
     lt2_reflect_kind = c.custom == 0 ? (lit ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)) : vec3(1.0, 0.0, 1.0);

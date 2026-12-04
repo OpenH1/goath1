@@ -2199,6 +2199,15 @@ map's, unscaled), its normal and tangent (octahedral, two snorm16: x low),
 its lightmap coordinates (the level's: two snorm16, as its compressed
 lightmap vertex has them; 0 a model's) and flags (XGPU_WORLD_RT_VERTEX_*) */
 #define XGPU_WORLD_RT_VERTEX_BITANGENT_NEGATIVE 1u
+/* (flags' bits 1-30: a structure vertex's incident radiosity, its lightmap
+vertex's, which the lightmap pass's incident shading reads (rasterizer_xbox_
+environment.c's _lightmap_draw: lerp(1, dot(bump, the vector's direction),
+its length squared)): bits 1-8 the length squared, 0 to 1 in eight bits (the
+pass's v0.a); bits 9-19 and 20-30 the direction, octahedral, x and y each
+(value + 1) / 2 in eleven bits. 0 none: a model's, a vertex with no lightmap
+vertex. World_rt.c's world_rt_incident_bits; lt/lt2_still.glsl reads it) */
+#define XGPU_WORLD_RT_VERTEX_INCIDENT_SQUARED_SHIFT 1u
+#define XGPU_WORLD_RT_VERTEX_INCIDENT_DIRECTION_SHIFT 9u
 struct xgpu_world_rt_vertex
 {
 	float uv[2];

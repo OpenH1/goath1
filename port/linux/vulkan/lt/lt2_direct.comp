@@ -65,6 +65,9 @@ void main()
     // (the base: the suns, the wide suns' and the still lamps' highlights)
     vec3 base_shine, still_shine;
     vec4 base = lt2_direct_base(pixel, r, alpha, base_shine, still_shine);
+    // (a pixel whose still light is anchored to the lightmap (lane C's anchor, lt/lt2_still.glsl): the lights the
+    // lightmap holds (LT2_LIGHT_FLAG_LIGHTMAP, the fixtures the tool baked) are in it, not added again)
+    bool held = lt2_fetch(LT2_IMAGE_OWN_STILL + 1, pixel).a > 0.0;
     // (pass 1: the strongest light's unshadowed light at the pixel, the traced share's measure)
     uvec2 range = lt2_lights_at(r.p);
     float strongest = 0.0;
@@ -72,7 +75,7 @@ void main()
     {
         uint row = lt2_light_row(i);
         Lt2Light light = lt2_light_record(row);
-        if (lt2_light_misses(light, r))
+        if (lt2_light_misses(light, r) || (held && (lt2_light_flags(row) & LT2_LIGHT_FLAG_LIGHTMAP) != 0u))
             continue;
         vec3 to;
         float short_by;
@@ -93,6 +96,8 @@ void main()
         if (lt2_light_misses(light, r))
             continue;
         Lt2LightMore more = lt2_light_more(row);
+        if (held && (more.flags & LT2_LIGHT_FLAG_LIGHTMAP) != 0u)
+            continue;
         vec3 to;
         float short_by;
         vec3 e = lt2_light_at(light, more, r, to, short_by);

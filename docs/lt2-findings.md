@@ -451,3 +451,48 @@ is -0.13 and -0.07 stops (median) off classic in a10, +0.27 in c10's facility, +
   lightmaps made c10's fog bright blue, so the air reads them as filled.
 - **The Covenant crates** are lit now (they were near black) but darker and browner than classic's purple, whose
   colour is mostly their cube map's reflection (lane H's).
+
+## The sun on lit ground: classic's incident shading (lanes C, D and F, 2026-12-04)
+
+On b30's beach the anchored light was +0.38 stops over classic on the sunlit sand (the lower half of the frame, the
+raw light at exposure 1), the traced sun about seven times the still light there. The anchor took the lightmap's texel
+as what classic shows. Classic's lightmap pass shows less: it multiplies the texel, in Halo's gamma, by its incident
+shading, (1 - v0.a) + v0.a max(dot(bump, incident), 0) (rasterizer_xbox_environment.c's _lightmap_draw,
+`lightmap_incident_radiosity_enabled`, on by default), where its vertex shader (program 16) makes the incident
+direction the lightmap vertex's incident radiosity vector normalized and v0.a that vector's length squared. The texel
+holds the light at the triangle's normal with its cosine in (lt_sun_k.c's fit gives b30 k 0.99 across the cosine's
+bounds), so flat ground under a sun that is not overhead is shaded twice by the sun's angle in classic, and lt2, which
+took the texel whole and answered the bump again at the shaded normal, came out brighter. The bake's sun was not the
+cause: its baked visibility and lane F's traced sun use the same power and cosine (lt2_still_sun_light,
+lt2_suns_shine), and the bake was read from the disk cache whole.
+
+The fix: the game puts each structure vertex's incident radiosity in its hit-table vertex's flags (bits 1-30,
+xgpu_stream.h's `XGPU_WORLD_RT_VERTEX_INCIDENT_*`; render-only, the bake's key masks them), lane C multiplies the
+anchored lightmap by the incident shading at the pixel's bump (^2.2, `lt2_still_incident`) and takes the bake's ratio
+at the interpolated normal, and lane F traces the anchored suns at the interpolated normal: the bump's response is
+classic's alone. The suns at the output's resolution (`HALO_LT2_SUNS_FULL`, off by default) were not anchored at all;
+they are now. The fixtures the lightmap tool baked, lit live (dynamic_lights.c's baked lights) and the glows standing
+where the lightmap lights are flagged `LT2_LIGHT_LIGHTMAP` and left out where the still light is anchored.
+
+Measured with `lt2_classic_drift.py all --scenes b30_beach,a50_base_out,d40_dark --classic-from` the step-0 anchor
+run, master (4b88b339e) against the fix, the raw light at exposure 1 against classic, mean log2 of the luminance ratio
+over the surfaces (the sky and the overlay left out) and over the lower half (b30's sunlit sand):
+
+| Scene | Region | still | direct | still + direct | the picture |
+|---|---|---|---|---|---|
+| b30_beach | surfaces | -1.01 -> -1.22 | -0.04 -> -0.29 | +0.80 -> +0.55 | +0.42 -> +0.16 |
+| b30_beach | lower half | -2.11 -> -2.48 | -0.03 -> -0.49 | +0.47 -> +0.02 | +0.38 -> -0.09 |
+| a50_base_out | surfaces | -0.28 -> -0.32 | -1.32 -> -1.49 | +0.37 -> +0.32 | +0.11 -> +0.07 |
+| d40_dark | surfaces | -0.73 -> -0.79 | -3.52 -> -3.52 | -0.40 -> -0.45 | -0.51 -> -0.57 |
+
+What is left:
+
+- **d40's changing lights.** The +0.4 stops the step-0 anchor run (65f3671d8) gave them is not on master: there the
+  direct view is 3.5 stops under classic at d40_dark (about a tenth of the light), the same with the fix, and no
+  fixture lit live reaches that camera (leaving them out changed nothing there). d40_dark is now 0.5 stops darker than
+  classic, its still light, not its lights.
+- **The bump's length.** Classic dots the bump map's filtered texel as it is (shorter than 1 where its mip level
+  averages its normals); lt2 has only the shaded normal's direction (the guides'), so at a distance a noisy bump's
+  incident shading is a little lighter in lt2 than in classic.
+- **Recordings.** A render-stream recording made before this carries no incident radiosity: replayed, its incident
+  shading is 1 (the light as before the fix). The replay loop needs recordings made again for it.

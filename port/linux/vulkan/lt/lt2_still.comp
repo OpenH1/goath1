@@ -9,8 +9,10 @@
 // way, once every texel has a sample, its means so far (lt2_still_shown: the lamps' light at once, the bounces as its
 // rounds add them). Elsewhere (an object, the sky, a triangle with no texels, no bake to show) zeros: a 0.
 // Anchored (HALO_LT2_ANCHOR, on unless 0; lt/lt2_still.glsl's "the anchor"): where the triangle has a lightmap page,
-// the still light is the lightmap's times the bake's ratio to itself low-passed over the lightmap's texel (luminance),
-// and the anchor's rgb that lightmap over the low-pass, by which lane F takes its suns; where the bake has too little
+// the still light is the lightmap's as classic shows it (times the lightmap pass's incident shading at the pixel's
+// bump, lt2_still_incident) times the bake's ratio to itself low-passed over the lightmap's texel (luminance, both at
+// the triangle's interpolated normal), and the anchor's rgb that lightmap over the low-pass, by which lane F takes its
+// suns (at the interpolated normal too); where the bake has too little
 // there to trust a ratio, or none yet, the lightmap alone (the anchor's rgb 0: the suns are in it). No rays: a few
 // reads of the hit table, the page and nine texels' words a pixel (a lattice finer than the page: eight taps more).
 #version 460
@@ -68,6 +70,9 @@ void main()
             vec3 lightmap = paged ? lt2_still_lightmap_sample(slot, size,
                 vis.bary.x * uv[0] + vis.bary.y * uv[1] + vis.bary.z * uv[2]) : vec3(0.0);
             paged = paged && !any(isnan(lightmap)) && !any(isinf(lightmap));
+            // (as classic shows it: times the lightmap pass's incident shading at the pixel's bump, lt2_still_incident)
+            if (paged)
+                lightmap *= lt2_still_incident(vis.mesh, vis.triangle, vis.bary, shaded);
             // (a light that is not finite: none, a 0, the final pass's other light there, never a black pixel)
             Lt2Still s;
             vec3 lamps, e;
@@ -81,16 +86,19 @@ void main()
                 if (paged)
                 {
                     // (the bake's flat light at the pixel, its suns by their baked visibility, then over the
-                    // lightmap's texel)
+                    // lightmap's texel; the pixel's own light flat too (at the interpolated normal), the bump's
+                    // response the incident shading's alone, in the lightmap above)
                     vec3 flat_e, flat_lamps;
-                    float centre = lt2_still_shaded(s, n, n, flat_e, flat_lamps) ?
+                    bool flat_held = lt2_still_shaded(s, n, n, flat_e, flat_lamps);
+                    float own = flat_held ? dot(flat_e, vec3(0.2126, 0.7152, 0.0722)) : 0.0;
+                    float centre = flat_held ?
                         dot(flat_e + lt2_still_sun_light(s.seen, n, n), vec3(0.2126, 0.7152, 0.0722)) : 0.0;
                     float low = lt2_still_low_pass(vis.triangle, vis.bary, n, centre, size, uv);
                     float light = dot(lightmap, vec3(0.2126, 0.7152, 0.0722));
                     if (low > LT2_ANCHOR_FLOOR && low * LT2_ANCHOR_RANGE > light && !isnan(low) && !isinf(low))
                     {
                         vec3 k = lightmap / low;
-                        still = vec4(k * min(total, LT2_ANCHOR_MOST * low), 1.0);
+                        still = vec4(k * min(own, LT2_ANCHOR_MOST * low), 1.0);
                         anchor = vec4(k, 1.0);
                     }
                     else

@@ -425,6 +425,32 @@ unsigned long world_rt_octahedral(float const vector[3])
 	return ((unsigned long)packed[0] & 0xFFFFUL) | (((unsigned long)packed[1] & 0xFFFFUL) << 16);
 }
 
+/* a vertex's incident radiosity in its flags' high bits (xgpu_stream.h's
+XGPU_WORLD_RT_VERTEX_INCIDENT_*): its length squared, the lightmap pass's
+v0.a (its vertex shader's dp3 of the vector with itself, rasterizer_xbox_
+vertex_shaders_data.inc's program 16), clamped as a vertex colour is, in
+eight bits; its direction octahedral, eleven bits an axis. 0 none */
+static unsigned int world_rt_incident_bits(float const incident[3])
+{
+	float squared = incident[0] * incident[0] + incident[1] * incident[1] + incident[2] * incident[2];
+	unsigned long folded;
+	unsigned int bits, k;
+
+	if (!(squared > 0.0f) || !(squared < 1.0e6f))
+		return 0;
+	squared = squared > 1.0f ? 1.0f : squared;
+	bits = (unsigned int)floorf(squared * 255.0f + 0.5f) << 1;
+	folded = world_rt_octahedral(incident);
+	for (k = 0; k < 2; k++)
+	{
+		float value = (float)(short)(unsigned short)((folded >> (16 * k)) & 0xFFFFUL) / 32767.0f;
+
+		value = value < -1.0f ? -1.0f : value > 1.0f ? 1.0f : value;
+		bits |= (unsigned int)floorf((value * 0.5f + 0.5f) * 2047.0f + 0.5f) << (9 + 11 * k);
+	}
+	return bits;
+}
+
 int world_rt_inverse(float const in[3][4], float out[3][4])
 {
 	float determinant = in[0][0] * (in[1][1] * in[2][2] - in[1][2] * in[2][1]) -
@@ -1090,6 +1116,7 @@ static unsigned long world_rt_blob(struct world_rt_source_mesh const *mesh)
 		cross[1] = in->normal[2] * in->tangent[0] - in->normal[0] * in->tangent[2];
 		cross[2] = in->normal[0] * in->tangent[1] - in->normal[1] * in->tangent[0];
 		out->flags = cross[0] * in->binormal[0] + cross[1] * in->binormal[1] + cross[2] * in->binormal[2] < 0.0f ? 1u : 0u;
+		out->flags |= world_rt_incident_bits(in->incident);
 	}
 	for (index = 0; index < mesh->triangle_count; index++)
 	{

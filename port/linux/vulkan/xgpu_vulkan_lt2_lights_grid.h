@@ -109,7 +109,9 @@ enum
 	LT2_LIGHT_MODELS_ONLY = 16,  /* the game lit the structure with it by its gel pass alone */
 	LT2_LIGHT_STILL = 32,        /* a still light (the bake's row) */
 	LT2_LIGHT_BLOCK_ONLY = 64,   /* the block's light alone, the list has no record of it */
-	LT2_LIGHT_SKY = 128          /* a sun of a level lit live */
+	LT2_LIGHT_SKY = 128,         /* a sun of a level lit live */
+	LT2_LIGHT_LIGHTMAP = 256     /* the lightmap holds its light (a fixture's the tool baked, lit live; a glow
+	                                standing where the lightmap lights): none where the still light is anchored */
 };
 
 /* an object's self-illuminated triangle this frame (the light list's

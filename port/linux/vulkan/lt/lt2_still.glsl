@@ -316,16 +316,21 @@ bool lt2_still_sun_at(uint mesh, uint triangle, vec3 bary, int sun, out float vi
 // The art's light is the lightmaps': Halo's makers lit each surface with them, and classic draws them (the lightmap
 // pass, rasterizer_xbox_environment.c's _lightmap_draw: the page's texel, bilinear, times the material colour and the
 // bump's incident shading, in Halo's gamma). The bake is the same still light computed again, and it drifts from them
-// (docs/lt2-findings.md, "Drift from classic"). So the still light at a structure pixel is the lightmap's, times the
-// detail the bake has and the lightmap cannot hold:
-//     still = lightmap x bake(pixel) / bake low-passed over the lightmap's texel there
-// the ratio in luminance (the colour the lightmap's alone), averaging to 1 over a lightmap texel: the bake's sharp
-// shadows and its per-pixel normal response, nothing of its level or tint. The suns are in the lightmaps (the tool's
+// (docs/lt2-findings.md, "Drift from classic"). So the still light at a structure pixel is classic's light there, the
+// lightmap's times its incident shading, times the detail the bake has and the lightmap cannot hold:
+//     still = lightmap x incident shading x bake(pixel) / bake low-passed over the lightmap's texel there
+// the ratio in luminance (the colour the lightmap's alone) at the triangle's interpolated normal, averaging to 1 over a
+// lightmap texel: the bake's sharp shadows, nothing of its level or tint. The bump's response is classic's own, the
+// incident shading (lt2_still_incident: the lightmap pass's lerp(1, dot(bump, incident), v0.a)), not the bake's at the
+// shaded normal on top of it (the two together answered the bump twice). The suns are in the lightmaps (the tool's
 // direct light), so the low-pass holds the bake's suns by their baked visibility and lane F's suns traced at the pixel
-// are taken in the same ratio (LT2_IMAGE_STILL_ANCHOR's rgb, the lightmap over the low-pass, which lane F multiplies
-// its suns' luminance by), never added on top. Units: the compose takes the light as E / pi and the albedo as
-// (material colour x texture)^2.2, and classic's pixel is lightmap x material colour x texture in Halo's gamma, so the
-// lightmap's light in the compose's linear space is its texel ^2.2: at exposure 1 an anchored pixel is classic's.
+// (at the interpolated normal) are taken in the same ratio (LT2_IMAGE_STILL_ANCHOR's rgb, the lightmap times its
+// incident shading over the low-pass, which lane F multiplies its suns' luminance by), never added on top; nor the
+// changing lights the lightmap holds (lane D's LT2_LIGHT_FLAG_LIGHTMAP: the fixtures lit live). Units: the compose
+// takes the light as E / pi and the albedo as
+// (material colour x texture)^2.2, and classic's pixel is lightmap x incident shading x material colour x texture in
+// Halo's gamma, so the lightmap's light in the compose's linear space is (its texel x its incident shading) ^2.2: at
+// exposure 1 an anchored pixel is classic's.
 
 // (the material record's lightmap slot: xgpu_stream.h's struct xgpu_world_rt_material, word 14)
 #define LT2_STILL_MATERIAL_LIGHTMAP 14u
@@ -334,8 +339,8 @@ bool lt2_still_sun_at(uint mesh, uint triangle, vec3 bary, int sun, out float vi
 #define LT2_ANCHOR_FLOOR 1.0e-6
 #define LT2_ANCHOR_RANGE 256.0
 #define LT2_ANCHOR_MOST 8.0
-// lane C's own slot 1: the anchor's image (xgpu_vulkan_lt2_bake.c's): rgb the lightmap's light over the low-pass at a
-// structure pixel, a 1 where the pixel is anchored, 0 not
+// lane C's own slot 1: the anchor's image (xgpu_vulkan_lt2_bake.c's): rgb the lightmap's light (its incident shading
+// in) over the low-pass at a structure pixel, a 1 where the pixel is anchored, 0 not
 #define LT2_IMAGE_STILL_ANCHOR (LT2_IMAGE_OWN_STILL + 1)
 
 bool lt2_still_anchor_on()
@@ -391,6 +396,37 @@ bool lt2_still_lightmap_at(uint mesh, uint triangle, vec3 bary, out vec3 e)
         return false;
     e = lt2_still_lightmap_sample(slot, size, bary.x * uv[0] + bary.y * uv[1] + bary.z * uv[2]);
     return !any(isnan(e)) && !any(isinf(e));
+}
+
+// the lightmap pass's incident shading at barycentrics bary (1 - u - v, u, v) of a triangle, for a receiver of shaded
+// (bump-mapped) normal shaded: what classic multiplies the lightmap's texel by in Halo's gamma, ^2.2 for the compose's
+// linear space (rasterizer_xbox_environment.c's _lightmap_draw with lightmap_incident_radiosity_enabled, the default:
+// combiner 0 the bump's dot with the incident direction's cube, combiner 1's alpha (1 - v0.a) + v0.a max(dot, 0)), from
+// its vertex shader's inputs (program 16: oT3 the lightmap vertex's incident radiosity vector normalized, oD0.w its
+// length squared) as the vertices' flags carry them (xgpu_stream.h's XGPU_WORLD_RT_VERTEX_INCIDENT_*), interpolated as
+// the raster interpolates them. The texel holds the light at the triangle's normal, its cosine in (lt_sun_k.c's fit),
+// and classic darkens it again by how far the bump turns from the light's dominant direction: flat ground under a sun
+// that is not overhead shows less than its texel. 1 where the vertices have none (a model's, no lightmap vertex)
+float lt2_still_incident(uint mesh, uint triangle, vec3 bary, vec3 shaded)
+{
+    uint record = mesh << 2;
+    uint corners = table.words[record], attributes = table.words[record + 1u];
+    if (mesh == 0u || attributes == 0u)
+        return 1.0;
+    float a = 0.0;
+    vec3 d = vec3(0.0);
+    for (int c = 0; c < 3; c++)
+    {
+        uint f = table.words[attributes + 6u * table.words[corners + triangle * 3u + uint(c)] + 5u];
+        float squared = float((f >> 1) & 255u) / 255.0;
+        if (squared > 0.0)
+            d += bary[c] * lt2_unfold(vec2(float((f >> 9) & 2047u), float((f >> 20) & 2047u)) * (2.0 / 2047.0) - 1.0);
+        a += bary[c] * squared;
+    }
+    if (!(a > 0.0) || !(dot(d, d) > 0.0))
+        return 1.0;
+    float shading = mix(1.0, clamp(dot(shaded, normalize(d)), 0.0, 1.0), clamp(a, 0.0, 1.0));
+    return isnan(shading) ? 1.0 : pow(shading, 2.2);
 }
 
 // the bake's whole still light at a point of a triangle for a receiver of normal n (its lamps, every bounce, the suns'

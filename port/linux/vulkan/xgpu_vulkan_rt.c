@@ -2275,7 +2275,17 @@ int xgpu_vulkan_rt_store_info(uint32_t *mesh, uint32_t *triangles, uint64_t hash
 	rt_store_hash_words(hash, rt.hit_words + corners, count * 3u);
 	rt_store_hash_words(hash, rt.hit_words + materials, (count + 1u) / 2u);
 	rt_store_hash_words(hash, rt.hit_words + positions, vertices * 3u);
-	rt_store_hash_words(hash, rt.hit_words + attributes, vertices * 6u);
+	/* (each vertex's attributes, its flags' bitangent bit alone: the
+	incident radiosity in the rest is the lightmap's shading, not the bake's
+	light, xgpu_stream.h's XGPU_WORLD_RT_VERTEX_INCIDENT_*) */
+	for (t = 0; t < vertices; t++)
+	{
+		uint32_t words[6];
+
+		memcpy(words, rt.hit_words + attributes + t * 6u, sizeof(words));
+		words[5] &= XGPU_WORLD_RT_VERTEX_BITANGENT_NEGATIVE;
+		rt_store_hash_words(hash, words, 6u);
+	}
 	rt_store_hash_words(hash, rt.hit_words + rt.hit_words[RT_STORE_HEADER], count);
 	rt_store_hash_words(hash, rt.hit_words + RT_STORE_HEADER + 2u, 2u);
 	for (t = 0; t < count; t++)

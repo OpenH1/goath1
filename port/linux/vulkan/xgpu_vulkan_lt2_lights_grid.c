@@ -224,6 +224,13 @@ static uint32_t lt2_flags(const struct xgpu_stream_lt_light *light)
 		flags |= LT2_LIGHT_MODELS_ONLY;
 	if (light->flags & XGPU_LT_LIGHT_REAL_SKY)
 		flags |= LT2_LIGHT_SKY;
+	/* (a light the lightmap holds: a fixture's light the tool baked, lit
+	live (dynamic_lights.c's baked lights, their ids' source FIXTURE), or a
+	glow standing where the lightmap lights (BAKED). Where lt2's still light
+	is anchored to the lightmap it is in it already: lt/lt2_direct.comp
+	leaves it out there, and lights the rest, objects among them, with it) */
+	if ((light->id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_FIXTURE || (light->flags & XGPU_LT_LIGHT_BAKED))
+		flags |= LT2_LIGHT_LIGHTMAP;
 	return flags;
 }
 

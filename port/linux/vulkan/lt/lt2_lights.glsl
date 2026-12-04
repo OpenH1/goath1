@@ -59,6 +59,7 @@ struct Lt2LightMore
 #define LT2_LIGHT_FLAG_STILL 32u
 #define LT2_LIGHT_FLAG_BLOCK_ONLY 64u
 #define LT2_LIGHT_FLAG_SKY 128u
+#define LT2_LIGHT_FLAG_LIGHTMAP 256u
 
 // (xgpu_vulkan_lt2_lights_grid.h's)
 #define LT2_LIGHT_ROW_CHANGING 8u
@@ -89,6 +90,12 @@ Lt2Light lt2_light_record(uint row)
     return Lt2Light(texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(0, r), 0),
         texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(1, r), 0), texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(2, r), 0),
         texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(3, r), 0));
+}
+
+// a light's flags alone (texel 4's w: LT2_LIGHT_FLAG_*), without the rest of its row
+uint lt2_light_flags(uint row)
+{
+    return floatBitsToUint(texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(4, int(row)), 0).w);
 }
 
 Lt2LightMore lt2_light_more(uint row)

@@ -945,12 +945,18 @@ vec4 lt2_direct_base(ivec2 pixel, Lt2Receiver r, float alpha, out vec3 shine, ou
     shine = still_shine = vec3(0.0);
     if (!lt2_suns_full())
     {
-        direct = lt2_suns_shine(r, pixel, alpha, normal, v, shine);
         // (lane C's anchor, at a structure pixel anchored to its lightmap: the suns are in the lightmap, so their
-        // traced light comes in the anchor's ratio, the lightmap over the bake's light low-passed (which holds the
-        // suns by their baked visibility), never on top of it: their shadows' detail kept, their level and colour the
-        // lightmap's; 0 where the pixel is the lightmap alone. lt/lt2_still.glsl's "the anchor")
+        // traced light comes in the anchor's ratio, the lightmap (its incident shading in) over the bake's light
+        // low-passed (which holds the suns by their baked visibility), never on top of it: their shadows' detail kept,
+        // their level, colour and bump response the lightmap's; 0 where the pixel is the lightmap alone. Traced at the
+        // interpolated normal, as the low-pass is: the bump's response is the incident shading's, not theirs too.
+        // lt/lt2_still.glsl's "the anchor")
+        // (one call of the suns, its receiver's shaded normal chosen: the walk inlined once)
         vec4 anchor = lt2_fetch(LT2_IMAGE_OWN_STILL + 1, pixel);
+        Lt2Receiver lit = r;
+        if (anchor.a > 0.0)
+            lit.shaded = r.n;
+        direct = lt2_suns_shine(lit, pixel, alpha, normal, v, shine);
         if (anchor.a > 0.0)
             direct.rgb = max(anchor.rgb, vec3(0.0)) * lt2_luminance(direct.rgb);
     }

@@ -37,8 +37,16 @@ void main()
             vec2(own.full_corners.zw - own.full_corners.xy) - 1.0;
         ivec2 texel = ivec2(floor(vec2(pass.corners.xy) + (screen + 1.0) * 0.5 * vec2(pass.corners.zw -
             pass.corners.xy)));
-        lt2_receiver_smooth(clamp(texel, pass.rectangle.xy, pass.rectangle.zw - 1), r);
+        texel = clamp(texel, pass.rectangle.xy, pass.rectangle.zw - 1);
+        lt2_receiver_smooth(texel, r);
+        // (lane C's anchor under the pixel, as lt2_direct_base takes it: the suns at the interpolated normal in the
+        // anchor's ratio, never on top of the lightmap that holds them)
+        vec4 anchor = lt2_fetch(LT2_IMAGE_OWN_STILL + 1, texel);
+        if (anchor.a > 0.0)
+            r.shaded = r.n;
         suns = lt2_suns(r, pixel);
+        if (anchor.a > 0.0)
+            suns.rgb = max(anchor.rgb, vec3(0.0)) * lt2_luminance(suns.rgb);
     }
     imageStore(lt2_float_out[LT2_IMAGE_OWN_DIRECT], pixel, vec4(max(suns.rgb, vec3(0.0)), suns.a));
 }

@@ -974,9 +974,15 @@ static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, b
 						if (lightmap_vertices)
 						{
 							short const *uv = (short const *)(lightmap_vertices + vertex_index * 8 + 4);
+							unsigned int incident;
 
 							out->lightmap_uv[0] = uv[0];
 							out->lightmap_uv[1] = uv[1];
+							/* (its incident radiosity, the lightmap pass's
+							incident shading's: environment_lightmap_vertex_
+							compressed's first word) */
+							memcpy(&incident, lightmap_vertices + vertex_index * 8, sizeof(incident));
+							unpacked(incident, out->incident);
 						}
 						out->weight = 1.0f;
 					}
