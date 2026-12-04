@@ -51,7 +51,7 @@ void lt2_reflect_typical_begin()
 {
     uint thread = gl_LocalInvocationIndex;
     float sum = 0.0, count = 0.0;
-    for (uint slot = thread; slot < LT2_SCALE_RECORDS - LT2_SCALE_CUBE_MEANS; slot += 64u)
+    for (uint slot = thread; slot < LT2_SCALE_CUBE_SLOTS; slot += 64u)
     {
         float mean = uintBitsToFloat(lt2_buffers[LT2_SCALE_BUFFER].words[LT2_SCALE_CUBE_MEANS + slot]);
         if (mean > 0.0 && !isinf(mean) && !isnan(mean))
@@ -151,7 +151,7 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
     {
         // (an object's: its cube map's mean over the mean light about it, above)
         uint slot = material < LT2_SCALE_MATERIALS ? table.words[LT2_EVAL_WORDS(material) + LT2_EVAL_CUBE_SLOT] : 0u;
-        float cube = slot != 0u && slot < LT2_SCALE_RECORDS - LT2_SCALE_CUBE_MEANS ?
+        float cube = slot != 0u && slot < LT2_SCALE_CUBE_SLOTS ?
             uintBitsToFloat(lt2_buffers[LT2_SCALE_BUFFER].words[LT2_SCALE_CUBE_MEANS + slot]) : 0.0;
         lt2_reflect_scale_kind = cube > 0.0 ? LT2_REFLECT_SCALE_MODEL : LT2_REFLECT_SCALE_OBJECT_UNKNOWN;
         if (!(cube > 0.0))
