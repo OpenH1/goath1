@@ -379,6 +379,18 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 			"%d past %d lights, the longest %d; %d changes for the bake", lt2_lights.suns, lt2_lights.changing,
 			lt2_lights.top, lt2_lights.still_count, lt2_lights.cells_made, lt2_lights.cells_over, LT2_CELL_CAP,
 			lt2_lights.longest, lt2_lights.changed_count);
+		/* (the objects' glows summed: each one's owner, power, middle and
+		area, beside the eye) */
+		for (index = 0; index < lt2d.glow_count; index++)
+		{
+			const struct lt2_glow_in *glow = &lt2d.glows[index];
+
+			host_logf(HOST_LOG_INFO, "vulkan: lt2: glow %d: owner %u, power %.4g %.4g %.4g, at %.2f %.2f %.2f "
+				"(the eye at %.2f %.2f %.2f), area %.4g", index, glow->owner, (double)glow->power[0],
+				(double)glow->power[1], (double)glow->power[2], (double)glow->middle[0], (double)glow->middle[1],
+				(double)glow->middle[2], (double)input.camera[0], (double)input.camera[1], (double)input.camera[2],
+				(double)glow->area);
+		}
 		lt2d.said_at = frame->seconds;
 	}
 }
