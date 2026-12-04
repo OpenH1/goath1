@@ -186,8 +186,8 @@ struct host_render_replay_platform
 	display's encoding, the light past 1.0 kept) */
 	uint16_t *(*read_halves)(uint32_t target, uint32_t *width, uint32_t *height);
 	/* Debug (NULL: none): nonzero once the ray-traced lighting's bake is
-	whole for the scene played (made, or read from its cache): rt_frames'
-	"until_baked" ends a hold there */
+	whole for the scene played (made, or read from its cache) and nothing of
+	it is under way: rt_frames' "until_baked" ends a hold there */
 	int (*lt2_baked)(void);
 	/* Debug (NULL: none): the ray-traced lighting's settings read again
 	from the environment, without beginning its state again (rt_frames'

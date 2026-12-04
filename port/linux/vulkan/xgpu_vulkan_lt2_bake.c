@@ -1756,6 +1756,11 @@ int xgpu_vulkan_lt2_bake_ready(void)
 	return bake.ready_shown;
 }
 
+int xgpu_vulkan_lt2_bake_settled(void)
+{
+	return bake.state == LT2_BAKE_WHOLE && !bake.list_mode && !bake.loading;
+}
+
 void xgpu_vulkan_lt2_bake_changed(const float (*boxes)[2][3], int count)
 {
 	int index;

@@ -381,28 +381,37 @@ still, direct, movers and reflect views at exposure 1), `results.json` (every re
 ### Rerunning it
 
 The fast way (the replay mode): each level is recorded once, and lt2 is drawn again from the recording by the
-replay of any later build (lt2 is the host's renderer alone, so a recording made by an older build serves a newer
-one), with classic's pictures kept from the recording runs:
+replay of any later build whose game side is the same (lt2 is the host's renderer alone, so a lane's change of it
+needs no new recording), with classic's pictures kept from the recording runs:
 
 ```sh
-python3 tools/lt2_classic_drift.py record --build <ref> [--quick]   # once (again only when the game's side changes)
+python3 tools/lt2_classic_drift.py record --build <ref> [--quick]   # once per game side (below)
 python3 tools/lt2_classic_drift.py measure --build <ref> --quick --out DIR   # a50_base_in, b30_door_in, c10_facility
 python3 tools/lt2_classic_drift.py measure --build <ref> --out DIR           # all ten scenes
 ```
 
+The recordings are kept by key, `~/goat-rig/scratch/lt2-drift-replay/rec/<level>@<key>`: the build's game side
+hashed as `tools/rt2_bench.py` keys its recordings (`rt2_bench_hosts.game_key`: every file but the replay side's and
+the known non-render areas'), and this tool's staging. A build whose game sends the renderer something else (#1743's
+vertex flags, say) has another key, and `measure` refuses it until `record --build` has made its recordings; a
+stale recording is never replayed (`--recorded <key>` takes another key's, said in the output, for a deliberate
+check).
+
 `record` plays each level's classic and lt2 runs on omarchy as `all` does, with `HALO_RENDER_RECORD` and
-`HALO_RENDER_MARKS=1` (`~/goat-rig/scratch/lt2-drift-replay/rec/<level>`), keeps the game's own pictures of the
+`HALO_RENDER_MARKS=1`, keeps the game's own pictures of the
 shots and finds each shot's frame in the recordings (the replay's `info` names the frames the game read a picture
-back in: `target_reads`). `measure --build` builds the ref's replay and draws each scene's frame from the lt2
-recording: lt2 as players see it (every frame from the BSP's switch played whole, so the exposure adapts as in the
-game), and the raw views (none, vis, still, direct, movers, reflect: `HALO_TONE_MAP_SKIP=1`, the replay's
-`debug.screenshot_halves`, and `rt_frames`' `"halves"`, the back buffer's half floats), then measures them against
-the kept classic pictures exactly as `measure` does (results.json, table.md, the pictures), each scene's
-`views_check` saying the replay's build, frame and bake. The bake is read from a cache per build
-(`~/goat-rig/scratch/lt2-drift-replay/bake/<key>`, the key a hash of the files that drive the bake but are not in
-its own key: `BAKE_SOURCES`); a level whose bakes are not there yet is baked first by holding each BSP's first
-camera until the bake is whole (`rt_frames`' `"until_baked"`), once per key: no warm runs. The ref must hold the
-replay mode's hooks (#this PR).
+back in: `target_reads`). `measure --build` builds the ref's replay and draws each scene in one play of the lt2
+recording (three at once, goat-rig's picture slots, on omarchy's Radeon): its frame as players see it, every frame
+from the BSP's switch played whole so that the exposure adapts as in the game, then that frame held (the world
+still) while the raw views (none, vis, still, direct, movers, reflect) are switched in, 16 plays each, as half
+floats (`HALO_TONE_MAP_SKIP=1`, the replay's `debug.screenshot_halves`; `rt_frames`' `"switch_env"` and
+`"halves"`, docs/replay_protocol.md). It measures them against the kept classic pictures exactly as `measure`
+does (results.json, table.md, the pictures), each scene's `views_check` giving the replay's build, frame, whether
+the bake was whole and settled there, and the replayed lt2 against the game's own picture of that frame. The bake
+is read from a cache per build (`~/goat-rig/scratch/lt2-drift-replay/bake/<key>`, the key a hash of the files that
+drive the bake but are not in its own key: `BAKE_SOURCES`); a level whose bakes are not there yet is baked first
+by holding each camera's frame until nothing of the bake is under way (`rt_frames`' `"until_baked"`), once per key:
+no warm runs. The ref must hold the replay mode's hooks (the replay's and `xgpu_vulkan_stream.c`'s, PR below).
 
 The old way, every variant a game run:
 

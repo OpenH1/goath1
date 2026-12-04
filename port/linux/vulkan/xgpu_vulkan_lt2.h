@@ -429,6 +429,10 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame);
 /* 1 once the bake is whole for the map's structure (its readers read
 nothing before) */
 int xgpu_vulkan_lt2_bake_ready(void);
+/* (debug: the replay's rt_frames "until_baked") 1 once the bake is whole
+and nothing of it is under way: no bake begun again (other lamps, the
+sky), no boxes baked again, no file being read */
+int xgpu_vulkan_lt2_bake_settled(void);
 /* 1 where the frame's scene has a structure the bake takes (a lattice: a
 structure instance at the world's place with lightmapped triangles), 0
 none (the menu's sky box): then lt2 has no still light anywhere, and an
