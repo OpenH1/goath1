@@ -54,6 +54,7 @@ def _alike(output):
     assert match, f"the demo's playback did not end\n{output[-4000:]}"
     assert not match.group(5), match.group(0)
     assert int(match.group(4)) > 0, match.group(0)
+    print(match.group(0), f"({len(STARTED.findall(output))} ragdolls started)")
     return match
 
 
