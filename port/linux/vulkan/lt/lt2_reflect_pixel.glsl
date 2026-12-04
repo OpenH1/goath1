@@ -170,17 +170,53 @@ vec3 lt2_reflect_anchor_traced = vec3(0.0);
 uint lt2_reflect_anchor_material = LT2_SCALE_NONE;
 bool lt2_reflect_full = false;
 
+// A model's reflection in classic (rasterizer_xbox_models.c, its v1) is scaled by two things the material pass's albedo
+// does not hold (it takes the record's v1 alone: material_draw.frag): the object's reflection tint (object_lights.c's
+// build_distant_lights: from the lightmap's colour under the object, L, and its diffuse colour, D, in Halo's gamma,
+// rgb clamp(3 D + 0.5) clamp(2 L + 0.25), brightness clamp(1.5 brightness(L) + 0.25): in a dark place a fraction of
+// the cube's light, the cube being no level's light) and its distance fade (reflection_fraction: 1 nearer than the
+// shader's falloff distance, 0 past its cutoff, by the camera's forward distance). Here L and D are the object's
+// still light at the pixel, lane G's (its probes held to the lightmaps under them), in Halo's gamma; the distance
+// the pixel's, not the object's centroid's. The factor, linear: (tint.rgb tint.a fade)^2.2
+#define LT2_EVAL_ENVIRONMENT_ON_MODEL (1u << 14)
+#define LT2_EVAL_MODEL_FALLOFF 16u
+#define LT2_EVAL_MODEL_CUTOFF 17u
+
+vec3 lt2_reflect_model_tint(uint at, Lt2Vis seen, ivec2 light_pixel, vec3 p, vec3 view)
+{
+    float fade = 1.0, cutoff = uintBitsToFloat(table.words[at + LT2_EVAL_MODEL_CUTOFF]);
+    float falloff = uintBitsToFloat(table.words[at + LT2_EVAL_MODEL_FALLOFF]);
+    if (cutoff != 0.0 && abs(falloff - cutoff) > 1.0e-6)
+        fade = clamp((dot(p - pass.camera[0].xyz, view) - cutoff) / (falloff - cutoff), 0.0, 1.0);
+    vec3 tint = vec3(1.0);
+    float brightness = 1.0;
+    if (seen.kind != LT2_VIS_KIND_NONE && seen.kind != LT2_VIS_KIND_STRUCTURE)
+    {
+        vec3 light = pow(clamp(lt2_fetch(LT2_IMAGE_MOVERS, light_pixel).rgb, 0.0, 1.0), vec3(1.0 / 2.2));
+        tint = clamp(3.0 * light + 0.5, 0.0, 1.0) * clamp(2.0 * light + 0.25, 0.0, 1.0);
+        brightness = clamp(1.5 * dot(light, vec3(0.299, 0.587, 0.114)) + 0.25, 0.0, 1.0);
+    }
+    vec3 factor = pow(clamp(tint * brightness * fade, 0.0, 1.0), vec3(2.2));
+    return any(isnan(factor)) ? vec3(1.0) : factor;
+}
+
 // the anchored reflection along l (normal the shaded normal) of a material, traced the traced radiance per unit of the
-// albedo: classic's term (the trace's, its ratio the anchor kernel's), or at the output's resolution classic's term by
-// the ratio against the surface's mean at the lighting's pixel light_pixel (classic's alone where none is known); false
-// where the material has no cube map in the atlas
-bool lt2_reflect_anchored(uint material, ivec2 light_pixel, vec3 normal, vec3 l, vec3 traced, out vec3 radiance)
+// albedo, its vis seen, its point p: classic's term (the trace's, its ratio the anchor kernel's), or at the output's
+// resolution classic's term by the ratio against the surface's mean at the lighting's pixel light_pixel (classic's
+// alone where none is known); false where the material has no cube map in the atlas
+bool lt2_reflect_anchored(uint material, Lt2Vis seen, ivec2 light_pixel, vec3 p, vec3 normal, vec3 l, vec3 traced,
+    out vec3 radiance)
 {
     radiance = traced;
     vec3 view = normalize(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz));
     vec3 classic;
     if (!lt2_scale_classic_at(material, l, normal, view, classic))
         return false;
+    // (a model's: classic scaled its reflection's tint and brightness, the draw's v1, by what the material pass's albedo
+    // leaves out (the record's v1 alone: material_draw.frag), the object's reflection tint and the distance fade)
+    uint at = LT2_EVAL_WORDS(material), bits = table.words[at + 1u];
+    if ((bits & 15u) == LT2_EVAL_CLASS_MODEL && (bits & LT2_EVAL_ENVIRONMENT_ON_MODEL) == 0u)
+        classic *= lt2_reflect_model_tint(at, seen, light_pixel, p, view);
     lt2_reflect_anchor_classic = classic;
     lt2_reflect_anchor_traced = max(traced, vec3(0.0));
     lt2_reflect_anchor_material = material;
@@ -251,7 +287,7 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
     // where it sets one, is the maintainer's and taken as it is. scale out: the lift taken, for the views)
     vec3 radiance;
     if (scale == derived && (flags & LT2_REFLECT_ANCHOR) != 0u && seen.kind != LT2_VIS_KIND_NONE &&
-        lt2_reflect_anchored(material, r.light_pixel, normal, l, traced, radiance))
+        lt2_reflect_anchored(material, seen, r.light_pixel, r.p, normal, l, traced, radiance))
         lt2_reflect_scale_kind = LT2_REFLECT_SCALE_ANCHORED;
     else
         radiance = scale == derived ? lt2_reflect_scaled(traced, scale, lt2_reflect_scale_ceiling(material)) :
