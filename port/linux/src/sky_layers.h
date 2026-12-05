@@ -8,7 +8,9 @@ the bitmap's own colours, and the planet, a lit sphere from the sprite's own
 surface (sky_planet.c), when the sky first draws them. The tags' side, which finds the bitmaps,
 is port/linux/game/galaxy_sky.c; they are drawn while a menu screen declares
 sky="galaxy" sky-layers="baked". Without HALO_VULKAN, or with the setting
-display.menu_galaxy "off", nothing is registered and the bitmaps are drawn.
+galaxy_image_wanted false (display.menu_galaxy "off", or "auto" on a GPU
+that is not a discrete one: galaxy_image.h), nothing is registered and the
+bitmaps are drawn.
 */
 
 #ifndef SKY_LAYERS_H
@@ -25,8 +27,13 @@ enum
 	SKY_LAYER_COUNT
 };
 
-/* the baked images registered in the layers' bitmaps' places */
-void sky_layers_register(void);
+/* the baked images registered in the layers' bitmaps' places, the stars'
+tile sized for a view of view_height lines (sky_layers_stars_size) */
+void sky_layers_register(long view_height);
+/* the stars' tile's size for a view of this many lines, and the registered
+one's (0: none) */
+unsigned long sky_layers_stars_size(long view_height);
+unsigned long sky_layers_registered_stars_size(void);
 void sky_layers_forget(void);
 /* the image for a texture whose data word is data (described by
 description), and its levels, or 0 */

@@ -8606,6 +8606,8 @@ static void stream_initialize(void *context, struct xgpu_stream_capabilities *ca
 	capabilities->ray_reconstruction = stream.capabilities.ray_reconstruction != 0;
 	capabilities->rt_budget = (uint8_t)(stream.capabilities.rt_budget / 8 > 255 ? 255 : stream.capabilities.rt_budget / 8);
 	snprintf(capabilities->device, sizeof(capabilities->device), "%s", stream.capabilities.device);
+	/* (display.menu_galaxy "auto": the galaxy live on a discrete GPU) */
+	capabilities->discrete_gpu = stream.capabilities.discrete_gpu != 0;
 }
 
 /* GPUS: the devices display.gpu could choose (xgpu_vulkan.c's physical_choose) */

@@ -49,6 +49,14 @@ static int layers_declared;
 /* the main view's heading, kept from its last frame (galaxy_sky_camera) */
 static float galaxy_yaw;
 static int galaxy_yaw_seen;
+/* the view's lines the images were sized for (galaxy_sky_view_lines) */
+static long galaxy_lines;
+
+/* the display's lines: the camera's window is in the game's 480 */
+static long galaxy_sky_view_lines(void)
+{
+	return (long)(480.0f * halo_screen_pixel_scale() + 0.5f);
+}
 
 static void galaxy_sky_reset(void)
 {
@@ -106,9 +114,11 @@ void galaxy_sky_tags_loaded(void)
 	the pixels when first drawn, and its header's data word is their
 	base_address, as hud_hires_tags.c reads it) */
 	galaxy_group = group;
-	/* (the display's lines: the camera's window is in the game's 480) */
-	galaxy_image_register((long)(480.0f * halo_screen_pixel_scale() + 0.5f));
-	sky_layers_register();
+	/* (sized from the screen's lines, and again when they change:
+	galaxy_sky_begin_frame) */
+	galaxy_lines = galaxy_sky_view_lines();
+	galaxy_image_register(galaxy_lines);
+	sky_layers_register(galaxy_lines);
 }
 
 unsigned long galaxy_sky_data(void)
@@ -138,6 +148,24 @@ void galaxy_sky_begin_frame(void)
 {
 	/* (from the first view drawn, so the turn starts at the menu's first
 	heading; nothing drawn while no screen shows it) */
+	if (galaxy_group != NONE)
+	{
+		long lines = galaxy_sky_view_lines();
+
+		/* (the screen's size changed: the images sized again, when that
+		changes their size) */
+		if (lines != galaxy_lines)
+		{
+			galaxy_lines = lines;
+			if (galaxy_image_registered_scale() && galaxy_image_scale(lines) != galaxy_image_registered_scale())
+				galaxy_image_register(lines);
+			if (sky_layers_registered_stars_size() &&
+				sky_layers_stars_size(lines) != sky_layers_registered_stars_size())
+			{
+				sky_layers_register(lines);
+			}
+		}
+	}
 	if (galaxy_yaw_seen && galaxy_declared)
 		galaxy_image_frame(galaxy_yaw);
 }

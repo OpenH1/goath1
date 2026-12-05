@@ -644,17 +644,21 @@ static const struct config_setting config_settings[] =
 		"safe area." },
 	{ "display.menu_galaxy", _config_string, "\"off\"", "HALO_MENU_GALAXY", _environment_value, _platform_all,
 		"The menus' galaxy sky (a screen's sky=\"galaxy\", docs/menu_screens.md),\n"
-		"Vulkan only: \"auto\" or \"stored\" draws it again over a second's frames\n"
-		"as the camera turns; \"live\" draws it whole each time; \"off\" keeps\n"
-		"ui.map's original bitmap. Other renderers keep it." },
+		"Vulkan only, sized from the screen: \"live\" draws it whole each\n"
+		"time the camera's turn shows; \"auto\" draws it live on a discrete GPU\n"
+		"and keeps ui.map's original bitmap on any other (\"stored\", its old\n"
+		"name, is \"auto\"); \"off\" (the default) keeps the bitmap, the stock\n"
+		"menu. Other renderers keep it." },
 	{ "display.menu_stars_brightness", _config_real, "1.0", "HALO_MENU_STARS_BRIGHTNESS", _environment_value,
 		_platform_all,
 		"With display.menu_galaxy: the menu sky's baked stars and the galaxy's\n"
-		"point stars this many times as bright, 1.0 (as the original) to 4.0." },
+		"point stars this many times as bright, 1.0 (as the original, the\n"
+		"default) to 4.0; 1.5 shows the star field on a dark screen." },
 	{ "display.menu_planet_bump", _config_real, "0.0", "HALO_MENU_PLANET_BUMP", _environment_value,
 		_platform_all,
 		"With display.menu_galaxy: the menu planet's surface relief, from its\n"
-		"own texture's fine detail, 0.0 (none, as the original) to 2.0." },
+		"own texture's fine detail, 0.0 (none, as the original, the default)\n"
+		"to 2.0; 0.5 shows it without crinkling the surface." },
 	{ "display.menu_pins", _config_string, "\"\"", "HALO_MENU_PINS", _environment_value, _platform_all,
 		"The rows pinned in GOAT Settings (display.goat_menus), its PINNED tab's:\n"
 		"their ids (\"<page>:<key>\") split by spaces, in the order pinned. R3,\n"

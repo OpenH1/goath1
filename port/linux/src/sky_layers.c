@@ -31,6 +31,7 @@ the game has loaded it (sky_planet.c), with display.menu_planet_bump's relief
 #include "sky_layers.h"
 #include "sky_planet.h"
 #include "../game/galaxy_sky.h" /* port: port/linux/game/galaxy_sky.c */
+#include "galaxy_image.h"
 #include "platform.h"
 #include "port_config.h"
 #include "xgpu.h"
@@ -46,8 +47,14 @@ the game has loaded it (sky_planet.c), with display.menu_planet_bump's relief
 /* the tiles' sizes: finer than the originals' (128, 256 and 64), as the sky
 magnifies them */
 #define NEBULA_SIZE 256
-#define STARS_SIZE 512
 #define MASK_SIZE 256
+/* the stars' tile: 512 on a 1080-line view, and in proportion past it (the
+next power of two), so a star stays as fine as the screen's pixels as the
+galaxy's strip does (galaxy_image_scale); the mask is a soft cloud, as fine
+at 256 on any screen */
+#define STARS_SIZE 512
+#define STARS_SIZE_LINES 1080
+#define STARS_SIZE_MOST 2048
 
 /* the prototype's fitted values (Galaxy-3D runs/layers-u.json) */
 #define STAR_CELLS 48
@@ -82,6 +89,9 @@ static struct
 	/* baked once, kept, as a deleted image's last frames may still read its
 	pixels (the stars baked again for another brightness) */
 	unsigned char *pixels[SKY_LAYER_COUNT];
+	/* a layer's pixels of another size, kept until the next size's bake
+	for the same reason */
+	unsigned char *retired;
 	unsigned long size[SKY_LAYER_COUNT];
 	unsigned long levels[SKY_LAYER_COUNT];
 	unsigned int image[SKY_LAYER_COUNT];
@@ -237,6 +247,14 @@ static unsigned char *layer_pixels(int which, unsigned long size)
 {
 	unsigned long largest;
 
+	/* (the stars for another screen size: the last pixels retired, as an
+	image deleted frames ago may still read them, and the one before let go) */
+	if (layers.pixels[which] && layers.size[which] != size)
+	{
+		free(layers.retired);
+		layers.retired = layers.pixels[which];
+		layers.pixels[which] = NULL;
+	}
 	if (!layers.pixels[which])
 		layers.pixels[which] = malloc(size * size * 4);
 	layers.size[which] = size;
@@ -247,9 +265,9 @@ static unsigned char *layer_pixels(int which, unsigned long size)
 }
 
 /* the stars or the mask */
-static int layer_bake(int which)
+static int layer_bake(int which, unsigned long size)
 {
-	unsigned long size = which == SKY_LAYER_STARS ? STARS_SIZE : MASK_SIZE, x, y;
+	unsigned long x, y;
 	unsigned char *pixels = layer_pixels(which, size);
 	float gain = stars_brightness();
 
@@ -493,29 +511,47 @@ void sky_layers_forget(void)
 #endif
 }
 
-void sky_layers_register(void)
+unsigned long sky_layers_stars_size(long view_height)
+{
+	unsigned long size = STARS_SIZE;
+
+	while (size < STARS_SIZE_MOST && (long)size * STARS_SIZE_LINES < STARS_SIZE * view_height)
+		size <<= 1;
+	return size;
+}
+
+unsigned long sky_layers_registered_stars_size(void)
 {
 #ifdef HALO_VULKAN
-	unsigned long started = GetTickCount();
+	return layers.registered && layers.pixels[SKY_LAYER_STARS] ? layers.size[SKY_LAYER_STARS] : 0;
+#else
+	return 0;
+#endif
+}
+
+void sky_layers_register(long view_height)
+{
+#ifdef HALO_VULKAN
+	unsigned long started = GetTickCount(), stars = sky_layers_stars_size(view_height);
 	int which;
 
 	sky_layers_forget();
-	if (!strcmp(config_string("display.menu_galaxy"), "off"))
+	if (!galaxy_image_wanted())
 		return;
-	/* (baked once; the stars again for another brightness) */
-	if ((!layers.pixels[SKY_LAYER_STARS] || layers.stars_gain != stars_brightness()) &&
-		!layer_bake(SKY_LAYER_STARS))
+	/* (baked once; the stars again for another brightness or screen size) */
+	if ((!layers.pixels[SKY_LAYER_STARS] || layers.stars_gain != stars_brightness() ||
+		layers.size[SKY_LAYER_STARS] != stars) && !layer_bake(SKY_LAYER_STARS, stars))
 	{
 		platform_log("sky layers: no memory for the baked layers: the original bitmaps are drawn");
 		return;
 	}
-	if (!layers.pixels[SKY_LAYER_MASK] && !layer_bake(SKY_LAYER_MASK))
+	if (!layers.pixels[SKY_LAYER_MASK] && !layer_bake(SKY_LAYER_MASK, MASK_SIZE))
 	{
 		platform_log("sky layers: no memory for the baked layers: the original bitmaps are drawn");
 		return;
 	}
-	platform_log("sky layers: stars %d (brightness %.2f) and mask %d ready in %lu ms", STARS_SIZE,
-		(double)layers.stars_gain, MASK_SIZE, GetTickCount() - started);
+	platform_log("sky layers: stars %lu (brightness %.2f, a %ld-line view) and mask %d ready in %lu ms", stars,
+		(double)layers.stars_gain, view_height, MASK_SIZE, GetTickCount() - started);
 	/* (the planet baked again, when next drawn, for another bump) */
 	if (layers.planet_baked && layers.planet_bump != planet_bump())
 		layers.planet_baked = 0;
@@ -526,6 +562,8 @@ void sky_layers_register(void)
 				layers.levels[which], XGPU_IMAGE_RGBA, FALSE);
 	layers.registered = 1;
 	xgpu_texture_replacements_changed();
+#else
+	(void)view_height;
 #endif
 }
 

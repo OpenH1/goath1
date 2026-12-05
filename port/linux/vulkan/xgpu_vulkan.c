@@ -16023,6 +16023,10 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	HALO_VULKAN_NO_DLSS) */
 	vk.capabilities.dlss_gpu = vk.properties.vendorID == 0x10de && !getenv("HALO_VULKAN_NO_DLSS");
 #endif
+	/* (display.menu_galaxy "auto": the menu galaxy live on a discrete GPU,
+	whose whole image costs about a millisecond; the map's bitmap on an
+	integrated one, a phone's, or a virtual or CPU device) */
+	vk.capabilities.discrete_gpu = vk.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
 	if (vk.properties.vendorID == 0x10de && xgpu_vulkan_dlss_load())
 	{
 		struct xgpu_vulkan_dlss_device device;

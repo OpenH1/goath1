@@ -124,6 +124,10 @@ struct xgpu_backend_capabilities
 	display.temporal_aa technique, by a sequence of its guide's length
 	(port/linux/game/motion_vectors.c) */
 	BOOL ray_reconstruction;
+	/* the GPU a discrete one (Vulkan's device type): display.menu_galaxy
+	"auto" draws the menu galaxy live on one, and the map's bitmap on an
+	integrated, a phone's, a virtual or a CPU one (galaxy_image.c) */
+	BOOL discrete_gpu;
 };
 
 extern struct xgpu_backend_capabilities xgpu_backend_capabilities;

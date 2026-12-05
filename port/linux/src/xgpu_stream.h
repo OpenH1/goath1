@@ -601,7 +601,11 @@ struct xgpu_stream_capabilities
 	uint8_t ray_reconstruction;
 	/* the GPU, its API and driver, in a few words (a report's:
 	port/linux/src/report.c), NUL terminated */
-	char device[96];
+	char device[95];
+	/* the GPU a discrete one (xgpu_backend_capabilities' discrete_gpu:
+	display.menu_galaxy "auto" draws the galaxy live there; the device's
+	last byte it was, always its NUL, so 0 from an older host) */
+	uint8_t discrete_gpu;
 };
 
 /* GPUS' answer: the usable devices the backend found as it started, in

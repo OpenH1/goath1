@@ -12,6 +12,7 @@ leave the map bitmap alone.
 #include "embedded_assets.h"
 #include "platform.h"
 #include "port_config.h"
+#include "xgpu_backend.h"
 #include "xgpu_galaxy.h"
 #include "xgpu_images.h"
 
@@ -29,6 +30,16 @@ galaxy's turn, in pixels (609 measured from the rows, with room): the turn
 is applied in steps that move it half a pixel, so the image is drawn again
 only when a change would show */
 #define GALAXY_TURN_PIXELS 640.0f
+/* the view's lines each step of the strip's scale serves: the menu camera's
+window magnifies the 1x strip about 3 times on a 1080-line screen
+(galaxy_cam1's note), so a strip of scale lines / 540 has a texel to each 1.5
+of the screen's pixels (2x at 1080, 3x at 1440, 4x at 2160). The particles'
+sizes grow with the scale, so a finer strip (lines / 360, a texel a pixel)
+looks the same and costs half again to twice as much; never under 2 (the
+strip's old least), never over 16 (a 16384-texel strip) */
+#define GALAXY_LINES_PER_SCALE 540
+#define GALAXY_SCALE_LEAST 2
+#define GALAXY_SCALE_MOST 16
 
 /* The p6 fit for the 1024 by 256 reference strip.  cx, cy, scale and the
 pixel sigmas are multiplied by the chosen strip scale below. */
@@ -53,7 +64,9 @@ static struct
 	unsigned int image;
 	unsigned long levels;
 	float yaw_last, turned, applied;
-	int yaw_set, chosen_said;
+	int yaw_set, chosen_said, wanted_said;
+	/* the image's scale (galaxy_image_scale) */
+	int scale;
 } galaxy;
 
 #ifdef HALO_VULKAN
@@ -164,17 +177,37 @@ static int galaxy_rows_read(void)
 	return 1;
 }
 
-static uint32_t galaxy_mode(void)
-{
-	char const *value = config_string("display.menu_galaxy");
-
-	return !strcmp(value, "live") ? XGPU_GALAXY_LIVE : !strcmp(value, "stored") ? XGPU_GALAXY_STORED :
-		XGPU_GALAXY_AUTO;
-}
 #endif
+
+int galaxy_image_wanted(void)
+{
+#ifdef HALO_VULKAN
+	char const *value = config_string("display.menu_galaxy");
+	int wanted;
+
+	if (!strcmp(value, "off"))
+		return 0;
+	if (!strcmp(value, "live"))
+		return 1;
+	/* ("auto", and "stored", the mode that drew the image again over a
+	second's frames, now auto's: live where a discrete GPU affords it each
+	frame, about a millisecond, else the original bitmap rather than a
+	galaxy that jumps as the camera turns) */
+	wanted = xgpu_backend_capabilities.discrete_gpu != 0;
+	if (!galaxy.wanted_said)
+		platform_log("galaxy: display.menu_galaxy \"%s\": %s", value, wanted ?
+			"a discrete GPU, the galaxy drawn live" : "not a discrete GPU, the original bitmap drawn");
+	galaxy.wanted_said = 1;
+	return wanted;
+#else
+	return 0;
+#endif
+}
 
 void galaxy_image_forget(void)
 {
+	int wanted_said = galaxy.wanted_said;
+
 #ifdef HALO_VULKAN
 	if (galaxy.image)
 	{
@@ -184,28 +217,49 @@ void galaxy_image_forget(void)
 	free(galaxy.rows);
 #endif
 	memset(&galaxy, 0, sizeof(galaxy));
+	/* (the choice said once a run) */
+	galaxy.wanted_said = wanted_said;
+}
+
+int galaxy_image_scale(long view_height)
+{
+	long scale = (view_height + GALAXY_LINES_PER_SCALE - 1) / GALAXY_LINES_PER_SCALE;
+
+	return scale < GALAXY_SCALE_LEAST ? GALAXY_SCALE_LEAST : scale > GALAXY_SCALE_MOST ? GALAXY_SCALE_MOST :
+		(int)scale;
+}
+
+int galaxy_image_registered_scale(void)
+{
+	return galaxy.image ? galaxy.scale : 0;
 }
 
 void galaxy_image_register(long view_height)
 {
 #ifdef HALO_VULKAN
-	float scale;
+	float scale, yaw_last = galaxy.yaw_last, turned = galaxy.turned;
+	int yaw_set = galaxy.yaw_set;
 	long largest;
 
 	galaxy_image_forget();
-	if (!strcmp(config_string("display.menu_galaxy"), "off"))
+	if (!galaxy_image_wanted())
 		return;
+	/* (the turn so far kept: a new map's was let go by galaxy_sky_reset) */
+	galaxy.yaw_last = yaw_last;
+	galaxy.turned = turned;
+	galaxy.applied = GALAXY_DRIFT * turned;
+	galaxy.yaw_set = yaw_set;
 	if (!galaxy_rows_read())
 	{
 		platform_log("galaxy: the particle rows cannot be read: the original bitmap is drawn");
 		return;
 	}
-	/* (the strip at 2x, or 4x past a 1600-pixel view, so its stars stay
-	finer than the view's pixels) */
-	scale = view_height > 1600 ? 4.0f : 2.0f;
+	/* (the strip as fine as the view's pixels, so its stars stay sharp) */
+	galaxy.scale = galaxy_image_scale(view_height);
+	scale = (float)galaxy.scale;
 	galaxy.block.magic = XGPU_GALAXY_MAGIC;
 	galaxy.block.version = XGPU_GALAXY_VERSION;
-	galaxy.block.mode = galaxy_mode();
+	galaxy.block.mode = XGPU_GALAXY_LIVE;
 	memcpy(galaxy.block.cam0, galaxy_cam0, sizeof(galaxy.block.cam0));
 	memcpy(galaxy.block.cam1, galaxy_cam1, sizeof(galaxy.block.cam1));
 	memcpy(galaxy.block.fit, galaxy_fit, sizeof(galaxy.block.fit));
@@ -230,14 +284,13 @@ void galaxy_image_register(long view_height)
 	if (!galaxy.image)
 	{
 		platform_log("galaxy: no image for the particle sky: the original bitmap is drawn");
-		free(galaxy.rows);
-		memset(&galaxy, 0, sizeof(galaxy));
+		galaxy_image_forget();
 		return;
 	}
 	xgpu_texture_replacements_changed();
-	platform_log("galaxy: %lu particles at %lux%lu in place of the sky's galaxy bitmap (%s)",
-		(unsigned long)galaxy.block.instance_count, (unsigned long)galaxy.block.fit[0], (unsigned long)galaxy.block.fit[1],
-		config_string("display.menu_galaxy"));
+	platform_log("galaxy: %lu particles at %lux%lu (%dx, a %ld-line view) in place of the sky's galaxy bitmap, "
+		"drawn live", (unsigned long)galaxy.block.instance_count, (unsigned long)galaxy.block.fit[0],
+		(unsigned long)galaxy.block.fit[1], galaxy.scale, view_height);
 #else
 	(void)view_height;
 #endif
@@ -269,7 +322,6 @@ void galaxy_image_frame(float yaw)
 		(galaxy.block.cam0[2] / galaxy_cam0[2]) >= 0.5f)
 		galaxy.applied = GALAXY_DRIFT * galaxy.turned;
 	galaxy.block.cam1[2] = galaxy.applied;
-	galaxy.block.mode = galaxy_mode();
 	galaxy.block.frame++;
 	xgpu_image_changed(galaxy.image);
 #else

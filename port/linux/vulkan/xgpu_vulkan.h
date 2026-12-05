@@ -303,6 +303,9 @@ struct xgpu_vulkan_capabilities
 	/* the ray-traced scene's render geometry's budget (MB) by the GPU's
 	class: its type and device-local memory (0 without ray queries) */
 	int rt_budget;
+	/* the device a discrete GPU (display.menu_galaxy "auto": the menu
+	galaxy drawn live on one) */
+	int discrete_gpu;
 	/* the device, its Vulkan version and driver, in a few words (a
 	report's: port/linux/src/report.c) */
 	char device[96];

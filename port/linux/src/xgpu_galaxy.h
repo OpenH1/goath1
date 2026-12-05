@@ -17,11 +17,12 @@ plain, fixed-width guest memory: the host never follows a native pointer.
 which has no xgpu_images.h */
 #define XGPU_GALAXY_IMAGE_FORMAT 1u
 
+/* the block's mode: the image drawn whole whenever the block changes (the
+stored mode's 2 and auto's 3, which drew it again over many frames, are
+gone: a host draws every mode live) */
 enum
 {
 	XGPU_GALAXY_LIVE = 1,
-	XGPU_GALAXY_STORED = 2,
-	XGPU_GALAXY_AUTO = 3,
 };
 
 struct xgpu_galaxy_block

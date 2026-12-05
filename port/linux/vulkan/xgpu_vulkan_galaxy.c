@@ -18,15 +18,10 @@ early buffer and has no access to the core's current targets or pass state.
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #define GALAXY_MAXIMUM_ROWS 2000000u
 #define GALAXY_MAXIMUM_WIDTH 8192u
 #define GALAXY_MAXIMUM_HEIGHT 2048u
-/* A stored image is drawn again over this many frames, each a 32nd of both
-passes' rows, so no frame takes more than a small, even share. */
-#define GALAXY_STORED_CHUNKS 32u
-#define GALAXY_STORED_PERIOD 1.0
 /* The wide particles (a sigma past GALAXY_SPLIT pixels: 6% of them, but 94%
 of the pixels drawn) go to an image GALAXY_COARSE times smaller each way,
 which the resolve adds back filtered: smooth at a sigma of 3 of its pixels. */
@@ -50,11 +45,10 @@ struct galaxy_entry
 	VkImageView output_level_zero;
 	VkDescriptorPool pool;
 	VkDescriptorSet resolve_set;
-	uint32_t words[20], pending_words[20], pending_rows_serial, chunk;
+	uint32_t words[20], drawn_rows_serial;
 	/* each row's width (its first vector's w), ascending as the buffer holds them */
 	float *widths;
 	uint64_t last_used;
-	double next_stored;
 	int output_valid;
 };
 struct galaxy_garbage
@@ -97,25 +91,17 @@ static struct
 	struct galaxy_garbage *garbage;
 	uint64_t frame;
 	int bad_said, failed_said;
-	/* debug.pass_times: each draw's GPU time, by kind (0 the whole image, 1 a
-	stored slice), read back a few draws later without waiting */
+	/* debug.pass_times: each draw's GPU time, read back a few draws later
+	without waiting */
 	VkQueryPool times;
 	float timestamp_period;
-	uint32_t times_next, times_kind[GALAXY_TIMES_SLOTS], times_rows[GALAXY_TIMES_SLOTS];
+	uint32_t times_next, times_rows[GALAXY_TIMES_SLOTS];
 	int times_written[GALAXY_TIMES_SLOTS], times_failed;
-	double times_sum[2];
-	uint32_t times_count[2], times_rows_last[2];
-	int times_said[2];
+	double times_sum;
+	uint32_t times_count, times_rows_last;
+	int times_said;
 	uint64_t times_frame[GALAXY_TIMES_SLOTS];
 } galaxy;
-
-static double galaxy_seconds(void)
-{
-	struct timespec now;
-
-	clock_gettime(CLOCK_MONOTONIC, &now);
-	return (double)now.tv_sec + (double)now.tv_nsec * 1.0e-9;
-}
 
 static uint32_t galaxy_levels(uint32_t width, uint32_t height)
 {
@@ -562,8 +548,6 @@ static void galaxy_viewport(VkCommandBuffer commands, uint32_t width, uint32_t h
 	galaxy.vkCmdSetScissor(commands, 0, 1, &scissor);
 }
 
-/* Draw rows [first, first + count).  The words are copied at the start of a
-stored cycle, so every slice uses the same camera and tone state. */
 /* A pass's particle width, as the vertex shader works it out (the detail's
 widening and the floor and ceiling): it rises with the row's width. */
 static float galaxy_drawn_width(const float block[20], float width)
@@ -599,38 +583,28 @@ static uint32_t galaxy_rows_past(const struct galaxy_entry *entry, const float b
 }
 
 /* Each pass's rows in a draw: the narrow ones' range at the end, the wide
-ones' at the start, each cut into the cycle's chunks (one for a whole image). */
-static void galaxy_ranges(const struct galaxy_entry *entry, const uint32_t words[20], uint32_t chunk, uint32_t chunks,
-	uint32_t first[2], uint32_t count[2])
+ones' at the start. */
+static void galaxy_ranges(const struct galaxy_entry *entry, const uint32_t words[20], uint32_t first[2],
+	uint32_t count[2])
 {
 	float block[20];
-	uint32_t start[2], end[2], pass;
 
 	memcpy(block, words, sizeof(block));
-	start[0] = entry->widths ? galaxy_rows_past(entry, block, GALAXY_SPLIT * (1.0f + GALAXY_SPLIT_MARGIN)) : 0;
-	end[0] = entry->row_count;
-	start[1] = 0;
-	end[1] = entry->widths ? galaxy_rows_past(entry, block, GALAXY_SPLIT * (1.0f - GALAXY_SPLIT_MARGIN)) : entry->row_count;
-	for (pass = 0; pass < 2; pass++)
-	{
-		uint32_t length = end[pass] - start[pass], each = (length + chunks - 1) / chunks;
-		uint32_t offset = chunk * each;
-
-		first[pass] = start[pass] + (offset < length ? offset : length);
-		count[pass] = offset < length ? length - offset : 0;
-		if (count[pass] > each)
-			count[pass] = each;
-	}
+	first[0] = entry->widths ? galaxy_rows_past(entry, block, GALAXY_SPLIT * (1.0f + GALAXY_SPLIT_MARGIN)) : 0;
+	count[0] = entry->row_count - first[0];
+	first[1] = 0;
+	count[1] = entry->widths ? galaxy_rows_past(entry, block, GALAXY_SPLIT * (1.0f - GALAXY_SPLIT_MARGIN)) :
+		entry->row_count;
 }
 
-static void galaxy_draw_commands(struct galaxy_entry *entry, const uint32_t words[20], uint32_t chunk, uint32_t chunks)
+/* the whole image: both passes' rows, the resolve and its levels */
+static void galaxy_draw_commands(struct galaxy_entry *entry, const uint32_t words[20])
 {
 	VkCommandBuffer commands = galaxy.early_commands();
 	uint32_t first[2], count[2];
-	int clear = chunk == 0, resolve = chunk + 1 >= chunks;
 	unsigned int pass;
 
-	galaxy_ranges(entry, words, chunk, chunks, first, count);
+	galaxy_ranges(entry, words, first, count);
 
 	/* (the previous frame's sky may still be sampling these images, and its
 	blits reading them: queue order alone orders nothing) */
@@ -653,7 +627,7 @@ static void galaxy_draw_commands(struct galaxy_entry *entry, const uint32_t word
 		memcpy(pushed, words, sizeof(pushed));
 		memcpy(&pushed[18], &split, sizeof(split));
 		memcpy(&pushed[19], &which, sizeof(which));
-		galaxy_render_begin(commands, xgpu_vulkan_image_view(target), width, height, clear);
+		galaxy_render_begin(commands, xgpu_vulkan_image_view(target), width, height, 1);
 		if (count[pass])
 		{
 			galaxy.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, galaxy.particle_pipeline);
@@ -665,12 +639,9 @@ static void galaxy_draw_commands(struct galaxy_entry *entry, const uint32_t word
 		}
 		galaxy.vkCmdEndRendering(commands);
 	}
-	/* A later slice loads this attachment; a resolve samples it. */
+	/* The resolve samples these attachments. */
 	galaxy_barrier(commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-		resolve ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-		resolve ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-	if (!resolve)
-		return;
+		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
 	galaxy_render_begin(commands, entry->output_level_zero, entry->width, entry->height, 1);
 	galaxy.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, galaxy.resolve_pipeline);
 	galaxy_viewport(commands, entry->width, entry->height);
@@ -722,8 +693,7 @@ static void galaxy_draw_commands(struct galaxy_entry *entry, const uint32_t word
 static void galaxy_times_read(uint32_t slot)
 {
 	uint64_t stamps[2];
-	uint32_t kind = galaxy.times_kind[slot];
-	static char const *const names[2] = { "the whole image", "a stored slice" };
+	double milliseconds;
 
 	/* (a slot recorded within the last frames may hold its previous use's
 	stamps until its reset has run) */
@@ -733,23 +703,22 @@ static void galaxy_times_read(uint32_t slot)
 		sizeof(stamps[0]), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
 		return;
 	galaxy.times_written[slot] = 0;
-	galaxy.times_sum[kind] += (double)(stamps[1] - stamps[0]) * (double)galaxy.timestamp_period * 1.0e-6;
-	galaxy.times_rows_last[kind] = galaxy.times_rows[slot];
-	if (!galaxy.times_said[kind])
-		host_logf(HOST_LOG_INFO, "vulkan: menu galaxy, %s: %.3f ms on the GPU, the first timed draw (%u rows; "
-			"debug.pass_times)", names[kind], (double)(stamps[1] - stamps[0]) * (double)galaxy.timestamp_period * 1.0e-6,
-			galaxy.times_rows[slot]);
-	galaxy.times_said[kind] = 1;
-	if (++galaxy.times_count[kind] < GALAXY_TIMES_LOGGED)
+	milliseconds = (double)(stamps[1] - stamps[0]) * (double)galaxy.timestamp_period * 1.0e-6;
+	galaxy.times_sum += milliseconds;
+	galaxy.times_rows_last = galaxy.times_rows[slot];
+	if (!galaxy.times_said)
+		host_logf(HOST_LOG_INFO, "vulkan: menu galaxy, the whole image: %.3f ms on the GPU, the first timed draw "
+			"(%u rows; debug.pass_times)", milliseconds, galaxy.times_rows[slot]);
+	galaxy.times_said = 1;
+	if (++galaxy.times_count < GALAXY_TIMES_LOGGED)
 		return;
-	host_logf(HOST_LOG_INFO, "vulkan: menu galaxy, %s: %.3f ms on the GPU a draw (%u rows; the last %u draws, "
-		"debug.pass_times)", names[kind], galaxy.times_sum[kind] / galaxy.times_count[kind],
-		galaxy.times_rows_last[kind], galaxy.times_count[kind]);
-	galaxy.times_sum[kind] = 0.0;
-	galaxy.times_count[kind] = 0;
+	host_logf(HOST_LOG_INFO, "vulkan: menu galaxy, the whole image: %.3f ms on the GPU a draw (%u rows; the last %u "
+		"draws, debug.pass_times)", galaxy.times_sum / galaxy.times_count, galaxy.times_rows_last, galaxy.times_count);
+	galaxy.times_sum = 0.0;
+	galaxy.times_count = 0;
 }
 
-static void galaxy_draw(struct galaxy_entry *entry, const uint32_t words[20], uint32_t chunk, uint32_t chunks)
+static void galaxy_draw(struct galaxy_entry *entry, const uint32_t words[20])
 {
 	VkCommandBuffer commands;
 	uint32_t slot, first[2], count[2];
@@ -771,7 +740,7 @@ static void galaxy_draw(struct galaxy_entry *entry, const uint32_t words[20], ui
 	}
 	if (host_pass_times <= 0 || !galaxy.times)
 	{
-		galaxy_draw_commands(entry, words, chunk, chunks);
+		galaxy_draw_commands(entry, words);
 		return;
 	}
 	commands = galaxy.early_commands();
@@ -780,15 +749,14 @@ static void galaxy_draw(struct galaxy_entry *entry, const uint32_t words[20], ui
 	if (galaxy.times_written[slot])
 	{
 		/* (still in flight: this draw goes untimed) */
-		galaxy_draw_commands(entry, words, chunk, chunks);
+		galaxy_draw_commands(entry, words);
 		return;
 	}
 	galaxy.vkCmdResetQueryPool(commands, galaxy.times, slot * 2, 2);
 	galaxy.vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, galaxy.times, slot * 2);
-	galaxy_draw_commands(entry, words, chunk, chunks);
+	galaxy_draw_commands(entry, words);
 	galaxy.vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, galaxy.times, slot * 2 + 1);
-	galaxy_ranges(entry, words, chunk, chunks, first, count);
-	galaxy.times_kind[slot] = chunks == 1 ? 0 : 1;
+	galaxy_ranges(entry, words, first, count);
 	galaxy.times_rows[slot] = count[0] + count[1];
 	galaxy.times_written[slot] = 1;
 	galaxy.times_frame[slot] = galaxy.frame;
@@ -891,8 +859,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_galaxy_image(const struct xgpu_stream_text
 {
 	const struct xgpu_galaxy_block *block;
 	struct galaxy_entry *entry;
-	uint32_t words[20], mode;
-	int stored, changed;
+	uint32_t words[20];
 
 	if (!galaxy.ready || !stage || stage->resource_format != XGPU_GALAXY_IMAGE_FORMAT || !stage->data || !stage->width ||
 		!stage->height || stage->width > GALAXY_MAXIMUM_WIDTH || stage->height > GALAXY_MAXIMUM_HEIGHT)
@@ -921,54 +888,19 @@ struct xgpu_vulkan_image *xgpu_vulkan_galaxy_image(const struct xgpu_stream_text
 		return NULL;
 	}
 	memcpy(words, block->cam0, sizeof(words));
-	mode = block->mode;
-	/* (auto is stored on every GPU: live draws the whole image each time the
-	camera's turn shows, a few times a second) */
-	stored = mode != XGPU_GALAXY_LIVE;
-	changed = memcmp(entry->words, words, sizeof(words)) != 0 || entry->rows_serial != entry->pending_rows_serial;
-	if (!stored)
+	/* The whole image, drawn again in the frame whose camera or rows changed
+	it (the guest moves the camera in half-pixel steps, so only when the turn
+	would show): every mode is live, the block's mode word aside. The stored
+	mode, which drew it again over a second's frames, made the galaxy jump
+	as the camera turned; a device that cannot afford it each frame draws
+	the map's bitmap instead (display.menu_galaxy "auto", galaxy_image.c). */
+	if (!entry->output_valid || memcmp(entry->words, words, sizeof(words)) != 0 ||
+		entry->rows_serial != entry->drawn_rows_serial)
 	{
-		if (changed || !entry->output_valid)
-		{
-			galaxy_draw(entry, words, 0, 1);
-			memcpy(entry->words, words, sizeof(words));
-			entry->pending_rows_serial = entry->rows_serial;
-			entry->output_valid = 1;
-		}
-	}
-	else if (!entry->output_valid)
-	{
-		/* The first image must be complete before the sky can sample it. */
-		galaxy_draw(entry, words, 0, 1);
+		galaxy_draw(entry, words);
 		memcpy(entry->words, words, sizeof(words));
-		memcpy(entry->pending_words, words, sizeof(words));
-		entry->pending_rows_serial = entry->rows_serial;
-		entry->next_stored = galaxy_seconds() + GALAXY_STORED_PERIOD;
+		entry->drawn_rows_serial = entry->rows_serial;
 		entry->output_valid = 1;
-		entry->chunk = 0;
-	}
-	else
-	{
-		/* (a cycle finishes with the words it began with, though the camera
-		has drifted since: only new rows start it over, or it would never end) */
-		if (entry->chunk && entry->pending_rows_serial != entry->rows_serial)
-			entry->chunk = 0;
-		if (entry->chunk || (changed && galaxy_seconds() >= entry->next_stored))
-		{
-			if (!entry->chunk)
-			{
-				memcpy(entry->pending_words, words, sizeof(words));
-				entry->pending_rows_serial = entry->rows_serial;
-				/* (timed from a cycle's start, so its slices fit in the period) */
-				entry->next_stored = galaxy_seconds() + GALAXY_STORED_PERIOD;
-			}
-			galaxy_draw(entry, entry->pending_words, entry->chunk, GALAXY_STORED_CHUNKS);
-			if (++entry->chunk == GALAXY_STORED_CHUNKS)
-			{
-				entry->chunk = 0;
-				memcpy(entry->words, entry->pending_words, sizeof(entry->words));
-			}
-		}
 	}
 	entry->last_used = galaxy.frame;
 	return entry->output;
