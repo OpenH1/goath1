@@ -10868,6 +10868,21 @@ unsigned char *d3d8_back_buffer_read(unsigned long *width, unsigned long *height
 	return pixels;
 }
 
+/* the frame being drawn's middle as a small picture (RGB, rows from the
+top; port/linux/game/checkpoint_history.c's), begun and not waited for: the
+host writes rgb once the GPU has drawn the frame, then *done (1 made, 2 not:
+read it with d3d8_back_buffer_read then); FALSE where none can begin */
+BOOL d3d8_back_buffer_thumbnail(unsigned char *rgb, unsigned long width, unsigned long height, unsigned long samples,
+	volatile unsigned int *done)
+{
+	struct render_target_entry *back_buffer;
+
+	if (!device.gl_ready || !(back_buffer = render_target_get(&device.back_buffer)) || !back_buffer->target.number)
+		return FALSE;
+	render_target_resolve(&back_buffer->target);
+	return xgpu_backend_read_thumbnail(back_buffer->target.number, rgb, width, height, samples, done);
+}
+
 void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destination_rectangle,
 	void *unused, void *unused2)
 {

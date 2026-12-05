@@ -277,6 +277,23 @@ void xgpu_vulkan_lt_lights_forget(void)
 		lt_lights.fresh[window] = 1;
 }
 
+static struct
+{
+	int told, started;
+} lt_level;
+
+void xgpu_vulkan_lt_level_started_receive(void *context, int started)
+{
+	(void)context;
+	lt_level.told = 1;
+	lt_level.started = started;
+}
+
+int xgpu_vulkan_lt_level_started(void)
+{
+	return !lt_level.told || lt_level.started;
+}
+
 void xgpu_vulkan_lt_lights_receive(void *context, const struct xgpu_stream_lt_lights *record)
 {
 	(void)context;

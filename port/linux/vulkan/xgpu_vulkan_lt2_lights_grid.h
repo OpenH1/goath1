@@ -234,6 +234,10 @@ struct lt2_lights
 	int origin[3], origin_set;
 	uint32_t serial, list_frame;
 	int list_seen;
+	/* the last list's still lights not in the set yet for want of their gel
+	(its texture not in the scene yet): the bake waits for them
+	(xgpu_vulkan_lt2_lights_still_whole) */
+	int still_waiting;
 	/* rows of the grid this frame changed (low, high texel + 1; high 0 none) */
 	uint16_t dirty[LT2_GRID_HEIGHT][2];
 	/* the lights' rows this frame changed (low, high + 1) */

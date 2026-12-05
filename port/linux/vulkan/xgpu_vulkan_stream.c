@@ -8688,7 +8688,9 @@ static void stream_prepare(void *context)
 
 	(void)context;
 	stream.trace_pipeline_descriptions = host_load_trace_enabled() && detail && *detail && strcmp(detail, "0");
-	xgpu_vulkan_preparation_service(host_render_stream_loading_service);
+	/* (called only from the preparation's waits for its compilers and lt2's
+	kernels: the render thread idle, its picture at its own pace) */
+	xgpu_vulkan_preparation_service(host_render_stream_loading_service_waiting);
 	stream.preparing = 1;
 	rt_shadows.preparing = 0;
 	contact_shadows.preparing = 0;
@@ -8869,6 +8871,7 @@ const struct host_render_backend *xgpu_vulkan_stream_backend(void)
 		backend.rt_shadows = stream_rt_shadows;
 		backend.rt_bounce = stream_rt_bounce;
 		backend.lt_lights = xgpu_vulkan_lt_lights_receive;
+		backend.lt_level_started = xgpu_vulkan_lt_level_started_receive;
 		backend.fog = stream_fog;
 		backend.contact_shadows = stream_contact_shadows;
 		/* ... "ray_traced"'s scene (xgpu_vulkan_rt.c), where the device has
