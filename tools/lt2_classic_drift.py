@@ -137,6 +137,7 @@ LEVELS = {
     "a30": {"opening": 20.0, "start_bsp": 1},
     "c10": {"opening": 40.0, "start_bsp": 0},
     "d40": {"opening": 7.0, "start_bsp": 0},
+    "b40": {"opening": 20.0, "start_bsp": 0},
     # the objects' runs (OBJECT_SCENES): a level played again with its AI kept, a run of its own (its recording is
     # not the level's: the level's keys, and lt2's recordings of them, stay as they are); "map" is the level played
     "b30_objects": {"map": "b30", "start_bsp": 0, "objects": True,
@@ -205,6 +206,10 @@ SCENES = {
                     "what": "F8 11.26.16 toward the sun"},
     "d40_dark": {"level": "d40", "bsp": 4, "camera": (-92.43, -5.21, 8.11, 300, -9), "place": "indoor",
                  "what": "a dark maintenance room lit by yellow ceiling lamps"},
+    # b40: the canyon's cliff up its face in the moon's shadow (the 2026-12-05 playtest's F8 14.07.57: the lit fog's
+    # bands)
+    "b40_f8_cliff": {"level": "b40", "bsp": 0, "camera": (35.542, -61.452, 0.186, 355.8, 45.7), "place": "outdoor",
+                     "what": "F8 14.07.57, the cliff's fog"},
     # the objects' scenes (the objects' runs, LEVELS' "objects"): bipeds, vehicles and weapons in frame, the AI kept,
     # each shot at its second "at" of the scenario's clock; camera None is the player's own view (the first-person
     # weapon). All staged: the scripts' moments and a placed Warthog, so the Xbox's certification of them is to come
