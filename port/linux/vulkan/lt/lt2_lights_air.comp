@@ -187,7 +187,7 @@ void main()
             farthest = max(farthest, uintBitsToFloat(words.z));
     }
     vec3 surface = eye + unit * max(farthest - (0.05 + 0.002 * farthest), 0.0);
-    if (every && length_ray * z > farthest)
+    if (every && length_ray * z > farthest && own.air.y != 6u)
         p = surface;
     vec3 e0 = vec3(0.0), e1 = vec3(0.0);
     // (the suns: what each lets through to the cell, the mean of AIR_SUN_POINTS rays from points spread through the
@@ -202,7 +202,7 @@ void main()
     // history following the cell's middle through the previous camera, so the shafts stay where they are and the
     // camera's motion does not smear them; the other terms (the still light, the changing lights) are this frame's
     // alone, never lagging)
-    for (int s = 0; s < lt2_sun_count(); s++)
+    for (int s = 0; s < (own.air.y == 1u ? 0 : lt2_sun_count()); s++)
     {
         Lt2Light sun = lt2_sun(s);
         vec3 d = normalize(sun.axis.xyz);
@@ -236,7 +236,7 @@ void main()
         if (s == 0)
         {
             vec3 before;
-            if (air_sun_before(p, before))
+            if (own.air.y != 5u && air_sun_before(p, before))
                 through = mix(before, through, AIR_FRESH);
             if (own.air.x != 0u)
                 imageStore(lt2_float_out[AIR_SUN_NOW], texel, vec4(through, float(own.air.x % 1024u + 1u)));
@@ -252,7 +252,7 @@ void main()
     {
         Lt2Harmonics h;
         vec3 still = air_sky_mean();
-        if (lt2_probe_harmonics(p, -unit, h))
+        if (own.air.y != 2u && lt2_probe_harmonics(p, -unit, h))
         {
             vec3 px = lt2_harmonics_light(h, vec3(1.0, 0.0, 0.0)), nx = lt2_harmonics_light(h, vec3(-1.0, 0.0, 0.0));
             vec3 py = lt2_harmonics_light(h, vec3(0.0, 1.0, 0.0)), ny = lt2_harmonics_light(h, vec3(0.0, -1.0, 0.0));
@@ -265,7 +265,7 @@ void main()
     }
     // (the changing lights, unshadowed, from each one's middle)
     uvec2 range = lt2_lights_at(p);
-    for (uint i = range.x; i < range.x + min(range.y, AIR_LIGHTS); i++)
+    for (uint i = range.x; i < range.x + min(own.air.y == 3u ? 0u : range.y, AIR_LIGHTS); i++)
     {
         uint light_row = lt2_light_row(i);
         Lt2Light l = lt2_light_record(light_row);
@@ -278,5 +278,12 @@ void main()
         air_add(e0, e1, lt2_light_unshadowed(l, m, l.position.xyz, p, d, d), d);
     }
     imageStore(lt2_float_out[AIR_IMAGE], texel, vec4(max(e0, vec3(0.0)), 1.0));
+    if (own.air.y == 4u)
+        e1 = vec3(0.0);
+    if (own.air.y == 7u)
+    {
+        e0 = vec3(0.3);
+        e1 = vec3(0.0);
+    }
     imageStore(lt2_float_out[AIR_IMAGE], texel + ivec2(AIR_WIDTH, 0), vec4(e1, 1.0));
 }

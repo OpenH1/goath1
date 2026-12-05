@@ -744,6 +744,11 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 	with; 0 without the history's images) */
 	if (lt2d.air_sun[0] && lt2d.air_sun[1])
 		own.air[0] = lt2d.air_frames;
+	{
+		const char *debug = getenv("HALO_LT2_AIR_DEBUG");
+
+		own.air[1] = debug ? (uint32_t)atoi(debug) : 0u;
+	}
 	written[1] = LT2_AIR_SUN_NOW;
 	if (!xgpu_vulkan_lt2_dispatch_indirect(frame, LT2_AIR_KERNEL, LT2_BUFFER_OWN_LIGHTS, 0, &own, sizeof(own), written,
 		2))
