@@ -133,6 +133,11 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 	own.mode[0] = volume.lit ? 1.0f : 0.0f;
 	own.mode[1] = fog[3][0];
 	own.mode[2] = volume.g;
+	{
+		const char *debug = getenv("HALO_LT2_AIR_DEBUG");
+
+		own.mode[3] = debug ? (float)atoi(debug) : 0.0f;
+	}
 	memcpy(own.corners, frame->pass->corners, sizeof(own.corners));
 	own.sun[0] = volume.lit && volume.sun_on ? (int32_t)xgpu_vulkan_lt2_lights_air_stamp() : 0;
 	memcpy(own.full_rectangle, frame->full_rectangle, sizeof(own.full_rectangle));
