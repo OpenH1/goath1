@@ -433,6 +433,11 @@ int xgpu_vulkan_lt2_bake_ready(void);
 and nothing of it is under way: no bake begun again (other lamps, the
 sky), no boxes baked again, no file being read */
 int xgpu_vulkan_lt2_bake_settled(void);
+/* lt2's clock in seconds (the wall clock's, or with HALO_LT2_FRAME_SECONDS
+one that steps that much each lt2 frame), and whether it steps: the auto
+exposure adapts by it */
+double xgpu_vulkan_lt2_clock(void);
+int xgpu_vulkan_lt2_clock_stepped(void);
 /* 1 where the frame's scene has a structure the bake takes (a lattice: a
 structure instance at the world's place with lightmapped triangles), 0
 none (the menu's sky box): then lt2 has no still light anywhere, and an

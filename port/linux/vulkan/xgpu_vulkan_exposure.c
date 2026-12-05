@@ -256,6 +256,9 @@ static int exposure_surfaces_usable(struct xgpu_vulkan_image *image,
 
 static double exposure_seconds(void)
 {
+	/* (lt2's own clock where it steps a frame at a time: HALO_LT2_FRAME_SECONDS) */
+	if (xgpu_vulkan_lt2_clock_stepped())
+		return xgpu_vulkan_lt2_clock();
 	return host_load_trace_clock(CLOCK_MONOTONIC);
 }
 

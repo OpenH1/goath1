@@ -98,6 +98,10 @@ QUICK = ("b30_gate_out", "a50_base_in", "c10_facility", "a50_lamps_night")
 # the raw views drawn by the replay (the light at exposure 1, no tone map): none's light, vis's and the terms' for the
 # sky's mask and the lanes' shares
 RAW_VIEWS = ("none", "vis") + TERMS
+# lt2's clock a frame at a time (1/60 s, debug.frame_time's), not the wall clock: its frames' seconds and the auto
+# exposure's adaptation are then the same whatever the speed a run or a replay draws at (with the wall clock a
+# replay's exposure was up to 0.14 stops off the game's where it had not settled: b30_gate_in)
+LT2_CLOCK = f"HALO_LT2_FRAME_SECONDS={FRAME:.10f}"
 # the plays each raw view is held for before its picture (the game's raw run gave each view 16 frames: its cycle)
 SWITCH_EVERY = CYCLE
 # the sources whose change can change a bake without changing its key (lt2_bake_key hashes the bake's version, its
@@ -123,8 +127,10 @@ CUES_MOST = 32
 
 # name: (level, BSP, camera x y z yaw pitch, place, what), each level's in the order they are filmed. The place says
 # which numbers a scene gives (indoor, outdoor or both: a threshold seen from one side shows both). xbox_staged: the
-# scene's view holds objects the level's scripts place, so the Xbox's certification cannot take it cleanly with the
-# scripts off (both sides of the drift are GOAT, staged alike, so the drift itself is not biased)
+# Xbox's certification cannot take the scene cleanly: its view holds objects the level's scripts place (a50_base_in,
+# a10_cryo, a10_corridor: with the scripts off they are not there), or its weather differs run to run (a50_lamps_night's
+# rain). Both sides of the drift are GOAT, staged alike, so the drift itself is not biased. The others were certified
+# against the Xbox (2026-12-04: 0.39 to 1.95/255 mean, pixel-aligned; ~/dev/lt2-baselines/xbox-2026-12-04/<scene>)
 SCENES = {
     # b30: the south entrance's open doorway from the sunlit platform and from the corridor inside; the beach in the
     # sun, turned away from the scripted Pelicans and Ghosts
@@ -139,7 +145,7 @@ SCENES = {
     "a50_lift_night": {"level": "a50", "bsp": 0, "camera": (29.44, 10.52, 102.62, 120, 4), "place": "outdoor",
                        "what": "the gravity lift's pad at night, its purple beam, lamp-lit cliffs"},
     "a50_lamps_night": {"level": "a50", "bsp": 0, "camera": (26.76, 26.19, 102.5, 225, 0), "place": "outdoor",
-                        "what": "Covenant ground lamps on rocks and sand, rain"},
+                        "what": "Covenant ground lamps on rocks and sand, rain", "xbox_staged": True},
     "a50_base_in": {"level": "a50", "bsp": 2, "camera": (21.73, -16.38, -21.08, 90, -4), "place": "indoor",
                     "what": "inside the base's red-lit antechamber, facing its door", "xbox_staged": True},
     "a50_hangar": {"level": "a50", "bsp": 2, "camera": (40.16, -25.93, -26.18, 240, 6), "place": "indoor",
@@ -313,7 +319,7 @@ def env_common(level, cues, shots):
 
 
 def variant_env(variant, home, bake_folder=None):
-    bake = [f"HALO_LT2_BAKE_CACHE={bake_folder or f'{home}/{REMOTE}/bake'}", "HALO_LT2_BAKE_MS=60"]
+    bake = [f"HALO_LT2_BAKE_CACHE={bake_folder or f'{home}/{REMOTE}/bake'}", "HALO_LT2_BAKE_MS=60", LT2_CLOCK]
     if variant == "classic":
         return ["HALO_RAY_TRACED_LIGHTING=0"] + rt2_clips.true_classic_env()
     if variant == "lt2":
@@ -931,7 +937,7 @@ def bake_level(args, level, home, key, folder):
     planned["folder"] = folder
     recording = f"{folder}/lt2.hrpl"
     bake = f"{home}/{REPLAY_REMOTE}/bake/{key}"
-    env = [f"HALO_LT2_BAKE_CACHE={bake}", "HALO_LT2_BAKE_MS=60"]
+    env = [f"HALO_LT2_BAKE_CACHE={bake}", "HALO_LT2_BAKE_MS=60", LT2_CLOCK]
     frames = planned["frames"]["lt2"]
 
     def frame_at(j, second):
@@ -980,7 +986,7 @@ def replay_scene(args, level, planned, name, home, key, work, slot):
     n = frames[j]
     whole = round((planned["main"][j] - bsp_start(level, planned, j)) / FRAME)
     out = f"{home}/{work}/{level}/{name}"
-    env = [f"HALO_LT2_BAKE_CACHE={home}/{REPLAY_REMOTE}/bake/{key}", "HALO_LT2_BAKE_MS=60"]
+    env = [f"HALO_LT2_BAKE_CACHE={home}/{REPLAY_REMOTE}/bake/{key}", "HALO_LT2_BAKE_MS=60", LT2_CLOCK]
     svc = service(args.host, args.build, f"{folder}/lt2.hrpl", env, slot)
     try:
         ssh(args.host, f"rm -rf {out} && mkdir -p {out}")

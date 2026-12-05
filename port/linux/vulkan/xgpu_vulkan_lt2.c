@@ -1325,12 +1325,41 @@ static void lt2_scale_corners(const int32_t from[4], int scale, uint32_t width, 
 	}
 }
 
-static double lt2_seconds(void)
+/* (debug, HALO_LT2_FRAME_SECONDS=<seconds>: lt2's clock steps that many
+seconds a frame, not the wall clock's: its frames' seconds and delta and the
+auto exposure's adaptation, so that a run at debug.frame_time and a replay of
+it draw the same frames whatever their speed: tools/lt2_classic_drift.py's
+replay mode. Unset, the wall clock, as players have it) */
+static double lt2_step = -1.0, lt2_stepped;
+
+double xgpu_vulkan_lt2_clock(void)
 {
 	struct timespec now;
 
+	if (lt2_step < 0.0)
+	{
+		const char *given = getenv("HALO_LT2_FRAME_SECONDS");
+
+		lt2_step = given && atof(given) > 0.0 ? atof(given) : 0.0;
+	}
+	if (lt2_step > 0.0)
+		return lt2_stepped;
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	return (double)now.tv_sec + (double)now.tv_nsec * 1.0e-9;
+}
+
+int xgpu_vulkan_lt2_clock_stepped(void)
+{
+	(void)xgpu_vulkan_lt2_clock();
+	return lt2_step > 0.0;
+}
+
+static double lt2_seconds(void)
+{
+	/* (a step a frame drawn, from one step past nothing) */
+	if (xgpu_vulkan_lt2_clock_stepped())
+		lt2_stepped += lt2_step;
+	return xgpu_vulkan_lt2_clock();
 }
 
 static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
