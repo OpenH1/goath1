@@ -121,6 +121,13 @@ void main()
         vec3 light = lit ? carried : vec3(1.0);
         if (own.mode.w == 9.0)
             light = live_cell ? vec3(0.0) : vec3(1.0);
+        if (own.mode.w == 10.0 || own.mode.w == 11.0)
+        {
+            uint at = 4u + 2u * uint(column.y * LT2_VOLUME_W + column.x);
+            uint word = lt2_buffers[LT2_BUFFER_OWN_LIGHTS].words[at + uint(s >> 5)];
+            bool marked = (word & (1u << uint(s & 31))) != 0u;
+            light = own.mode.w == 10.0 ? (marked ? vec3(0.0) : vec3(1.0)) : (marked && !live_cell ? vec3(1.0) : vec3(0.0));
+        }
         vec3 step_light = s == 0 ? light : 0.5 * (light + light_before);
         light_before = light;
         float z = lt2_volume_z(float(s) + 0.5, near, far);
