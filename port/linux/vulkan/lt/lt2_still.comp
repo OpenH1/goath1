@@ -67,12 +67,11 @@ void main()
             uint slot;
             vec2 size, uv[3];
             bool paged = lt2_still_anchor_on() && lt2_still_lightmap_page(vis.mesh, vis.triangle, slot, size, uv);
-            vec3 lightmap = paged ? lt2_still_lightmap_sample(slot, size,
+            vec3 page = paged ? lt2_still_lightmap_sample(slot, size,
                 vis.bary.x * uv[0] + vis.bary.y * uv[1] + vis.bary.z * uv[2]) : vec3(0.0);
-            paged = paged && !any(isnan(lightmap)) && !any(isinf(lightmap));
+            paged = paged && !any(isnan(page)) && !any(isinf(page));
             // (as classic shows it: times the lightmap pass's incident shading at the pixel's bump, lt2_still_incident)
-            if (paged)
-                lightmap *= lt2_still_incident(vis.mesh, vis.triangle, vis.bary, shaded);
+            vec3 lightmap = paged ? page * lt2_still_incident(vis.mesh, vis.triangle, vis.bary, shaded) : vec3(0.0);
             // (a light that is not finite: none, a 0, the final pass's other light there, never a black pixel)
             Lt2Still s;
             vec3 lamps, e;
@@ -94,10 +93,15 @@ void main()
                     float centre = flat_held ?
                         dot(flat_e + lt2_still_sun_light(s.seen, n, n), vec3(0.2126, 0.7152, 0.0722)) : 0.0;
                     float low = lt2_still_low_pass(vis.triangle, vis.bary, n, centre, size, uv);
-                    float light = dot(lightmap, vec3(0.2126, 0.7152, 0.0722));
-                    if (low > LT2_ANCHOR_FLOOR && low * LT2_ANCHOR_RANGE > light && !isnan(low) && !isinf(low))
+                    // (and the lightmap over the bake's lattice cell: each side blurred by the other's kernel, so the
+                    // ratio is the two's calibration alone, whichever is the finer: lt2_still_lightmap_low)
+                    vec3 even = lt2_still_lightmap_low(vis.triangle, vis.bary, slot, size, uv, page) *
+                        lt2_still_incident(vis.mesh, vis.triangle, vis.bary, shaded);
+                    float light = dot(even, vec3(0.2126, 0.7152, 0.0722));
+                    if (low > LT2_ANCHOR_FLOOR && low * LT2_ANCHOR_RANGE > light && !isnan(low) && !isinf(low) &&
+                        !any(isnan(even)) && !any(isinf(even)))
                     {
-                        vec3 k = lightmap / low;
+                        vec3 k = even / low;
                         still = vec4(k * min(own, LT2_ANCHOR_MOST * low), 1.0);
                         anchor = vec4(k, 1.0);
                     }

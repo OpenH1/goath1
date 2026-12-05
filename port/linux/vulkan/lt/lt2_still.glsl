@@ -318,7 +318,10 @@ bool lt2_still_sun_at(uint mesh, uint triangle, vec3 bary, int sun, out float vi
 // bump's incident shading, in Halo's gamma). The bake is the same still light computed again, and it drifts from them
 // (docs/lt2-findings.md, "Drift from classic"). So the still light at a structure pixel is classic's light there, the
 // lightmap's times its incident shading, times the detail the bake has and the lightmap cannot hold:
-//     still = lightmap x incident shading x bake(pixel) / bake low-passed over the lightmap's texel there
+//     still = lightmap low-passed over the bake's lattice cell x incident shading x bake(pixel) / bake low-passed over
+//             the lightmap's texel there
+// (each side blurred by the other's kernel, so that the ratio is the two's calibration whichever is the finer:
+// lt2_still_lightmap_low)
 // the ratio in luminance (the colour the lightmap's alone) at the triangle's interpolated normal, averaging to 1 over a
 // lightmap texel: the bake's sharp shadows, nothing of its level or tint. The bump's response is classic's own, the
 // incident shading (lt2_still_incident: the lightmap pass's lerp(1, dot(bump, incident), v0.a)), not the bake's at the
@@ -444,9 +447,10 @@ bool lt2_still_flat_at(uint triangle, vec2 bary, vec3 n, out float light)
 
 // the bake's light low-passed over the lightmap's texel at barycentrics bary of a triangle of the bake's structure
 // (centre: the bake's flat light there, as lt2_still_flat_at has it): a tent a texel wide each way along the page's
-// texel axes (taps half a texel apart, weights 1 2 1), where the bake's lattice is finer than the page; else the bake
-// itself, which is then no finer than the lightmap. The texel's axes in barycentrics: the inverse of the triangle's
-// lightmap coordinates' Jacobian. The taps go in pairs opposite each other about the pixel, each pair drawn in toward
+// texel axes (taps half a texel apart, weights 1 2 1), the lightmap's own kernel (its texels read bilinear), however
+// fine the bake's lattice is: the lightmap is blurred by the lattice's kernel in turn (lt2_still_lightmap_low), so the
+// two are alike whichever is the finer. The texel's axes in barycentrics: the inverse of the triangle's lightmap
+// coordinates' Jacobian. The taps go in pairs opposite each other about the pixel, each pair drawn in toward
 // it as far as keeps both on the triangle (near an edge, a pair along it whole, one across it short): the kernel stays
 // symmetric, so a gradient's mean over it is the pixel's own light, and it changes smoothly over the triangle, so the
 // ratio does too. A tap off the triangle left out alone made the kernel one-sided near the edges (a lightmap texel is
@@ -463,9 +467,6 @@ float lt2_still_low_pass(uint triangle, vec3 bary, vec3 n, float centre, vec2 si
     if (!(abs(det) > 1.0e-8) || !(r > 0.0))
         return centre;
     vec2 du = vec2(e2.y, -e1.y) / det, dv = vec2(-e2.x, e1.x) / det;
-    // (the page's texel across the lattice's cells: a cell is 1 / r of the barycentrics)
-    if (max(length(du), length(dv)) * r <= 1.5)
-        return centre;
     float sum = 4.0 * centre, weights = 4.0;
     // (the four pairs: along each axis, weight 2 a tap, and the two diagonals, 1; each pair drawn in toward the pixel as
     // far as it must to stay on the triangle, its span s the most of 1 that keeps both taps there: b +- s step in it)
@@ -489,6 +490,52 @@ float lt2_still_low_pass(uint triangle, vec3 bary, vec3 n, float centre, vec2 si
         float w = float((2 - abs(pairs[k].x)) * (2 - abs(pairs[k].y)));
         sum += w * (light_a + light_b);
         weights += 2.0 * w;
+    }
+    return sum / weights;
+}
+
+// the lightmap's light at barycentrics bary of a triangle low-passed over the bake's lattice cell there (page: its
+// light at bary itself, lt2_still_lightmap_sample's): the lattice's own kernel, a texel's hat (its texels' light
+// interpolated linearly over the lattice's sub-triangles, lt2_bake_corners), sampled half a cell apart along the
+// lattice's three directions (weights 2 at the pixel, 1 at each of the six taps: the hat's values there, 1 and 1/2),
+// each pair drawn in toward the pixel as far as keeps both on the triangle (as lt2_still_low_pass's). The anchor's
+// ratio is the lightmap over the bake, each the light seen through its own kernel: the lightmap's a texel's tent,
+// the bake's its lattice's hat. Each blurred by the other's kernel (the bake by the texel's tent, lt2_still_low_pass;
+// the lightmap by the cell's hat, here), both are the light through the same two kernels and their ratio is their
+// calibration alone, smooth, whichever is the finer. The lightmap was compared unblurred, and the bake's low-pass
+// skipped where its lattice was no finer than the page (a texel over 1.5 cells): fair only while the lattice is much
+// the finer. Where it is not (b30: its lattice 1.34 lightmap texels a cell, its budget's), a shadow's edge is
+// sharper in the lightmap than in the bake, so the ratio drew the edge: on the lit side the lightmap over a bake still
+// half in shade, lane F's traced sun taken in it twice too bright (a white wedge on b30's ground by the Warthog), and
+// the switch drew it per triangle. 'page' itself where the triangle has no lattice
+vec3 lt2_still_lightmap_low(uint triangle, vec3 bary, uint slot, vec2 size, vec2 uv[3], vec3 page)
+{
+    uint word = table.words[table.words[LT2_BAKE_HEADER] + triangle];
+    float r = float(word & LT2_BAKE_MOST_R);
+    if (!(r > 0.0))
+        return page;
+    vec3 sum = 2.0 * page;
+    float weights = 2.0;
+    const vec2 lattice[3] = vec2[3](vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, -1.0));
+    vec2 b = clamp(bary.yz, vec2(0.0), vec2(1.0));
+    float rest = max(1.0 - b.x - b.y, 0.0);
+    for (int k = 0; k < 3; k++)
+    {
+        vec2 step = (0.5 / r) * lattice[k];
+        float s = 1.0;
+        if (abs(step.x) > 0.0)
+            s = min(s, b.x / abs(step.x));
+        if (abs(step.y) > 0.0)
+            s = min(s, b.y / abs(step.y));
+        if (abs(step.x + step.y) > 0.0)
+            s = min(s, rest / abs(step.x + step.y));
+        step *= max(s, 0.0);
+        for (int side = -1; side <= 1; side += 2)
+        {
+            vec2 t = b + float(side) * step;
+            sum += lt2_still_lightmap_sample(slot, size, (1.0 - t.x - t.y) * uv[0] + t.x * uv[1] + t.y * uv[2]);
+            weights += 1.0;
+        }
     }
     return sum / weights;
 }
