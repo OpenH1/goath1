@@ -25,6 +25,7 @@ truth export's lights.json, so the two agree at a tick):
   hand (first_person_weapon_flashlight_lamp): E1's disk, its shadows' origin.
 - emitter_radius: what is seen to glow there (lt_lights_inputs.h's
   visible_radius): a projectile's light its projectile's bounding sphere,
+  a glow about a biped's middle (the overshield's) the biped's,
   an effect's light the spread of its effect's glowing particles and
   particle systems about it (lt_gather_visible), a sphere's; a panel's
   from its area (light_sources.c: radius squared in its cone offset);
@@ -780,6 +781,18 @@ static unsigned int lt_light_still(unsigned int source, unsigned long long key)
 	}
 }
 
+/* whether a point is within the inner half of an object's bounding sphere:
+about its body's middle, not on a part at its edge (a lamp on a marker) */
+static boolean lt_body_middle(struct object_datum const *object, float const position[3])
+{
+	real dx = position[0] - object->object.bounding_sphere_center.x;
+	real dy = position[1] - object->object.bounding_sphere_center.y;
+	real dz = position[2] - object->object.bounding_sphere_center.z;
+	real half = 0.5f * object->object.bounding_sphere_radius;
+
+	return half > 0.0f && dx * dx + dy * dy + dz * dz <= half * half;
+}
+
 /* the lights' part: each light as drawn and what its rasterizer light, its
 tag, its datum, the gel pass and its object say of it */
 static void lt_gather_lights(struct lt_inputs *in, struct lt_input_light *out_lights,
@@ -874,6 +887,19 @@ static void lt_gather_lights(struct lt_inputs *in, struct lt_input_light *out_li
 			bounding sphere; so a powerup's own light (light_sources.c's),
 			its powerup glowing whole) */
 			if (out->carrier_projectile || (source == 2 && object && object->object.type == _object_type_equipment))
+				out->visible_radius = object->object.bounding_sphere_radius;
+			/* port: a game light about a biped's middle that nothing of
+			its effect is seen to glow by, no spot nor flashlight (the
+			overshield's glow, the body's shield lit up), is the body
+			glowing whole: its bounding sphere, as #1766 sizes a light by
+			what glows. As a point at the body's middle, the overshield of
+			a Warthog's driver, low in the cab, was shut in by the Warthog
+			about it but for its gaps (#1793) */
+			else if (object && object->object.type == _object_type_biped &&
+				(source == XGPU_LT_LIGHT_SOURCE_GAME || source == XGPU_LT_LIGHT_SOURCE_COPY) &&
+				!(light->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT) && !out->first_person &&
+				!(out->has_definition && out->falloff_cosine != -1.0f) &&
+				lt_body_middle(object, out->position))
 				out->visible_radius = object->object.bounding_sphere_radius;
 		}
 		out->still = lt_light_still(source, key);

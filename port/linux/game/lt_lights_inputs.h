@@ -73,13 +73,15 @@ struct lt_input_light
 	unsigned int carrier_exists, carrier_projectile, carrier_owner;
 	/* the radius of what is seen to glow where it is (world units; 0
 	nothing seen: a point): a projectile's, its object's bounding sphere;
+	a glow about a biped's middle (the overshield's), the biped's;
 	an effect's light (the game's from the effect's light part, an own
 	light of an effect), the effect's live particles' as one disk of their
 	whole area, sqrt(sum of their radii squared) */
 	float visible_radius;
 	/* whether that is a glow whole about the light (lt_lights.c's
-	lt_gather_visible: a projectile's, a powerup's own, an effect's glowing
-	particles), its light a sphere of the visible radius */
+	lt_gather_visible: a projectile's, a powerup's own, a biped's body
+	glow, an effect's glowing particles), its light a sphere of the visible
+	radius */
 	unsigned int glowing;
 	/* its gel's texture slot among the ray-traced scene's (world_rt.c's
 	world_rt_gel_slot: the gel's cube map, which the light pass projects as
