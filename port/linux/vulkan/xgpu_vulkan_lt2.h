@@ -598,9 +598,10 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_volume_prepare(void);
 /* (the frame lane's) whether this frame made the fog's grid */
 int xgpu_vulkan_lt2_volume_drawn(void);
-/* the first sun's light in the fog at the output's resolution where the
+/* the first sun's light in the fog at the lighting's resolution where the
 grid's cells are too coarse for it (lt/lt2_volume_sun.comp: RGBA16F, rgb what
-the compose adds to the grid's fog), this frame's; NULL none */
+the compose adds to the grid's fog, upsampled with the light), this frame's;
+NULL none */
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_volume_sun(void);
 /* the effects' structure the dispatches bind at set 0 binding 8 from now
 (VK_NULL_HANDLE: the scene's in its place) */

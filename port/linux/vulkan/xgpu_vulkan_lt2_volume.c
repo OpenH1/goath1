@@ -23,9 +23,12 @@ The grid's cells are too coarse for a sun's shadow's edge in the air (a
 shaft's side drawn as stairs a column wide): where the four cells a pixel's
 read blends do not agree on the first sun's visibility (the grid kernel's
 sun edges), lt/lt2_volume_sun.comp traces it along the pixel's own ray, at
-the output's resolution, and the compose adds the difference to the grid's
-fog (lt/lt2_light_read.glsl's lt2_read_air). HALO_LT2_VOLUME_SUN=0 leaves it
-out (the grid's fog alone, the comparison).
+the lighting's resolution as the other lanes' pixel kernels run (a texel for
+the output pixel under its middle), and the readers take the difference to
+each output pixel with the rest of lt2's light, by the same upsample on the
+pixel's own surface and by view distance (lt/lt2_light_read.glsl's
+lt2_light_both); the compose adds it to the grid's fog. HALO_LT2_VOLUME_SUN=0
+leaves it out (the grid's fog alone, the comparison).
 */
 
 #include "xgpu_vulkan_lt2.h"
@@ -63,8 +66,6 @@ struct volume_own
 	/* x lane D's stamp of the first sun's visibility this frame (0
 	none: no sun edges) */
 	int32_t sun[4];
-	/* the output's rectangle (lt/lt2_volume_sun.comp's threads) */
-	int32_t full_rectangle[4];
 };
 
 static struct
@@ -135,7 +136,6 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 	own.mode[2] = volume.g;
 	memcpy(own.corners, frame->pass->corners, sizeof(own.corners));
 	own.sun[0] = volume.lit && volume.sun_on ? (int32_t)xgpu_vulkan_lt2_lights_air_stamp() : 0;
-	memcpy(own.full_rectangle, frame->full_rectangle, sizeof(own.full_rectangle));
 	groups[0] = (XGPU_LT_GRID_WIDTH + 7) / 8;
 	groups[1] = (XGPU_LT_GRID_HEIGHT + 1 + 7) / 8;
 	groups[2] = 1;
@@ -145,18 +145,17 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 			xgpu_vulkan_lt_grid_set(NULL);
 		return 0;
 	}
-	/* (the first sun at the output's resolution where the cells do not
+	/* (the first sun at the lighting's resolution where the cells do not
 	agree: only with fog to light and the sun's visibility lane D wrote) */
 	if (fogged && own.sun[0] > 0)
 	{
-		volume.sun = xgpu_vulkan_lt2_image(volume.sun, XGPU_VULKAN_FORMAT_RGBA16F, frame->full_width,
-			frame->full_height);
+		volume.sun = xgpu_vulkan_lt2_image(volume.sun, XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
 		if (volume.sun)
 		{
 			xgpu_vulkan_lt2_set_image(frame, VOLUME_SUN, volume.sun);
 			written[0] = VOLUME_SUN;
-			groups[0] = (uint32_t)(frame->full_rectangle[2] - frame->full_rectangle[0] + 7) / 8;
-			groups[1] = (uint32_t)(frame->full_rectangle[3] - frame->full_rectangle[1] + 7) / 8;
+			groups[0] = (uint32_t)(frame->rectangle[2] - frame->rectangle[0] + 7) / 8;
+			groups[1] = (uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8;
 			groups[2] = 1;
 			volume.sun_now = xgpu_vulkan_lt2_dispatch(frame, "lt2_volume_sun.comp", groups, &own, sizeof(own),
 				written, 1);
