@@ -226,7 +226,8 @@ void main()
     vec3 lamps = lt2_bake_lamps(p, origin, n, flat_n, cone, h, toward);
     vec4 seen = lt2_bake_suns_seen(origin, lifted - p, flat_n, n, cone, h);
 
-    // the gather: a cosine ray and a ray drawn from the sky's fills, the balance heuristic between them
+    // the gather: a cosine ray and a ray drawn from the sky's fills, the balance heuristic between them (none drawn
+    // where every fill is wide enough for the cosine ray alone: xgpu_vulkan_lt2_bake.c's lt2_bake_fill_drawn)
     vec3 gathered = vec3(0.0), moment = vec3(0.0);
     bool back = false;
     vec3 d = lt2_bake_cosine(n, u.xy);

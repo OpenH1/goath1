@@ -184,8 +184,9 @@ answers to one question. 10: only a ray that leaves below its triangle's
 plane starts on the smoothed origin, lane F's rule (lt/lt2_direct.glsl's
 lt2_receiver_lift); the others from the flat point. 11: the sky's light the
 sky tag's, as the lightmap tool lit the level (its dome and its wide fills,
-lt2_bake_list_suns), not the drawn sky map's */
-#define LT2_BAKE_VERSION 11u
+lt2_bake_list_suns), not the drawn sky map's. 12: a wide fill's light by
+the cosine ray alone (lt2_bake_fill_drawn) */
+#define LT2_BAKE_VERSION 12u
 /* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's) */
 #define LT2_BAKE_TEXEL_BYTES 96u
 #define LT2_BAKE_SUNS 8
@@ -594,6 +595,29 @@ static int lt2_bake_sky_light(const struct xgpu_stream_lt_light *light)
 		((light->flags & XGPU_LT_LIGHT_SKY_DOME) || light->angular_diameter >= LT_SKY_FILL_NARROWEST);
 }
 
+/* whether the gather draws a ray from a fill's disk (its diameter), beside
+its cosine ray: only where the cosine ray alone would leave the fill's light
+noisier than a display step. The bake's samples are a low-discrepancy set over
+the cosine lobe (lt/lt2_bake.glsl's R4), so of a texel's N samples the share
+the fill's disk takes of the lobe, P (sin^2 of its half angle, the disk
+facing the surface), is counted to about one sample: the fill's light is off
+by about 1 / (N P) of itself. A display step is one 8-bit sRGB code at
+mid-grey, a relative change of decode(129/255) / decode(128/255) - 1 (1.7%).
+At the bake's 640 samples a 50 degree fill (P 0.18) is off by 0.9% (1.6%
+measured with the bake's own sequence, its error 8.5% by independent samples)
+and needs no ray of its own; a 30 or 20 degree fill (2.3%, 5.2%) keeps its
+ray. Every 50 degree fill's ray was a ray to the open sky through the
+foliage's alpha-tested candidates for each texel's every sample, which made
+the bake some 1.4 times as long (#1826) for light it gathered anyway */
+static int lt2_bake_fill_drawn(float diameter)
+{
+	double half = 0.5 * (double)diameter, share = sin(half) * sin(half);
+	double grey = 128.0 / 255.0, next = 129.0 / 255.0;
+	double step = pow((next + 0.055) / 1.055, 2.4) / pow((grey + 0.055) / 1.055, 2.4) - 1.0;
+
+	return !(share * (double)bake.samples * step >= 1.0);
+}
+
 /* the suns of the light list, as the old pass's sun rows take them
 (xgpu_vulkan_lt.c's lt_table): its directional records the lightmap lit
 directly, for the key alone (the kernels read lane D's suns); and the sky's
@@ -605,14 +629,16 @@ sphere, the tool's uniform sky, below the horizon the ground in front of
 it), its radiance (its power over its power scale, lt_lights_build.c's
 lt_sky_light_scale: the dome's 1, a fill's sin^2 of its half angle, so its
 disk's radiance is the tag's colour times power) and the chance a fill's
-draw takes it (its share of the fills' light, power's luminance; the dome's
-0: the cosine ray samples it as well as any draw would) */
+draw takes it (its share of the drawn fills' light, power's luminance; the
+dome's 0, and a fill's the cosine ray samples well enough, lt2_bake_fill_drawn:
+the cosine ray samples them alone) */
 static void lt2_bake_list_suns(void)
 {
 	const struct xgpu_stream_lt_light *list;
 	int listed = 0, index;
 	uint32_t skies = 0, k;
 	float fills = 0.0f;
+	int drawn;
 
 	list = xgpu_vulkan_lt_lights(xgpu_vulkan_lt_lights_window(), &listed, NULL);
 	for (index = 0; list && index < listed; index++)
@@ -641,8 +667,9 @@ static void lt2_bake_list_suns(void)
 				lt2_bake_put(at + 4u + k, light->power[k] / scale);
 			}
 			lt2_bake_put(at + 3u, dome ? -2.0f : cosf(0.5f * light->angular_diameter));
-			lt2_bake_put(at + 7u, dome ? 0.0f : lt2_bake_luminance(light->power));
-			if (!dome)
+			drawn = !dome && lt2_bake_fill_drawn(light->angular_diameter);
+			lt2_bake_put(at + 7u, drawn ? lt2_bake_luminance(light->power) : 0.0f);
+			if (drawn)
 				fills += lt2_bake_luminance(light->power);
 			skies++;
 			continue;

@@ -18,8 +18,9 @@
 //     theirs) and every bounce, two techniques by the balance heuristic: one cosine ray (at its hit the still world's
 //     light there, albedo times the bake's light at its texels, or at a hit of no texels its
 //     suns' and lamps' direct light and one cosine ray's light more, the sky's or the next surface's: lt2_bake.comp's
-//     lt2_bake_hit_light; the sky's where it leaves the scene) and one ray drawn from the sky's wide fills
-//     (lt2_sky_tag_sample). The sky is the sky tag's, as the lightmap tool lit the level (lt2_sky_tag.glsl: its dome, the
+//     lt2_bake_hit_light; the sky's where it leaves the scene) and one ray drawn from the sky's fills
+//     (lt2_sky_tag_sample: those the cosine ray alone would leave noisier than a display step, xgpu_vulkan_lt2_bake.c's
+//     lt2_bake_fill_drawn; no ray where there are none). The sky is the sky tag's, as the lightmap tool lit the level (lt2_sky_tag.glsl: its dome, the
 //     outdoor ambient, and its wide fills, in the tool's units; their light is the gather's alone, as no sun of lane
 //     D's or F's is theirs), not the sky map of the sky as drawn, which the tool never saw. The two directions are the sample's R4 point (Roberts' generalized golden
 //     ratio, a start of the texel's own): the texel's samples are a low-discrepancy set over its hemisphere, so its
