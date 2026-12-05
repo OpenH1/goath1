@@ -605,6 +605,11 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_volume_sun(void);
 /* the effects' structure the dispatches bind at set 0 binding 8 from now
 (VK_NULL_HANDLE: the scene's in its place) */
 void xgpu_vulkan_lt2_set_effects_structure(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure);
+/* a dispatch recorded with structure (the frame's effects' structure) in
+its set: the slot that holds it read by the submission being recorded, so
+that no later frame builds into it, or writes its quads, before the GPU is
+past that submission (xgpu_vulkan_lt2_effects.c) */
+void xgpu_vulkan_lt2_effects_used(VkAccelerationStructureKHR structure);
 
 /* ---------- lane H: reflect (xgpu_vulkan_lt2_reflect.c, lt/lt2_reflect.frag)
 

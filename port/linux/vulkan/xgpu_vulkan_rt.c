@@ -2005,6 +2005,24 @@ float xgpu_vulkan_rt_timestamp_period(void)
 	return rt.ready ? rt.timestamp_period : 0.0f;
 }
 
+/* the lattice's header written (words at RT_STORE_HEADER + at): in the
+mapped hit table, in place, which the submitted frames' kernels read as
+they run (lt/lt2_bake.glsl's lt2_bake_point: the triangles' table, their
+texels in the bake's buffer bound with them), so once the GPU is past them:
+a frame before the change read with the new lattice indexes its bake's
+buffer by another BSP's triangles, past its end where that lattice has
+more texels. A lattice changes at a BSP's switch and a map's end alone */
+static void rt_store_header_write(uint32_t at, const uint32_t *words, uint32_t count)
+{
+	uint64_t submitted = xgpu_vulkan_serial() - 1u;
+
+	if (!memcmp(rt.hit_words + RT_STORE_HEADER + at, words, (size_t)count * 4u))
+		return;
+	if (submitted)
+		xgpu_vulkan_wait(submitted);
+	rt_hit_write(RT_STORE_HEADER + at, words, count);
+}
+
 /* the lattice let go of (its structure's mesh gone, the map's end): its
 header says none */
 static void rt_store_forget(void)
@@ -2012,7 +2030,7 @@ static void rt_store_forget(void)
 	static const uint32_t none[4] = { 0u, 0u, 0u, 0u };
 
 	if (rt.hit_words && rt.hit_buffer.mapped && rt.hit_used >= RT_HIT_DATA)
-		rt_hit_write(RT_STORE_HEADER, none, 4u);
+		rt_store_header_write(0u, none, 4u);
 	rt.store_mesh = rt.store_texels = rt.store_most = 0;
 	rt.hit_version++;
 }
@@ -2392,8 +2410,7 @@ static uint32_t rt_store_make(uint32_t most, uint64_t *made)
 		rt_store_forget();
 	if (id == rt.store_mesh && most == rt.store_most)
 	{
-		if (rt.hit_words[RT_STORE_HEADER + 1u] != id)
-			rt_hit_write(RT_STORE_HEADER + 1u, &id, 1u);
+		rt_store_header_write(1u, &id, 1u);
 		return rt.store_texels;
 	}
 	if (rt.store_mesh)
@@ -2459,7 +2476,7 @@ static uint32_t rt_store_make(uint32_t most, uint64_t *made)
 	header[1] = id;
 	header[2] = count;
 	header[3] = (uint32_t)first;
-	rt_hit_write(RT_STORE_HEADER, header, 4u);
+	rt_store_header_write(0u, header, 4u);
 	rt.store_mesh = id;
 	rt.store_texels = (uint32_t)first;
 	rt.store_most = most;
@@ -5575,13 +5592,22 @@ static void rt_omm_free(struct rt_mesh *mesh)
 	free(mesh->omm_materials);
 	mesh->omm_uvs = NULL;
 	mesh->omm_materials = NULL;
+	/* (held as the mesh's structure is, rt_garbage_add_named: the structure
+	the current scene may still name was built with the micromap, which
+	its traversals read; let go of by the serial alone, its block's range
+	could be another's while that scene is drawn) */
 	if (mesh->micromap || mesh->micromap_storage.buffer)
 	{
-		rt_garbage_add(mesh->micromap_storage.buffer ? &mesh->micromap_storage : NULL, VK_NULL_HANDLE);
-		rt.garbage[rt.garbage_count - 1].micromap = mesh->micromap;
+		uint32_t at = rt.garbage_count;
+
+		rt_garbage_add_named(mesh->micromap_storage.buffer ? &mesh->micromap_storage : NULL, VK_NULL_HANDLE);
+		if (rt.garbage_count == at + 1)
+			rt.garbage[at].micromap = mesh->micromap;
+		else if (mesh->micromap)
+			rt.destroy_micromap(rt.device, mesh->micromap, NULL);
 	}
 	if (mesh->micromap_indices.buffer)
-		rt_garbage_add(&mesh->micromap_indices, VK_NULL_HANDLE);
+		rt_garbage_add_named(&mesh->micromap_indices, VK_NULL_HANDLE);
 	mesh->micromap = VK_NULL_HANDLE;
 	memset(&mesh->micromap_storage, 0, sizeof(mesh->micromap_storage));
 	memset(&mesh->micromap_indices, 0, sizeof(mesh->micromap_indices));
