@@ -632,6 +632,11 @@ debug.frame_time (the replay's: what a frame draws never depends on when its
 pipelines' compilers finished, so a replay played from its start again after
 a reload, its pipelines all made, draws what its first play drew) */
 void xgpu_vulkan_pipelines_waited(int waited);
+/* the stream in play (a map prepared; a preparation begun,
+xgpu_vulkan_preparation_service's, ends it): a pipeline asked for ahead
+(xgpu_vulkan_pipeline_prepare) is made on the compilers, and one
+xgpu_vulkan_pipeline makes or waits for on the render thread is said */
+void xgpu_vulkan_pipelines_in_play(int in_play);
 /* Queue preparation without requiring the handle yet. Nonzero means the
 request was accepted or already ready; PREPARED drains every accepted job. */
 int xgpu_vulkan_pipeline_prepare(const struct xgpu_vulkan_pipeline_description *description);

@@ -7554,6 +7554,10 @@ void xgpu_vulkan_preparation_serve(void)
 		pipeline_compiler.service();
 }
 
+/* the stream in play: a map prepared, none being prepared
+(xgpu_vulkan_pipelines_in_play) */
+static int pipelines_in_play;
+
 /* a map's preparation's pipelines (xgpu_vulkan_preparation_service sets
 it going and ends it): the compilers' jobs at its start and when it began */
 static struct
@@ -7567,6 +7571,11 @@ void xgpu_vulkan_preparation_service(void (*service)(void))
 {
 	if (!service)
 		pipeline_wait(NULL, 0);
+	/* (a map's preparation begun: out of play until the stream says it is
+	prepared, xgpu_vulkan_pipelines_in_play; the map before's play left it
+	set, and a preparation's pipelines are made as before, waited for) */
+	else
+		pipelines_in_play = 0;
 	pipeline_compiler.service = service;
 	pthread_mutex_lock(&pipeline_compiler.mutex);
 	preparation_counts.active = service != NULL;
@@ -7980,21 +7989,56 @@ static struct pipeline_entry *pipeline_find(const struct xgpu_vulkan_pipeline_de
 	return pipeline_find_apart(description, 0);
 }
 
+/* (in play, out of a map's preparation, a pipeline asked for ahead of its
+draws, the flashlight's shadow's as one is first lit: made on the
+compilers, not on the render thread, which made it there and then, a frame
+stopped while the driver compiled it) */
 int xgpu_vulkan_pipeline_prepare(const struct xgpu_vulkan_pipeline_description *description)
 {
-	struct pipeline_entry *entry = pipeline_find(description);
+	struct pipeline_entry *entry = pipeline_find_apart(description, pipelines_in_play && !pipeline_compiler.service);
 
-	return entry && (entry->pending || entry->pipeline != VK_NULL_HANDLE);
+	if (entry && entry->waiting && !pipeline_request_apart(entry))
+		pipeline_request(entry);
+	return entry && (entry->pending || entry->waiting || entry->pipeline != VK_NULL_HANDLE);
+}
+
+/* (the time a pipeline made or waited for on the render thread in play is
+said from, in seconds: a small one's few milliseconds are not) */
+#define PIPELINE_IN_PLAY_SAID 0.010
+
+void xgpu_vulkan_pipelines_in_play(int in_play)
+{
+	pipelines_in_play = in_play;
+}
+
+/* A pipeline made on the render thread in play (asked for by
+xgpu_vulkan_pipeline: one the map's preparation did not make) stops the
+frame for as long as the driver takes: a large shader's took 4 s once on
+an NVIDIA GPU, the game frozen. Each such pipeline is said, with its time
+and where it was asked for from, so that the next one is found from the
+log, not guessed at. */
+static void pipeline_made_in_play(const struct xgpu_vulkan_pipeline_description *description, double seconds,
+	const void *caller)
+{
+	/* (the caller as its distance from xgpu_vulkan_pipeline, which the
+	build's symbols place: nm's address of that function plus it) */
+	host_logf(HOST_LOG_WARN, "vulkan: a pipeline made (or waited for) on the render thread in play, not in the map's "
+		"preparation: %.1f ms, the frame stopped meanwhile (hash %08x, asked for from xgpu_vulkan_pipeline%+lld)",
+		seconds * 1000.0, description_hash(description),
+		(long long)((uintptr_t)caller - (uintptr_t)&xgpu_vulkan_pipeline));
 }
 
 VkPipeline xgpu_vulkan_pipeline(const struct xgpu_vulkan_pipeline_description *description)
 {
+	double started = pipelines_in_play ? seconds_now() : 0.0;
 	struct pipeline_entry *entry = pipeline_find(description);
 
 	if (!entry)
 		return VK_NULL_HANDLE;
 	if (entry->pending)
 		pipeline_wait(entry, 0);
+	if (pipelines_in_play && !pipeline_compiler.service && seconds_now() - started > PIPELINE_IN_PLAY_SAID)
+		pipeline_made_in_play(description, seconds_now() - started, __builtin_return_address(0));
 	return entry->pipeline;
 }
 

@@ -140,7 +140,14 @@ clears ask for; `HALO_VULKAN_STATS` counts the clears drawn.
 `display.prepare_shaders` uses the shared per-map enumeration before play.
 Fixed VR composition pipelines are made at VR initialization. A new scene
 pipeline after preparation logs `pipeline missed map preparation`, with the
-variant that needs coverage.
+variant that needs coverage, and is made on the compilers, its draws left
+out until it is. One that a pass in play still makes on the render thread
+(or waits for there) longer than 10 ms logs `a pipeline made (or waited
+for) on the render thread in play`, with its time and where it was asked
+for from (an offset from `xgpu_vulkan_pipeline`): the frame stops for that
+long. The ray-traced lighting's
+compose is prepared for every colour a window's view may be drawn into
+(BGRA8, RGBA8, RGB10A2, RGBA16F), since it must draw in every frame.
 
 Configuring once fetches the Khronos Vulkan headers (a pinned release, checked
 by SHA-256) into `build/<build>/third_party` (`build/linux_x86_64/third_party`,

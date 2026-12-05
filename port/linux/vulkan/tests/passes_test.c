@@ -2350,6 +2350,77 @@ static void pipeline_cache_test(void)
 	reset();
 }
 
+/* the pipelines made, and those made on the test's own thread (not on the
+compilers) */
+static unsigned int play_made, play_made_here;
+static pthread_t play_thread;
+
+static VkResult VKAPI_CALL play_create(VkDevice device, VkPipelineCache cache, uint32_t count,
+	const VkGraphicsPipelineCreateInfo *info, const VkAllocationCallbacks *allocator, VkPipeline *pipeline)
+{
+	(void)device; (void)cache; (void)count; (void)info; (void)allocator;
+	if (pthread_equal(pthread_self(), play_thread))
+		__atomic_add_fetch(&play_made_here, 1, __ATOMIC_ACQ_REL);
+	*pipeline = (VkPipeline)(uintptr_t)(700 + __atomic_add_fetch(&play_made, 1, __ATOMIC_ACQ_REL));
+	return VK_SUCCESS;
+}
+
+static void play_service(void)
+{
+}
+
+static struct xgpu_vulkan_pipeline_description play_description(unsigned int which)
+{
+	struct xgpu_vulkan_pipeline_description description;
+
+	memset(&description, 0, sizeof(description));
+	description.vertex_shader = (VkShaderModule)(uintptr_t)71;
+	description.pixel_shader = (VkShaderModule)(uintptr_t)(72 + which);
+	description.primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
+	description.color_mask = 15;
+	description.color_format = XGPU_VULKAN_FORMAT_BGRA8;
+	description.samples = 1;
+	return description;
+}
+
+/* A pipeline asked for ahead in play is made on the compilers, never on
+the render thread; a map's preparation after play makes its pipelines as
+the first map's did, the map before's play over as it begins (a map to
+another: the stream's stream_prepare and stream_prepared) */
+static void in_play_test(void)
+{
+	struct xgpu_vulkan_pipeline_description first = play_description(0), second = play_description(1),
+		third = play_description(2);
+
+	reset();
+	vkCreateGraphicsPipelines = play_create;
+	play_thread = pthread_self();
+	play_made = play_made_here = 0;
+	/* the first map prepared, then played: asked for ahead, made apart */
+	xgpu_vulkan_preparation_service(play_service);
+	assert(!pipelines_in_play);
+	xgpu_vulkan_preparation_service(NULL);
+	xgpu_vulkan_pipelines_in_play(1);
+	assert(xgpu_vulkan_pipeline_prepare(&first));
+	pipeline_wait(NULL, 0);
+	assert(play_made == 1 && !play_made_here && xgpu_vulkan_pipeline_ready(&first));
+	/* the next map's preparation: out of play as it begins, its pipelines
+	made and drained as it ends */
+	xgpu_vulkan_preparation_service(play_service);
+	assert(!pipelines_in_play);
+	assert(xgpu_vulkan_pipeline_prepare(&second));
+	xgpu_vulkan_preparation_service(NULL);
+	assert(play_made == 2 && xgpu_vulkan_pipeline_ready(&second));
+	/* between its end and play (the stream's prepared): made here, waited
+	for, as out of play */
+	play_made_here = 0;
+	assert(xgpu_vulkan_pipeline_prepare(&third));
+	assert(play_made == 3 && play_made_here == 1);
+	xgpu_vulkan_pipelines_in_play(0);
+	pipeline_compiler_stop();
+	reset();
+}
+
 static unsigned int modules_made;
 
 static VkResult VKAPI_CALL fake_shader_module(VkDevice device, const VkShaderModuleCreateInfo *info,
@@ -4598,6 +4669,7 @@ int main(void)
 	window_test();
 	rotate_test();
 	pipeline_cache_test();
+	in_play_test();
 	local_read_test();
 	hdr_pipeline_test();
 	hdr_window_test();
