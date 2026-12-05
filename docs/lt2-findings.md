@@ -505,3 +505,55 @@ What is left:
   incident shading is a little lighter in lt2 than in classic.
 - **Recordings.** A render-stream recording made before this carries no incident radiosity: replayed, its incident
   shading is 1 (the light as before the fix). The replay loop needs recordings made again for it.
+
+## The reflections anchored to classic's cube term (lane H, 2026-12-04)
+
+`HALO_LT2_REFLECT_ANCHOR` (on unless `0`; `0` is the materials' scales alone, as before). Where a pixel's material has
+a cube map, its reflection is classic's reflection term there (the cube map's texel along the reflected direction
+through the material's own combiners, per unit of the compose's specular albedo: `lt2_scale_classic_at`) times the
+traced radiance's ratio to the mean of its surface's traced reflection about it (the pixels of the same material
+within 7 x 7 taps, 2 lighting pixels apart: `lt/lt2_reflect_anchor.comp`), the ratio held in luminance and in hue
+(`lt/lt2_reflect_pixel.glsl`, "the anchor"). Over a door, a crate's face or a stretch of floor the reflection is as
+bright and as tinted as classic's; within it the traced content (a window's sky, a lamp, an edge, a shadow) varies
+about it. The reflections' structure hits are lit from the anchored still light, shaded by the lightmap pass's
+incident shading as the pixels' own are; a model's anchored reflection takes classic's object reflection tint
+(`object_lights.c`'s `build_distant_lights`) and distance fade (`reflection_fraction`), which the material pass's
+albedo leaves out. Not anchored: a material with no cube map (a dynamic mirror), one the vis does not know (the
+first-person weapon), one the material table gives a scale.
+
+Two measures of the content were tried first and dropped: the light the surface receives, and the probes' light
+along the ray. Both are another quantity than the traced reflection: a50's far door, whose lightmap is dark and which
+reflects the lit antechamber, came out 3 stops over classic at the ratio's most.
+
+Measured with `lt2_classic_drift.py` replays (the bake cache ba32c51ef8287e52), `HALO_LT2_REFLECT_ANCHOR=0` against
+the anchor, at d6be03868 (the first four scenes) and at 4bbdbff4b (the last four; d6be03868 changes only the models'),
+the picture against classic and the reflections' share of the raw light:
+
+| Scene | picture (stops) | bake | bake rms | contrast | chroma | p95 c/l2 | reflect share |
+|---|---|---|---|---|---|---|---|
+| b30_gate_out | -0.69 -> -0.65 | +0.10 -> +0.16 | 0.54 -> 0.59 | -0.10 -> -0.13 | x0.91 -> x0.91 | 148/115 -> 148/113 | 41 -> 45 % |
+| a50_base_in | +0.45 -> +0.40 | +0.34 -> +0.01 | 1.28 -> 0.71 | +0.17 -> -0.17 | x1.14 -> x1.31 | 52/88 -> 52/55 | 97 -> 93 % |
+| c10_facility | +0.71 -> +0.71 | +0.33 -> +0.35 | 0.42 -> 0.46 | -0.03 -> -0.04 | x1.28 -> x1.26 | 44/56 -> 44/56 | 44 -> 60 % |
+| a50_lamps_night | +1.02 -> +0.97 | +0.09 -> +0.05 | 0.49 -> 0.41 | -0.07 -> -0.06 | x1.32 -> x1.29 | 37/54 -> 37/54 | 35 -> 18 % |
+| b30_door_in | +1.42 -> +1.44 | +0.99 -> +1.04 | 1.45 -> 1.45 | -0.52 -> -0.53 | x0.81 -> x0.96 | 58/76 -> 58/77 | 43 -> 68 % |
+| b30_door_out | +1.28 -> +1.36 | +0.56 -> +0.64 | 0.83 -> 0.83 | +0.40 -> +0.30 | x1.01 -> x1.49 | 36/68 -> 36/68 | 32 -> 69 % |
+| b30_beach | -0.82 -> -0.81 | +0.18 -> +0.18 | 0.73 -> 0.72 | -0.32 -> -0.32 | x0.90 -> x0.90 | 157/114 -> 157/114 | 12 -> 12 % |
+| a50_base_out | +0.19 -> +0.38 | +0.07 -> +0.10 | 0.89 -> 0.73 | +0.06 -> +0.01 | x1.06 -> x1.18 | 55/65 -> 54/58 | 96 -> 92 % |
+
+a50's Covenant interior is where it tells: the raw light's spread against classic falls from 1.28 to 0.71 stops rms
+and the brightest twentieth from 88 to 55 (classic's 52); the hall's metal sends back what classic's cube does, not
+4.6 times its still light. Elsewhere the picture moves by a tenth of a stop or less, but a50_base_out (+0.19 stops
+brighter) and the hue of b30's doorway (chroma x1.01 -> x1.49).
+
+What is left:
+
+- **b30's shut door panel** is no darker: b30_door_in's picture is +1.4 stops either way, so its excess is not the
+  reflections' (they are now two thirds of its raw light, as classic's term there says), but its still light's
+  (bake +1.0).
+- **Surfaces whose classic term is strong but whose classic picture is dark.** On b30_gate_out the right-hand wall
+  (rows 120-460, columns 840-1040) is +0.82 stops over classic with the anchor, -0.31 without; the anchor's classic
+  term there (`HALO_LT2_REFLECT_DEBUG=12`) is bright, a cyan 0.2/0.42/0.54 per unit of the albedo, while classic's
+  picture is 0.018. Classic's reflection pass blends by the framebuffer's alpha (`D3DBLEND_DESTALPHA`), so what it
+  adds there is that alpha's, which the compose's specular albedo may not be. Not traced yet.
+- **The chroma** of a50 and b30's doorway rose (x1.14 -> x1.31, x1.01 -> x1.49): the cube maps' tints, kept in the
+  anchor's hue, are stronger than the picture's around them.

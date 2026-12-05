@@ -295,7 +295,10 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
     m.illumination = clamp(s, 0.0, 1.0);
 
     // the reflection pass's strength at the view (its stage 3), by the mask (and the bump map's colour where the
-    // bump map is the specular mask: its final combiner's F)
+    // bump map is the specular mask: its final combiner's F). The reflection pass blends by the framebuffer's alpha
+    // (D3DBLEND_DESTALPHA), which is the bump map's alpha (the lightmap pass's final combiner's G, its write of every
+    // channel) times M (the texture pass's DESTCOLOR blend multiplies the alpha too): so by bump.a as well. (m.mask
+    // stays M alone, the texture pass's own output, which HALO_LT_MATERIAL_CHECK compares)
     m.specular = vec3(0.0);
     if ((bits & (EVAL_REFLECTION | EVAL_DYNAMIC_MIRROR)) != 0u)
     {
@@ -307,7 +310,7 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
         vec3 strength = clamp(tint.rgb * tint.a, 0.0, 1.0);
         if ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u)
             strength *= bump.rgb;
-        m.specular = pow(clamp(strength * m.mask, 0.0, 1.0), vec3(2.2));
+        m.specular = pow(clamp(strength * (m.mask * bump.a), 0.0, 1.0), vec3(2.2));
     }
     vec3 material_color = eval_color(table.words[at + 19u]).rgb;
     m.diffuse = pow(clamp(material_color * m.texture_result, 0.0, 1.0), vec3(2.2));

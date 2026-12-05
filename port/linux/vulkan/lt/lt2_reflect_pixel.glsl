@@ -200,6 +200,29 @@ vec3 lt2_reflect_model_tint(uint at, Lt2Vis seen, ivec2 light_pixel, vec3 p, vec
     return any(isnan(factor)) ? vec3(1.0) : factor;
 }
 
+// The structure's reflection in classic is darkened in its lightmap's shade, which the material pass's albedo does not
+// hold either (the light's, not the material's: lt/material.glsl): before the reflection pass, which blends by the
+// framebuffer's alpha (D3DBLEND_DESTALPHA, D3DBLEND_ONE), rasterizer_xbox_environment.c's
+// _reflection_lightmap_mask_draw multiplies that alpha (its write the alpha alone, D3DBLEND_DESTALPHA, D3DBLEND_ZERO)
+// by its combiners' lerp(s, 1, L): L the lightmap's texel as the pass samples it (bilinear, Halo's gamma) dotted
+// with c0 (0x80, 0xB0, 0x50) / 255, clamped, and s the shader's lightmap brightness scale (the evaluation record's
+// word 25, uploaded as real_alpha_to_pixel32's 8 bits), where s is under 1 and the lightmap is there. The factor,
+// linear: lerp(s, 1, L)^2.2; 1 where there is no mask
+#define LT2_EVAL_LIGHTMAP_BRIGHTNESS_SCALE 25u
+
+float lt2_reflect_lightmap_mask(uint at, Lt2Vis seen)
+{
+    float s = uintBitsToFloat(table.words[at + LT2_EVAL_LIGHTMAP_BRIGHTNESS_SCALE]);
+    vec3 e;
+    if (!(s < 1.0) || seen.kind != LT2_VIS_KIND_STRUCTURE || seen.mesh != pass.lane[LT2_LANE_STILL].z ||
+        !lt2_still_lightmap_at(seen.mesh, seen.triangle, seen.bary, e))
+        return 1.0;
+    s = round(clamp(s, 0.0, 1.0) * 255.0) / 255.0;
+    vec3 texel = pow(e, vec3(1.0 / 2.2));
+    float l = clamp(dot(texel, vec3(128.0, 176.0, 80.0) / 255.0), 0.0, 1.0);
+    return pow(clamp(mix(s, 1.0, l), 0.0, 1.0), 2.2);
+}
+
 // the anchored reflection along l (normal the shaded normal) of a material, traced the traced radiance per unit of the
 // albedo, its vis seen, its point p: classic's term (the trace's, its ratio the anchor kernel's), or at the output's
 // resolution classic's term by the ratio against the surface's mean at the lighting's pixel light_pixel (classic's
@@ -217,6 +240,9 @@ bool lt2_reflect_anchored(uint material, Lt2Vis seen, ivec2 light_pixel, vec3 p,
     uint at = LT2_EVAL_WORDS(material), bits = table.words[at + 1u];
     if ((bits & 15u) == LT2_EVAL_CLASS_MODEL && (bits & LT2_EVAL_ENVIRONMENT_ON_MODEL) == 0u)
         classic *= lt2_reflect_model_tint(at, seen, light_pixel, p, view);
+    // (the structure's: the reflection lightmap mask, classic's darkening of it in the lightmap's shade)
+    else if ((bits & 15u) == LT2_EVAL_CLASS_ENVIRONMENT)
+        classic *= lt2_reflect_lightmap_mask(at, seen);
     lt2_reflect_anchor_classic = classic;
     lt2_reflect_anchor_traced = max(traced, vec3(0.0));
     lt2_reflect_anchor_material = material;
