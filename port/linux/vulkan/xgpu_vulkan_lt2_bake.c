@@ -89,6 +89,19 @@ shown, then unpacked over it on the GPU (lt/lt2_bake_unpack.comp); a whole bake 
 waiting for the GPU and written on a thread of its own: neither holds the
 frame.
 
+A bake under way is kept too (lt2_bake_keep_due), as lt2_bake/<key>.part:
+every LT2_BAKE_KEEP_SECONDS of baking (HALO_LT2_BAKE_KEEP_SECONDS, 0 never)
+at a pass's end, where it has more than that left at its pace (a GPU that
+bakes it whole sooner keeps none), its texels' means, their counts and their
+frozen light (48 bytes each, lt/lt2_bake_pack.comp's LT2_BAKE_PART) with the
+pass it is at and its last round's. A load with no whole file of its key
+goes on from the kept one, unpacked over the bake it begins (its sums made
+again from the means and counts: the same samples as one bake made without
+a break), and its whole file, once written, lets the kept one go. So a GPU
+that needs longer than a session (the Steam Deck: some 15 to 20 minutes of
+play at its least budget, Blood Gulch's 2M texels) makes its bake once,
+over as many loads as it takes, never from nothing again.
+
 THE STILL IMAGE (lt/lt2_still.comp) and the still direction: the bake read
 at each pixel of the structure that the vis names, no rays.
 
@@ -195,6 +208,12 @@ the same before what differs from its own is baked again, at most */
 /* the cache's file: its magic and the pack image's width */
 #define LT2_BAKE_MAGIC "LT2BAKE3"
 #define LT2_BAKE_PACK_WIDTH 2048u
+/* a bake under way kept (its checkpoint, lt2_bake_keep_due): its file's magic,
+the pack's texels a bake texel (lt/lt2_bake_pack.comp's LT2_BAKE_PART), and
+the seconds of baking between two (HALO_LT2_BAKE_KEEP_SECONDS; 0 none) */
+#define LT2_BAKE_PART_MAGIC "LT2PART1"
+#define LT2_BAKE_PART 1u
+#define LT2_BAKE_KEEP_SECONDS 30.0f
 
 enum
 {
@@ -219,6 +238,13 @@ struct lt2_bake_file_still
 {
 	uint64_t signature;
 	float box[2][3];
+};
+
+/* a bake under way's file (<key>.part): the header (LT2_BAKE_PART_MAGIC),
+this, the still set, the packed texels (48 bytes each) */
+struct lt2_bake_part_state
+{
+	uint32_t pass, frozen, unused[2];
 };
 
 static struct
@@ -262,7 +288,9 @@ static struct
 	uint32_t lamp_used, lamp_count;
 	uint64_t lights[2];
 	int lamps_uploaded, lamp_written;
-	uint64_t inputs;
+	/* (and each part's hash: the emitters', lane D's still lights', the
+	suns', to say which changed) */
+	uint64_t inputs, input_parts[3];
 	float waited, steady;
 	/* the key (0: none), and the key with the sky (the bake's without it
 	is that, LT2_BAKE_SKYLESS marked) */
@@ -298,6 +326,15 @@ static struct
 	float boxes[LT2_BAKE_BOXES][2][3];
 	int boxes_count, boxes_all;
 	int said_waiting, said_baking;
+	/* (the bake under way's seconds and frames since it began, for its
+	progress's lines: each round's end, and whole) */
+	float baking_seconds;
+	uint32_t baking_frames;
+	/* (the bake under way kept every keep_seconds of baking, the last at
+	kept_at; the pass this load's baking began at: a kept bake's, gone on
+	with) */
+	float keep_seconds, kept_at;
+	uint32_t pass_begun;
 	/* the bake's kernels' stamp it was begun with (xgpu_vulkan_lt2_kernels_stamp) */
 	unsigned kernels_stamp;
 } bake;
@@ -323,6 +360,10 @@ static struct
 	size_t bytes;
 	uint32_t height;
 	char path[1200];
+	/* (a bake under way's file: the pass it goes on from, its last
+	freeze's) */
+	int part;
+	struct lt2_bake_part_state state;
 } loader = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
 /* a whole bake's file written on a thread of its own, from its readback
@@ -331,8 +372,14 @@ struct lt2_bake_saving
 {
 	struct xgpu_vulkan_readback *readback;
 	struct lt2_bake_file_header header;
+	/* (a bake under way's: its state after the header, 48 bytes a texel) */
+	int part;
+	struct lt2_bake_part_state state;
 	struct lt2_bake_file_still *set;
 	char path[1200];
+	/* (a file let go of once this one is written: the bake's kept file
+	once it is whole) */
+	char remove[1200];
 };
 
 static struct
@@ -376,6 +423,8 @@ static void lt2_bake_settings(void)
 	bake.budget_ms = given && atof(given) > 0.0 ? (float)atof(given) : LT2_BAKE_BUDGET_MS;
 	given = getenv("HALO_LT2_BAKE_FRAME_MS");
 	bake.frame_ms = given && atof(given) > 0.0 ? (float)atof(given) : LT2_BAKE_FRAME_MS;
+	given = getenv("HALO_LT2_BAKE_KEEP_SECONDS");
+	bake.keep_seconds = given && *given ? (float)atof(given) : LT2_BAKE_KEEP_SECONDS;
 }
 
 /* ---------- hashing (FNV-1a, two bases: the key's 128 bits) */
@@ -620,34 +669,37 @@ static void lt2_bake_lamps_make(void)
 }
 
 /* what the lamps are made from, cheaply: the emitters' set's number and
-presence, lane D's still lights and the list's suns, hashed (their words
-read, not made) */
-static uint64_t lt2_bake_inputs(void)
+presence, lane D's still lights and the list's suns, each hashed (their
+words read, not made) into parts, to say which changed; all three as one */
+static uint64_t lt2_bake_inputs(uint64_t parts[3])
 {
 	const struct xgpu_vulkan_lt2_light *lights = NULL;
 	const struct xgpu_stream_lt_light *list;
 	int count = 0, groups = 0, solved = 0, version = 0, listed = 0, index;
-	uint64_t hash[2];
+	uint64_t hash[3][2];
 
-	lt2_bake_hash_start(hash);
+	for (index = 0; index < 3; index++)
+		lt2_bake_hash_start(hash[index]);
 	(void)xgpu_vulkan_lt_emitters(&count, &groups, &solved, &version);
-	lt2_bake_hash(hash, &version, sizeof(version));
-	lt2_bake_hash(hash, &count, sizeof(count));
+	lt2_bake_hash(hash[0], &version, sizeof(version));
+	lt2_bake_hash(hash[0], &count, sizeof(count));
 	count = xgpu_vulkan_lt2_lights_still(&lights);
 	if (lights && count > 0)
-		lt2_bake_hash(hash, lights, sizeof(*lights) * (size_t)(count < LT2_BAKE_STILL_LIGHTS_MOST ? count :
+		lt2_bake_hash(hash[1], lights, sizeof(*lights) * (size_t)(count < LT2_BAKE_STILL_LIGHTS_MOST ? count :
 			LT2_BAKE_STILL_LIGHTS_MOST));
 	list = xgpu_vulkan_lt_lights(xgpu_vulkan_lt_lights_window(), &listed, NULL);
 	for (index = 0; list && index < listed; index++)
 	{
 		if (list[index].kind != XGPU_LT_LIGHT_DIRECTIONAL)
 			continue;
-		lt2_bake_hash(hash, list[index].forward, sizeof(list[index].forward));
-		lt2_bake_hash(hash, list[index].power, sizeof(list[index].power));
-		lt2_bake_hash(hash, &list[index].angular_diameter, sizeof(float));
-		lt2_bake_hash(hash, &list[index].flags, sizeof(uint32_t));
+		lt2_bake_hash(hash[2], list[index].forward, sizeof(list[index].forward));
+		lt2_bake_hash(hash[2], list[index].power, sizeof(list[index].power));
+		lt2_bake_hash(hash[2], &list[index].angular_diameter, sizeof(float));
+		lt2_bake_hash(hash[2], &list[index].flags, sizeof(uint32_t));
 	}
-	return hash[0] ^ (hash[1] << 1);
+	for (index = 0; index < 3; index++)
+		parts[index] = hash[index][0] ^ (hash[index][1] << 1);
+	return parts[0] ^ (parts[1] * 0x9e3779b97f4a7c15ull) ^ (parts[2] * 0xc2b2ae3d27d4eb4full);
 }
 
 /* ---------- the disk cache */
@@ -739,15 +791,22 @@ static int lt2_bake_folder(char *folder, size_t size)
 	return !mkdir(folder, 0755) || errno == EEXIST;
 }
 
-static int lt2_bake_path(char *path, size_t size)
+/* the file of bake.key: the whole bake's (.bin), or the one under way's
+kept (.part) */
+static int lt2_bake_path_of(char *path, size_t size, int part)
 {
 	char folder[1024];
 
 	if (!lt2_bake_folder(folder, sizeof(folder)))
 		return 0;
-	snprintf(path, size, "%s/%016llx%016llx.bin", folder, (unsigned long long)bake.key[0],
-		(unsigned long long)bake.key[1]);
+	snprintf(path, size, "%s/%016llx%016llx.%s", folder, (unsigned long long)bake.key[0],
+		(unsigned long long)bake.key[1], part ? "part" : "bin");
 	return 1;
+}
+
+static int lt2_bake_path(char *path, size_t size)
+{
+	return lt2_bake_path_of(path, size, 0);
 }
 
 static float lt2_bake_half(uint16_t h)
@@ -786,10 +845,16 @@ static void lt2_bake_key(void)
 	memcpy(bake.key_sky, bake.key, sizeof(bake.key));
 }
 
-/* the pack image's rows for count texels (two pixels each) */
+/* the pack image's rows for count texels (two pixels each; three a bake
+under way's, part) */
+static uint32_t lt2_bake_pack_height_of(uint32_t count, int part)
+{
+	return ((part ? 3u : 2u) * count + LT2_BAKE_PACK_WIDTH - 1u) / LT2_BAKE_PACK_WIDTH;
+}
+
 static uint32_t lt2_bake_pack_height(uint32_t count)
 {
-	return (2u * count + LT2_BAKE_PACK_WIDTH - 1u) / LT2_BAKE_PACK_WIDTH;
+	return lt2_bake_pack_height_of(count, 0);
 }
 
 static void *lt2_bake_reader(void *unused)
@@ -807,22 +872,29 @@ static void *lt2_bake_reader(void *unused)
 
 /* the file of bake.key opened, its header and still set read (into
 read_set), its texels' reading begun on a thread of its own: TRUE where
-there is one of this key */
-static int lt2_bake_open(void)
+there is one of this key. Part: the bake under way's kept file (.part, its
+pass in loader.state), only one further on than pass */
+static int lt2_bake_open_of(int part, uint32_t pass)
 {
 	struct lt2_bake_file_header header;
+	struct lt2_bake_part_state state;
 	FILE *file;
 	uint32_t height;
 
-	if (loader.running || !lt2_bake_path(loader.path, sizeof(loader.path)))
+	if (loader.running || !lt2_bake_path_of(loader.path, sizeof(loader.path), part))
 		return 0;
 	file = fopen(loader.path, "rb");
 	if (!file)
 		return 0;
-	height = lt2_bake_pack_height(bake.count);
-	if (fread(&header, sizeof(header), 1, file) != 1 || memcmp(header.magic, LT2_BAKE_MAGIC, 8) ||
+	height = lt2_bake_pack_height_of(bake.count, part);
+	memset(&state, 0, sizeof(state));
+	if (fread(&header, sizeof(header), 1, file) != 1 ||
+		memcmp(header.magic, part ? LT2_BAKE_PART_MAGIC : LT2_BAKE_MAGIC, 8) ||
 		header.version != LT2_BAKE_VERSION || header.texels != bake.count || header.triangles != bake.triangles ||
-		header.key[0] != bake.key[0] || header.key[1] != bake.key[1] || header.still > LT2_BAKE_STILL_MOST ||
+		header.samples != bake.samples || header.key[0] != bake.key[0] || header.key[1] != bake.key[1] ||
+		header.still > LT2_BAKE_STILL_MOST ||
+		(part && (fread(&state, sizeof(state), 1, file) != 1 || state.pass <= pass || state.pass >= bake.samples ||
+		state.frozen > state.pass)) ||
 		fread(read_set, sizeof(read_set[0]), header.still, file) != header.still ||
 		!(loader.words = calloc((size_t)LT2_BAKE_PACK_WIDTH * height, 16u)))
 	{
@@ -831,8 +903,10 @@ static int lt2_bake_open(void)
 	}
 	read_set_count = header.still;
 	loader.file = file;
-	loader.bytes = (size_t)bake.count * 32u;
+	loader.bytes = (size_t)bake.count * (part ? 48u : 32u);
 	loader.height = height;
+	loader.part = part;
+	loader.state = state;
 	loader.done = loader.ok = 0;
 	if (pthread_create(&loader.thread, NULL, lt2_bake_reader, NULL))
 	{
@@ -843,6 +917,13 @@ static int lt2_bake_open(void)
 	}
 	loader.running = 1;
 	return 1;
+}
+
+/* the whole bake's file, else the one under way's kept (a later load of a
+bake no load finished goes on from it) */
+static int lt2_bake_open(void)
+{
+	return lt2_bake_open_of(0, 0u) || lt2_bake_open_of(1, 0u);
 }
 
 /* the reader's thread ended (waited for where wait), its words kept: 1
@@ -993,6 +1074,10 @@ static void lt2_bake_start(int list_mode)
 	bake.save_pending = 0;
 	bake.seed = bake.shown;
 	bake.said_baking = 0;
+	bake.baking_seconds = 0.0f;
+	bake.baking_frames = 0;
+	bake.kept_at = 0.0f;
+	bake.pass_begun = 0;
 	/* (a whole bake: the still set it begins with, what its file keeps and
 	what the scene's is compared with once steady, lt2_bake_differ) */
 	if (!list_mode)
@@ -1075,7 +1160,7 @@ static void lt2_bake_boxes(void)
 /* the file written: whole under another name, then renamed (a process
 killed while it writes leaves no file); TRUE written */
 static int lt2_bake_write(const char *path, const struct lt2_bake_file_header *header,
-	const struct lt2_bake_file_still *set, const void *texels)
+	const struct lt2_bake_part_state *state, const struct lt2_bake_file_still *set, const void *texels)
 {
 	char temporary[1300];
 	FILE *file;
@@ -1087,8 +1172,9 @@ static int lt2_bake_write(const char *path, const struct lt2_bake_file_header *h
 		return 0;
 	{
 		int written = fwrite(header, sizeof(*header), 1, file) == 1 &&
+			(!state || fwrite(state, sizeof(*state), 1, file) == 1) &&
 			fwrite(set, sizeof(set[0]), header->still, file) == header->still &&
-			fwrite(texels, 32u, header->texels, file) == header->texels;
+			fwrite(texels, state ? 48u : 32u, header->texels, file) == header->texels;
 
 		if (!fclose(file) && written)
 		{
@@ -1101,9 +1187,13 @@ static int lt2_bake_write(const char *path, const struct lt2_bake_file_header *h
 	return saved;
 }
 
-static void lt2_bake_said_written(int saved, uint32_t texels, const char *path)
+static void lt2_bake_said_written(int saved, uint32_t texels, const char *path,
+	const struct lt2_bake_part_state *state)
 {
-	if (saved)
+	if (saved && state)
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: kept at pass %u: %u texels written to %s", state->pass, texels,
+			path);
+	else if (saved)
 		host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: %u texels written to %s", texels, path);
 	else
 		host_logf(HOST_LOG_WARN, "vulkan: lt2 bake: not written to %s", path);
@@ -1113,10 +1203,18 @@ static void *lt2_bake_writer(void *argument)
 {
 	struct lt2_bake_saving *saving = argument;
 	const void *texels = xgpu_vulkan_readback_wait(saving->readback);
+	const struct lt2_bake_part_state *state = saving->part ? &saving->state : NULL;
 
 	if (texels)
-		lt2_bake_said_written(lt2_bake_write(saving->path, &saving->header, saving->set, texels),
-			saving->header.texels, saving->path);
+	{
+		int saved = lt2_bake_write(saving->path, &saving->header, state, saving->set, texels);
+
+		lt2_bake_said_written(saved, saving->header.texels, saving->path, state);
+		/* (the bake under way's kept file let go of once the whole one is
+		written, and an older one of the same bake's once a newer is) */
+		if (saved && saving->remove[0])
+			remove(saving->remove);
+	}
 	xgpu_vulkan_readback_release(saving->readback);
 	free(saving->set);
 	free(saving);
@@ -1145,9 +1243,12 @@ static int lt2_bake_writer_free(void)
 
 /* the whole bake packed and read back without waiting for the GPU, then
 written to its file on a thread of its own (or, where no readback can be
-had, read back waiting for the GPU and written now) */
-static void lt2_bake_save(struct xgpu_vulkan_lt2_frame *frame)
+had, read back waiting for the GPU and written now). Part: the bake under
+way kept (lt2_bake_keep_due), at the pass it is at, in its .part file; never
+waited for (none kept where no readback can be had) */
+static void lt2_bake_save(struct xgpu_vulkan_lt2_frame *frame, int part)
 {
+	static char kept[1200];
 	struct xgpu_vulkan_image *pack;
 	struct lt2_bake_saving *saving;
 	char path[1200];
@@ -1156,17 +1257,18 @@ static void lt2_bake_save(struct xgpu_vulkan_lt2_frame *frame)
 	/* (one file at a time: the next frame's, once the last is written) */
 	if (!lt2_bake_writer_free())
 		return;
-	bake.save_pending = 0;
-	if (!lt2_bake_path(path, sizeof(path)))
+	if (!part)
+		bake.save_pending = 0;
+	if (!lt2_bake_path_of(path, sizeof(path), part))
 		return;
 	saving = calloc(1, sizeof(*saving));
 	if (saving)
 		saving->set = malloc(sizeof(baked_set[0]) * (baked_set_count ? baked_set_count : 1u));
 	pack = xgpu_vulkan_lt2_image(NULL, XGPU_VULKAN_FORMAT_RGBA32_UINT, LT2_BAKE_PACK_WIDTH,
-		lt2_bake_pack_height(bake.count));
+		lt2_bake_pack_height_of(bake.count, part));
 	if (!saving || !saving->set || !pack)
 		goto failed;
-	memcpy(saving->header.magic, LT2_BAKE_MAGIC, 8);
+	memcpy(saving->header.magic, part ? LT2_BAKE_PART_MAGIC : LT2_BAKE_MAGIC, 8);
 	saving->header.version = LT2_BAKE_VERSION;
 	saving->header.texels = bake.count;
 	saving->header.triangles = bake.triangles;
@@ -1174,11 +1276,23 @@ static void lt2_bake_save(struct xgpu_vulkan_lt2_frame *frame)
 	saving->header.key[0] = bake.key[0];
 	saving->header.key[1] = bake.key[1];
 	saving->header.still = baked_set_count;
+	saving->part = part;
+	saving->state.pass = bake.pass;
+	saving->state.frozen = bake.frozen;
 	memcpy(saving->set, baked_set, sizeof(baked_set[0]) * baked_set_count);
 	snprintf(saving->path, sizeof(saving->path), "%s", path);
+	/* (the whole bake's file written: its kept one let go of; a kept one
+	written: the one kept before it, where that was another bake's) */
+	if (!part)
+		(void)lt2_bake_path_of(saving->remove, sizeof(saving->remove), 1);
+	else if (kept[0] && strcmp(kept, path))
+		snprintf(saving->remove, sizeof(saving->remove), "%s", kept);
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_STILL, pack);
-	if (!lt2_bake_run(frame, "lt2_bake_pack.comp", 0u, bake.count, 0u, LT2_BAKE_PACK_WIDTH, LT2_IMAGE_OWN_STILL))
+	if (!lt2_bake_run(frame, "lt2_bake_pack.comp", 0u, bake.count, part ? LT2_BAKE_PART : 0u, LT2_BAKE_PACK_WIDTH,
+		LT2_IMAGE_OWN_STILL))
 		goto failed;
+	if (part)
+		snprintf(kept, sizeof(kept), "%s", path);
 	saving->readback = xgpu_vulkan_readback_begin(pack, 0, &format);
 	if (saving->readback)
 	{
@@ -1194,14 +1308,16 @@ static void lt2_bake_save(struct xgpu_vulkan_lt2_frame *frame)
 			saving->readback = NULL;
 		}
 	}
-	if (saving)
+	if (saving && !part)
 	{
 		uint32_t *words = NULL;
+		int saved = 0;
 
 		if (xgpu_vulkan_read_words(pack, 0, &words) > 0 && words)
-			lt2_bake_said_written(lt2_bake_write(path, &saving->header, saving->set, words), bake.count, path);
-		else
-			lt2_bake_said_written(0, bake.count, path);
+			saved = lt2_bake_write(path, &saving->header, NULL, saving->set, words);
+		lt2_bake_said_written(saved, bake.count, path, NULL);
+		if (saved && saving->remove[0])
+			remove(saving->remove);
 		free(words);
 	}
 failed:
@@ -1289,6 +1405,32 @@ static void lt2_bake_timing_read(void)
 	}
 }
 
+/* the bake's progress said (at each round's end, and whole): its passes,
+seconds and frames so far, the rate its timestamps measure, and the
+seconds left at the pace so far */
+/* (the seconds the bake under way has left at the pace this load has
+baked at; 0 not known yet) */
+static double lt2_bake_left(void)
+{
+	uint32_t work = bake.list_mode ? bake.list_count : bake.count;
+	double done = (double)(bake.pass - bake.pass_begun) * work + bake.next;
+	double total = (double)(bake.samples - bake.pass_begun) * work;
+
+	return done > 0.0 && bake.baking_seconds > 0.0f ? (total - done) / done * bake.baking_seconds : 0.0;
+}
+
+static void lt2_bake_progress(const char *what)
+{
+	uint32_t work = bake.list_mode ? bake.list_count : bake.count;
+	double done = (double)(bake.pass - bake.pass_begun) * work + bake.next;
+
+	host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: %s: %u of %u passes%s in %.1f s and %u frames%s (%.0f samples a "
+		"frame, %.3f ms of GPU time a million samples), %.0f s more at this pace", what, bake.pass, bake.samples,
+		bake.list_mode ? " (changed)" : "", (double)bake.baking_seconds, bake.baking_frames,
+		bake.pass_begun ? " since the kept bake" : "", bake.baking_frames ? done / bake.baking_frames : 0.0,
+		bake.ms_per_million, lt2_bake_left());
+}
+
 /* whether a round ends at pass pass: the samples' eightieth, then each
 round twice the last (8, 24, 56 and 120 of 640): the first bounce in a few
 passes, the last round the most samples */
@@ -1302,13 +1444,26 @@ static int lt2_bake_round_end(uint32_t pass)
 	return 0;
 }
 
+/* whether the whole bake under way is to be kept now (at a pass's end,
+lt2_bake_save's part), so that a later load goes on from it, not from
+nothing: every keep_seconds of baking, where it has more than that left
+(a GPU that bakes it whole in less keeps none), and no file is being
+written */
+static int lt2_bake_keep_due(void)
+{
+	if (bake.list_mode || bake.loading || bake.keep_seconds <= 0.0f || !bake.pass || bake.pass >= bake.samples ||
+		bake.next || bake.baking_seconds - bake.kept_at < bake.keep_seconds || !lt2_bake_writer_free())
+		return 0;
+	return lt2_bake_left() > (double)bake.keep_seconds;
+}
+
 /* this frame's slice of the bake: passes of one sample a texel, the
 rounds' freezes at their starts, the smoothing at the end */
 static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 {
 	uint32_t work = bake.list_mode ? bake.list_count : bake.count;
 	uint32_t budget, done = 0;
-	int dispatches = 0, timed = lt2_bake_timing(), slot = bake.timed_slot;
+	int dispatches = 0, timed = lt2_bake_timing(), slot = bake.timed_slot, keep = 0;
 	uint64_t nanoseconds;
 	int measured;
 
@@ -1373,12 +1528,12 @@ static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 					bake.end_step = 3;
 				if (bake.end_step != 3)
 					break;
+				lt2_bake_progress("whole");
 				bake.state = LT2_BAKE_WHOLE;
 				bake.serial++;
 				bake.save_pending = !bake.list_mode;
 				bake.ready = 1;
 				bake.list_mode = 0;
-				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: whole");
 				break;
 			}
 			/* (the rounds: four freezes, each round twice the last, each
@@ -1389,6 +1544,7 @@ static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 				if (!lt2_bake_all(frame, "lt2_bake_freeze.comp", 0u))
 					break;
 				bake.frozen = bake.pass;
+				lt2_bake_progress("a round made");
 			}
 		}
 		n = work - bake.next < budget ? work - bake.next : budget;
@@ -1404,6 +1560,12 @@ static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 			bake.pass++;
 			if (!bake.list_mode)
 				bake.shown = 1;
+			/* (a pass's end, kept where it is time: the slice ends here) */
+			if (lt2_bake_keep_due())
+			{
+				keep = 1;
+				break;
+			}
 		}
 	}
 	if (timed)
@@ -1413,6 +1575,12 @@ static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 		bake.timed_samples[slot] = done;
 		bake.timed_slot = (slot + 1) % LT2_BAKE_TIMED;
 	}
+	if (keep)
+	{
+		lt2_bake_progress("kept");
+		bake.kept_at = bake.baking_seconds;
+		lt2_bake_save(frame, 1);
+	}
 }
 
 /* ---------- the lane's entries */
@@ -1421,7 +1589,7 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 {
 	uint32_t *row = frame->common->lane[LT2_LANE_STILL], texels;
 	struct xgpu_vulkan_image *sky = xgpu_vulkan_lt_sky_image();
-	uint64_t made = 0, inputs;
+	uint64_t made = 0, inputs, parts[3];
 
 	memset(row, 0, sizeof(frame->common->lane[0]));
 	bake.present = 0;
@@ -1532,11 +1700,18 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 	}
 	/* (the lamps made again where what they come from changed; the bake
 	again only where they did: a set sent again the same is the same) */
-	inputs = lt2_bake_inputs() ^ bake.made;
+	inputs = lt2_bake_inputs(parts) ^ bake.made;
 	if (inputs != bake.inputs)
 	{
 		uint64_t before[2];
+		uint32_t lamps_before = bake.lamp_count, suns_before = lamp_words[1];
+		int changed[3], part;
 
+		/* (which parts changed: the emitters', lane D's still lights', the
+		suns') */
+		for (part = 0; part < 3; part++)
+			changed[part] = parts[part] != bake.input_parts[part];
+		memcpy(bake.input_parts, parts, sizeof(parts));
 		bake.inputs = inputs;
 		memcpy(before, bake.lights, sizeof(before));
 		lt2_bake_lamps_make();
@@ -1554,7 +1729,14 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 			if (((bake.state == LT2_BAKE_STARTING || bake.state == LT2_BAKE_BAKING) && !bake.list_mode) ||
 				(bake.state == LT2_BAKE_WHOLE && bake.waited < LT2_BAKE_DIFFER_SECONDS))
 			{
-				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the still lights changed: begun again");
+				char which[64];
+
+				snprintf(which, sizeof(which), "%s%s%s", changed[0] ? ", the emitters" : "",
+					changed[1] ? ", lane D's still lights" : "", changed[2] ? ", the suns" : "");
+				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the still lights changed (%s; %u lamps and %u suns, were %u "
+					"and %u) %.1f s after the lattice, %u of %u passes made: begun again", which[0] ? which + 2 : "none "
+					"of their inputs", bake.lamp_count, lamp_words[1], lamps_before, suns_before, (double)bake.waited,
+					bake.state == LT2_BAKE_BAKING ? bake.pass : 0u, bake.samples);
 				bake.state = LT2_BAKE_WAITING;
 			}
 		}
@@ -1650,6 +1832,41 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
 		/* (a file read beside the bake: its texels unpacked from the
 		upload over the bake under way, then its whole light frozen from
 		them, below; its still set the one compared with the scene's) */
+		/* (a bake under way's kept file: unpacked over the bake begun
+		with it, which goes on from the pass it was kept at; not where
+		this load's own bake has got as far, or is not a whole one now) */
+		if (bake.loading == 2 && loader.part)
+		{
+			if ((bake.state == LT2_BAKE_STARTING || bake.state == LT2_BAKE_BAKING) && !bake.list_mode &&
+				loader.state.pass > bake.pass)
+			{
+				xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_STILL, bake.load_image);
+				if (lt2_bake_run(frame, "lt2_bake_unpack.comp", 0u, bake.count, LT2_BAKE_PART, LT2_BAKE_PACK_WIDTH,
+					LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL)))
+				{
+					host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: gone on with from %s: %u of %u passes made",
+						loader.path, loader.state.pass, bake.samples);
+					bake.state = LT2_BAKE_BAKING;
+					bake.pass = bake.pass_begun = loader.state.pass;
+					bake.frozen = loader.state.frozen;
+					bake.next = 0;
+					bake.end_step = 0;
+					bake.shown = 1;
+					bake.seed = 0;
+					bake.baking_seconds = bake.kept_at = 0.0f;
+					bake.baking_frames = 0;
+					memcpy(baked_set, read_set, sizeof(read_set[0]) * read_set_count);
+					baked_set_count = read_set_count;
+					memcpy(file_set, read_set, sizeof(read_set[0]) * read_set_count);
+					file_set_count = read_set_count;
+					bake.differ = 1;
+				}
+				xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_STILL, NULL);
+			}
+			xgpu_vulkan_lt2_image_free(bake.load_image);
+			bake.load_image = NULL;
+			bake.loading = 0;
+		}
 		if (bake.loading == 2)
 		{
 			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_STILL, bake.load_image);
@@ -1679,6 +1896,10 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
 			lt2_bake_empty(frame);
 		if (bake.state == LT2_BAKE_BAKING)
 		{
+			/* (a frame's time at most a tenth of a second, as in _begin:
+			a load's long first frame is not baking) */
+			bake.baking_seconds += frame->delta > 0.0f ? (frame->delta < 0.1f ? frame->delta : 0.1f) : 0.0f;
+			bake.baking_frames++;
 			/* (samples only from frames whose sky map is whole (#1716); a
 			level whose sky never is, an interior's, baked without the sky
 			after LT2_BAKE_SKY_WAIT_SECONDS: its rays that leave the scene
@@ -1710,7 +1931,7 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
 			}
 		}
 		if (bake.state == LT2_BAKE_WHOLE && bake.save_pending)
-			lt2_bake_save(frame);
+			lt2_bake_save(frame, 0);
 	}
 
 	bake.still = xgpu_vulkan_lt2_image(bake.still, XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);

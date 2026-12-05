@@ -5,13 +5,17 @@
 // own.work.w) made the bake's texels again (lt/lt2_still.glsl's layout), their counts 1: 0 the lamps and a count of 1,
 // 1 their direction and the back share, 2 the suns' visibilities, 3 the gather and a count of 1, 4 its moment, 5 the
 // gather again (xgpu_vulkan_lt2_bake.c freezes the whole light from them next). A half that is not finite reads 0.
-// own.work: x the first texel, y the texels, z 0, w the image's width.
+// own.work: x the first texel, y the texels, z 0, w the image's width. With z LT2_BAKE_PART, a bake under way that was
+// kept (lt/lt2_bake_pack.comp's three texels each): its sums made again from the means and the counts kept, its frozen
+// light as it was, so that the bake goes on from the pass it was kept at.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define LT2_OWN uvec4 work;
 #include "lt2_common.glsl"
 #include "lt2_still.glsl"
 #include "lt2_bake.glsl"
+
+#define LT2_BAKE_PART 1u
 
 layout(local_size_x = 64) in;
 
@@ -26,7 +30,8 @@ void main()
     uint t;
     if (!lt2_bake_texel(own.work.x, own.work.y, 0u, t))
         return;
-    uint width = max(own.work.w, 2u), at = 2u * t;
+    bool part = (own.work.z & LT2_BAKE_PART) != 0u;
+    uint width = max(own.work.w, 3u), at = (part ? 3u : 2u) * t;
     uvec4 a = lt2_fetch_uint(LT2_IMAGE_OWN_STILL, ivec2(int(at % width), int(at / width)));
     uvec4 b = lt2_fetch_uint(LT2_IMAGE_OWN_STILL, ivec2(int((at + 1u) % width), int((at + 1u) / width)));
     // (the halves in lt/lt2_bake_pack.comp's order: the lamps' rgb and the back share, the direction, the gather, its
@@ -43,6 +48,20 @@ void main()
         vec2 v = lt2_bake_unhalf2(b[k]);
         h[8 + 2 * k] = v.x;
         h[8 + 2 * k + 1] = v.y;
+    }
+    if (part)
+    {
+        // (the sums again: each mean by its count; the frozen light as kept)
+        uvec4 c = lt2_fetch_uint(LT2_IMAGE_OWN_STILL, ivec2(int((at + 2u) % width), int((at + 2u) / width)));
+        float lamps = max(uintBitsToFloat(c.z), 0.0), gathered = max(uintBitsToFloat(c.w), 0.0);
+        vec2 f0 = lt2_bake_unhalf2(c.x), f1 = lt2_bake_unhalf2(c.y);
+        lt2_bake_put(t, 0u, vec4(vec3(h[0], h[1], h[2]) * lamps, lamps));
+        lt2_bake_put(t, 1u, vec4(vec3(h[4], h[5], h[6]) * lamps, h[3] * lamps));
+        lt2_bake_put(t, 2u, unpackUnorm4x8(b.w) * lamps);
+        lt2_bake_put(t, 3u, vec4(vec3(h[7], h[8], h[9]) * gathered, gathered));
+        lt2_bake_put(t, 4u, vec4(vec3(h[10], h[11], h[12]) * gathered, 0.0));
+        lt2_bake_put(t, 5u, vec4(f0, f1));
+        return;
     }
     lt2_bake_put(t, 0u, vec4(h[0], h[1], h[2], 1.0));
     lt2_bake_put(t, 1u, vec4(h[4], h[5], h[6], h[3]));

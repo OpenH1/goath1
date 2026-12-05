@@ -234,8 +234,8 @@ pictures kept too.)
 A play from the recording's start begins the lighting's frame-to-frame state again, as at the stream's start (a
 reload's `xgpu_vulkan_lt_restart_generation`): the game's light lists (the lighting is off until the first comes),
 the stream's dynamic lights' cells, block and world, the pre-pass's guides and the ray-traced scene's texture slots.
-lt2's bake is made again as the frames play (its disk cache, `HALO_LT2_BAKE_CACHE`, read where it holds the level),
-and its exposure adapts again from the start.
+lt2's bake is made again as the frames play (its disk cache, `HALO_LT2_BAKE_CACHE`, read where it holds the level, or
+gone on with from a bake under way kept there), and its exposure adapts again from the start.
 
 ```json
 {"cmd": "rt_frames", "n": 1331, "count": 30, "warm": 60, "last": 20, "regions": [600, 300, 64, 64], "inline": true}
