@@ -134,7 +134,7 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 	own.mode[1] = fog[3][0];
 	own.mode[2] = volume.g;
 	{
-		const char *debug = getenv("HALO_LT2_AIR_DEBUG");
+		const char *debug = getenv("HALO_LT2_VOLUME_DEBUG");
 
 		own.mode[3] = debug ? (float)atoi(debug) : 0.0f;
 	}

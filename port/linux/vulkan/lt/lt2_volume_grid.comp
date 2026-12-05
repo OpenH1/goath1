@@ -116,6 +116,11 @@ void main()
         imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(LT2_VOLUME_W, 0), b);
         vec3 relative;
         bool live_cell = lit && lt2_volume_light(a, b, v, open, relative);
+        if (own.mode.w == 12.0 && lit && a.a > 0.5 && !live_cell)
+        {
+            live_cell = true;
+            relative = vec3(0.0);
+        }
         if (live_cell)
             carried = relative;
         vec3 light = lit ? carried : vec3(1.0);
