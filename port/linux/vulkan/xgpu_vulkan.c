@@ -4239,6 +4239,12 @@ static void kt_frame_begin(void)
 {
 	if (!kt.every || kt.active || kt.pending || vk.frame % (uint64_t)kt.every)
 		return;
+	{
+		const char *only = getenv("HALO_KT_FRAME");
+
+		if (only && vk.frame != (uint64_t)strtoull(only, NULL, 10))
+			return;
+	}
 	vkResetQueryPool(vk.device, kt.pool, 0, KT_QUERIES);
 	kt.used = 0;
 	kt.full = 0;

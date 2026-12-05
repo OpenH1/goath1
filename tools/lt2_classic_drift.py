@@ -1166,7 +1166,7 @@ def bake_level(args, level, home, key, folder):
     planned["folder"] = folder
     recording = f"{folder}/lt2.hrpl"
     bake = f"{home}/{REPLAY_REMOTE}/bake/{key}"
-    env = [f"HALO_LT2_BAKE_CACHE={bake}", "HALO_LT2_BAKE_MS=60", LT2_CLOCK]
+    env = [f"HALO_LT2_BAKE_CACHE={bake}", "HALO_LT2_BAKE_MS=60", LT2_CLOCK, *args.env]
     frames = planned["frames"]["lt2"]
     status = {}
     marker = f"{bake}/{Path(folder).name}.whole"  # (<level>@<recording key>: its cameras)
