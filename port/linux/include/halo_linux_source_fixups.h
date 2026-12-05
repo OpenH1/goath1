@@ -558,6 +558,9 @@ float lt2_bake_hold_seconds(float seconds);
 int lt2_bake_hold_active(void);
 /* (scenario.c: a BSP switched to mid-level, which waits for its bake) */
 void lt2_bake_hold_bsp_switched(void);
+/* debug.lt2_bake_maps: every BSP of the stock levels baked ahead, after each
+picture drawn (port/linux/game/lt2_bake_maps.c, main.c) */
+void lt2_bake_maps_frame(void);
 void server_mode_start(void);
 void server_mode_pace_frame(void);
 void server_mode_pace_frame_receiving(int (*receive)(long milliseconds));

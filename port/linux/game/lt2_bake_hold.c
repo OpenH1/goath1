@@ -72,6 +72,7 @@ void halo_loading_screen_begin(int follow_progress);
 void halo_loading_screen_progress(float progress, char const *caption);
 void halo_loading_screen_end(void);
 int lt_lights_pass_on(void);
+int lt2_bake_maps_active(void);
 int halo_fixed_step(void);
 unsigned long long SDL_GetTicksNS(void);
 
@@ -128,7 +129,7 @@ static boolean lt2_bake_hold_switch_possible(
 	if (fixed < 0)
 		fixed = config_real("debug.frame_time") > 0.0 || halo_fixed_step();
 	return !fixed && !halo_server_mode() && !halo_loading_map_shown() && lt_lights_pass_on() &&
-		!main_menu_is_loaded() && game_in_progress();
+		!main_menu_is_loaded() && game_in_progress() && !lt2_bake_maps_active();
 }
 
 void lt2_bake_hold_bsp_switched(
@@ -252,9 +253,11 @@ float lt2_bake_hold_seconds(
 	/* (from the level's first tick on: a campaign level's first tick runs
 	its scripts' start, which may place lights and switch its BSP, and the
 	bake is the level's as it plays; a multiplayer map's first picture comes
-	at its third) */
-	if ((lt2_bake_hold.held || lt2_bake_hold.switched) && game_time_get() >= LT2_BAKE_HOLD_FIRST_TICK &&
-		(game_connection() == _game_connection_local || game_connection() == _game_connection_film_playback))
+	at its third; and none while debug.lt2_bake_maps bakes the levels:
+	lt2_bake_maps.c) */
+	if (((lt2_bake_hold.held || lt2_bake_hold.switched) && game_time_get() >= LT2_BAKE_HOLD_FIRST_TICK &&
+		(game_connection() == _game_connection_local || game_connection() == _game_connection_film_playback)) ||
+		lt2_bake_maps_active())
 	{
 		return 0.0f;
 	}
@@ -264,5 +267,5 @@ float lt2_bake_hold_seconds(
 int lt2_bake_hold_active(
 	void)
 {
-	return lt2_bake_hold.held || lt2_bake_hold.switched;
+	return lt2_bake_hold.held || lt2_bake_hold.switched || lt2_bake_maps_active();
 }

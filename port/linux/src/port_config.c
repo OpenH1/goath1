@@ -3408,6 +3408,12 @@ static const struct config_setting config_settings[] =
 		"runs of the same input run the same frames (the determinism check),\n"
 		"and the sound is timed by them too, mixed with no device; 0 the time\n"
 		"each frame took." },
+	{ "debug.lt2_bake_maps", _config_string, "\"\"", "HALO_LT2_BAKE_MAPS", _environment_value, _platform_all,
+		"The ray-traced lighting's bakes made ahead, every BSP of each level, at\n"
+		"the main menu, under one loading screen, then the game quits\n"
+		"(port/linux/game/lt2_bake_maps.c): \"stock\", every stock level, or\n"
+		"scenario paths separated by commas; \",menu\" last stays at the main\n"
+		"menu; empty, none. Only with the ray-traced lighting on." },
 	{ "debug.bots_tactics_team", _config_integer, "-1", "HALO_BOTS_TACTICS_TEAM", _environment_value, _platform_all,
 		"With bots.tactics, only this team's bots (0 red, 1 blue) play together,\n"
 		"the other's each on its own, to measure what the team play is worth;\n"

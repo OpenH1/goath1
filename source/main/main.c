@@ -4911,6 +4911,7 @@ void main_loop(
 						halo_loading_ready(); /* port: a picture with no player window has no enumeration handoff */
 						loading_game_frame = TRUE; /* port: preparation is complete for this picture */
 					}
+					lt2_bake_maps_frame(); /* port: debug.lt2_bake_maps (port/linux/game/lt2_bake_maps.c) */
 					render_interpolation_frame_end();
 					profile_render_end();
 				}
