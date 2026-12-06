@@ -122,7 +122,13 @@ void main()
                         // texel by texel where it holds a sun)
                         float page = dot(page_light, vec3(0.2126, 0.7152, 0.0722));
                         float sun = clamp(parts.y / (parts.x + parts.y), 0.0, 1.0);
-                        float own_alpha = max(page, LT2_ALPHA_PAGE_LEAST) / parts.x;
+                        // (the lamps apart: the ratio the lightmap's over the bake's rest less the glows' (parts.z,
+                        // their low-pass), as lt/lt2_still.glsl's "the lamps apart" has it. Over the whole bake, the
+                        // glows in it, the rest was taken down by their share and they came back at the bake's
+                        // level: where the bake is under the lightmap, a50's Covenant halls 40-55% dark once all
+                        // their glows were lamps)
+                        float rest_low = lamps_apart ? max(parts.x - parts.z, LT2_ANCHOR_FLOOR) : parts.x;
+                        float own_alpha = max(page, LT2_ALPHA_PAGE_LEAST) / rest_low;
                         float own_weight = clamp(2.0 - sun / LT2_ALPHA_SUNLESS, 0.0, 1.0);
                         // (and never past the own ratio: the rest is part of the lightmap's light, no more than all
                         // of it. Cells about b40's moonlit snow held texels the bake's moon missed and the tool's lit,
@@ -130,15 +136,15 @@ void main()
                         // them lit white a triangle at a time)
                         float local = own_weight < 1.0 ? min(exp2(mix(log2(lt2_alpha_at(point, n, alpha)),
                             log2(own_alpha), own_weight)), own_alpha) : own_alpha;
-                        float rest = local * parts.x * (page > 0.0 ? light / page : 1.0);
-                        vec3 k = lightmap / max(light, LT2_ANCHOR_FLOOR) * (rest / parts.x);
+                        float rest = local * rest_low * (page > 0.0 ? light / page : 1.0);
+                        vec3 k = lightmap / max(light, LT2_ANCHOR_FLOOR) * (rest / rest_low);
                         still = vec4(k * min(own, LT2_ANCHOR_MOST * parts.x), 1.0);
                         // (the lamps apart: the rest's ratio takes every other lamp, the bounce and the fills; the
                         // glows' own light added as the bake traced it at the pixel's bump, never through the ratio:
                         // their pools, their shadows the trace's)
                         if (lamps_apart)
-                            still = vec4(k * min(max(own - own_lamps, 0.0), LT2_ANCHOR_MOST * max(parts.x - parts.z,
-                                0.0)) + s.shown * lamps, 1.0);
+                            still = vec4(k * min(max(own - own_lamps, 0.0), LT2_ANCHOR_MOST * rest_low) +
+                                s.shown * lamps, 1.0);
                         // (where the ratio is trusted less, the lightmap's own share: its whole light at 0, lane F's
                         // suns none, as below: the wide ones by k, the narrow ones by the cap, HALO_LT2_SUN_CAP's)
                         still = vec4(mix(lightmap, still.rgb, trust), 1.0);
@@ -149,8 +155,8 @@ void main()
                         {
                             float fills = dot(lt2_still_sun_part(s.seen, n, n, false), vec3(0.2126, 0.7152, 0.0722));
                             // (the lamps apart: the rest's share less theirs, their own light as it is)
-                            float shown = lamps_apart ? rest * (max(own - own_lamps, 0.0) + fills) / parts.x + own_lamps :
-                                rest * (own + fills) / parts.x;
+                            float shown = lamps_apart ? rest * (max(own - own_lamps, 0.0) + fills) / rest_low + own_lamps :
+                                rest * (own + fills) / rest_low;
                             anchor.a = 3.0 + trust * max(light - shown, 0.0);
                         }
                     }
