@@ -41,11 +41,13 @@
 #define LT2_SHAPE_RECORD_ROWS 4u
 // the block's lighting points (xgpu_stream.h's struct xgpu_world_ao_block's lighting: by owner slot, the five points
 // the game samples the object's lighting at, w 1 where it samples there: world_scene.c's
-// world_scene_lighting_samples), and after the shapes' records each owner slot's light there
-// (lt2_movers_shapes.comp's: lt2_owner_light_measure's mean over its points, past the still world; 0 none)
+// world_scene_lighting_samples), and after the shapes' records each owner slot's light there, LT2_OWNER_LIGHT_WORDS
+// words a slot (lt2_movers_shapes.comp's mean over its points, past the still world): its still light's harmonics in
+// luminance (l0, lx, ly, lz), its suns' (lt2_owner_suns), and 1 where any point was measured (0 none)
 #define LT2_LIGHTING_AT 4888u
 #define LT2_LIGHTING_POINTS 5u
 #define LT2_OWNER_LIGHT_AT (LT2_SHAPE_LIGHT_AT + PROXIES_MOST * LT2_SHAPE_RECORD_ROWS * 4u)
+#define LT2_OWNER_LIGHT_WORDS 8u
 // the objects' diffuse albedo their bounce is sent with (one for all: a marine's, a warthog's paint)
 #define LT2_BOUNCE_ALBEDO 0.3
 
@@ -54,11 +56,21 @@
 // Classic lights a model with v0, built from the lightmap and the ground's texel under it at the points the game
 // samples (object_lights.c's lights_prepare_for_object_static): what those points received, their shadows in.
 // lt2 multiplies v0's ambient and directional terms by R = lt2's light at the pixel over lt2's light at those points,
-// the same terms at both, each the light from every side (its mean over every way a surface can face: a model's
-// surfaces face every way, and v0 turns them itself):
-// - lane G's still light, the probes held to the lightmap under them: the still lights, the sky and the bounce (the
-//   harmonics' zeroth band, Y0 l0). The probes hold no sun: lt2_probes_fill.comp takes the suns' direct light out of
-//   the lightmap they are held to, and the objects take the suns from rays;
+// the same terms at both, each for a receiver facing as the pixel does (v0 turns the surface itself; at one facing
+// at both, R holds no N.L of its own):
+// - lane G's still light, the probes as filled (their rays take the lightmap's light where they meet the structure:
+//   the still lights, the sky and the bounce at the art's level) as irradiance at the pixel's normal: at the points,
+//   the mean of their harmonics read for a floor, turned to the pixel's normal; at the pixel, the probes about it
+//   weighed by the side of its surface they are on, less those inside the object's own body (its shapes:
+//   lt2_probes.glsl's bodies), mixed toward the points' light by the share of the probes' weight the body held. The
+//   probes do not see the objects that move, so a probe inside one holds the light of the space it fills: about d40's
+//   engine pistons the pit each stands in, read through it, R 0.1 to 0.5 over the pistons' tops where classic is
+//   flat. Where the body holds every probe about the pixel, the grid cannot tell its light, and the still term is
+//   the points', classic's level. Nor the probes held to the lightmap under each one (lt2_probes_floor's gain, an
+//   object's own light's): v0 holds the level already, and a gain a probe, up to 32 times either way by the floor
+//   under it (a pit beside a catwalk), drew blotches a probe wide on the pistons. The probes hold no sun's direct light (a ray
+//   that leaves the scene takes the sky tag's light, lt2_sky_tag.glsl's, not the narrow suns': the lightmap's sunlit
+//   ground they meet is their bounce), and the objects take the suns from rays;
 // - each narrow sun's light, a quarter of its power (the mean of a surface's cosine to it over every way it faces),
 //   where its ray reaches: from the pixel, past everything (the structure, the objects, the ones classed still, the
 //   model's own body as the caller says); from the game's points, past the still world (the structure and the
@@ -93,21 +105,28 @@ bool lt2_light_sun_clear(vec3 p, vec3 d, float reach, uint mask, uint skip, uint
     return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
 }
 
-// lt2's still light about p from every side (luminance, E / pi): lane G's probes held to the lightmap under them,
-// their zeroth band
-float lt2_owner_still_light(vec3 p)
+// lt2's still light about p as the probes' harmonics in luminance (l0, lx, ly, lz), read for a receiver of normal n at
+// p (the probes on its surface's side weigh more), as filled; zeros where the grid has none there
+vec4 lt2_owner_still(vec3 p, vec3 n)
 {
     Lt2Harmonics h;
-    if (!lt2_probe_harmonics_as(p, vec3(0.0, 0.0, 1.0), true, h))
-        return 0.0;
-    return max(LT2_PROBES_Y0 * dot(h.l0, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+    if (!lt2_probe_harmonics_as(p, n, false, h))
+        return vec4(0.0);
+    vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+    return vec4(dot(h.l0, luma), dot(h.lx, luma), dot(h.ly, luma), dot(h.lz, luma));
 }
 
-// lt2's light at p from every side: its still light plus a quarter of each narrow sun's power where the sun's ray
-// from p + lift reaches it past mask (skip let through whole, own nearer than own_least)
-float lt2_owner_light_measure(vec3 p, vec3 lift, uint mask, uint skip, uint own, float own_least)
+// harmonics in luminance (lt2_owner_still's) as the irradiance at normal n, E / pi
+float lt2_owner_still_at(vec4 h, vec3 n)
 {
-    float light = lt2_owner_still_light(p);
+    return max(LT2_PROBES_Y0 * h.x + (2.0 / 3.0) * LT2_PROBES_Y1 * dot(h.yzw, n), 0.0);
+}
+
+// a quarter of each narrow sun's power where the sun's ray from p + lift reaches it past mask (skip let through whole,
+// own nearer than own_least): its light on a surface from every side
+float lt2_owner_suns(vec3 p, vec3 lift, uint mask, uint skip, uint own, float own_least)
+{
+    float light = 0.0;
     int suns = lt2_sun_count();
     for (int s = 0; s < suns; s++)
     {
@@ -121,12 +140,28 @@ float lt2_owner_light_measure(vec3 p, vec3 lift, uint mask, uint skip, uint own,
     return light;
 }
 
-// an owner slot's light at its lighting points (lt2_movers_shapes.comp's), 0 none
-float lt2_owner_light(int slot)
+// an owner slot's still light at its lighting points (lt2_movers_shapes.comp's) for a receiver of normal n; 0 none
+float lt2_owner_still_light(int slot, vec3 n)
 {
     if (slot < 0 || slot >= int(PROXIES_MOST))
         return 0.0;
-    return uintBitsToFloat(lt2_buffers[LT2_MOVERS_PROXIES].words[LT2_OWNER_LIGHT_AT + uint(slot)]);
+    uint at = LT2_OWNER_LIGHT_AT + uint(slot) * LT2_OWNER_LIGHT_WORDS;
+    if (!(uintBitsToFloat(lt2_buffers[LT2_MOVERS_PROXIES].words[at + 5u]) > 0.0))
+        return 0.0;
+    vec4 h = uintBitsToFloat(uvec4(lt2_buffers[LT2_MOVERS_PROXIES].words[at], lt2_buffers[LT2_MOVERS_PROXIES].words[at + 1u],
+        lt2_buffers[LT2_MOVERS_PROXIES].words[at + 2u], lt2_buffers[LT2_MOVERS_PROXIES].words[at + 3u]));
+    return lt2_owner_still_at(h, n);
+}
+
+// an owner slot's light at its lighting points for a receiver of normal n, its still light's and its suns'; 0 none
+float lt2_owner_light(int slot, vec3 n)
+{
+    if (slot < 0 || slot >= int(PROXIES_MOST))
+        return 0.0;
+    uint at = LT2_OWNER_LIGHT_AT + uint(slot) * LT2_OWNER_LIGHT_WORDS;
+    if (!(uintBitsToFloat(lt2_buffers[LT2_MOVERS_PROXIES].words[at + 5u]) > 0.0))
+        return 0.0;
+    return lt2_owner_still_light(slot, n) + uintBitsToFloat(lt2_buffers[LT2_MOVERS_PROXIES].words[at + 4u]);
 }
 
 // R where the owner's light is known: the pixel's over it, clamped to 4 (a model in the sun over a shaded point);
