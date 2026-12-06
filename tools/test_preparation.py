@@ -44,8 +44,10 @@ static uint64_t callback(void *context, const struct loading_presentation_frame 
     return interval;
 }
 ''' + functions + r'''
-/* the stream is played to its end: the picture waits only for its interval */
-static int loading_stream_waits(void) { return 0; }
+/* the stream is played to its end: the picture waits only for its interval
+(stream_waits: the guest waits for the render thread's work) */
+static int stream_waits;
+static int loading_stream_waits(void) { return stream_waits; }
 int main(void) {
     struct host_render_backend backend = {0, callback, 0, 0};
     uint64_t start;
@@ -87,6 +89,23 @@ int main(void) {
     clock_now += 100000000;
     host_render_stream_loading_service();
     assert(calls == start);
+    /* (the guest waiting on the stream: the picture deferred up to
+    LOADING_DEFERRED_MOST_NS after the last; not while the render thread
+    itself waits for the compilers) */
+    loading_set(&backend, 0);
+    interval = 16000000;
+    duration = 1000000;
+    loading_set(&backend, 1);
+    stream_waits = 1;
+    start = calls;
+    clock_now = loading.next;
+    host_render_stream_loading_service();
+    assert(calls == start);
+    host_render_stream_loading_service_waiting();
+    assert(calls == start + 1);
+    clock_now = loading.drawn + LOADING_DEFERRED_MOST_NS;
+    host_render_stream_loading_service();
+    assert(calls == start + 2);
     return 0;
 }
 '''

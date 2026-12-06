@@ -1749,6 +1749,28 @@ unsigned short *xgpu_backend_read_target_halves(xgpu_target target)
 	return (unsigned short *)pixels;
 }
 
+BOOL xgpu_backend_read_thumbnail(xgpu_target target, unsigned char *rgb, unsigned long width, unsigned long height,
+	unsigned long samples, volatile unsigned int *done)
+{
+	struct xgpu_stream_read_thumbnail *record_body;
+
+	if (!stream.open || target >= TARGET_MAXIMUM || !stream.targets[target].width || !rgb || !done || !width ||
+		!height || !samples)
+		return FALSE;
+	*done = 0;
+	record_body = record(XGPU_STREAM_READ_THUMBNAIL, sizeof(*record_body));
+	record_body->target = target;
+	record_body->source_width = stream.targets[target].width;
+	record_body->source_height = stream.targets[target].height;
+	record_body->width = (uint32_t)width;
+	record_body->height = (uint32_t)height;
+	record_body->samples = (uint32_t)samples;
+	record_body->pixels = STREAM_ADDRESS(rgb);
+	record_body->size = (uint32_t)(width * height * 3);
+	record_body->done = STREAM_ADDRESS(done);
+	return TRUE;
+}
+
 BOOL xgpu_backend_screenshot(xgpu_target target, const char *directory, char *name, unsigned long name_size)
 {
 	struct xgpu_stream_screenshot *record_body;
@@ -3187,6 +3209,16 @@ void xgpu_backend_lt_lights(const void *lights, int count, int window, unsigned 
 	record_body->frame = frame;
 	/* (its floats made finite by the game: lt_lights.c) */
 	record_body->lights = bytes ? carry_one(&place, lights, bytes) : 0;
+}
+
+void xgpu_backend_lt_level_started(BOOL started)
+{
+	struct xgpu_stream_value *record_body;
+
+	if (!stream.open)
+		return;
+	record_body = record(XGPU_STREAM_LT_LEVEL_STARTED, sizeof(*record_body));
+	record_body->value = started ? 1u : 0u;
 }
 
 void xgpu_backend_fog(const float values[5][4])

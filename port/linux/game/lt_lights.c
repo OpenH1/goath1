@@ -111,6 +111,9 @@ layout, for window) */
 void xgpu_backend_lt_lights(const void *lights, int count, int window, unsigned int frame);
 /* (the same: the frame's inputs, bytes of them, xgpu_stream.h's LT_INPUTS) */
 void xgpu_backend_lt_inputs(const void *inputs, unsigned int bytes, int window, unsigned int frame);
+/* (the same: whether the level's first tick has run, xgpu_stream.h's
+LT_LEVEL_STARTED) */
+void xgpu_backend_lt_level_started(int started);
 /* (object_lights.c) */
 extern struct data_array *light_data;
 
@@ -1780,6 +1783,9 @@ static void lt_lights_frame_timed(struct halo_dynamic_light const *lights, unsig
 	lt.frame++;
 	if (lt_inputs_sent())
 		xgpu_backend_lt_inputs(in, in->bytes, window, lt.frame);
+	/* (whether the list is of the level as it starts: its first tick run,
+	which may place lights; lt2's bake waits for such a list) */
+	xgpu_backend_lt_level_started(game_time_get() >= 1);
 	/* (and this frame's share of the level's light sources' triangles, after
 	the lights: not in the dump) */
 	xgpu_backend_lt_lights(lt.lights, lt_lights_build_lamps(in, in_lamps, lt.lights, lt_emitters_append(lt.lights, written,

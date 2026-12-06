@@ -618,6 +618,7 @@ static void lt2_still_take(struct lt2_lights *lights, const struct lt2_lights_in
 {
 	int index, fresh = input->listed > 0, forget = input->emitters_new;
 
+	lights->still_waiting = 0;
 	if (!input->bits)
 		return;
 	/* (a map let go of: the list after it compared with none, every light
@@ -660,9 +661,14 @@ static void lt2_still_take(struct lt2_lights *lights, const struct lt2_lights_in
 				lt2_gel(lights, input, (uint32_t)(light->gel_slot - XGPU_LT_GEL_TEXTURE)) : 0;
 
 			/* (a gel not found yet: the light waits for it, never baked
-			without it) */
+			without it, and the bake waits for the light) */
 			if (gel < 0)
+			{
+				if (input->gel_found && !input->gel_found(input->context,
+					(uint32_t)(light->gel_slot - XGPU_LT_GEL_TEXTURE)))
+					lights->still_waiting++;
 				continue;
+			}
 			lt2_from_record(light, gel, input->cookie_width, LT2_LIGHT_STILL, t);
 			memcpy(lights->rows[LT2_LIGHT_ROW_STILL + lights->still_count], t, sizeof(t));
 			memcpy(lights->still_ids[lights->still_count], light->id, sizeof(light->id));
