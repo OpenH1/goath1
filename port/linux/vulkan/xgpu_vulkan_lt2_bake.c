@@ -190,8 +190,10 @@ sky tag's, as the lightmap tool lit the level (its dome and its wide fills,
 lt2_bake_list_suns), not the drawn sky map's. 12: the suns' rays end at the
 lightmap tool's reach (lt/lt2_common.glsl's LT2_SUN_TOOL_REACH). 13: half
 the lamps' candidates from each triangle's near lamps (lt/lt2_bake_near.comp):
-the same light, far less noise where a lamp is near */
-#define LT2_BAKE_VERSION 13u
+the same light, far less noise where a lamp is near. 14: alpha-blended
+sheets (b30's waves, a30's waterfalls) left out of the scene, so they cast
+no shadow (world_rt_game.c's material_transmission) */
+#define LT2_BAKE_VERSION 14u
 /* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's) */
 #define LT2_BAKE_TEXEL_BYTES 96u
 /* the words of lt/lt2_bake_alpha.comp's scratch past a lattice of texels
