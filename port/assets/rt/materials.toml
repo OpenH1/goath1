@@ -90,21 +90,25 @@ reason = "the Covenant ship's corridor floors (a50, d20): polished, as covenant 
 ["levels/a50/shaders/covenant metal generic"]
 roughness = 0.25
 reflectance = 0.25
-reason = "the Covenant ship's walls (a50, d20): polished metal, a sheen through its purple paint (a low F0 keeps the paint's colour)"
+body = 1
+reason = "the Covenant ship's walls and pillars (a50, d20): polished metal, the traced hall by Fresnel over classic's own purple sheen (its cube map's colour, the body), as Covenant metal reads"
 
 ["levels/a50/shaders/covenant metal panel"]
 roughness = 0.25
 reflectance = 0.25
+body = 1
 reason = "the Covenant ship's wall panels (a50, d20): as covenant metal generic"
 
 ["levels/a50/shaders/covenant metal strips wide"]
 roughness = 0.2
 reflectance = 0.3
+body = 1
 reason = "the Covenant ship's trim strips (a50, d20): polished metal bands"
 
 ["levels/a50/shaders/covenant metal strips narrow"]
 roughness = 0.2
 reflectance = 0.3
+body = 1
 reason = "the Covenant ship's narrow trim strips (a50, d20): as the wide ones"
 
 ["levels/b30/shaders/metal plate floor"]
