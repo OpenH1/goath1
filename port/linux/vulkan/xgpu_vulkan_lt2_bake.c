@@ -1305,6 +1305,13 @@ static void lt2_bake_object_glows(struct xgpu_vulkan_lt2_frame *frame)
 		if (glows_at != 0xFFFFFFFFu ? !xgpu_vulkan_rt_store_glow_maps_found(glows_at, (word >> 16) & 0x7FFFu) :
 			!xgpu_vulkan_rt_store_material_maps_found(word & 0xFFFFu))
 		{
+			static uint32_t said;
+
+			if (said != bake.made)
+				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the still objects' glows wait for their maps (the first: "
+					"%s, material %u, %.1f s in)", glows_at != 0xFFFFFFFFu ? "an additive part's" : "a model's",
+					word & 0xFFFFu, (double)bake.waited);
+			said = bake.made;
 			memset(bake.object_glows_hash, 0, sizeof(bake.object_glows_hash));
 			bake.object_glow_count = 0;
 			return;
