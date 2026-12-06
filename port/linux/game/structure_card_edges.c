@@ -19,8 +19,9 @@ original game draws the same strips (they are in the map's vertices); the
 
 A card is an island of a structure material's triangles (joined by shared
 vertices) whose shader is a transparent one adding its single 2D map to the
-frame (blend "add", black adds nothing), not animated or rotated, its
-texture coordinates' box inside the map. Each side of the box whose
+frame (blend "add", black adds nothing), its map wrapping and its
+animation constant with a whole turn, its texture coordinates' box inside
+the map. Each side of the box whose
 filtered edge is lit, by texels that go on past the edge, and that has a
 gap within REACH texels inside it (lines across the whole box no brighter
 than BLACK, two or more; or else one no brighter than DARK and LIT darker
