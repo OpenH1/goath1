@@ -4369,9 +4369,9 @@ static uint32_t rt_glow_stills(void)
 (11), its instance's built id this frame (12), its GLOW instance's glows'
 first word in the hit table (13; 0xFFFFFFFF a model material's), its
 material | its glows' count << 16 | two-sided << 31 (14) and its object's
-handle (15). At most most written; the count of them all. hash: the
-list's (its objects, meshes and places: what it would be now), made with
-or without the list (out NULL) */
+handle (15). At most most written; the count of them all (out NULL:
+counted alone). hash: the list's (its objects, meshes and places: what it
+would be now) */
 int xgpu_vulkan_rt_store_object_glows(float (*out)[16], int most, uint64_t hash[2]);
 
 int xgpu_vulkan_rt_store_object_glows(float (*out)[16], int most, uint64_t hash[2])
@@ -4398,8 +4398,6 @@ int xgpu_vulkan_rt_store_object_glows(float (*out)[16], int most, uint64_t hash[
 		words[2] = given->kind;
 		memcpy(words + 3, given->transform, sizeof(given->transform));
 		rt_store_hash_words(hash, words, 15u);
-		if (!out)
-			continue;
 		if (given->kind == XGPU_WORLD_AO_INSTANCE_GLOW)
 			glows_at = RT_HIT_GLOWS + rt.glow_copy * RT_GLOW_COPY + (uint32_t)rt.glow_first[index] * XGPU_WORLD_RT_GLOW_WORDS;
 		record = rt.hit_words + RT_HIT_MESH + given->mesh * 4u;
@@ -4429,6 +4427,12 @@ int xgpu_vulkan_rt_store_object_glows(float (*out)[16], int most, uint64_t hash[
 			}
 			if (!glowing)
 				continue;
+			/* (counted alone: no list) */
+			if (!out)
+			{
+				found++;
+				continue;
+			}
 			for (c = 0; c < 3; c++)
 			{
 				uint32_t v = rt.hit_words[corners + t * 3u + c];
