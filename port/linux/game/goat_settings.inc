@@ -921,8 +921,9 @@ What is typed in the band's field (a controller's on the on-screen keyboard,
 a touchscreen's at the top's right) finds rows across every tab but PINNED
 and HELP, each ranked by menu_search.c's score, as Settings' own search
 ranks them (a ref row's GOAT words for it too): the table lists them under
-their tabs' names as headings, the tab with the best match first, the best
-match first under each, each row the tab's own (its changes, its page, its
+headings of their tab's and section's names, the tab with the best match
+first, then its section with the best match, the best match first under
+each, each row the tab's own (its changes, its page, its
 pin as there). A tab chosen, or B, clears it. */
 #define GOAT_SEARCH_LENGTH 31
 
@@ -931,29 +932,45 @@ static struct
 	char typed[GOAT_SEARCH_LENGTH + 1];
 } goat_search;
 
-/* a row found: its tab, its score, and its place among those found in the
-tabs' order (its index in the list read) */
+/* a row found: its tab, its section in the tab (its place there), its
+score, and its place among those found in the tabs' order (its index in the
+list read) */
 struct goat_found
 {
-	short tab;
+	short tab, section;
 	long score;
 	short order;
 };
 
-/* the rows found in the order the table lists them: by tab, the tab with
-the best score first (equal: the tabs' order), and in a tab the best score
-first (equal: the order read) */
-static void goat_search_order(struct goat_found *found, short count)
+/* the best score of the rows found of a tab (section NONE) or of a
+section of it */
+static long goat_found_best(struct goat_found const *found, short count, short tab, short section)
 {
-	long best[GOAT_TAB_COUNT];
-	short index, at;
+	long best = 0;
+	short index;
 
-	for (index = 0; index < GOAT_TAB_COUNT; index++)
-		best[index] = 0;
 	for (index = 0; index < count; index++)
 	{
-		if (found[index].tab >= 0 && found[index].tab < GOAT_TAB_COUNT && found[index].score > best[found[index].tab])
-			best[found[index].tab] = found[index].score;
+		if (found[index].tab == tab && (section == NONE || found[index].section == section) &&
+			found[index].score > best)
+			best = found[index].score;
+	}
+	return best;
+}
+
+/* the rows found in the order the table lists them: by tab, the tab with
+the best score first (equal: the tabs' order); in a tab by section, the
+section with the best score first (equal: the tab's order); in a section the
+best score first (equal: the order read) */
+static void goat_search_order(struct goat_found *found, short count)
+{
+	static long tab_best[GOAT_MAXIMUM_ROWS], section_best[GOAT_MAXIMUM_ROWS];
+	short index, at;
+
+	for (index = 0; index < count && index < GOAT_MAXIMUM_ROWS; index++)
+	{
+		tab_best[found[index].order] = goat_found_best(found, count, found[index].tab, NONE);
+		section_best[found[index].order] = goat_found_best(found, count, found[index].tab, found[index].section);
 	}
 	for (index = 1; index < count; index++)
 	{
@@ -964,10 +981,14 @@ static void goat_search_order(struct goat_found *found, short count)
 			struct goat_found const *before = &found[at - 1];
 			boolean after;
 
-			if (best[before->tab] != best[entry.tab])
-				after = best[before->tab] > best[entry.tab];
+			if (tab_best[before->order] != tab_best[entry.order])
+				after = tab_best[before->order] > tab_best[entry.order];
 			else if (before->tab != entry.tab)
 				after = before->tab < entry.tab;
+			else if (section_best[before->order] != section_best[entry.order])
+				after = section_best[before->order] > section_best[entry.order];
+			else if (before->section != entry.section)
+				after = before->section < entry.section;
 			else if (before->score != entry.score)
 				after = before->score > entry.score;
 			else
@@ -981,20 +1002,25 @@ static void goat_search_order(struct goat_found *found, short count)
 }
 
 /* the table's rows for what is typed: each tab's rows that match it (its
-refs' and links' a page shows, each once), under the tabs' names */
+refs' and links' a page shows, each once), under headings of their tab's
+and their section's names ("CONTROLS › MOUSE") */
 static void goat_search_list(void)
 {
 	struct halo_menu_model const *model = menu_engine_model();
 	static struct goat_row rows[GOAT_MAXIMUM_ROWS];
 	static struct goat_found found[GOAT_MAXIMUM_ROWS];
-	char const *headings[GOAT_TAB_COUNT] = { NULL };
-	short count = 0, tab, index, last = NONE;
+	static char const *sections[GOAT_MAXIMUM_ROWS];
+	static char headings[GOAT_MAXIMUM_ROWS][64];
+	char const *tab_names[GOAT_TAB_COUNT] = { NULL };
+	short count = 0, tab, index, last_tab = NONE, last_section = NONE, made = 0;
 	char name[32];
 
 	goat.count = 0;
 	for (tab = 0; model && tab < GOAT_TAB_COUNT; tab++)
 	{
 		struct halo_menu_model_screen const *screen;
+		char const *section_title = NULL;
+		short section = 0;
 		long row_index;
 
 		if (tab == GOAT_TAB_PINNED || tab == GOAT_TAB_HELP || !goat_tab_shown(tab))
@@ -1002,7 +1028,7 @@ static void goat_search_list(void)
 		snprintf(name, sizeof(name), "goat/%s", goat_tab_ids[tab]);
 		if (!(screen = goat_model_screen(name)))
 			continue;
-		headings[tab] = screen->tab;
+		tab_names[tab] = screen->tab ? screen->tab : goat_tab_ids[tab];
 		for (row_index = 0; row_index < screen->row_count && count < GOAT_MAXIMUM_ROWS / 2; row_index++)
 		{
 			struct halo_menu_model_row const *row = &model->rows[screen->first_row + row_index];
@@ -1013,6 +1039,12 @@ static void goat_search_list(void)
 
 			if (!row->kind)
 				continue;
+			if (!strcmp(row->kind, "section"))
+			{
+				section = (short)(row_index + 1);
+				section_title = row->title;
+				continue;
+			}
 			if (!strcmp(row->kind, "ref"))
 			{
 				page = goat_model_screen(row->open);
@@ -1034,7 +1066,9 @@ static void goat_search_list(void)
 			memset(&rows[count], 0, sizeof(rows[count]));
 			rows[count].page = page;
 			rows[count].row = shown;
+			sections[count] = section_title;
 			found[count].tab = tab;
+			found[count].section = section;
 			found[count].score = score;
 			found[count].order = count;
 			count++;
@@ -1043,13 +1077,22 @@ static void goat_search_list(void)
 	goat_search_order(found, count);
 	for (index = 0; index < count && goat.count < GOAT_MAXIMUM_ROWS - 1; index++)
 	{
-		if (found[index].tab != last)
+		struct goat_found const *each = &found[index];
+
+		if (each->tab != last_tab || each->section != last_section)
 		{
-			last = found[index].tab;
+			char const *section = sections[each->order];
+
+			last_tab = each->tab;
+			last_section = each->section;
+			if (section && section[0])
+				snprintf(headings[made], sizeof(headings[made]), "%s \342\200\272 %s", tab_names[last_tab], section);
+			else
+				snprintf(headings[made], sizeof(headings[made]), "%s", tab_names[last_tab]);
 			memset(&goat.rows[goat.count], 0, sizeof(goat.rows[goat.count]));
-			goat.rows[goat.count++].heading = headings[last] ? headings[last] : goat_tab_ids[last];
+			goat.rows[goat.count++].heading = headings[made++];
 		}
-		goat.rows[goat.count++] = rows[found[index].order];
+		goat.rows[goat.count++] = rows[each->order];
 	}
 }
 
