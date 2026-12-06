@@ -591,6 +591,20 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 			host_logf(HOST_LOG_INFO, "vulkan: lt2: glows: %d glowing objects read, %d taken as lights, the strongest's "
 				"power %.4g (its reach %.1f)", lt2d.glow_count, lt2_lights.lamps_taken,
 				(double)lt2_lights.lamps_strongest, sqrt((double)lt2_lights.lamps_strongest / LT2_LAMP_LEAST));
+		/* (each glow read: its owner, instance, middle, power, area, and
+		whether its owner's light was taken) */
+		for (int index = 0; lt2d.glows_on && index < lt2d.glow_count; index++)
+		{
+			const struct lt2_glow_in *glow = &lt2d.glows[index];
+			int taken = 0, k;
+
+			for (k = 0; k < lt2_lights.lamp_owner_count; k++)
+				taken |= lt2_lights.lamp_owners[k] == glow->owner;
+			host_logf(HOST_LOG_INFO, "vulkan: lt2: glow %d: owner %u instance %u at (%.2f %.2f %.2f) power (%.3g %.3g "
+				"%.3g) area %.3g%s", index, glow->owner, glow->instance, (double)glow->middle[0],
+				(double)glow->middle[1], (double)glow->middle[2], (double)glow->power[0], (double)glow->power[1],
+				(double)glow->power[2], (double)glow->area, taken ? " (a light)" : "");
+		}
 		lt2d.said_at = frame->seconds;
 	}
 }
