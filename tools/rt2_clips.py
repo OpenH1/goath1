@@ -277,6 +277,12 @@ MOMENTS = {
          (49, cam(269.48, -577.3, 23.87, 240, -9)), (50, cam(269.48, -577.3, 23.87, 270, -9, 10))],
         "",
         "b40's BSP 8 (cells x1.12): a lamp-lit room, live from its emitter file; a slow pan"),
+    "b40_shaft": (
+        "levels\\b40\\b40", 50, 60,
+        [(46, "ai_erase_all"), (47, "switch_bsp 3"),
+         (49, cam(44.553, -13.145, 48.62, 281.2, 71.9)), (50, cam(44.553, -13.145, 48.62, 281.2, 71.9))],
+        "",
+        "b40's BSP 3: a shaft of Covenant wall discs and light strips, looking up (a playtest report's view); held"),
     "c10_bsp1": (
         "levels\\c10\\c10", 50, 60,
         [(46, "ai_erase_all"), (47, "switch_bsp 1"),
