@@ -509,6 +509,13 @@ void xgpu_vulkan_lt2_lights_draw(struct xgpu_vulkan_lt2_frame *frame);
 frame (lt/lt2_lights_air.comp's AIR_SUN_NOW, LT2_IMAGE_OWN_LIGHTS + 3: a cell's
 a where it was lit now; lane V's sun edges read it); 0 where it wrote none */
 uint32_t xgpu_vulkan_lt2_lights_air_stamp(void);
+/* the sky's mean radiance over the sphere as the lightmap tool lit the level
+(E / pi's unit, rgb): its dome's and its wide fills' (lt/lt2_sky_tag.glsl's
+lights, as the bake and lane G's probes take them), each its radiance by
+the share of the sphere it fills; the open air's light besides the suns
+(lane D's air past the probes, lane V's reference). The last list's where
+the frame has none; 0 where the sky has no such light */
+void xgpu_vulkan_lt2_sky_tag_mean(float mean[3]);
 /* the still lights for the bake: count, and each one's record in lane D's
 layout (lt2_lights.glsl's Lt2Light, as the host has it) */
 struct xgpu_vulkan_lt2_light

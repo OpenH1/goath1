@@ -16,26 +16,26 @@
 //   surfaces' tints): what reaches the air of the cell's volume, not its middle alone, each point behind the surface
 //   drawn at its own pixel moved onto that surface, in front;
 // - the still light: lane G's probe grid (its harmonics, the bake's still lights and every bounce); past it the open
-//   air's, the sky's mean radiance;
+//   air's, the sky tag's mean radiance (own.sky: the sky the probes and the bake are lit by);
 // - the changing lights: the cell's list (lt2_lights_at), its strongest AIR_LIGHTS, unshadowed.
 // Each as E(n) = e0 + e1 . n over a plane's normal n: e0 the mean over every n, e1 three times the first moment of
 // its luminance, the old grid's terms (a light of irradiance P / pi head on from d: e0 += P / 4, e1 += lum(P) d / 2;
 // the probes' linear harmonics read at the six axes). A cell's middle behind the surface drawn at its pixel is moved
 // onto it, in front: what is drawn there is in front of that surface, never in it.
 //
-// The image: RGBA32F, 2 WIDTH x (HEIGHT DEPTH + 1): a cell's (e0, 1) at x, (e1, 1) at x + WIDTH (the old grid's fog
+// The image: RGBA32F, 2 WIDTH x (HEIGHT DEPTH + 1): a cell's (e0, 1) at x, (e1, the luminance of e0's lamps' part:
+// lane V's) at x + WIDTH (the old grid's fog
 // quarters left out: a transparent's fog register finds a medium of no fog, as the compose finds none in a grid this
 // narrow; lane V lays them out with its own); a cell no one reads (0, 0): not live, the draws' classic light; the last
 // row the view (the marking kernel's).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 // (lane F's kernels' own, which lt2_direct.glsl reads, then this one's)
-#define LT2_OWN uvec4 tiles; uvec4 lists; uvec4 air;
+#define LT2_OWN uvec4 tiles; uvec4 lists; uvec4 air; vec4 sky;
 #include "lt2_common.glsl"
 #include "lt2_lights.glsl"
 #include "lt2_direct.glsl"
 #include "lt2_movers.glsl"
-#include "sky.glsl"
 
 layout(local_size_x = 64) in;
 
@@ -111,15 +111,6 @@ void air_add(inout vec3 e0, inout vec3 e1, vec3 power, vec3 d)
 {
     e0 += power * 0.25;
     e1 += lt2_luminance(power) * 0.5 * d;
-}
-
-// the sky's mean radiance over the sphere (lt/sky.glsl's sky_mean, read from LT2_IMAGE_SKY: the open air's still
-// light, lt/lt2_volume.glsl's lt2_volume_sky_mean); 0 where the map is not made
-vec3 air_sky_mean()
-{
-    if (textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
-        return vec3(0.0);
-    return max(texelFetch(lt2_float[LT2_IMAGE_SKY], sky_level_texel(SKY_LEVELS, ivec2(0)), 0).rgb, vec3(0.0));
 }
 
 // the sun's rays a cell takes, from points spread through its volume (air_sun_point)
@@ -244,21 +235,34 @@ void main()
         air_add(e0, e1, sun.colour.rgb * through, d);
     }
     // (the still light: the probes' linear harmonics at the six axes, where the grid has them; past it, and where it
-    // has none about the cell, the open air's, the sky's mean radiance (lane V's reference light: lt/lt2_volume.glsl's
-    // L_open), blended into the probes' over the coarser box's last cells. With none there a cell the suns did not
-    // reach was black, which lane V reads as no light at all and carries the light of the cell before it, the open
-    // air's: the shadowed air past the grid (64 units about the eye across, 32 up and down) was lit where its suns'
-    // rays all met something and dark where one got through, blocks of cells showing in the fog (b40's canyon))
+    // has none about the cell, the open air's, the sky tag's mean radiance over the sphere (own.sky,
+    // xgpu_vulkan_lt2_sky_tag_mean: lane V's reference light, lt/lt2_volume.glsl's L_open, with the suns), blended into
+    // the probes' over the coarser box's last cells. With none there a cell the suns did not reach was black, which
+    // lane V reads as no light at all and carries the light of the cell before it, the open air's: the shadowed air
+    // past the grid (64 units about the eye across, 32 up and down) was lit where its suns' rays all met something and
+    // dark where one got through, blocks of cells showing in the fog (b40's canyon). The sky tag's, as the probes' own
+    // (lt/lt2_probes_fill.comp's lt2_probes_sky), not the drawn sky map's: the probes are lit by the tag's dome and
+    // fills, as the lightmap tool lit the level, and the drawn sky's mean is another light altogether (b40's night sky
+    // all but black, where its dome lights the canyon: the far air in the moon's shadow black past the probes' box, the
+    // air in it lit, the canyon's far fog dark against Classic's)
+    // (lamps: the luminance of the lamps' part of e0, the lamps' share of the probes' light (lane G's
+    // lt2_probe_harmonics_lamps) and the changing lights'; the sky's and the suns' are the rest. Lane V keeps Halo's
+    // fog colour in the lamps' light and the light's own hue in the sky's and the suns': lt/lt2_volume.glsl)
+    float lamps = 0.0;
     {
         Lt2Harmonics h;
-        vec3 still = air_sky_mean();
-        if (lt2_probe_harmonics(p, -unit, h))
+        float probe_lamps;
+        vec3 still = max(own.sky.rgb, vec3(0.0));
+        if (lt2_probe_harmonics_lamps(p, -unit, h, probe_lamps))
         {
             vec3 px = lt2_harmonics_light(h, vec3(1.0, 0.0, 0.0)), nx = lt2_harmonics_light(h, vec3(-1.0, 0.0, 0.0));
             vec3 py = lt2_harmonics_light(h, vec3(0.0, 1.0, 0.0)), ny = lt2_harmonics_light(h, vec3(0.0, -1.0, 0.0));
             vec3 pz = lt2_harmonics_light(h, vec3(0.0, 0.0, 1.0)), nz = lt2_harmonics_light(h, vec3(0.0, 0.0, -1.0));
             float w = lt2_probes_inside(1, p, -unit);
-            still = mix(still, max((px + nx + py + ny + pz + nz) / 6.0, vec3(0.0)), w);
+            vec3 probed = max((px + nx + py + ny + pz + nz) / 6.0, vec3(0.0));
+            float l0 = lt2_luminance(max(h.l0, vec3(0.0)));
+            still = mix(still, probed, w);
+            lamps += w * lt2_luminance(probed) * (l0 > 0.0 ? clamp(probe_lamps / l0, 0.0, 1.0) : 0.0);
             e1 += w * 0.5 * vec3(lt2_luminance(px - nx), lt2_luminance(py - ny), lt2_luminance(pz - nz));
         }
         e0 += still;
@@ -275,8 +279,10 @@ void main()
         if (!(d2 > 1.0e-8))
             continue;
         vec3 d = to * inversesqrt(d2);
-        air_add(e0, e1, lt2_light_unshadowed(l, m, l.position.xyz, p, d, d), d);
+        vec3 power = lt2_light_unshadowed(l, m, l.position.xyz, p, d, d);
+        air_add(e0, e1, power, d);
+        lamps += 0.25 * lt2_luminance(max(power, vec3(0.0)));
     }
     imageStore(lt2_float_out[AIR_IMAGE], texel, vec4(max(e0, vec3(0.0)), 1.0));
-    imageStore(lt2_float_out[AIR_IMAGE], texel + ivec2(AIR_WIDTH, 0), vec4(e1, 1.0));
+    imageStore(lt2_float_out[AIR_IMAGE], texel + ivec2(AIR_WIDTH, 0), vec4(e1, max(lamps, 0.0)));
 }

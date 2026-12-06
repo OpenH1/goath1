@@ -71,14 +71,17 @@ layout(local_size_x = 64) in;
 // a thread's sums: the harmonics (4 x rgb), each side's weight, weighted distance and its square (6 x 3), back faces
 #define SUM_DEPTH 12
 #define SUM_BACK 30
-// (the probe's own record of its rays, its texel 7: the rays the bake lit, that left the scene, that were not numbers)
+// (the probe's own record of its rays, its texel 7: the rays the bake lit, that left the scene, that were not numbers;
+// and the lamps' share of its light)
 #define SUM_STILL 31
 #define SUM_MISS 32
 #define SUM_NAN 33
 #define SUM_LIGHT 34
-#define SUM_ALBEDO 35
-#define SUM_SKY 36
-#define SUMS 37
+#define SUM_SKY 35
+// (the first light of the probe's rays, the lamps' and the sky's and the suns': lt2_probes_lamp_share)
+#define SUM_LAMP 36
+#define SUM_SKYWARD 37
+#define SUMS 38
 // (xgpu_stream.h's XGPU_WORLD_RT_MATERIAL_ALPHA_TESTED | _TWO_SIDED: a material seen from both sides)
 #define LT2_PROBES_MATERIAL_SIDES 3u
 // (lt/lt2_bake.glsl's LT2_BAKE_MASK_STILL's structure bit: the BSP and its static placements)
@@ -137,6 +140,17 @@ vec3 lt2_probes_sky(vec3 d)
     return lt2_sky_tag(normalize(d));
 }
 
+// the lamps' share of the probe's light: of its first light (the lamps' direct light at its rays' hits and at the
+// probe, the surfaces' own light; the sky's where its rays leave, the suns' direct light at their hits), the lamps'.
+// The rest of its light, every bounce, is taken as of the same sources: a room the lamps light bounces their light, a
+// canyon the sky's and the moon's. 0 where it has no first light. Lane D's air reads it (lt2_lights_air.comp): air lit
+// by the lamps keeps Halo's fog colour, by the sky and the suns their hue (lt/lt2_volume.glsl)
+float lt2_probes_lamp_share()
+{
+    float lamps = totals[SUM_LAMP], whole = lamps + totals[SUM_SKYWARD];
+    return whole > 0.0 ? clamp(lamps / whole, 0.0, 1.0) : 0.0;
+}
+
 // the ray's direction: the i-th of a spherical Fibonacci set, turned by the probe's rotation
 vec3 lt2_probes_direction(uint i, mat3 turn)
 {
@@ -162,12 +176,29 @@ struct Lt2ProbesSurface
 {
     vec3 albedo, glow, p, n, shaded, flat_n, e;
     bool back, baked;
+    // the bake's direct light there, its lamps' and the suns' (lt2_probes_direct)
+    vec3 lamps, suns;
 };
+
+// the direct light at a structure's point (n its interpolated normal, shaded its shaded one) from the bake, E / pi:
+// its still lamps' (lamps) and the suns' through their baked visibilities (suns); false where the bake holds none
+bool lt2_probes_direct(uint mesh, uint triangle, vec3 w, vec3 n, vec3 shaded, out vec3 lamps, out vec3 suns)
+{
+    Lt2Still still;
+    vec3 e;
+    lamps = suns = vec3(0.0);
+    if (!lt2_still_ready(mesh) || !lt2_bake_read(triangle, w.yz, false, still) ||
+        !lt2_still_shaded(still, n, shaded, e, lamps))
+        return false;
+    suns = lt2_still_sun_light(still.seen, n, shaded);
+    return true;
+}
 
 bool lt2_probes_surface(rayQueryEXT q, vec3 d, float wide, out Lt2ProbesSurface s)
 {
     s.albedo = s.glow = s.p = s.n = s.shaded = s.flat_n = s.e = vec3(0.0);
     s.back = s.baked = false;
+    s.lamps = s.suns = vec3(0.0);
     Committed c = hit_committed(q);
     uint material;
     vec2 st, uv[3];
@@ -214,6 +245,8 @@ bool lt2_probes_surface(rayQueryEXT q, vec3 d, float wide, out Lt2ProbesSurface 
     s.baked = lt2_still_anchored_at(mesh, triangle, w, n, s.shaded, s.e);
     if (!s.baked)
         s.e = vec3(0.0);
+    else
+        lt2_probes_direct(mesh, triangle, w, n, s.shaded, s.lamps, s.suns);
     s.p = w.x * position[0] + w.y * position[1] + w.z * position[2];
     vec3 flat_n = cross(position[1] - position[0], position[2] - position[0]);
     flat_n = dot(flat_n, flat_n) > 0.0 ? normalize(flat_n) : n;
@@ -248,18 +281,25 @@ vec3 lt2_probes_gathered(vec3 o, vec3 d)
 // direct light (one shadow ray a sun) and the gather, LT2_PROBES_GATHER cosine rays over its hemisphere (the bake's
 // own texels' gather, one bounce down: lt2_probes_gathered), turned by the ray's own seed so the probe's rays stay the
 // same whenever it is filled; the still lamps reach it by the bake's light where its rays meet the structure
-vec3 lt2_probes_hit(rayQueryEXT q, vec3 d, float t, uint seed, out bool back, out bool baked, out vec2 record)
+// (first: the luminance of its first light, x the lamps' (their direct light there by its albedo, and its own
+// light), y the suns' (their direct light there by its albedo): lt2_probes_lamp_share)
+vec3 lt2_probes_hit(rayQueryEXT q, vec3 d, float t, uint seed, out bool back, out bool baked, out vec2 record,
+    out vec2 first)
 {
     baked = false;
     record = vec2(0.0);
+    first = vec2(0.0);
     Lt2ProbesSurface s;
     bool known = lt2_probes_surface(q, d, lt2_probes_cone().y * t, s);
     back = s.back;
     if (!known || s.back)
         return vec3(0.0);
     baked = s.baked;
+    first.x = dot(s.glow, vec3(0.2126, 0.7152, 0.0722));
     if (s.baked)
     {
+        first += vec2(dot(s.albedo * s.lamps, vec3(0.2126, 0.7152, 0.0722)),
+            dot(s.albedo * s.suns, vec3(0.2126, 0.7152, 0.0722)));
         record = vec2(dot(s.e, vec3(0.2126, 0.7152, 0.0722)), dot(s.albedo, vec3(0.2126, 0.7152, 0.0722)));
         return s.albedo * s.e + s.glow;
     }
@@ -278,7 +318,9 @@ vec3 lt2_probes_hit(rayQueryEXT q, vec3 d, float t, uint seed, out bool back, ou
             s.flat_n * sqrt(max(1.0 - u.x, 0.0)));
         gathered += lt2_probes_gathered(origin, g);
     }
-    return s.albedo * (lt2_probes_suns(s.p, s.flat_n, s.shaded) + gathered / float(LT2_PROBES_GATHER)) + s.glow;
+    vec3 suns = lt2_probes_suns(s.p, s.flat_n, s.shaded);
+    first.y = dot(s.albedo * suns, vec3(0.2126, 0.7152, 0.0722));
+    return s.albedo * (suns + gathered / float(LT2_PROBES_GATHER)) + s.glow;
 }
 
 // the floor under a probe, anchored (lane C's lt2_still_anchor_on): the game lights an object by the lightmap's texel
@@ -370,11 +412,12 @@ void main()
     float t = FAR;
     bool back = false, baked = false;
     vec2 record = vec2(0.0);
+    vec2 first = vec2(0.0);
     bool hit = rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
     if (hit)
     {
         t = rayQueryGetIntersectionTEXT(q, true);
-        light = lt2_probes_hit(q, d, t, h.w ^ (i * 0x9E3779B9u), back, baked, record);
+        light = lt2_probes_hit(q, d, t, h.w ^ (i * 0x9E3779B9u), back, baked, record, first);
     }
     else
         light = lt2_probes_sky(d);
@@ -411,8 +454,12 @@ void main()
     local[SUM_MISS] = hit ? 0.0 : 1.0;
     local[SUM_NAN] = number ? 0.0 : 1.0;
     local[SUM_LIGHT] = baked ? record.x : 0.0;
-    local[SUM_ALBEDO] = baked ? record.y : 0.0;
     local[SUM_SKY] = hit ? 0.0 : dot(light, vec3(0.2126, 0.7152, 0.0722));
+    // (the ray's first light: a hit's, its lamps' and the suns'; one that leaves, the sky's whole)
+    if (!hit)
+        first = vec2(0.0, dot(light, vec3(0.2126, 0.7152, 0.0722)));
+    local[SUM_LAMP] = number ? max(first.x, 0.0) * LT2_PROBES_Y0 * share : 0.0;
+    local[SUM_SKYWARD] = number ? max(first.y, 0.0) * LT2_PROBES_Y0 * share : 0.0;
 
     // the still lights' direct light at the probe, the lights shared out among the threads
     uint lights = lt2_still_count();
@@ -433,6 +480,7 @@ void main()
             continue;
         // (light from one direction: its harmonics are its irradiance times the basis there)
         vec3 lb = LT2_PROBES_Y1 * toward;
+        local[SUM_LAMP] += dot(e, vec3(0.2126, 0.7152, 0.0722)) * LT2_PROBES_Y0;
         for (int c = 0; c < 3; c++)
         {
             local[c] += e[c] * LT2_PROBES_Y0;
@@ -500,7 +548,7 @@ void main()
     }
     else if (i == 7u)
         imageStore(lt2_float_out[LT2_IMAGE_PROBES], lt2_probes_texel(cascade, slot, 7),
-            vec4(totals[SUM_LIGHT] / max(totals[SUM_STILL], 1.0), totals[SUM_ALBEDO] / max(totals[SUM_STILL], 1.0),
+            vec4(totals[SUM_LIGHT] / max(totals[SUM_STILL], 1.0), lt2_probes_lamp_share(),
             totals[SUM_SKY] / max(totals[SUM_MISS], 1.0), (totals[SUM_STILL] + 64.0 * totals[SUM_NAN]) / float(RAYS)));
     else if (i == 8u)
     {
