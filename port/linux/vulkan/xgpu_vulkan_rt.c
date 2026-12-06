@@ -4258,14 +4258,21 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 			if (!rt.glow_count[index])
 				continue;
 			job[15] = XGPU_VULKAN_RT_GLOW_ALL;
-			/* (its carrier: its object's instance a ray meets on the node it
-			rides, the same owner's at the same transform; a needler's
-			crystals' its gun's) */
+			/* (its carrier: its object's rigid instance a ray meets on the
+			node it rides, the same owner's at the same transform, the part
+			its glow is drawn on; a needler's crystals' its gun's. Never a
+			skinned model's one instance, which is all of the object at its
+			first node: the Shade's ring rides that node, and its light's
+			rays passed the whole Shade, its lowered pod and its legs, so a
+			ring hidden in an empty Shade lit the legs and the pod's top
+			cyan from inside) */
 			for (other = 0; other < rt.given_count; other++)
 			{
 				const struct xgpu_world_ao_instance *part = &rt.given[other];
 
 				if (part->owner == given->owner && part != given && rt.built_of[other] != RT_NOT_BUILT &&
+					part->mesh < XGPU_STREAM_WORLD_AO_MESHES && rt.meshes[part->mesh] &&
+					!rt.meshes[part->mesh]->skinned &&
 					(part->kind == XGPU_WORLD_AO_INSTANCE_OBJECT || part->kind == XGPU_WORLD_AO_INSTANCE_PLAYER ||
 						part->kind == XGPU_WORLD_AO_INSTANCE_SHADOWLESS) &&
 					!memcmp(part->transform, given->transform, sizeof(given->transform)))
