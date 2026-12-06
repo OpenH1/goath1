@@ -283,6 +283,13 @@ MOMENTS = {
          (49, cam(-53.16, -6.05, 2.86, -15, -9)), (50, cam(-53.16, -6.05, 2.86, 15, -9, 10))],
         "",
         "c10's BSP 1 (the worst cells: x3.60): a lamp-lit room, live from its emitter file; a slow pan"),
+    # (c10's swamp in its lavender fog, BSP 0, under the canopy (lt2_classic_drift.py's c10_swamp camera): the
+    # atmospheric fog opaque at 22 wu, the level in lt_fog_levels.c's table; a held camera)
+    "c10_swamp": (
+        "levels\\c10\\c10", 50, 54,
+        [(46, "ai_erase_all"), (49, cam(-138.0, -41.5, 39.8, 305, -6))],
+        "",
+        "c10's swamp in its fog under the canopy, a held camera"),
     "d40_bsp4": (
         "levels\\d40\\d40", 7, 17,
         [(3, "ai_erase_all"), (4, "switch_bsp 4"),
