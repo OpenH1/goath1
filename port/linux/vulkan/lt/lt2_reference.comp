@@ -41,7 +41,7 @@ float lt2_reference_lift(vec3 p)
 }
 
 // the light the scene lets through from origin along d for t_max, the instances skip leaves out (a light's owner
-// and carrier, the receiver's own object; lt2_common.glsl's LT2_SKIP_WALK): 0 where blocked, else the transparent
+// and carrier; lt2_common.glsl's LT2_SKIP_WALK): 0 where blocked, else the transparent
 // surfaces' transmissions on it
 vec3 lt2_reference_visible(vec3 origin, vec3 d, float t_max, vec2 cone, uvec3 skip)
 {
@@ -88,7 +88,7 @@ vec3 lt2_reference_changing(vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone,
         vec3 to = q - origin;
         float d = length(to), t_max = d - max(l.extent.x, 0.0);
         if (t_max > 0.0)
-            light *= lt2_reference_visible(origin, to / d, t_max, cone, uvec3(m.owner, m.carrier, owner));
+            light *= lt2_reference_visible(origin, to / d, t_max, cone, uvec3(m.owner, m.carrier, 0u));
         e += light;
     }
     return e;
