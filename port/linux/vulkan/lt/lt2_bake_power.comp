@@ -46,6 +46,10 @@ layout(local_size_x = 64) in;
 #define LT2_POWER_SHARE_MOST 8.0
 // the texels' worth of share a group's fit takes at the least
 #define LT2_POWER_LEAST 16.0
+// a power's bounds, 10 stops each way of the bake's (lt_light_colour.h's rule): a lamp the lightmap holds none of
+// (the tool's light cut there) at the least, never 0, which a round could not move again
+#define LT2_POWER_LEAST_POWER (1.0 / 1024.0)
+#define LT2_POWER_MOST_POWER 1024.0
 // the bake's lamps over its bounce at a texel the fit takes (the lamps light it more)
 #define LT2_POWER_LAMPS_OVER 1.0
 
@@ -123,7 +127,7 @@ void main()
         // group's texels are too few to tell)
         float shares = lt2_power_sum(base + k * 6u + 4u), lit = lt2_power_sum(base + k * 6u + 2u);
         float p = shares >= LT2_POWER_LEAST && lit > 0.0 ? lt2_power_of(k) * lt2_power_sum(base + k * 6u) / lit : 1.0;
-        p = p > 0.0 && !isinf(p) && !isnan(p) ? p : 1.0;
+        p = !isinf(p) && !isnan(p) ? clamp(p, LT2_POWER_LEAST_POWER, LT2_POWER_MOST_POWER) : 1.0;
         lt2_buffers[LT2_BUFFER_OWN_STILL].words[base + LT2_POWER_GROUPS * 6u + k] = floatBitsToUint(p);
         // (w bit 4: a copy for the log, each group's power and share (0 a group not fitted), in the list's slot)
         if ((own.work.w & 16u) != 0u)
@@ -202,6 +206,10 @@ void main()
             !lt2_still_lightmap_at(mesh, triangle, bary, lightmap))
             return;
         float page = lt2_luminance(lightmap);
+        // (a texel the lightmap left black (the tool dropped its faint light: an era's limit, not copied) tells no
+        // power: past it a lamp lighting it would be driven to none)
+        if (!(page >= LT2_ALPHA_PAGE_LEAST))
+            return;
         // (the texel's lamps by the powers so far: the seen ones' light P, apart; the unseen cards' in the rest)
         float powered = 0.0;
         for (int m = 0; m < samples; m++)
