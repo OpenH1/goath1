@@ -130,14 +130,22 @@ void main()
         vec3 step_light = s == 0 ? light : 0.5 * (light + light_before);
         light_before = light;
         float z = lt2_volume_z(float(s) + 0.5, near, far);
-        vec4 fogged_cell = vec4(0.0, 0.0, 0.0, 1.0);
+        vec4 fogged_cell = vec4(1.0);
         if (fogged)
         {
-            vec2 after = fog_coverage(fog, eye, eye + ray * z, z);
-            vec2 change = fog_shares(after, share) - fog_shares(before, share);
+            vec2 after = fog_coverage(fog, eye, eye + ray * z, z), shares = fog_shares(after, share);
+            vec2 change = shares - fog_shares(before, share);
             scattered += (atmospheric * change.x + planar * change.y) * step_light;
             before = after;
-            fogged_cell = vec4(scattered, (1.0 - after.x) * (1.0 - after.y));
+            // (the light in the fog from the eye to here over the open air's: the in-scattered light over what the
+            // same steps scatter in the open air's light, each fog's colour by its share, which they add up to. Its
+            // readers take each fog's colour by its share at their own point, exactly, and this light by it: the
+            // in-scattered light itself, read between a slice before a surface and one past it (the column's points
+            // under the ground, the planar fog's share deeper there), took the far one's colour by how far into the
+            // slice the surface was, and the fog's colour swung at every slice, bands across c10's swamp)
+            vec3 open_scattered = atmospheric * shares.x + planar * shares.y;
+            fogged_cell = vec4((scattered + vec3(1.0e-6)) / (open_scattered + vec3(1.0e-6)),
+                (1.0 - after.x) * (1.0 - after.y));
         }
         imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(2 * LT2_VOLUME_W, 0), fogged_cell);
         if (screened)
@@ -146,6 +154,6 @@ void main()
             screen_scattered += screen_colour * (after - screen_before) * step_light;
             screen_before = after;
         }
-        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(3 * LT2_VOLUME_W, 0), vec4(0.0, screen_scattered));
+        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(3 * LT2_VOLUME_W, 0), vec4(screen_before, screen_scattered));
     }
 }

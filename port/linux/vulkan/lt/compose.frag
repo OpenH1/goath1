@@ -111,6 +111,21 @@ vec4 fog_cells(float z, int quarter)
     return max(scattered, vec4(0.0));
 }
 
+// the atmosphere's eye share (lt/fog.glsl's fog_eye_share) with the window's dominance, lane V's (the light grid's view
+// row, texel 5's w)
+float fog_eye_share_given(Fog fog, vec3 eye)
+{
+    return fog_eye_share(fog, eye, texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 3, GRID_HEIGHT * GRID_DEPTH), 0).w);
+}
+
+// the light in the fog at view distance z over the open air's, rgb (lane V's, the light grid's third quarter: its
+// cells' in-scattered light over what the same steps scatter in the open air's light), trilinear about the pixel as
+// fog_cells reads it. 1 in the open air and with lane V's light off; less in a shadow, more by a lamp
+vec3 fog_light_ratio(float z)
+{
+    return max(fog_cells(z, 2).rgb, vec3(0.0));
+}
+
 // a fog screen layer's coverage n at the window's point at (x, y, 0, 1), d its change a pixel across and down: its
 // map's frame sampled as the game's screen draw samples it (wrapped, filtered) at its texture coordinates, r, g and
 // b by its weights (the combiner's dot product, read clamped to 0 to 1 as the layers' products read it)
@@ -178,19 +193,29 @@ vec3 fogged(ivec2 pixel, uvec4 words, vec3 linear, vec3 air)
     camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, p - eye, 1.0, z);
     if (fog_present(fog))
     {
-        vec3 scattered = fog_cells(z, 2).rgb;
+        // (the medium's own light at the pixel: what Halo's fog shows there, each fog's colour by its share of the
+        // pixel's exact coverage (fog_shares), times the light in the air over the open air's, lane V's cells'
+        // (fog_light_ratio). Not the cells' in-scattered light itself: past the surface a column's points are under
+        // it, the planar fog's share deeper there, so the light read between a slice before the surface and one after
+        // it took the after's planar colour by how far into the slice the surface was, and the colour swung at every
+        // slice, bands across c10's swamp)
+        float transmittance = fog_transmittance(fog, eye, p, z);
+        vec2 shares = fog_shares(fog_coverage(fog, eye, p, z), fog_eye_share_given(fog, eye));
+        vec3 scattered = (fog_colour(fog.planar.z) * shares.x + fog_colour(fog.planar.w) * shares.y) *
+            fog_light_ratio(z);
         // (lt2, sizes.y 1: lane V's first sun along the lighting texels' own rays about the pixel where the grid's
         // cells do not agree on it, the difference from their blend: lt/lt2_volume_sun.comp, lt2_light_both's air)
         if (pass.sizes.y == 1 && (lt2_read_parameters().flags & LT2_READ_AIR) != 0u)
             scattered = max(scattered + air, vec3(0.0));
-        float transmittance = fog_transmittance(fog, eye, p, z);
         seen = transmittance * seen + (1.0 - transmittance) * fog_medium(scattered, 1.0 - transmittance);
     }
     if (!screened)
         return seen;
     // (the fog screen over it, as Halo draws it over the fogged picture: its coverage N R, its light N S_R)
+    // (its colour, as the fog's, the cells' light over the cells' own share, lane V's in the quarter's r)
     float noise = fog_screen_noise(screen, size), ramp = fog_screen_ramp(screen_ramp, z);
-    return (1.0 - noise * ramp) * seen + noise * ramp * fog_medium(fog_cells(z, 3).gba, ramp);
+    vec4 screen_cells = fog_cells(z, 3);
+    return (1.0 - noise * ramp) * seen + noise * ramp * fog_medium(screen_cells.gba, screen_cells.r);
 }
 
 // a term's light in Halo's gamma (its framebuffer's, x^(1 / 2.2); signed: a model's emission may be): classic adds its
