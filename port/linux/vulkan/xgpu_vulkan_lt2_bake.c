@@ -216,6 +216,11 @@ holds, the texels a frame of its steps over the texels takes */
 #define LT2_BAKE_POWER_GROUPS 4096u
 #define LT2_BAKE_POWER_TEXELS ((LT2_BAKE_POWER_GROUPS * 7u + LT2_BAKE_TEXEL_BYTES / 4u - 1u) / (LT2_BAKE_TEXEL_BYTES / 4u))
 #define LT2_BAKE_POWER_SLICE (1u << 17)
+/* the powers held once no group's moves more than this in a round (log2:
+a hundredth of a stop), and the rounds at most (a bound, never reached by
+a fit that holds: each round multiplies a power by its ratio) */
+#define LT2_BAKE_POWER_HELD 0.01f
+#define LT2_BAKE_POWER_ROUNDS 64
 /* (a lamp's group word's top bit: its surface draws no light of its own,
 xgpu_vulkan_lt_lights.h's unseen: its light stays the anchor's) */
 #define LT2_BAKE_LAMP_UNSEEN 0x80000000u
@@ -421,7 +426,9 @@ static struct
 	its step and next texel while it makes them */
 	int lamps_apart;
 	uint32_t power_serial, power_next;
-	int power_made, power_step;
+	int power_made, power_step, power_round;
+	/* each group's power the round before (lt2_bake_power's test) */
+	float power_before[4096];
 	/* each group's power and its texels' share, as step 2 wrote them (host
 	memory, read once the GPU is done: the log's), its submission */
 	struct xgpu_vulkan_buffer *power_out;
@@ -2299,34 +2306,39 @@ lightmap and each texel's power by them (lt/lt2_bake_power.comp's steps:
 the sums cleared, the texels' sums a slice a frame, the groups' powers, the
 texels' powers a slice a frame); the still image takes the lamps apart
 once they are made, the frame after */
+static void lt2_bake_power_log(float most, int fitted);
+
 static void lt2_bake_power(struct xgpu_vulkan_lt2_frame *frame)
 {
 	const uint32_t written = LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL);
-	uint32_t n;
+	uint32_t n, remaster = bake.remaster ? 32u : 0u;
 
 	if (!bake.anchor_on || !bake.lamps_apart || bake.state != LT2_BAKE_WHOLE || bake.list_mode ||
 		(bake.power_made && bake.power_serial == bake.serial))
 		return;
-	/* (a bake new since the steps began: from the first) */
+	/* (a bake new since the steps began: from the first, every power 1) */
 	if (bake.power_serial != bake.serial)
 	{
 		bake.power_serial = bake.serial;
 		bake.power_made = 0;
-		bake.power_step = 0;
+		bake.power_step = 4;
 		bake.power_next = 0;
+		bake.power_round = 0;
+		memset(bake.power_before, 0, sizeof(bake.power_before));
 	}
-	if (bake.power_step == 0)
+	if (bake.power_step == 4 || bake.power_step == 0)
 	{
-		if (!lt2_bake_run(frame, "lt2_bake_power.comp", 0u, LT2_BAKE_POWER_GROUPS * 7u, 0u, 0u, written))
+		if (!lt2_bake_run(frame, "lt2_bake_power.comp", 0u, LT2_BAKE_POWER_GROUPS * (bake.power_step == 4 ? 1u : 6u),
+			0u, (uint32_t)bake.power_step, written))
 			return;
-		bake.power_step = 1;
+		bake.power_step = bake.power_step == 4 ? 0 : 1;
 		return;
 	}
 	if (bake.power_step == 1 || bake.power_step == 3)
 	{
 		n = bake.count - bake.power_next < LT2_BAKE_POWER_SLICE ? bake.count - bake.power_next : LT2_BAKE_POWER_SLICE;
 		if (n && !lt2_bake_run(frame, "lt2_bake_power.comp", bake.power_next, n, 0u, (uint32_t)bake.power_step |
-			(bake.power_step == 3 && bake.remaster ? 32u : 0u), written))
+			remaster, written))
 			return;
 		bake.power_next += n;
 		if (bake.power_next < bake.count)
@@ -2335,40 +2347,78 @@ static void lt2_bake_power(struct xgpu_vulkan_lt2_frame *frame)
 		if (bake.power_step == 3)
 		{
 			bake.power_made = 1;
-			host_logf(HOST_LOG_INFO, "vulkan: lt2 still: the lamps' powers anchored (%u lamps, %u texels)",
-				bake.lamp_count, bake.count);
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 still: the lamps' powers anchored (%u lamps, %u texels, %d rounds)",
+				bake.lamp_count, bake.count, bake.power_round);
 			return;
 		}
 		bake.power_step = 2;
 		return;
 	}
-	/* (the groups' powers into the texels' scratch, and a copy for the log
-	in host memory in the list's slot, which the steps do not read) */
+	if (bake.power_step == 5)
+	{
+		/* (the round's powers read back: held, each within
+		LT2_BAKE_POWER_HELD of the round before's, or the rounds'
+		bound reached; else another round) */
+		const uint32_t *words;
+		float most = 0.0f;
+		int k, fitted = 0;
+
+		if (bake.power_out_serial > xgpu_vulkan_completed())
+			return;
+		words = xgpu_vulkan_buffer_contents(bake.power_out);
+		for (k = 0; words && k < (int)LT2_BAKE_POWER_GROUPS; k++)
+		{
+			float power, change;
+
+			memcpy(&power, &words[2 * k], sizeof(power));
+			if (!(power > 0.0f))
+				continue;
+			fitted++;
+			change = bake.power_before[k] > 0.0f ? fabsf(log2f(power / bake.power_before[k])) : 1.0f;
+			most = change > most ? change : most;
+			bake.power_before[k] = power;
+		}
+		bake.power_round++;
+		lt2_bake_power_log(most, fitted);
+		if (most < LT2_BAKE_POWER_HELD || !words || bake.power_round >= LT2_BAKE_POWER_ROUNDS)
+		{
+			if (bake.power_round >= LT2_BAKE_POWER_ROUNDS && most >= LT2_BAKE_POWER_HELD)
+				host_logf(HOST_LOG_WARN, "vulkan: lt2 still: the lamps' powers still moving %.3f stops after %d rounds",
+					(double)most, bake.power_round);
+			bake.power_step = 3;
+		}
+		else
+			bake.power_step = 0;
+		return;
+	}
+	/* (the groups' powers into the texels' scratch, and a copy for the
+	rounds' test and the log in host memory in the list's slot, which the
+	steps do not read) */
 	if (!bake.power_out)
 		bake.power_out = xgpu_vulkan_buffer_create(LT2_BAKE_POWER_GROUPS * 2u * (uint32_t)sizeof(uint32_t));
-	if (bake.power_out)
-		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.power_out);
-	if (lt2_bake_run(frame, "lt2_bake_power.comp", 0u, LT2_BAKE_POWER_GROUPS, 0u, bake.power_out ? 2u | 16u : 2u,
-		written | (bake.power_out ? LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL + 2) : 0)))
+	if (!bake.power_out)
+		return;
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.power_out);
+	if (lt2_bake_run(frame, "lt2_bake_power.comp", 0u, LT2_BAKE_POWER_GROUPS, 0u, 2u | 16u,
+		written | LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL + 2)))
 	{
-		bake.power_step = 3;
-		bake.power_out_serial = bake.power_out ? xgpu_vulkan_serial() : 0u;
+		bake.power_step = 5;
+		bake.power_out_serial = xgpu_vulkan_serial();
 	}
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.list);
 }
 
-/* the groups' powers logged once the GPU is done with them: how many were
-fitted, their powers' spread by their texels' share, the strongest few */
-static void lt2_bake_power_log(void)
+/* a round's powers logged (read back, the GPU done with them): how many
+were fitted, their powers' spread by their texels' share, how far the most
+moved */
+static void lt2_bake_power_log(float most, int fitted)
 {
 	const uint32_t *words;
 	float powers[LT2_BAKE_POWER_GROUPS], shares[LT2_BAKE_POWER_GROUPS], total = 0.0f, seen, at[3] = { 0.0f, 0.0f, 0.0f };
 	const float marks[3] = { 0.05f, 0.5f, 0.95f };
 	int order[LT2_BAKE_POWER_GROUPS], count = 0, k, m, swapped;
 
-	if (!bake.power_out_serial || bake.power_out_serial > xgpu_vulkan_completed())
-		return;
-	bake.power_out_serial = 0;
+	(void)fitted;
 	words = xgpu_vulkan_buffer_contents(bake.power_out);
 	if (!words)
 		return;
@@ -2403,9 +2453,9 @@ static void lt2_bake_power_log(void)
 		while (m < 3 && seen >= marks[m] * total)
 			at[m++] = powers[order[k]];
 	}
-	host_logf(HOST_LOG_INFO, "vulkan: lt2 still: the lamps' powers: %d groups fitted (%.0f texels' share), power "
-		"x%.2f x%.2f x%.2f (5th, 50th, 95th percentile by share)", count, (double)total, (double)at[0], (double)at[1],
-		(double)at[2]);
+	host_logf(HOST_LOG_INFO, "vulkan: lt2 still: the lamps' powers, round %d: %d groups fitted (%.0f texels' share), "
+		"power x%.2f x%.2f x%.2f (5th, 50th, 95th percentile by share), the most moved %.3f stops", bake.power_round,
+		count, (double)total, (double)at[0], (double)at[1], (double)at[2], (double)most);
 }
 
 void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
@@ -2462,7 +2512,6 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
 		if (!bake.refreeze)
 		{
 			lt2_bake_power(frame);
-			lt2_bake_power_log();
 			lt2_bake_alpha(frame);
 		}
 	}

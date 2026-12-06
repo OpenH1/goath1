@@ -590,7 +590,7 @@ bool lt2_still_sun_apart(out float alpha, out float alpha_lo)
 
 // ---------- the lamps apart (DESIGN-direct-indirect-anchor's lamp half, #1785): the still lamps' direct light is the
 // bake's own, traced (its shadows, its pools under and beside each lamp), each lamp's power anchored once to the
-// lightmap (lt/lt2_bake_power.comp: Classic's mean over the texels it lights most kept), added on top of the rest of the
+// lightmap (lt/lt2_bake_power.comp: Classic's mean over the texels its light reaches kept), added on top of the rest of the
 // light, never through its ratio; the rest (the bounce, the fills, an unseen card's light) at each texel's own ratio,
 // the lightmap's over the bake's rest with the lamps in (lt/lt2_still.comp), so a lamp's traced light parts from
 // Classic's both ways about the mean. Through the ratio a lamp's light took the lightmap's texel's level and lost its
