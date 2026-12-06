@@ -6,7 +6,8 @@
 // drawn radiance times their BSP's lamp ratio, xgpu_vulkan_lt2_bake.c's lt2_bake_glows): their light is none of the
 // lightmap's (Bungie's tool lit nothing from them), so through the anchor's ratio it would only take the lightmap's
 // texel's level. Every other lamp's light stays in the rest, at each texel's own ratio, as before. The share is drawn
-// by the bake's own lamp sampler (lt2_bake_lamps_which: RIS by power, one shadow ray), each sample's light over the
+// by the bake's own lamp sampler (lt2_bake_lamps_near_which: RIS half by power, half from the texel's triangle's near
+// lamps, one shadow ray), each sample's light over the
 // texel's samples' light, and kept in layer 4's w as two halves (lt/lt2_still.glsl): x the glows' share, y the
 // others'. With the Remaster's terms off the bake holds no glow, so x is 0.
 // own.work: x the first texel, y the texels, z 0, w 3.
@@ -72,7 +73,8 @@ void main()
     {
         vec3 toward;
         uint which;
-        float c = lt2_luminance(lt2_bake_lamps_which(p, origin, n, flat_n, vec2(wide, 0.0), h, toward, which));
+        float c = lt2_luminance(lt2_bake_lamps_near_which(triangle, p, origin, n, flat_n, vec2(wide, 0.0), h, toward,
+            which));
         if (which == LT2_BAKE_NO_LAMP || !(c > 0.0) || isinf(c))
             continue;
         lit += c;
