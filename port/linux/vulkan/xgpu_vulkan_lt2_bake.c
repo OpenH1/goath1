@@ -1226,23 +1226,21 @@ static void lt2_bake_object_glows(struct xgpu_vulkan_lt2_frame *frame)
 		xgpu_vulkan_rt_store_object_glows_baked(bake.remaster ? handles : NULL, bake.remaster ? objects : 0);
 		{
 			float strongest = 0.0f;
-			int top = -1;
 
 			for (k = 0; k < objects; k++)
-				if (power[k][0] > strongest)
-				{
-					strongest = power[k][0];
-					top = k;
-				}
-			if (top >= 0)
+				strongest = fmaxf(strongest, power[k][0]);
+			/* (each lit object, the first dozen: its power, colour, kind and place) */
+			for (k = 0; k < objects && k < 12; k++)
 			{
-				float sum = power[top][1] + power[top][2] + power[top][3];
+				float sum = power[k][1] + power[k][2] + power[k][3];
 
-				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the strongest still object's glow: object %08x, %s, its "
-					"colour %.3f %.3f %.3f (a share of the sum)", handles[top],
-					kinds_of[top] == 3 ? "its model and additive parts" : kinds_of[top] == 2 ? "its additive parts" :
-					"its model", sum > 0.0f ? (double)(power[top][1] / sum) : 0.0,
-					sum > 0.0f ? (double)(power[top][2] / sum) : 0.0, sum > 0.0f ? (double)(power[top][3] / sum) : 0.0);
+				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: a still object's glow: object %08x, %s, its power %.3g, "
+					"its colour %.3f %.3f %.3f (a share of the sum), at %.1f %.1f %.1f", handles[k],
+					kinds_of[k] == 3 ? "its model and additive parts" : kinds_of[k] == 2 ? "its additive parts" :
+					"its model", (double)power[k][0], sum > 0.0f ? (double)(power[k][1] / sum) : 0.0,
+					sum > 0.0f ? (double)(power[k][2] / sum) : 0.0, sum > 0.0f ? (double)(power[k][3] / sum) : 0.0,
+					(double)(boxes[k][0][0] + boxes[k][1][0]) * 0.5, (double)(boxes[k][0][1] + boxes[k][1][1]) * 0.5,
+					(double)(boxes[k][0][2] + boxes[k][1][2]) * 0.5);
 			}
 			host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the still objects' glows: %d objects lit (%d triangles), "
 				"the strongest's power %.3g (its reach %.1f); %d came or went", objects, bake.object_glow_count,
