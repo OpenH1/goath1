@@ -6215,8 +6215,11 @@ static unsigned int hdr_output(struct module *m, unsigned short hdr, unsigned in
 	v = fmax_scalar(m, 4, v, 0.0f);
 	rgb = xyz(m, v);
 	had = xyz(m, d);
-	/* (a glow: more of the light the draw added, where it is bright:
-	xgpu_hdr_expand) */
+	/* (a glow: more of the light the draw added, where it is bright, from
+	the sum the 8-bit frame had, clipped at white or what the pixel had past
+	it: xgpu_hdr_expand) */
+	if (XGPU_HDR_GLOW(hdr))
+		rgb = ext2(m, GLSL_F_MIN, m->t_v3, rgb, fmax_scalar(m, 3, had, 1.0f));
 	if (XGPU_HDR_GLOW(hdr))
 	{
 		unsigned int added = fmax_scalar(m, 3, fsub(m, 3, rgb, had), 0.0f);

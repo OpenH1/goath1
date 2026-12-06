@@ -580,6 +580,10 @@ static struct
 	int boost;
 	/* the draws' target is the HDR back buffer (bind_targets) */
 	BOOL target;
+	/* the display shows HDR (xgpu_backend_display_hdr, read between
+	frames): where it does not, what goes past paper white for an HDR
+	display's sake alone clips there (xgpu_hdr_classify) */
+	BOOL display;
 	/* the display's state, last logged; its peak and SDR white, last
 	logged, and the frames since (a change logged once it has held a
 	moment: a Mac's headroom follows its brightness as it is slid) */
@@ -1211,6 +1215,7 @@ static unsigned short hdr_tag(const struct xgpu_pipeline_key *key)
 		draw.kind |= HALO_HDR_KIND_LIGHT;
 	draw.mode = hdr.mode;
 	draw.boost = hdr.boost;
+	draw.sdr_output = !hdr.display;
 	tag = xgpu_hdr_classify(&draw);
 	if (stars && !stars_said)
 	{
@@ -3430,6 +3435,7 @@ static void hdr_read(void)
 	if (halo_vr_running())
 		active = FALSE;
 #endif
+	hdr.display = display;
 	/* (display.hdr_paper_white, the percent of the system's white, only
 	while paper white is the system's) */
 	if (paper_white_nits > 0)

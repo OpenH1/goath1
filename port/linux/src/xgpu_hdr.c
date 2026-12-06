@@ -181,8 +181,12 @@ unsigned short xgpu_hdr_classify(const struct xgpu_hdr_draw *draw)
 		glow = XGPU_HDR_CEILING_WEAPON;
 	else if ((draw->kind & HALO_HDR_KIND_LIGHT) && additive && !draw->interface)
 		glow = XGPU_HDR_CEILING_LIGHT;
+	/* (on an SDR display a glow can show nothing past paper white, and its
+	expansion would only push what was darker toward white with the rest,
+	the tone map then drawing it all white, a light card's pattern lost:
+	the 8-bit frame's clip there) */
 	if (glow != XGPU_HDR_CEILING_NONE && colour)
-		hdr = XGPU_HDR_CEILING(glow);
+		hdr = XGPU_HDR_CEILING(draw->sdr_output ? XGPU_HDR_CEILING_PAPER_WHITE : glow);
 	else if (out_of_range && (surface(draw) || underflows(source, destination, operation)))
 		hdr = XGPU_HDR_CEILING(XGPU_HDR_CEILING_PAPER_WHITE);
 	else if (draw->category == _category_screen_effect && colour)
@@ -193,7 +197,7 @@ unsigned short xgpu_hdr_classify(const struct xgpu_hdr_draw *draw)
 		hdr |= XGPU_HDR_BLEND(source, destination, operation);
 	/* (a self-illuminated surface's pass: what its own blend leaves past
 	white is its own, a ceiling or the alpha limit first) */
-	else if ((draw->kind & HALO_HDR_KIND_SELF_ILLUMINATION) && colour && !draw->interface)
+	else if ((draw->kind & HALO_HDR_KIND_SELF_ILLUMINATION) && colour && !draw->interface && !draw->sdr_output)
 		hdr = XGPU_HDR_SELF_ILLUMINATION(draw->kind >> 8);
 	/* (display.hdr_highlight_boost, #1123: a self-illuminated surface's
 	pass, and an emitter's additive draw the fixed function blends, gained

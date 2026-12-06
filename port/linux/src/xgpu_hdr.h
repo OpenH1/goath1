@@ -625,6 +625,14 @@ static inline void xgpu_hdr_expand_toward(float rgb[3], const float had[3], floa
 the light the draw added to what the pixel had (had) */
 static inline void xgpu_hdr_expand(float rgb[3], const float had[3], int ceiling)
 {
+	int channel;
+
+	/* (from the picture the 8-bit frame had: the blend's sum clipped at
+	white, or at what the pixel had past it, so that what was darker there
+	is darker here: a light card's pattern, a sum past white in its bright
+	parts, is not all pushed to the ceiling) */
+	for (channel = 0; channel < 3; channel++)
+		rgb[channel] = fminf(rgb[channel], fmaxf(had[channel], 1.0f));
 	xgpu_hdr_expand_reaching(rgb, had, xgpu_hdr_ceiling_value(ceiling), xgpu_hdr_expand_knee(ceiling),
 		XGPU_HDR_EXPAND_TO_CEILING(ceiling));
 }
@@ -1057,6 +1065,10 @@ struct xgpu_hdr_draw
 	/* a structure's lightmap pass lit by the enhanced dynamic lights */
 	int dynamic_lights;
 	int mode;
+	/* the display shows SDR (xgpu_backend_display_hdr: none): what goes
+	past paper white for an HDR display's sake alone clips there instead,
+	as the 8-bit frame clipped it (xgpu_hdr_classify) */
+	int sdr_output;
 	/* display.hdr_highlight_boost's level (0 none: XGPU_HDR_BOOST_MOST at
 	most) */
 	int boost;

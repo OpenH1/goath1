@@ -200,6 +200,19 @@ in SDR, reaches the ceiling. The ceilings are one field
 of the tag (`XGPU_HDR_CEILING_OF`); a glow is a ceiling past paper white's
 (`XGPU_HDR_GLOW`).
 
+The expansion starts from the picture the 8-bit frame had: the draw's sum
+clipped at white, or at what the pixel had past it, so that what was
+darker there is darker here. A light card over a lit floor (a50's lobby
+floor discs, `covenant light 40 white`) sums past white in its bright field
+and stays under it in its pattern's lines and dots; expanded from the
+unclipped sum, the lines were pushed up with the field, and the tone map
+drew the card one white field. On an SDR display (the display shows no HDR:
+`xgpu_hdr_draw`'s `sdr_output`) nothing is expanded, since it can show
+nothing past white and the tone map would only draw what passed it white:
+a glow is a ceiling at paper white, the 8-bit frame's clip, and a
+self-illuminated pass is drawn as the SDR frame has it. That is the case of
+the ray-traced lighting on an SDR display, whose frame is drawn in HDR.
+
 **Self-illumination** is not a pass of its own. A model's shader adds it to
 the light in its one pass, before the textures multiply that light
 (`rasterizer_xbox_models.c`: combiner stage 1 adds the multipurpose map's
@@ -401,6 +414,12 @@ the stream's ring carries it, written by the host). A backend declares
 
 ## Tests
 
+- `tools/test_hdr_glows.py`: the glows' classification (a glow on an HDR
+  display, paper white's ceiling on an SDR one; self-illumination only on
+  an HDR one) and the expansion from the 8-bit frame's sum: a50's disc's
+  field past paper white, its lines and dots under it in the same order
+  and no nearer the field than the 8-bit frame has them, a sum past white
+  expanded as white is, a pixel past white not dimmed.
 - `tools/test_hdr.py`: the UI's white (its default paper white's, exactly;
   its ceiling the display's peak; the view shown as it was under it; the
   HUD's glows its ratio above it); the display's readout and log line;
@@ -513,9 +532,11 @@ the stream's ring carries it, written by the host). A backend declares
   is unchanged), which on a P3 panel shows the game's colours slightly more
   saturated than sRGB's; switching HDR on a Mac with an XDR display shows the
   true sRGB colours.
-- **HDR on an SDR display** (`on` where `auto` would be off) uses the same
-  tone map at a peak of 1: surfaces as they are, highlights compressed into
-  white with their colour rolled toward white-hot.
+- **HDR on an SDR display** (`on` where `auto` would be off, and the
+  ray-traced lighting's frame) uses the same tone map at a peak of 1:
+  surfaces as they are, highlights compressed into white with their colour
+  rolled toward white-hot. The glows and self-illumination are not
+  expanded there (the 8-bit frame's clip), which would only draw them white.
 - **Vulkan reads the attachment where it is drawn, or draws SDR.** The
   ceilings need the pixel drawn over, so the Vulkan renderer draws HDR only
   where the device has `VK_KHR_dynamic_rendering_local_read` (recent
