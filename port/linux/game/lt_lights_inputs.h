@@ -19,7 +19,7 @@ light_count struct lt_input_light, then lamp_count struct lt_input_lamp.
 
 /* the layout's version: raised when a member changes (an older recording's
 inputs are then not taken) */
-#define LT_INPUTS_VERSION 7
+#define LT_INPUTS_VERSION 8
 /* the sky's lights taken (the sky tag's block) */
 #define LT_INPUTS_SKY_LIGHTS 64
 /* the frame's lights taken (dynamic_lights_submit's count; more, and the
@@ -98,6 +98,9 @@ struct lt_input_sky_light
 	float direction[3], up[3];
 	float color[3], power, diameter;
 	unsigned int flags;
+	/* the tag's test distance: how far the lightmap tool traced the
+	light's shadow rays (world units) */
+	float test_distance;
 };
 
 /* one object lamp (world_rt.c's world_rt_lamps, world_rt_lamp_sides) */

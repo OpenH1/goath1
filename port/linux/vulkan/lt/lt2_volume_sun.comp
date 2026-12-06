@@ -60,11 +60,11 @@ vec3 volume_sun_cells(ivec2 base, vec2 f, int s)
 // the first sun's visibility at slice coordinate t along the pixel's ray (the eye's plus ray z, z its view distance;
 // its surface at distance seen along the unit): behind the surface, moved onto it, in front (as lane D's points are,
 // so that where the cells agree the pixel's ray agrees with them)
-vec3 volume_sun_at(vec3 eye, vec3 ray, vec3 unit, float seen, float t, float near, float far, vec3 d)
+vec3 volume_sun_at(vec3 eye, vec3 ray, vec3 unit, float seen, float t, float near, float far, vec3 d, float reach)
 {
     float z = lt2_volume_z(t, near, far);
     vec3 q = length(ray) * z > seen ? eye + unit * max(seen - (0.05 + 0.002 * seen), 0.0) : eye + ray * z;
-    return lt2_through(q, d, LT2_SUN_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+    return lt2_through(q, d, reach, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
 }
 
 // the visibility's integral over [a, b] (slice coordinates) from its ends' values: where they agree, the whole of it
@@ -72,7 +72,7 @@ vec3 volume_sun_at(vec3 eye, vec3 ray, vec3 unit, float seen, float t, float nea
 // the offset's (a pixel's own, the same every frame: the halvings' steps a fine grain, not bands), each side the
 // value at its end
 vec3 volume_sun_span(vec3 eye, vec3 ray, vec3 unit, float seen, float a, float b, vec3 at_a, vec3 at_b, float offset,
-    float near, float far, vec3 d)
+    float near, float far, vec3 d, float reach)
 {
     if (all(equal(at_a, at_b)))
         return at_a * (b - a);
@@ -80,7 +80,7 @@ vec3 volume_sun_span(vec3 eye, vec3 ray, vec3 unit, float seen, float a, float b
     for (int k = 0; k < SUN_HALVINGS; k++)
     {
         float middle = 0.5 * (low + high);
-        if (all(equal(volume_sun_at(eye, ray, unit, seen, middle, near, far, d), at_a)))
+        if (all(equal(volume_sun_at(eye, ray, unit, seen, middle, near, far, d, reach), at_a)))
             low = middle;
         else
             high = middle;
@@ -138,6 +138,7 @@ vec3 volume_sun(ivec2 pixel)
         open += 0.25 * max(lt2_sun(i).colour.rgb, vec3(0.0));
     open = max(open, vec3(1.0e-6));
     vec3 d = normalize(sun.axis.xyz);
+    float reach = LT2_SUN_AIR_REACH;
     vec3 relative = 0.25 * power * max(1.0 + 3.0 * own.mode.z * dot(d, unit), 0.0) / open;
     float share = fog_eye_share(fog, eye, own.mode.y);
     vec3 atmospheric = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w);
@@ -156,11 +157,12 @@ vec3 volume_sun(ivec2 pixel)
         {
             float t = float(s), o = fract(offset + 0.618034 * t);
             if (start_at != s)
-                start = volume_sun_at(eye, ray, unit, seen, t, near, far, d);
-            vec3 middle = volume_sun_at(eye, ray, unit, seen, t + 0.5, near, far, d);
-            vec3 end = volume_sun_at(eye, ray, unit, seen, t + 1.0, near, far, d);
-            vec3 pixel_light = volume_sun_span(eye, ray, unit, seen, t, t + 0.5, start, middle, o, near, far, d) +
-                volume_sun_span(eye, ray, unit, seen, t + 0.5, t + 1.0, middle, end, o, near, far, d);
+                start = volume_sun_at(eye, ray, unit, seen, t, near, far, d, reach);
+            vec3 middle = volume_sun_at(eye, ray, unit, seen, t + 0.5, near, far, d, reach);
+            vec3 end = volume_sun_at(eye, ray, unit, seen, t + 1.0, near, far, d, reach);
+            vec3 pixel_light =
+                volume_sun_span(eye, ray, unit, seen, t, t + 0.5, start, middle, o, near, far, d, reach) +
+                volume_sun_span(eye, ray, unit, seen, t + 0.5, t + 1.0, middle, end, o, near, far, d, reach);
             start = end;
             start_at = s + 1;
             difference = relative * (pixel_light - volume_sun_cells(base.xy, f.xy, s));

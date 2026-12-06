@@ -216,7 +216,7 @@ void main()
         for (int k = 0; k < AIR_SUN_POINTS; k += 2)
         {
             vec3 q = air_sun_point(k, eye, axis, screen, float(slice), near, far);
-            vec3 t = lt2_through(q, d, LT2_SUN_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+            vec3 t = lt2_through(q, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
             if (k == 0)
                 first = t;
             same = same && all(equal(t, first));
@@ -229,7 +229,7 @@ void main()
             for (int k = 1; k < AIR_SUN_POINTS; k += 2)
             {
                 vec3 q = air_sun_point(k, eye, axis, screen, float(slice), near, far);
-                through += lt2_through(q, d, LT2_SUN_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+                through += lt2_through(q, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
             }
             through /= float(AIR_SUN_POINTS);
         }

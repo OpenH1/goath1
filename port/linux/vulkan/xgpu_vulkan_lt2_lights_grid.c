@@ -695,7 +695,9 @@ static void lt2_suns(struct lt2_lights *lights, const struct lt2_lights_input *i
 		if (light->kind != XGPU_LT_LIGHT_DIRECTIONAL || !(light->flags & XGPU_LT_LIGHT_LIGHTMAP_DIRECT) ||
 			lt2_sky_stand_in(light))
 			continue;
-		lt2_set(t[0], light->forward[0], light->forward[1], light->forward[2], 0.0f);
+		/* (w its rays' reach, the tag's: lt/lt2_lights.glsl's lt2_sun_reach) */
+		lt2_set(t[0], light->forward[0], light->forward[1], light->forward[2],
+			light->range > 0.0f && light->range < 1.0e6f ? light->range : 0.0f);
 		lt2_set(t[1], light->power[0], light->power[1], light->power[2], cosf(0.5f * light->angular_diameter));
 		lt2_set(t[2], light->forward[0], light->forward[1], light->forward[2], (float)LT2_SHAPE_SUN);
 		lt2_set(t[3], light->angular_diameter, 0.0f, 0.0f, -1.0f);
