@@ -121,7 +121,8 @@ import vulkan_lt_shaders  # noqa: E402
 REMOTE = "goat-rig/rt2-bench"  # (under the rig's $HOME)
 SIZE = rt2_clips.SIZE
 # (a moment recorded at 1080p instead: the close-up stills for the players)
-SIZES = {"a50_gravlift": "1920x1080", "b40_ice": "1920x1080"}
+SIZES = {"a50_gravlift": "1920x1080", "b40_ice": "1920x1080", "a50_covfloor": "1920x1080",
+         "c20_floor": "1920x1080", "d40_water": "1920x1080"}
 SHOT_EVERY = 20
 VERIFY = f"verify-{os.getpid()}"  # (verify's folder in the recording's: its own, as recordings are shared)
 WINDOWS_BUILDS = "goat-rig/builds"  # (bosgame: the replays in the VM, under its home)
