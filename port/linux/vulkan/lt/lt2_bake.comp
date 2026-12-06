@@ -53,12 +53,6 @@ bool lt2_bake_wedge(int k, int i, int j, int r, out ivec2 a, out ivec2 b)
     return j >= 1 && inner;
 }
 
-// a ray's lift off a surface at p (lt/store_bake.glsl's store_lift, with the position's own float error far out)
-float lt2_bake_lift(vec3 p)
-{
-    return 0.004 + 2.0e-6 * max(max(abs(p.x), abs(p.y)), abs(p.z));
-}
-
 // the still world's light a gather ray's hit sends back along it (the radiance): its own emission where it glows with
 // no lamp of the bake's for it, and E / pi times the hit's albedo: the bake's frozen light at the structure's texels
 // there (the last round's whole light, lt2_bake_frozen: none in the first round), else (the scenery, a triangle of none)
@@ -101,7 +95,11 @@ vec3 lt2_bake_hit_light_at(Lt2BakeHit hit, vec3 d, float wide, inout uint h, out
     // sampled by RIS (the level's emitters, port/assets/emitters' rule, and the structure's self-illuminated shaders
     // at their intensity: xgpu_vulkan_lt2_bake.c): its emission not taken twice. Its light reaches the texels by the
     // gather alone, every bounce of it with it)
-    bool lamp = structure && uintBitsToFloat(table.words[HIT_EVALS + material * 32u + 31u]) > 0.0;
+    // (and a structure's self-illuminated shader with none, a glow: one of the bake's lamps too, at its drawn radiance
+    // times the BSP's lamp ratio, xgpu_vulkan_lt2_bake.c's lt2_bake_glows)
+    uint eval_bits = table.words[HIT_EVALS + material * 32u + 1u];
+    bool lamp = structure && (uintBitsToFloat(table.words[HIT_EVALS + material * 32u + 31u]) > 0.0 ||
+        ((eval_bits & 15u) == EVAL_CLASS_ENVIRONMENT && (eval_bits & EVAL_SELF_ILLUMINATION) != 0u));
     vec3 glow = lamp ? vec3(0.0) : max(m.emission, vec3(0.0));
     if (all(equal(m.diffuse, vec3(0.0))))
         return glow;

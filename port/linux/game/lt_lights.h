@@ -98,6 +98,10 @@ enum
 	/* (xgpu_stream.h's: its emitter is the glowing thing itself, a sphere of
 	emitter_radius: a projectile's, a powerup's) */
 	XGPU_LT_LIGHT_GLOWING_EMITTER = 1 << 19,
+	/* (xgpu_stream.h's: a level light source's triangle whose surface draws
+	no light of its own, an invisible light card: lt_emitters.c's
+	lt_emitters_unseen) */
+	XGPU_LT_LIGHT_UNSEEN = 1 << 20,
 };
 
 /* an id's source (its high word's top byte; dynamic_lights.c's keys, as

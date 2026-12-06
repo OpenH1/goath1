@@ -121,6 +121,7 @@ static void lt_emitter_take(const struct xgpu_stream_lt_light *light)
 	memcpy(out->corners + 6, light->up, sizeof(float) * 3);
 	memcpy(out->radiance, light->power, sizeof(out->radiance));
 	out->group = light->gel_slot;
+	out->unseen = (light->flags & XGPU_LT_LIGHT_UNSEEN) != 0;
 	if (!lt_lights.emitter_had[index])
 	{
 		lt_lights.emitter_had[index] = 1;

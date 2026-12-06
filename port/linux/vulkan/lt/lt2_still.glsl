@@ -20,7 +20,11 @@
 //      the still image does not (lane F traces the suns' own, with the objects' shadows and sharp edges)
 //   3  the gather: every bounce of the still world's light, the sky's whole light and the bounce of the suns and the
 //      lamps (E / pi at the interpolated normal), rgb its sum, w its count
-//   4  its first moment's sum (each gather sample's luminance times its direction), w 0
+//   4  its first moment's sum (each gather sample's luminance times its direction), w (its bits) the lamps' powers at
+//      the texel once a whole bake is there (lt/lt2_bake_power.comp), two halves: x its seen lamps' light by their
+//      powers, y its unseen lamps' (lt_emitters.c's invisible cards, as baked), each over its lamps' light as baked;
+//      0 none yet (1, 0). Every reader takes the lamps by x + y (lt2_bake_read), the still image the seen ones apart
+
 //   5  what the bake's own rays read at their hits: a round's frozen whole light at the texel's interpolated normal
 //      (lamps, suns, gather; w 1 where held then, 0 none: lt/lt2_bake_freeze.comp), or, in the bake's last step, its
 //      gather's mean (the smoothing's input)
@@ -112,12 +116,17 @@ struct Lt2Still
     vec4 seen;
     vec3 gather;
     vec3 moment;
+    // the lamps' powers over their light as baked (x + y, which lamps has in it already) and the seen lamps' share of
+    // that (lt2_bake_power's halves: 1 none)
+    float power;
+    float shown;
 };
 
 bool lt2_bake_read(uint triangle, vec2 bary, bool bounce, out Lt2Still s)
 {
     s.lamps = s.direction = s.gather = s.moment = vec3(0.0);
     s.seen = vec4(0.0);
+    s.power = s.shown = 1.0;
     uint table_at = table.words[LT2_BAKE_HEADER];
     if (table_at == 0u || triangle >= table.words[LT2_BAKE_HEADER + 2u])
         return false;
@@ -125,7 +134,7 @@ bool lt2_bake_read(uint triangle, vec2 bary, bool bounce, out Lt2Still s)
     vec3 w;
     if (!lt2_bake_corners(table.words[table_at + triangle], bary, at, w))
         return false;
-    float weights = 0.0, gathered = 0.0;
+    float weights = 0.0, gathered = 0.0, powers = 0.0, seen_powers = 0.0;
     for (int k = 0; k < 3; k++)
     {
         if (!(w[k] > 0.0) || !lt2_bake_held(at[k]))
@@ -138,6 +147,13 @@ bool lt2_bake_read(uint triangle, vec2 bary, bool bounce, out Lt2Still s)
         s.lamps += w[k] * q0.rgb / q0.w;
         s.direction += w[k] * q1.xyz / q0.w;
         s.seen += w[k] * lt2_bake_quad(at[k], 2u) / q0.w;
+        // (the lamps' powers at the texel, layer 4's w's bits: none yet 1, all seen)
+        uint bits = lt2_buffers[LT2_BUFFER_OWN_STILL].words[at[k] * LT2_BAKE_TEXEL_WORDS + 19u];
+        vec2 power = bits != 0u ? unpackHalf2x16(bits) : vec2(1.0, 0.0);
+        power = all(greaterThanEqual(power, vec2(0.0))) && !any(isinf(power)) && !any(isnan(power)) ? power :
+            vec2(1.0, 0.0);
+        powers += w[k] * (power.x + power.y);
+        seen_powers += w[k] * power.x;
         weights += w[k];
         if (bounce && frozen.w > 0.0)
         {
@@ -156,6 +172,12 @@ bool lt2_bake_read(uint triangle, vec2 bary, bool bounce, out Lt2Still s)
     s.lamps /= weights;
     s.direction /= weights;
     s.seen /= weights;
+    s.power = powers / weights;
+    s.shown = powers > 0.0 ? seen_powers / powers : 1.0;
+#ifndef LT2_BAKE_LAMPS_AS_BAKED
+    s.lamps *= s.power;
+    s.direction *= s.power;
+#endif
     if (gathered > 0.0)
     {
         s.gather /= gathered;
@@ -566,6 +588,24 @@ bool lt2_still_sun_apart(out float alpha, out float alpha_lo)
     return alpha > 0.0 && alpha_lo > 0.0 && !isinf(alpha) && !isnan(alpha) && !isnan(alpha_lo);
 }
 
+// ---------- the lamps apart (DESIGN-direct-indirect-anchor's lamp half, #1785): the still lamps' direct light is the
+// bake's own, traced (its shadows, its pools under and beside each lamp), each lamp's power anchored once to the
+// lightmap (lt/lt2_bake_power.comp: Classic's mean over the texels it lights most kept), added on top of the rest of the
+// light, never through its ratio; the rest (the bounce, the fills, an unseen card's light) at each texel's own ratio,
+// the lightmap's over the bake's rest with the lamps in (lt/lt2_still.comp), so a lamp's traced light parts from
+// Classic's both ways about the mean. Through the ratio a lamp's light took the lightmap's texel's level and lost its
+// shape past LT2_ANCHOR_MOST: the glowing discs and lamps lit no pool of their own, the light Bungie's texels smeared
+// (the scratch past alpha's: each lamp group's sums, lt/lt2_bake_power.comp's; then each group's power)
+#define LT2_POWER_GROUPS 4096u
+#define LT2_POWER_AT lt2_alpha_scratch()
+#define LT2_POWER_SCRATCH (LT2_POWER_GROUPS * 7u)
+
+// whether the lamps are apart (lane row w bit 4: their powers made for the bake shown, xgpu_vulkan_lt2_bake.c)
+bool lt2_still_lamps_apart()
+{
+    return (pass.lane[LT2_LANE_STILL].w & 16u) != 0u;
+}
+
 // a triangle's lightmap page: its texture slot, its size in texels and its corners' lightmap coordinates (the
 // vertices' fifth word, two signed 16-bit values over 32767: world_rt.c's lightmap_uv); false where it has none: no
 // page, or the slot's texels not in the hit set (its texture the stand-in, not the page's size)
@@ -647,23 +687,25 @@ float lt2_still_incident(uint mesh, uint triangle, vec3 bary, vec3 shaded)
     return isnan(shading) ? 1.0 : pow(shading, 2.2);
 }
 
-// the bake's still light at a point of a triangle for a receiver of normal n, its luminance, E / pi, in two parts: x
-// its lamps', every bounce and the fills' direct light, y the narrow suns' direct light, by their baked visibility:
-// the anchor's low-pass's measure; false none
-bool lt2_still_flat_at(uint triangle, vec2 bary, vec3 n, out vec2 light)
+// the bake's still light at a point of a triangle for a receiver of normal n, its luminance, E / pi, in three parts: x
+// its lamps', every bounce and the fills' direct light, y the narrow suns' direct light, by their baked visibility, z
+// the seen lamps' alone (in x too: lt2_still_shaded's lamps by the seen ones' share): the anchor's low-pass's measure;
+// false none
+bool lt2_still_flat_at(uint triangle, vec2 bary, vec3 n, out vec3 light)
 {
-    light = vec2(0.0);
+    light = vec3(0.0);
     Lt2Still s;
     vec3 e, lamps;
     if (!lt2_bake_read(triangle, bary, false, s) || !lt2_still_shaded(s, n, n, e, lamps))
         return false;
-    light = vec2(dot(e + lt2_still_sun_part(s.seen, n, n, false), vec3(0.2126, 0.7152, 0.0722)),
-        dot(lt2_still_sun_part(s.seen, n, n, true), vec3(0.2126, 0.7152, 0.0722)));
+    light = vec3(dot(e + lt2_still_sun_part(s.seen, n, n, false), vec3(0.2126, 0.7152, 0.0722)),
+        dot(lt2_still_sun_part(s.seen, n, n, true), vec3(0.2126, 0.7152, 0.0722)),
+        s.shown * dot(lamps, vec3(0.2126, 0.7152, 0.0722)));
     return !any(isnan(light)) && !any(isinf(light));
 }
 
 // the bake's light low-passed over the lightmap's texel at barycentrics bary of a triangle of the bake's structure, in
-// lt2_still_flat_at's two parts (centre: the bake's flat light there, as lt2_still_flat_at has it): a tent a texel wide
+// lt2_still_flat_at's three parts (centre: the bake's flat light there, as lt2_still_flat_at has it): a tent a texel wide
 // each way along the page's texel axes (taps half a texel apart, weights 1 2 1), where the bake's lattice is finer than
 // the page; else the bake itself, which is then no finer than the lightmap. The texel's axes in barycentrics: the
 // inverse of the triangle's lightmap coordinates' Jacobian. The taps go in pairs opposite each other about the pixel,
@@ -674,7 +716,7 @@ bool lt2_still_flat_at(uint triangle, vec2 bary, vec3 n, out vec2 light)
 // taps left out in whole pairs made the kernel jump where each pair left: the ratio drew the triangles on smooth walls
 // as streaks and wedges (a10's bay, its back wall under the windows) and, where the light fell steeply, lit their edges
 // (b30's ground under the Warthog, lane F's sun taken in that ratio)
-vec2 lt2_still_low_pass(uint triangle, vec3 bary, vec3 n, vec2 centre, vec2 size, vec2 uv[3])
+vec3 lt2_still_low_pass(uint triangle, vec3 bary, vec3 n, vec3 centre, vec2 size, vec2 uv[3])
 {
     vec2 e1 = (uv[1] - uv[0]) * size, e2 = (uv[2] - uv[0]) * size;
     float det = e1.x * e2.y - e2.x * e1.y;
@@ -686,7 +728,7 @@ vec2 lt2_still_low_pass(uint triangle, vec3 bary, vec3 n, vec2 centre, vec2 size
     // (the page's texel across the lattice's cells: a cell is 1 / r of the barycentrics)
     if (max(length(du), length(dv)) * r <= 1.5)
         return centre;
-    vec2 sum = 4.0 * centre;
+    vec3 sum = 4.0 * centre;
     float weights = 4.0;
     // (the four pairs: along each axis, weight 2 a tap, and the two diagonals, 1; each pair drawn in toward the pixel as
     // far as it must to stay on the triangle, its span s the most of 1 that keeps both taps there: b +- s step in it)
@@ -704,7 +746,7 @@ vec2 lt2_still_low_pass(uint triangle, vec3 bary, vec3 n, vec2 centre, vec2 size
         if (abs(step.x + step.y) > 0.0)
             s = min(s, rest / abs(step.x + step.y));
         step *= max(s, 0.0);
-        vec2 light_a, light_b;
+        vec3 light_a, light_b;
         if (!lt2_still_flat_at(triangle, b + step, n, light_a) || !lt2_still_flat_at(triangle, b - step, n, light_b))
             light_a = light_b = centre;
         float w = float((2 - abs(pairs[k].x)) * (2 - abs(pairs[k].y)));

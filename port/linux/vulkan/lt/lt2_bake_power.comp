@@ -1,0 +1,235 @@
+// LT2_BAKE_POWER.COMP
+//
+// lt2, lane C: each still lamp's power anchored once to the lightmap, once a whole bake is there (xgpu_vulkan_lt2_bake.c's
+// lt2_bake_power; lt/lt2_still.glsl's "the lamps apart"). The lamps are in groups (the lamps' words' word 11: the
+// level's emitters' groups, a shader's surfaces in a 12 wu cell, lt_emitters.c; the structure's self-illuminated
+// triangles by colour and cell; each of lane D's still lights its own). A group's power is the bake's times the ratio
+// of Classic's light to the bake's summed over the texels its light reaches with no narrow sun (the lightmap's whole
+// light there the rest's, lt/lt2_still.glsl's "the sun apart"), each texel by the group's share of its lamps' light,
+// and only the texels the lamps light more than the bounce does: Classic's mean there kept, the rest of the light
+// taking each texel's own ratio (lt/lt2_still.comp), so that the lamps' traced light over or under the lightmap at a
+// texel parts both ways, never one way. A group with too few texels keeps the bake's power (lt_light_colour.h's rule:
+// power x colour / pi). An unseen lamp (an invisible light card, lt_emitters.c's lt_emitters_unseen) is fitted to
+// nothing: its light stays in the rest; a glow's (the Remaster's) is its own. Then each texel's powers: its seen lamps'
+// light by their groups' powers, and its unseen lamps' as baked, each over its lamps' light as baked (layer 4's w, two
+// halves), which lt2_bake_read applies.
+// The shares are drawn by the bake's own lamp sampler (lt2_bake_lamps_which: RIS by power, one shadow ray), each
+// sample's light over the texel's baked lamps' light: unbiased for the share, so a few samples a texel sum, over the
+// thousands a group's light reaches, to its share there.
+// The scratch past alpha's (lt/lt2_still.glsl's LT2_POWER_*): each group's three sums (share x the lightmap's light,
+// share x the bake's, share) as 64-bit fixed point (low and high words, the carry added by hand: no 64-bit or float
+// atomics on every GPU), then each group's power.
+// own.work: x the first texel, y the texels, z 0, w the step: 0 the sums cleared, 1 the texels' sums, 2 the groups'
+// powers (bit 4: a copy for the log in the list's slot), 3 the texels' powers (bit 5: the Remaster's terms on, the
+// glows' power 1, else 0).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 work;
+// (the fit reads the lamps as baked, not by the powers it makes)
+#define LT2_BAKE_LAMPS_AS_BAKED
+#include "lt2_common.glsl"
+#include "lt2_still.glsl"
+#include "lt2_bake.glsl"
+
+layout(local_size_x = 64) in;
+
+// the lamp samples a texel takes for the groups' sums (step 1: thousands of texels a group) and for its own power
+// (step 3: its own alone, so more, where lamps of other powers meet)
+#define LT2_POWER_SAMPLES_FIT 4
+#define LT2_POWER_SAMPLES_TEXEL 16
+// the sums' fixed point's scale
+#define LT2_POWER_FIXED 65536.0
+// a sample's share at most (a sampler's spike beside a lamp is not a texel's share)
+#define LT2_POWER_SHARE_MOST 8.0
+// the texels' worth of share a group's fit takes at the least
+#define LT2_POWER_LEAST 16.0
+// the bake's lamps over its bounce at a texel the fit takes (the lamps light it more)
+#define LT2_POWER_LAMPS_OVER 1.0
+
+uint lt2_power_base()
+{
+    return table.words[LT2_BAKE_HEADER + 3u] * LT2_BAKE_TEXEL_WORDS + LT2_POWER_AT;
+}
+
+// (a 64-bit sum's add, its low word first)
+void lt2_power_add(uint at, float value)
+{
+    uint v = uint(clamp(value * LT2_POWER_FIXED, 0.0, 4.0e9));
+    uint before = atomicAdd(lt2_buffers[LT2_BUFFER_OWN_STILL].words[at], v);
+    if (before + v < before)
+        atomicAdd(lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + 1u], 1u);
+}
+
+float lt2_power_sum(uint at)
+{
+    return (float(lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + 1u]) * 4294967296.0 +
+        float(lt2_buffers[LT2_BUFFER_OWN_STILL].words[at])) / LT2_POWER_FIXED;
+}
+
+// a lamp's group (its words' word 11, its top bit an unseen lamp's: xgpu_vulkan_lt2_bake.c's LT2_BAKE_LAMP_UNSEEN),
+// within the scratch's groups
+#define LT2_POWER_UNSEEN 0x80000000u
+// (and a glow's, lit by its BSP's lamp ratio: xgpu_vulkan_lt2_bake.c's LT2_BAKE_LAMP_GLOW; its power the Remaster's, 1
+// on, 0 off: own.work.w's bit 5)
+#define LT2_POWER_GLOW 0x40000000u
+#define LT2_POWER_REMASTER 32u
+uint lt2_power_group(uint lamp)
+{
+    return (lt2_bake_word(LT2_BAKE_LAMPS_AT + lamp * 16u + 11u) & ~(LT2_POWER_UNSEEN | LT2_POWER_GLOW)) %
+        LT2_POWER_GROUPS;
+}
+
+bool lt2_power_glow(uint lamp)
+{
+    return (lt2_bake_word(LT2_BAKE_LAMPS_AT + lamp * 16u + 11u) & LT2_POWER_GLOW) != 0u;
+}
+
+bool lt2_power_unseen(uint lamp)
+{
+    return (lt2_bake_word(LT2_BAKE_LAMPS_AT + lamp * 16u + 11u) & LT2_POWER_UNSEEN) != 0u;
+}
+
+float lt2_power_of(uint group)
+{
+    float p = uintBitsToFloat(lt2_buffers[LT2_BUFFER_OWN_STILL].words[lt2_power_base() + LT2_POWER_GROUPS * 6u +
+        group]);
+    return p > 0.0 && !isinf(p) && !isnan(p) ? p : 1.0;
+}
+
+void main()
+{
+    uint base = lt2_power_base(), k = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * LT2_BAKE_ROW;
+    uint step = own.work.w & 15u;
+    if (step == 0u)
+    {
+        if (k < LT2_POWER_SCRATCH)
+            lt2_buffers[LT2_BUFFER_OWN_STILL].words[base + k] = 0u;
+        return;
+    }
+    if (step == 2u)
+    {
+        if (k >= LT2_POWER_GROUPS)
+            return;
+        float shares = lt2_power_sum(base + k * 6u + 4u), baked = lt2_power_sum(base + k * 6u + 2u);
+        float p = shares >= LT2_POWER_LEAST && baked > 0.0 ? lt2_power_sum(base + k * 6u) / baked : 1.0;
+        p = p > 0.0 && !isinf(p) && !isnan(p) ? p : 1.0;
+        lt2_buffers[LT2_BUFFER_OWN_STILL].words[base + LT2_POWER_GROUPS * 6u + k] = floatBitsToUint(p);
+        // (w bit 4: a copy for the log, each group's power and share (0 a group not fitted), in the list's slot)
+        if ((own.work.w & 16u) != 0u)
+        {
+            bool fitted = shares >= LT2_POWER_LEAST;
+            lt2_buffers[LT2_BAKE_LIST_BUFFER].words[2u * k] = floatBitsToUint(fitted ? p : 0.0);
+            lt2_buffers[LT2_BAKE_LIST_BUFFER].words[2u * k + 1u] = floatBitsToUint(fitted ? shares : 0.0);
+        }
+        return;
+    }
+    uint t;
+    if (!lt2_bake_texel(own.work.x, own.work.y, own.work.z, t) || !lt2_bake_held(t))
+        return;
+    uint triangle, r, i, j;
+    if (!lt2_bake_point(t, triangle, r, i, j))
+        return;
+    uint mesh = table.words[LT2_BAKE_HEADER + 1u], triangles = table.words[LT2_BAKE_HEADER + 2u];
+    if (triangle >= triangles)
+        return;
+    vec2 b = vec2(float(i), float(j)) / float(r);
+    vec3 bary = vec3(1.0 - b.x - b.y, b.x, b.y);
+    // (the lattice point, its interpolated normal and its triangle's own: the texel's light is at the interpolated one)
+    uint record = mesh << 2, corners = table.words[record], attributes = table.words[record + 1u];
+    uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
+    vec3 n = vec3(0.0), p = vec3(0.0), corner[3];
+    for (int c = 0; c < 3; c++)
+    {
+        uint v = table.words[corners + triangle * 3u + uint(c)];
+        corner[c] = vec3(uintBitsToFloat(table.words[positions + 3u * v]),
+            uintBitsToFloat(table.words[positions + 3u * v + 1u]), uintBitsToFloat(table.words[positions + 3u * v + 2u]));
+        n += bary[c] * lt2_unfold(unpackSnorm2x16(table.words[attributes + 6u * v + 2u]));
+        p += bary[c] * corner[c];
+    }
+    vec3 flat_n = cross(corner[1] - corner[0], corner[2] - corner[0]);
+    if (!(dot(n, n) > 0.0) || !(dot(flat_n, flat_n) > 0.0))
+        return;
+    n = normalize(n);
+    flat_n = normalize(flat_n);
+    if (dot(flat_n, n) < 0.0)
+        flat_n = -flat_n;
+    Lt2Still s;
+    vec3 e, lamps;
+    if (!lt2_bake_read(triangle, b, false, s) || !lt2_still_shaded(s, n, n, e, lamps))
+        return;
+    float baked = lt2_luminance(lamps);
+    if (!(baked > LT2_ANCHOR_FLOOR))
+        return;
+    // (the texel's samples of its lamps, from a start of its own: the same every time)
+    uint h = pcg4d(uvec4(t, 0x504f5752u, step, 17u)).x;
+    float wide = max(max(distance(corner[0], corner[1]), distance(corner[1], corner[2])),
+        distance(corner[2], corner[0])) / float(r);
+    vec3 origin = p + flat_n * lt2_bake_lift(p);
+    int samples = step == 1u ? LT2_POWER_SAMPLES_FIT : LT2_POWER_SAMPLES_TEXEL;
+    float light[LT2_POWER_SAMPLES_TEXEL];
+    uint lamp[LT2_POWER_SAMPLES_TEXEL];
+    float all_lit = 0.0, glow_lit = 0.0;
+    for (int m = 0; m < samples; m++)
+    {
+        vec3 toward;
+        uint which;
+        vec3 f = lt2_bake_lamps_which(p, origin, n, flat_n, vec2(wide, 0.0), h, toward, which);
+        float c = lt2_luminance(f);
+        light[m] = which == LT2_BAKE_NO_LAMP || !(c > 0.0) || isinf(c) ? 0.0 : c;
+        lamp[m] = which;
+        all_lit += light[m];
+        glow_lit += light[m] > 0.0 && lt2_power_glow(which) ? light[m] : 0.0;
+    }
+    if (step == 1u)
+    {
+        // (the texels the lamps light more than the bounce does, with a lightmap: the lightmap's light other than the
+        // suns' over the bake's lamps' and bounce's, as the anchor took it; the lamps' less the glows' share of them,
+        // which the lightmap never held)
+        vec3 lightmap;
+        float bounce = max(lt2_luminance(e) - baked, 0.0) + lt2_luminance(lt2_still_sun_part(s.seen, n, n, false));
+        float sun = lt2_luminance(lt2_still_sun_part(s.seen, n, n, true));
+        float lamps_only = all_lit > 0.0 ? baked * (1.0 - glow_lit / all_lit) : baked;
+        // (texels with no narrow sun, where the lightmap's light is all the rest's, lt/lt2_still.glsl's "the sun apart")
+        if (!(lamps_only > LT2_ANCHOR_FLOOR) || !(lamps_only >= LT2_POWER_LAMPS_OVER * bounce) ||
+            !(sun <= LT2_ALPHA_SUNLESS * (lamps_only + bounce)) || !lt2_still_lightmap_at(mesh, triangle, bary, lightmap))
+            return;
+        float page = lt2_luminance(lightmap);
+        for (int m = 0; m < samples; m++)
+        {
+            // (an unseen lamp, an invisible light card, and a glow: no power fitted, the card's light the anchor's as
+            // baked, the glow's the Remaster's)
+            if (!(light[m] > 0.0) || lt2_power_unseen(lamp[m]) || lt2_power_glow(lamp[m]))
+                continue;
+            // (Classic's light and the bake's at the texel, each by the group's share there: their sums' ratio
+            // keeps Classic's mean over the group's texels, the rest taking each texel's own ratio, so a lamp's
+            // light over or under the lightmap at a texel parts both ways, lt/lt2_still.comp's)
+            float share = min(light[m] / (float(samples) * baked), LT2_POWER_SHARE_MOST);
+            uint group = lt2_power_group(lamp[m]);
+            lt2_power_add(base + group * 6u, share * page);
+            lt2_power_add(base + group * 6u + 2u, share * (lamps_only + bounce));
+            lt2_power_add(base + group * 6u + 4u, share);
+        }
+        return;
+    }
+    float lit = 0.0, powered = 0.0, unseen = 0.0;
+    for (int m = 0; m < samples; m++)
+    {
+        float c = light[m];
+        if (!(c > 0.0))
+            continue;
+        lit += c;
+        if (lt2_power_unseen(lamp[m]))
+            unseen += c;
+        else if (lt2_power_glow(lamp[m]))
+            powered += (own.work.w & LT2_POWER_REMASTER) != 0u ? c : 0.0;
+        else
+            powered += c * lt2_power_of(lt2_power_group(lamp[m]));
+    }
+    if (step == 3u)
+    {
+        // (the halves: the seen lamps' light by their powers and the unseen's as baked, over all as baked; none of its
+        // samples lit: as baked, all seen)
+        vec2 power = lit > 0.0 ? vec2(powered, unseen) / lit : vec2(1.0, 0.0);
+        lt2_buffers[LT2_BUFFER_OWN_STILL].words[t * LT2_BAKE_TEXEL_WORDS + 19u] = packHalf2x16(power);
+    }
+}

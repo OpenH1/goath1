@@ -1904,6 +1904,11 @@ enum
 	lights from (lt/lt2_direct_classic.glsl); unset, a lamp of no size its
 	data gives (a light on a marker, an effect's light): a point */
 	XGPU_LT_LIGHT_GLOWING_EMITTER = 1 << 19,
+	/* a level light source's triangle whose surface draws no light of its
+	own (lt_emitters.c's lt_emitters_unseen: an invisible light card): its
+	light is the lightmap's, never a lamp traced apart from the still
+	light's anchor (lt/lt2_still.glsl's "the lamps apart") */
+	XGPU_LT_LIGHT_UNSEEN = 1 << 20,
 };
 enum
 {

@@ -48,6 +48,9 @@ struct xgpu_vulkan_lt_emitter
 {
 	float corners[9], radiance[3];
 	int group;
+	/* its surface draws no light of its own (xgpu_stream.h's
+	XGPU_LT_LIGHT_UNSEEN) */
+	int unseen;
 };
 const struct xgpu_vulkan_lt_emitter *xgpu_vulkan_lt_emitters(int *count, int *groups, int *solved, int *version);
 

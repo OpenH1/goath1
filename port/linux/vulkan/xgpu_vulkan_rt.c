@@ -2645,7 +2645,24 @@ kind, its two edges (wound so that their cross is its lit side, its
 vertex normals' side) and area, its radiance (the evaluation's intensity,
 the shader's emitted radiance in the one unit: its pattern's mean),
 16 floats. The count (at most most) */
+static int rt_store_self_lit(float (*out)[16], int most, int glows);
+
 int xgpu_vulkan_rt_store_emitters(float (*out)[16], int most)
+{
+	return rt_store_self_lit(out, most, 0);
+}
+
+/* the same triangles and those of the self-illuminated shaders with no
+radiosity power (the glows: lt2's Remaster light, lt/lt2_glow_measure.comp),
+each its record as above but its word 3 its triangle and word 11 its
+material (their bits), its radiance the intensity (0 a glow's) and word 15
+its radiosity power (0 a glow's). The count (at most most) */
+int xgpu_vulkan_rt_store_glows(float (*out)[16], int most)
+{
+	return rt_store_self_lit(out, most, 1);
+}
+
+static int rt_store_self_lit(float (*out)[16], int most, int glows)
 {
 	const uint32_t *record;
 	uint32_t count, corners, attributes, materials, positions, t;
@@ -2673,9 +2690,15 @@ int xgpu_vulkan_rt_store_emitters(float (*out)[16], int most)
 		memcpy(&power, eval + 31, sizeof(power));
 		memcpy(radiance, eval + 28, sizeof(radiance));
 		if ((eval[1] & XGPU_WORLD_RT_EVAL_CLASS_MASK) != XGPU_WORLD_RT_EVAL_CLASS_ENVIRONMENT ||
-			!(eval[1] & XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION) || !(power > 0.0f) ||
-			!(radiance[0] + radiance[1] + radiance[2] > 0.0f) || !isfinite(radiance[0] + radiance[1] + radiance[2]))
+			!(eval[1] & XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION) || !isfinite(radiance[0] + radiance[1] + radiance[2]))
 			continue;
+		if (!(power > 0.0f) || !(radiance[0] + radiance[1] + radiance[2] > 0.0f))
+		{
+			if (!glows)
+				continue;
+			power = 0.0f;
+			radiance[0] = radiance[1] = radiance[2] = 0.0f;
+		}
 		for (c = 0; c < 3; c++)
 		{
 			uint32_t v = rt.hit_words[corners + t * 3u + c];
@@ -2713,6 +2736,12 @@ int xgpu_vulkan_rt_store_emitters(float (*out)[16], int most)
 		out[found][7] = area;
 		memcpy(out[found] + 8, e2, sizeof(e2));
 		memcpy(out[found] + 12, radiance, sizeof(radiance));
+		if (glows)
+		{
+			memcpy(out[found] + 3, &t, sizeof(t));
+			memcpy(out[found] + 11, &material, sizeof(material));
+			out[found][15] = power;
+		}
 		found++;
 	}
 	return found;

@@ -99,6 +99,8 @@ static struct
 	float (*triangles)[9];
 	int *group_of;
 	float (*radiance)[3];
+	/* each group's surface draws no light of its own (lt_emitters_unseen) */
+	unsigned char *unseen;
 } lt_emitters;
 
 /* HALO_LT_EMITTERS: 1 (unset) the rule's, 0 none, 2 ("tags") the rule's too,
@@ -123,9 +125,11 @@ static void lt_emitters_clear(void)
 	free(lt_emitters.triangles);
 	free(lt_emitters.group_of);
 	free(lt_emitters.radiance);
+	free(lt_emitters.unseen);
 	lt_emitters.triangles = NULL;
 	lt_emitters.group_of = NULL;
 	lt_emitters.radiance = NULL;
+	lt_emitters.unseen = NULL;
 	lt_emitters.triangle_count = lt_emitters.group_count = lt_emitters.next = 0;
 	lt_emitters.solved = 0;
 }
@@ -135,7 +139,8 @@ static int lt_emitters_room(void)
 	lt_emitters.triangles = malloc(sizeof(*lt_emitters.triangles) * LT_EMITTERS_TRIANGLES_MAXIMUM);
 	lt_emitters.group_of = malloc(sizeof(*lt_emitters.group_of) * LT_EMITTERS_TRIANGLES_MAXIMUM);
 	lt_emitters.radiance = malloc(sizeof(*lt_emitters.radiance) * LT_EMITTERS_GROUPS_MAXIMUM);
-	return lt_emitters.triangles && lt_emitters.group_of && lt_emitters.radiance;
+	lt_emitters.unseen = calloc(LT_EMITTERS_GROUPS_MAXIMUM, 1);
+	return lt_emitters.triangles && lt_emitters.group_of && lt_emitters.radiance && lt_emitters.unseen;
 }
 
 static unsigned int lt_emitters_word(unsigned char const *bytes)
@@ -275,6 +280,65 @@ static void lt_emitters_rule(long shader_index, float radiance[3])
 	}
 }
 
+/* whether a shader's surface draws no light of its own on screen: the
+level's invisible light cards (b40's and c10's *_inv_* lamps, drawn with the
+black c10_inv map), which Bungie placed as the lightmap tool's light
+sources alone. A shader_transparent_generic drawn by adding its colour
+(framebuffer blend add) whose first map's mean texel^2.2 is under
+LT_EMITTERS_UNSEEN: what it adds to the frame is nothing. Its light is the
+lightmap's, which lt2 keeps (the still light's anchor), not a lamp of its own
+traced apart from it (lt/lt2_still.glsl's "the lamps apart": a card's light
+traced from where the tool's artist put it, flush against a wall, drew lines
+no visible lamp casts). Any other shader, or a map that cannot be read: seen */
+#define LT_EMITTERS_UNSEEN 1.0e-3f
+/* (shader_transparent_generic_preprocessor.c's: the shader's type, its
+framebuffer blend, its maps' block, a map's size and its map's tag index) */
+#define LT_EMITTERS_TYPE_TRANSPARENT_GENERIC 5
+#define LT_EMITTERS_BLEND_ADD 3
+#define LT_EMITTERS_GENERIC_BLEND 0x2C
+#define LT_EMITTERS_GENERIC_MAPS 0x54
+#define LT_EMITTERS_GENERIC_MAP_SIZE 100
+#define LT_EMITTERS_GENERIC_MAP_INDEX (0x1C + 0xC)
+#define LT_EMITTERS_UNSEEN_TEXELS 64
+static int lt_emitters_unseen(long shader_index)
+{
+	struct shader const *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
+		shader_definition_get(shader_index) : NULL;
+	char const *tag = (char const *)shader;
+	struct tag_block const *maps;
+	struct world_rt_source_map map;
+	unsigned long *texels, width = 0, height = 0, k;
+	double sum = 0.0;
+
+	if (!shader || shader->base.type != LT_EMITTERS_TYPE_TRANSPARENT_GENERIC ||
+		*(short const *)(tag + LT_EMITTERS_GENERIC_BLEND) != LT_EMITTERS_BLEND_ADD)
+		return FALSE;
+	maps = (struct tag_block const *)(tag + LT_EMITTERS_GENERIC_MAPS);
+	if (maps->count < 1 || !maps->address)
+		return FALSE;
+	map.bitmap = *(long const *)((char const *)maps->address + LT_EMITTERS_GENERIC_MAP_INDEX);
+	map.index = 0;
+	if (map.bitmap == NONE)
+		return FALSE;
+	texels = world_rt_source_texels(&map, LT_EMITTERS_UNSEEN_TEXELS, &width, &height);
+	if (!texels || !width || !height)
+	{
+		world_rt_source_texels_free(texels);
+		return FALSE;
+	}
+	for (k = 0; k < width * height; k++)
+	{
+		float c[3];
+		int channel;
+
+		for (channel = 0; channel < 3; channel++)
+			c[channel] = lt_image_linear((float)((texels[k] >> (16 - 8 * channel)) & 0xFF) / 255.0f);
+		sum += lt_light_luminance(c);
+	}
+	world_rt_source_texels_free(texels);
+	return sum / (double)(width * height) < LT_EMITTERS_UNSEEN;
+}
+
 /* the BSP's glowing surfaces by the rule: every structure surface, opaque,
 alpha-tested or transparent, whose shader emits (lt_emitters_rule), lifted
 off its surface toward its vertex normal (one-sided, as the bake), the
@@ -285,6 +349,7 @@ static void lt_emitters_tags(short bsp_index)
 	struct world_rt_source_mesh mesh;
 	struct lt_emitters_found *found = NULL;
 	float (*radiance)[3] = NULL;
+	unsigned char *unseen = NULL;
 	long triangle, count = 0, room = 0, index, kept, tree = 0;
 	double total = 0.0, total_kept = 0.0;
 
@@ -296,7 +361,8 @@ static void lt_emitters_tags(short bsp_index)
 	mesh.triangle_materials = malloc(sizeof(*mesh.triangle_materials) * (size_t)mesh.triangle_count);
 	mesh.materials = malloc(sizeof(*mesh.materials) * (size_t)mesh.material_count);
 	radiance = malloc(sizeof(*radiance) * (size_t)mesh.material_count);
-	if (!mesh.vertices || !mesh.triangles || !mesh.triangle_materials || !mesh.materials || !radiance ||
+	unseen = calloc((size_t)mesh.material_count, 1);
+	if (!mesh.vertices || !mesh.triangles || !mesh.triangle_materials || !mesh.materials || !radiance || !unseen ||
 		world_rt_source_structure_mesh_all(bsp_index, &mesh) <= 0)
 	{
 		goto done;
@@ -307,6 +373,8 @@ static void lt_emitters_tags(short bsp_index)
 		struct world_rt_source_eval eval;
 
 		lt_emitters_rule(material->shader, radiance[index]);
+		if (radiance[index][0] + radiance[index][1] + radiance[index][2] > 0.0f)
+			unseen[index] = (unsigned char)lt_emitters_unseen(material->shader);
 		/* (a surface whose material's evaluation emits, an environment
 		shader's with a self-illumination map: the backend's light tree's,
 		at its material record's intensity (xgpu_vulkan_rt_emitters), not
@@ -396,6 +464,7 @@ static void lt_emitters_tags(short bsp_index)
 		{
 			if (lt_emitters.group_count == LT_EMITTERS_GROUPS_MAXIMUM)
 				break;
+			lt_emitters.unseen[lt_emitters.group_count] = unseen[found[index].material];
 			memcpy(lt_emitters.radiance[lt_emitters.group_count++], radiance[found[index].material], sizeof(float) * 3);
 		}
 		memcpy(lt_emitters.triangles[lt_emitters.triangle_count], found[index].corners, sizeof(float) * 9);
@@ -448,12 +517,20 @@ static void lt_emitters_tags(short bsp_index)
 			}
 		}
 	}
-	platform_log("lt emitters: the rule's glowing surfaces: %ld triangles (%ld materials, %ld the light tree's), %ld "
-		"kept, %.1f%% of their power; total power %.3g", count, mesh.material_count, tree, kept,
-		total > 0.0 ? 100.0 * total_kept / total : 0.0, total);
+	{
+		int group, unseen_groups = 0;
+
+		for (group = 0; group < lt_emitters.group_count; group++)
+			unseen_groups += lt_emitters.unseen[group] != 0;
+		platform_log("lt emitters: the rule's glowing surfaces: %ld triangles (%ld materials, %ld the light tree's), %ld "
+			"kept, %.1f%% of their power; total power %.3g; %d of %d groups unseen (invisible cards)", count,
+			mesh.material_count, tree, kept, total > 0.0 ? 100.0 * total_kept / total : 0.0, total, unseen_groups,
+			lt_emitters.group_count);
+	}
 done:
 	free(found);
 	free(radiance);
+	free(unseen);
 	free(mesh.vertices);
 	free(mesh.triangles);
 	free(mesh.triangle_materials);
@@ -536,7 +613,8 @@ int lt_emitters_append(struct xgpu_stream_lt_light *lights, int count, int maxim
 		out->id[1] = (unsigned int)XGPU_LT_LIGHT_SOURCE_EMITTER << 24 | lt_emitters.generation;
 		out->kind = XGPU_LT_LIGHT_EMITTER;
 		/* (radiosity power from its shader: never changes, #1699) */
-		out->flags = XGPU_LT_LIGHT_EMITTER_SOLVED | XGPU_LT_LIGHT_STILL;
+		out->flags = XGPU_LT_LIGHT_EMITTER_SOLVED | XGPU_LT_LIGHT_STILL |
+			(lt_emitters.unseen[lt_emitters.group_of[index]] ? XGPU_LT_LIGHT_UNSEEN : 0);
 		out->object = (unsigned int)lt_emitters.triangle_count;
 		out->owner = (unsigned int)lt_emitters.group_count;
 		out->gel_slot = lt_emitters.group_of[index];
