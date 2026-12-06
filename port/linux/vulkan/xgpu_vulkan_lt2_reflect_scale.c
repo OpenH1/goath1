@@ -80,9 +80,6 @@ static struct
 	struct xgpu_vulkan_image *cubes[LT2_SCALE_MATERIALS];
 	uint32_t cube_material[LT2_SCALE_MATERIALS];
 	uint32_t cube_count, cube_next, missing;
-	/* (the materials' records the list was last made or added to from:
-	xgpu_vulkan_rt_material_evals_serial) */
-	uint64_t evals;
 	/* lt2's whole frame the lane last ran in (xgpu_vulkan_lt2_drawn_frames;
 	0 none) */
 	uint64_t frame;
@@ -131,18 +128,12 @@ static int scale_buffer(struct xgpu_vulkan_lt2_frame *frame)
 }
 
 /* the cube maps the materials reflect, each once */
-/* the cube maps the materials reflect, not yet listed, added to the list
-(a material first given after the level's bake: a vehicle that comes into
-the level later, whose cube map then had no tile of the atlas, and its
-reflection none of classic's colour: a Shade's purple hull came out its
-bare maroon); the number added */
-static uint32_t scale_cubes_add(void)
+static void scale_cubes_list(void)
 {
-	uint32_t material, k, had = scale.cube_count;
+	uint32_t material, k;
 
-	scale.evals = xgpu_vulkan_rt_material_evals_serial();
-	scale.missing = 0;
-	for (material = 0; material < LT2_SCALE_MATERIALS && scale.cube_count < LT2_SCALE_MATERIALS; material++)
+	scale.cube_count = scale.cube_next = scale.missing = 0;
+	for (material = 0; material < LT2_SCALE_MATERIALS; material++)
 	{
 		uint32_t bits = xgpu_vulkan_rt_material_class(material), kind = bits & 15u;
 		struct xgpu_vulkan_image *cube;
@@ -166,13 +157,6 @@ static uint32_t scale_cubes_add(void)
 		scale.cube_material[scale.cube_count] = material;
 		scale.cube_count++;
 	}
-	return scale.cube_count - had;
-}
-
-static void scale_cubes_list(void)
-{
-	scale.cube_count = scale.cube_next = 0;
-	(void)scale_cubes_add();
 }
 
 /* a cube map's faces into the faces' images, at its level of at most
@@ -305,18 +289,9 @@ void xgpu_vulkan_lt2_reflect_scale_frame(struct xgpu_vulkan_lt2_frame *frame)
 	switch (scale.state)
 	{
 	case SCALE_IDLE:
-		if (!xgpu_vulkan_lt2_bake_ready())
+		if (!xgpu_vulkan_lt2_bake_ready() || (xgpu_vulkan_lt2_bake_serial() == scale.done &&
+			xgpu_vulkan_lt_kernels_generation() == scale.kernels_done && scale_stamp() == scale.stamp_done))
 			return;
-		if (xgpu_vulkan_lt2_bake_serial() == scale.done && xgpu_vulkan_lt_kernels_generation() == scale.kernels_done &&
-			scale_stamp() == scale.stamp_done)
-		{
-			/* (the same bake: only the cube maps of materials given since,
-			each measured and given its tile after the ones listed, which
-			keep theirs) */
-			if (xgpu_vulkan_rt_material_evals_serial() != scale.evals && scale_cubes_add())
-				scale.state = SCALE_CUBES;
-			return;
-		}
 		scale.serial = xgpu_vulkan_lt2_bake_serial();
 		scale.kernels = xgpu_vulkan_lt_kernels_generation();
 		scale.stamp = scale_stamp();

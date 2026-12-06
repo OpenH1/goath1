@@ -1704,11 +1704,6 @@ struct xgpu_vulkan_image *xgpu_vulkan_rt_material_map(uint32_t material, uint32_
 	return xgpu_vulkan_textures_get(&rt.textures[slot]);
 }
 
-uint64_t xgpu_vulkan_rt_material_evals_serial(void)
-{
-	return rt.evals_serial;
-}
-
 uint32_t xgpu_vulkan_rt_material_class(uint32_t material)
 {
 	if (!rt.ready || !rt.hit_words || material >= XGPU_WORLD_RT_MATERIALS)
