@@ -42,9 +42,10 @@ the block's words; four vec4s a shape: its shape decoded and its light) */
 #define LT2_MOVERS_SHAPE_LIGHT_AT 6168u
 _Static_assert(sizeof(struct xgpu_world_ao_block) == LT2_MOVERS_SHAPE_LIGHT_AT * 4u,
 	"the block's words as lt/lt2_movers_shapes.glsl's LT2_SHAPE_LIGHT_AT");
-/* (then each owner slot's light at its lighting points: lt/lt2_movers_shapes.glsl's LT2_OWNER_LIGHT_AT) */
+/* (then each owner slot's light at its lighting points, eight words a slot: lt/lt2_movers_shapes.glsl's
+LT2_OWNER_LIGHT_AT and LT2_OWNER_LIGHT_WORDS) */
 #define LT2_MOVERS_PROXIES_BYTES ((uint32_t)sizeof(struct xgpu_world_ao_block) + XGPU_WORLD_AO_PROXIES_MAXIMUM * 64u + \
-	XGPU_WORLD_AO_PROXIES_MAXIMUM * 4u)
+	XGPU_WORLD_AO_PROXIES_MAXIMUM * 32u)
 /* a change's reach past its box, for the probes that see it (world units,
 and cells of a cascade's spacing) */
 #define LT2_MOVERS_CHANGE_MARGIN 2.0f

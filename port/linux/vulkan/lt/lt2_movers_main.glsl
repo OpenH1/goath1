@@ -541,7 +541,8 @@ void main()
     if (inside && kind != LT2_VIS_KIND_STRUCTURE && kind != LT2_VIS_KIND_NONE &&
         (lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel).z & 0x8000u) != 0u)
     {
-        float there = kind == LT2_VIS_KIND_FIRST_PERSON ? 0.0 : lt2_owner_light(int(own_slot));
+        // (both for a receiver facing as the pixel does: lt2_movers_shapes.glsl's R)
+        float there = kind == LT2_VIS_KIND_FIRST_PERSON ? 0.0 : lt2_owner_light(int(own_slot), n);
         float ratio = 1.0;
         if (there > 0.0)
         {
@@ -553,11 +554,45 @@ void main()
             if (!on)
                 start = p + (dot(n, toward) >= 0.0 ? n : -n) * (0.01 + 0.002 * distance);
             float own_share = on ? smoothstep(0.0, LT2_OWN_SHADOW_FADE, min(facing, dot(n, toward))) : 0.0;
-            float here = own_share < 1.0 ?
-                lt2_owner_light_measure(p, start - p, LT2_LIGHT_MASK_SUN, owner, 0u, 0.0) : 0.0;
+            float suns = own_share < 1.0 ? lt2_owner_suns(p, start - p, LT2_LIGHT_MASK_SUN, owner, 0u, 0.0) : 0.0;
             if (own_share > 0.0)
-                here = mix(here, lt2_owner_light_measure(p, start - p, LT2_LIGHT_MASK_SUN, 0u, owner,
-                    0.005 + 0.002 * distance), own_share);
+                suns = mix(suns, lt2_owner_suns(p, start - p, LT2_LIGHT_MASK_SUN, 0u, owner, 0.005 + 0.002 * distance),
+                    own_share);
+            // (the still light at the pixel from the probes outside the object's own body (its shapes in the tile),
+            // as far as they can tell it: where the body holds the probes about the pixel, the light at the lighting
+            // points, classic's level; lt2_movers_shapes.glsl's R)
+            lt2_probes_body_count = 0;
+            lt2_probes_body_all = lt2_probes_body_kept = 0.0;
+            for (uint k_item = 0u; k_item < tile_count && lt2_probes_body_count < LT2_PROBES_BODIES; k_item++)
+            {
+                uint at = k_item * LT2_SHAPE_RECORD_ROWS;
+                if (tile_shapes[at + 3u].x != own_slot)
+                    continue;
+                Lt2Shape shape = lt2_record_shape(tile_shapes[at], tile_shapes[at + 1u], tile_shapes[at + 2u],
+                    own_slot);
+                int b = lt2_probes_body_count++;
+                lt2_probes_body_centre[b] = shape.box ? shape.centre : shape.a;
+                lt2_probes_body_axes[b] = shape.box ? shape.axes : mat3(shape.b, vec3(0.0), vec3(0.0));
+                lt2_probes_body_extents[b] = shape.box ? shape.extents : vec3(-1.0, shape.radius, 0.0);
+            }
+            float probed = lt2_owner_still_at(lt2_owner_still(p, n), n);
+            float told = lt2_probes_body_count == 0 ? 1.0 :
+                lt2_probes_body_all > 0.0 ? clamp(lt2_probes_body_kept / lt2_probes_body_all, 0.0, 1.0) : 0.0;
+            lt2_probes_body_count = 0;
+            float here = mix(lt2_owner_still_light(int(own_slot), n), probed, told) + suns;
+            for (uint k_item = 0u; k_item < tile_count && lt2_probes_body_count < LT2_PROBES_BODIES; k_item++)
+            {
+                uint at = k_item * LT2_SHAPE_RECORD_ROWS;
+                if (tile_shapes[at + 3u].x != own_slot)
+                    continue;
+                Lt2Shape shape = lt2_record_shape(tile_shapes[at], tile_shapes[at + 1u], tile_shapes[at + 2u],
+                    own_slot);
+                int b = lt2_probes_body_count++;
+                lt2_probes_body_centre[b] = shape.box ? shape.centre : shape.a;
+                lt2_probes_body_axes[b] = shape.box ? shape.axes : mat3(shape.b, vec3(0.0), vec3(0.0));
+                lt2_probes_body_extents[b] = shape.box ? shape.extents : vec3(-1.0, shape.radius, 0.0);
+            }
+            lt2_probes_body_count = 0;
             ratio = lt2_owner_light_ratio(here, there);
         }
         result.rgb = vec3(ratio);

@@ -137,6 +137,42 @@ vec4 lt2_harmonics_direction(Lt2Harmonics h)
     return vec4(band / length_band, clamp(share, 0.0, 1.0));
 }
 
+// the receiver's own body, for a moving object's pixel (lane G's R, lt2_movers_shapes.glsl): the grid's probes never see
+// the objects that move, so a probe inside the receiver's own body holds the light of the space the body fills (d40's
+// engine pistons: the pit each stands in, read through it), not light its surface can receive; lt2_probes_cascade_as
+// passes over those, and adds the weights it would have given every probe (all) and those it kept (kept): kept over
+// all is how much of the light about the point the grid can tell. Each body a box (centre, its unit axes, half
+// extents) or, its extents' x negative, a capsule (a in the centre's place, b in the axes' first column, the radius
+// the extents' y). None unless a caller sets them (and clears the sums)
+#define LT2_PROBES_BODIES 4
+int lt2_probes_body_count = 0;
+float lt2_probes_body_all = 0.0, lt2_probes_body_kept = 0.0;
+vec3 lt2_probes_body_centre[LT2_PROBES_BODIES];
+mat3 lt2_probes_body_axes[LT2_PROBES_BODIES];
+vec3 lt2_probes_body_extents[LT2_PROBES_BODIES];
+
+bool lt2_probes_in_body(vec3 x)
+{
+    for (int k = 0; k < lt2_probes_body_count; k++)
+    {
+        vec3 e = lt2_probes_body_extents[k];
+        if (e.x >= 0.0)
+        {
+            vec3 local = abs(transpose(lt2_probes_body_axes[k]) * (x - lt2_probes_body_centre[k]));
+            if (all(lessThan(local, e)))
+                return true;
+        }
+        else
+        {
+            vec3 a = lt2_probes_body_centre[k], ba = lt2_probes_body_axes[k][0] - a, pa = x - a;
+            float h = dot(ba, ba) > 0.0 ? clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0) : 0.0;
+            if (length(pa - ba * h) < e.y)
+                return true;
+        }
+    }
+    return false;
+}
+
 // how far inside a cascade's box the point p, for a receiver of normal n, is: 0 within its outermost cell, 1 from
 // four cells in, between them linearly (lt2_probes_cascade_as's weight, where it finds probes; 0 outside the box)
 float lt2_probes_inside(int cascade, vec3 p, vec3 n)
@@ -215,6 +251,13 @@ bool lt2_probes_cascade_as(int cascade, vec3 p, vec3 n, bool held, out Lt2Harmon
         if (w < 0.2)
             w = w * w * w * 25.0;
         w *= trilinear.x * trilinear.y * trilinear.z;
+        if (lt2_probes_body_count > 0)
+        {
+            lt2_probes_body_all += w * weight;
+            if (lt2_probes_in_body(probe))
+                continue;
+            lt2_probes_body_kept += w * weight;
+        }
         vec4 tx = lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(cascade, slot, 1));
         vec4 ty = lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(cascade, slot, 2));
         vec4 tz = lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(cascade, slot, 3));
