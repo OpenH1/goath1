@@ -4507,8 +4507,11 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 	uint32_t index;
 	int count = 0, k;
 
+	uint32_t still_count;
+
 	if (!rt.ready || !rt.hit_words || most <= 0)
 		return 0;
+	still_count = rt_glows_baked_count ? rt_glow_stills() : 0u;
 	for (index = 0; index < rt.given_count; index++)
 	{
 		const struct xgpu_world_ao_instance *given = &rt.given[index];
@@ -4529,6 +4532,12 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 			mesh->skinned || rt.built_of[index] == RT_NOT_BUILT)
 			continue;
 		if (given->kind != XGPU_WORLD_AO_INSTANCE_GLOW && (given->pad & XGPU_WORLD_AO_INSTANCE_OWN_LIGHT))
+			continue;
+		/* (a still object's whose glow the bake holds: the bake's light,
+		xgpu_vulkan_rt_store_object_glows; one demoted is lane D's at once) */
+		if (rt_glows_baked_count && rt.facts_known && rt.facts[index][0] != 0xFFFFFFFFu &&
+			rt_glow_u32_in(rt_glows_baked, rt_glows_baked_count, rt.facts[index][0]) &&
+			rt_glow_still_instance(index, rt_glow_still_objects, still_count))
 			continue;
 		memset(job, 0, sizeof(job));
 		memcpy(job, given->transform, sizeof(given->transform));
