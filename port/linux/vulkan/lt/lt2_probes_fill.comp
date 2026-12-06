@@ -424,7 +424,9 @@ void main()
     {
         uint row = lt2_still_row(k);
         Lt2Light still = lt2_light_record(row);
-        if (int(still.axis.w) == LT2_LIGHT_SUN)
+        // (a fixture's light the lightmap holds: in the still set for the bake alone, lit live on the objects as a
+        // changing light, xgpu_vulkan_lt2_lights_grid.c's lt2_lightmap_fixture)
+        if (int(still.axis.w) == LT2_LIGHT_SUN || (lt2_light_flags(row) & LT2_LIGHT_FLAG_LIGHTMAP) != 0u)
             continue;
         vec3 to = still.position.xyz - probe;
         float distance = length(to);
