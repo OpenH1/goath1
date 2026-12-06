@@ -10921,7 +10921,7 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 	if (device.gl_ready && vr_gl.ready)
 	{
 		/* (the window stays hidden: the headset paces the frames) */
-		vr_present(vr_screenshot_wanted || screenshot_this_frame());
+		vr_present(vr_screenshot_wanted || (!lt2_bake_hold_active() && screenshot_this_frame()));
 		vr_screenshot_wanted = FALSE;
 		xgpu_backend_frame_end();
 	}
@@ -10936,7 +10936,11 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 				back_buffer->target.number);
 		render_target_resolve(&back_buffer->target);
 		xgpu_backend_visibility_frame();
-		if (screenshot_this_frame() || screenshot_name[0])
+		/* (none of a frame the loading screen's hold for lt2's bake draws
+		unseen, its light and structure left out (lt2_bake_hold.c): a
+		debug.screenshot_at moment, the screenshot key's picture, a video's
+		frames wait for the hold to let go) */
+		if (!lt2_bake_hold_active() && (screenshot_this_frame() || screenshot_name[0]))
 			write_screenshot(back_buffer);
 		if (determinism_log_frames())
 		{
