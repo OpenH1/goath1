@@ -1282,7 +1282,7 @@ static void world_rt_structure_glows_make(short bsp_index)
 		int map, new_one;
 
 		memset(&out->glow, 0, sizeof(out->glow));
-		if (!world_rt_source_glow_still(source->shader, &out->glow, maps))
+		if (!world_rt_source_glow_still(source->shader, NULL, &out->glow, maps))
 			continue;
 		part.vertex_count = part.triangle_count = 0;
 		for (triangle = 0; triangle < glows.triangle_count; triangle++)

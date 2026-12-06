@@ -2320,9 +2320,13 @@ int world_rt_source_glow(long shader_index, struct world_rt_source_shading const
 	return source_glow(shader_index, shading, (real)world_rt_source_game_time(), glow, maps);
 }
 
-int world_rt_source_glow_still(long shader_index, struct world_rt_glow *glow, struct world_rt_source_map maps[4])
+/* (still: at game time 0; shading an object's functions and change
+colours, NULL the structure's, which its draw gives none of: no animation,
+so each stage's colour its own function's, its fade 1) */
+int world_rt_source_glow_still(long shader_index, struct world_rt_source_shading const *shading,
+	struct world_rt_glow *glow, struct world_rt_source_map maps[4])
 {
-	return source_glow(shader_index, NULL, 0.0f, glow, maps);
+	return source_glow(shader_index, shading, 0.0f, glow, maps);
 }
 
 static int source_glow(long shader_index, struct world_rt_source_shading const *shading, real game_time,
@@ -2352,7 +2356,12 @@ static int source_glow(long shader_index, struct world_rt_source_shading const *
 	}
 	animation.values = values;
 	animation.colors = colours;
-	map_count = rasterizer_transparent_glow(shader, &animation, game_time, &program, bitmaps,
+	/* (no shading: drawn as the structure's draws are, with no animation, so
+	that a stage its object's function would drive takes its own function's
+	colour and a faded draw its whole light, not an object's of functions 0
+	and change colours white, which took the light of a fade-sourced glow
+	and the colour of a change-coloured one) */
+	map_count = rasterizer_transparent_glow(shader, shading ? &animation : NULL, game_time, &program, bitmaps,
 		&map_flags, transforms, &fade);
 	if (map_count <= 0 || map_count > 4)
 		return FALSE;

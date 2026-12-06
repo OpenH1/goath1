@@ -558,10 +558,13 @@ maps; FALSE where it is not a glow the light tree runs (a cube or
 screen-space first map, one scaled by distance, a numeric display) */
 int world_rt_source_glow(long shader, struct world_rt_source_shading const *shading, struct world_rt_glow *glow,
 	struct world_rt_source_map maps[4]);
-/* the same as the structure draws it, still: no object's shading, at game
-time 0 (its maps' animations and functions at their start), so it is the
-same every frame and the bake's light of it is too */
-int world_rt_source_glow_still(long shader, struct world_rt_glow *glow, struct world_rt_source_map maps[4]);
+/* the same still, at game time 0 (its maps' animations and functions at
+their start), so it is the same every frame and the bake's light of it is
+too: shading an object's (its functions and change colours: a field
+generator's colour is its change colour), NULL the structure's, drawn with
+no animation as the structure's draws are */
+int world_rt_source_glow_still(long shader, struct world_rt_source_shading const *shading, struct world_rt_glow *glow,
+	struct world_rt_source_map maps[4]);
 /* the frame's glows (as xgpu_stream.h's WORLD_AO_MESH _GLOWS), sent before
 its instances as they change */
 void halo_world_rt_glows(struct world_rt_glow const *glows, unsigned long count);
