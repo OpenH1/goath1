@@ -466,10 +466,15 @@ scale, where it has either); water, its base map's colour where its
 "base map color modulates background" flag is set (rasterizer_xbox_water.c:
 the frame times the base map, at the vertices' coordinates); a generic or
 chicago shader by its framebuffer blend on its first map (a 2D one):
-multiply, the frame times its colour; double multiply, twice that; alpha
-blend, the frame times 1 less its alpha. FALSE where it blocks nothing
-(the adding blends, subtract, min and max; plasma and meter; a cube first
-map, which a hit's 2D maps cannot read), so it is left out */
+multiply, the frame times its colour; double multiply, twice that. FALSE
+where it blocks nothing (the adding blends, subtract, min and max; plasma
+and meter; a cube first map, which a hit's 2D maps cannot read), so it is
+left out; and an alpha-blended sheet (b30's waves, a30's waterfalls and
+river top): a thin layer of foam or spray whose drawn alpha comes from
+maps that scroll, so 1 less its static first map's alpha laid a fixed,
+mottled shadow under the moving foam (#1834). Bungie's lightmap tool cast
+none from them either: its lightmaps under b30's waves have 0.99 of the
+light beside them, under a30's waterfalls 1.02 */
 static boolean material_transmission(struct shader const *shader, struct world_rt_source_material *material)
 {
 	struct tag_reference const *map = NULL;
@@ -525,9 +530,6 @@ static boolean material_transmission(struct shader const *shader, struct world_r
 			break;
 		case _world_rt_framebuffer_blend_double_multiply:
 			word = transmission_word(2.0f, 2.0f, 2.0f, WORLD_RT_TRANSMISSION_COLOUR);
-			break;
-		case _world_rt_framebuffer_blend_alpha_blend:
-			word = transmission_word(1.0f, 1.0f, 1.0f, WORLD_RT_TRANSMISSION_ALPHA);
 			break;
 		default:
 			return FALSE;
