@@ -256,14 +256,14 @@ MOMENTS = {
         [(38, "ai_erase_all"), (38.5, "object_cannot_take_damage (players)"),
          (39, 'debug_object_place "vehicles\\c gun turret\\c gun turret 20.5 -27.7 89.6 90"'),
          (39.2, 'debug_object_place "characters\\grunt\\grunt seat CT-driver"'),
-         (43, cam(20.0, -27.62, 89.42, 0, -6))],
+         (43, cam(22.35, -27.62, 89.3, 180, -2))],
         "",
         "a50 at night: a grunt in a Shade, its pod raised, the cyan ring between the pod and the legs, a held camera"),
     "a50_shade_empty": (
         "levels\\a50\\a50", 44, 46,
         [(38, "ai_erase_all"), (38.5, "object_cannot_take_damage (players)"),
          (39, 'debug_object_place "vehicles\\c gun turret\\c gun turret 20.5 -27.7 89.6 90"'),
-         (43, cam(20.0, -27.62, 89.42, 0, -6))],
+         (43, cam(22.35, -27.62, 89.3, 180, -2))],
         "",
         "a50 at night: an empty Shade, its pod low and its ring hidden under it, a held camera"),
     "a10_cryo": (
