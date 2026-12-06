@@ -10,8 +10,9 @@
 // - A structure pixel: rgb 0; a the share of the still light the objects leave: the share the still light's dominant
 //   direction holds (lane C's still direction) darkened by the objects' shadow about it; the rest, the light from every
 //   side (the sky's, the bounce's), by the share of the hemisphere the objects block. Both traced against the objects
-//   that can move as they are drawn (their triangles), a fixed pattern of rays (lt2_movers_main.glsl's lt2_movers_cover
-//   and lt2_movers_blocked); the objects' bounce onto it from the window's dynamic objects' proxies (the world AO's
+//   that can move as they are drawn (their triangles), a pattern of rays turned by the pixel's place in a 4 x 4 block
+//   (lt2_movers_main.glsl's lt2_movers_cover and lt2_movers_blocked), which the frame lane resolves, a's mean over the
+//   block about each pixel on its own surface (lt2_final.comp's lt2_movers_resolved); the objects' bounce onto it from the window's dynamic objects' proxies (the world AO's
 //   spheres, capsules and boxes: lt2_movers_occlusion.glsl), each its part of the share the rays found blocked.
 // The proxies are culled a tile at a time: the tile's points' box against each proxy's reach (its occlusion's, and
 // where a pixel of the tile has a dominant direction its bound grown by the shadow's), decoded once into the tile's

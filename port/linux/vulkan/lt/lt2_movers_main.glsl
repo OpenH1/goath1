@@ -109,15 +109,25 @@ float lt2_unorder(uint u)
 
 // The objects' shadows on the still light, traced against the objects that can move as they are drawn (their
 // triangles), not their shapes: a shadow is the shape of what is there, a Shade's legs and gun, not its box's (a box
-// is solid: a point under a Shade's was wholly dark, a square with hard edges). Each ray a fixed pattern's, the same
-// every frame (no noise), of LT2_MOVERS_RAYS points; the shapes only say where rays are worth casting.
+// is solid: a point under a Shade's was wholly dark, a square with hard edges). Each pixel casts LT2_MOVERS_RAYS rays,
+// a pattern of Vogel's spiral turned about its middle by the pixel's place in a 4 x 4 block (an ordered dither's, as
+// lane F's wide suns' pattern, lt/lt2_direct.glsl's lt2_sun_pattern), the same every frame: no noise, no history. Each
+// of a pattern's points casts a hard shadow of the object, offset by its direction: one pattern for every pixel drew a
+// penumbra as 8 offset copies of the shadow, hard-edged layers an eighth deep, faceted by the model's triangles (b40's
+// Shade). Turned, a block's 16 patterns are 128 directions, and the frame lane takes each pixel's share as the mean of
+// the 4 x 4 block about it on the pixel's own surface (lt/lt2_final.comp's lt2_movers_resolved): the penumbra is the
+// 128 rays', without the dither's grain. Where all of them meet one, each ray's part changes smoothly with its distance
+// (the fade at the reach's end, the measure 1 - (t / reach)^2), so their mean has no steps. The shapes only say where
+// rays are worth casting.
 // - The dominant direction's share: rays from p about L through the cone of tangent k (Vogel's spiral on its disk:
 //   the share of the disk the objects leave, the penumbra), a hit at t taking its light, faded out from 0.6 to 1 times
 //   LT2_SHADOW_REACH (the dominant direction is the still lights' mean, whose own distance is not known: a far mover's
 //   shadow is left to the light from every side).
 // - The light from every side (the sky's, the bounce's): the share of the cosine-weighted hemisphere about n the
 //   objects block (Malley's: the spiral lifted onto the hemisphere), a hit at t counting 1 - (t / LT2_OPEN_REACH)^2:
-//   the world AO's rays' measure (docs/world-ao.md, "The dynamic objects by rays").
+//   the world AO's rays' measure (docs/world-ao.md, "The dynamic objects by rays"). A quad that shares them casts its
+//   pattern together, a quarter at each pixel, turned by the quad's place in a 2 x 2 block (lt2_movers_quad_turn: any
+//   4 x 4 block of pixels holds the four turns alike, so the resolve's mean is of 32 directions, evenly).
 // skip: the receiver's own instance (an object's pixel; 0 none), which its own terms light.
 #define LT2_MOVERS_RAYS 8u
 #define LT2_OPEN_REACH 2.0
@@ -127,10 +137,30 @@ float lt2_unorder(uint u)
 // still light already, and those that cast no shadow are left out)
 #define LT2_MOVERS_MASK 0x89u
 
-vec2 lt2_movers_point(uint index)
+// the pattern's index-th point on the unit disk (Vogel's spiral), turned by turn (its cosine and sine)
+vec2 lt2_movers_point(uint index, vec2 turn)
 {
     float r = sqrt((float(index) + 0.5) / float(LT2_MOVERS_RAYS)), a = float(index) * 2.39996323;
-    return r * vec2(cos(a), sin(a));
+    vec2 at = vec2(cos(a), sin(a));
+    return r * vec2(at.x * turn.x - at.y * turn.y, at.x * turn.y + at.y * turn.x);
+}
+
+// a pixel's turn of the pattern: sixteenths of the circle, by its place in a 4 x 4 block, an ordered dither's
+// (neighbours far apart), the same every frame
+vec2 lt2_movers_turn(ivec2 pixel)
+{
+    const uint bayer[16] = uint[16](0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u, 3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u);
+    float a = 6.28318531 * (float(bayer[(uint(pixel.y) & 3u) * 4u + (uint(pixel.x) & 3u)]) + 0.5) / 16.0;
+    return vec2(cos(a), sin(a));
+}
+
+// a shared quad's turn: quarters of the circle, by the quad's place in a 2 x 2 block (quad: the pixel / 2), an
+// ordered dither's
+vec2 lt2_movers_quad_turn(ivec2 quad)
+{
+    const uint bayer[4] = uint[4](0u, 2u, 3u, 1u);
+    float a = 6.28318531 * (float(bayer[(uint(quad.y) & 1u) * 2u + (uint(quad.x) & 1u)]) + 0.5) / 4.0;
+    return vec2(cos(a), sin(a));
 }
 
 // the nearest distance along d from p within reach at which a ray meets an object that can move (the structure first:
@@ -167,14 +197,14 @@ void lt2_movers_frame(vec3 axis, out vec3 u, out vec3 v)
 }
 
 // the share of the dominant direction's light the objects leave
-float lt2_movers_cover(vec3 p, vec3 L, float k, uint skip)
+float lt2_movers_cover(vec3 p, vec3 L, float k, vec2 turn, uint skip)
 {
     vec3 u, v;
     lt2_movers_frame(L, u, v);
     float sum = 0.0;
     for (uint index = 0u; index < LT2_MOVERS_RAYS; index++)
     {
-        vec2 disk = k * lt2_movers_point(index);
+        vec2 disk = k * lt2_movers_point(index, turn);
         float t = lt2_movers_hit(p, normalize(L + disk.x * u + disk.y * v), LT2_SHADOW_REACH, skip);
         sum += t < 0.0 ? 1.0 : smoothstep(0.6 * LT2_SHADOW_REACH, LT2_SHADOW_REACH, t);
     }
@@ -183,14 +213,14 @@ float lt2_movers_cover(vec3 p, vec3 L, float k, uint skip)
 
 // the share of the light from every side the objects block, by the pattern's points first, first + step, ... (a
 // quad's quarter of them, or all)
-float lt2_movers_blocked(vec3 p, vec3 n, uint first, uint step, uint skip)
+float lt2_movers_blocked(vec3 p, vec3 n, uint first, uint step, vec2 turn, uint skip)
 {
     vec3 u, v;
     lt2_movers_frame(n, u, v);
     float sum = 0.0, rays = 0.0;
     for (uint index = first; index < LT2_MOVERS_RAYS; index += step)
     {
-        vec2 disk = lt2_movers_point(index);
+        vec2 disk = lt2_movers_point(index, turn);
         float t = lt2_movers_hit(p, disk.x * u + disk.y * v + sqrt(max(1.0 - dot(disk, disk), 0.0)) * n,
             LT2_OPEN_REACH, skip);
         if (t >= 0.0)
@@ -343,8 +373,18 @@ void main()
     vec3 L = directed ? normalize(direction.xyz) : n;
     float share = directed ? clamp(direction.w, 0.0, 1.0) : 0.0, k = mix(LT2_SHADOW_WIDE, LT2_SHADOW_NARROW, share);
     float left = 1.0, open = 1.0;
-    // (off the surface a little, so a shape resting on it is not inside the receiver's own point)
+    // (off the surface a little, so a shape resting on it is not inside the receiver's own point; from the ray-traced
+    // scene's own triangle there, on the side the eye sees (lt2_owner_ray_start, as a model's sun rays start), not
+    // the drawn depth's point, which the raster's and the BLAS's precision put off it, the more so where the surface
+    // is seen edge-on: a ray from behind the triangle meets it, the structure, which ends a ray as unshadowed)
     vec3 from = p + n * 0.005;
+    if (inside && kind != LT2_VIS_KIND_NONE)
+    {
+        vec3 start;
+        float facing;
+        if (lt2_owner_ray_start(pixel, p, normalize(pass.camera[0].xyz - p), start, facing))
+            from = start + n * 0.005;
+    }
     bool receiver_object = kind != LT2_VIS_KIND_STRUCTURE || unbaked;
     // (the objects' light they send onto the still ground: each shape's share of the receiver's hemisphere times its
     // light toward it, E / pi; at the bake's structure alone. The shapes' shares (their sum, shares) only divide the
@@ -375,9 +415,10 @@ void main()
     if (shadowed && inside)
     {
         if (cover_near)
-            left = lt2_movers_cover(from, L, k, receiver_object ? owner : 0u);
+            left = lt2_movers_cover(from, L, k, lt2_movers_turn(pixel), receiver_object ? owner : 0u);
         if (open_near)
-            open = 1.0 - lt2_movers_blocked(from, n, split ? lane : 0u, split ? 4u : 1u, receiver_object ? owner : 0u);
+            open = 1.0 - lt2_movers_blocked(from, n, split ? lane : 0u, split ? 4u : 1u,
+                split ? lt2_movers_quad_turn(pixel >> 1) : lt2_movers_turn(pixel), receiver_object ? owner : 0u);
         uint listed = receiver_object ? 0u : tile_count, step = split ? 4u : 1u;
         for (uint k_item = split ? lane : 0u; k_item < listed; k_item += step)
         {

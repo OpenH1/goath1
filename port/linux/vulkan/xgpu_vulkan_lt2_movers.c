@@ -168,7 +168,8 @@ void xgpu_vulkan_lt2_movers_begin(struct xgpu_vulkan_lt2_frame *frame)
 	row[1] = movers.grid.generation;
 	row[2] = (uint32_t)movers.debug;
 	{
-		/* (HALO_LT2_MOVERS_SKIP, for measuring: 1 no shapes, 2 no probes read) */
+		/* (HALO_LT2_MOVERS_SKIP, for measuring: 1 no shapes, 2 no probes read, 4
+		the objects' shadow not resolved: lt/lt2_final.comp's lt2_movers_resolved) */
 		const char *skip = getenv("HALO_LT2_MOVERS_SKIP");
 
 		row[3] = skip ? (uint32_t)atoi(skip) : 0u;
