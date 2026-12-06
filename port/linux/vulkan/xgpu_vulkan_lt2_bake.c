@@ -1264,6 +1264,16 @@ static void lt2_bake_glows_decide(const struct xgpu_vulkan_lt_emitter *emitters,
 		}
 		if (!(light > lamp))
 			continue;
+		/* (its colour its lamp's where it has one: the level's light colour
+		for the shader; what it draws is clamped at white where it is
+		brightest, and a bright pale blue light drawn is near white) */
+		if (lamp > 0.0f)
+		{
+			const float *colour = match >= 0 ? emitters[match].radiance : g + 12;
+
+			for (k = 0; k < 3; k++)
+				glow_light[index][k] = colour[k] * (light / lamp);
+		}
 		glow_lit[index] = 1;
 		lit++;
 		power += (double)light * g[7];
