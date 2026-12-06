@@ -140,7 +140,7 @@ the jobs, the buffers in turn (host memory: written by the CPU, the
 summaries by the GPU, read once it is done) */
 #define LT2_GLOW_KERNEL "lt2_lights_glow.comp"
 #define LT2_GLOW_SLOT (LT2_BUFFER_OWN_LIGHTS + 1)
-#define LT2_GLOW_JOBS 64
+#define LT2_GLOW_JOBS 256
 #define LT2_GLOW_SUMMARY (LT2_GLOW_JOBS * XGPU_VULKAN_RT_GLOW_JOB_WORDS)
 #define LT2_GLOW_SUMMARY_WORDS 12u
 #define LT2_GLOW_BYTES (4u * (LT2_GLOW_SUMMARY + LT2_GLOW_JOBS * LT2_GLOW_SUMMARY_WORDS))
@@ -160,10 +160,10 @@ its owner: its glow's power, middle, weight and area in its mesh's space,
 which its instance's transform places each frame), and how many are summed
 again a frame (those with none first, then those summed longest ago): a
 glow's emission changes only as its colours or its glow's animation do, so
-the kernel sums each of the frame's 64 nearest glowing instances once in
+the kernel sums each of the frame's LT2_GLOW_JOBS nearest glowing instances once in
 LT2_GLOW_JOBS / LT2_GLOW_REFRESH frames, not every one every frame (0.58 ms
 a frame on an RTX 4090 at a50's firefight, 47 glowing objects) */
-#define LT2_GLOW_KEPT 256
+#define LT2_GLOW_KEPT 512
 #define LT2_GLOW_REFRESH 8
 struct lt2_glow_turn
 {
