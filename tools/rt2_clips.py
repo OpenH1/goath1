@@ -287,18 +287,18 @@ MOMENTS = {
         "",
         "b40's frozen pools at a low angle, the camera moving slowly sideways past them"),
     # (lt2's reflections on polished floors and water: the script's camera low over each, moved slowly sideways.
-    # a50's Covenant ship, BSP 1: levels\\a50\\shaders\\covenant cor floor about (25, -5, -24.5))
-    "a50_covfloor": (
-        "levels\\a50\\a50", 46, 56,
-        [(42, "ai_erase_all"), (43, "switch_bsp 1"),
-         (45, cam(27.0, -8.0, -23.6, 0, -8)), (46, cam(27.0, 0.0, -23.6, 0, -8, 10))],
+    # d20's Covenant ship, BSP 3: a lamp-lit hall's floor (levels\\a50\\shaders\\covenant plate floor) at z -82.3)
+    "d20_covfloor": (
+        "levels\\d20\\d20", 8, 18,
+        [(3, "ai_erase_all"), (4, "switch_bsp 3"),
+         (7, cam(-21.0, -80.0, -81.6, 90, -6)), (8, cam(-9.0, -80.0, -81.6, 90, -6, 10))],
         "",
-        "a50's Covenant ship: its polished corridor floor at a low angle, the camera moving slowly sideways"),
+        "d20's Covenant ship: a lamp-lit hall's polished floor at a low angle, the camera moving slowly sideways"),
     # (c20's Library, BSP 0: levels\\b30\\shaders\\metal plate floor at z -4.6 about (0, -43))
     "c20_floor": (
         "levels\\c20\\c20", 6, 16,
         [(2, "ai_erase_all"), (3, "switch_bsp 0"),
-         (5, cam(-6.0, -44.0, -3.9, 90, -6)), (6, cam(6.0, -44.0, -3.9, 90, -6, 10))],
+         (5, cam(-46.0, -49.0, -3.9, 0, -6)), (6, cam(-46.0, -43.0, -3.9, 0, -6, 10))],
         "",
         "c20's Library: its polished floor plates at a low angle, the camera moving slowly sideways"),
     # (d40's open water, BSP 8: levels\\d40\\shaders\\d40_water at z -22.5 about (0, 760))
