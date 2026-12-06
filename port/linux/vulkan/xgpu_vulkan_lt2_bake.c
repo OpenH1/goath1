@@ -164,6 +164,7 @@ int xgpu_vulkan_rt_store_info(uint32_t *mesh, uint32_t *triangles, uint64_t hash
 int xgpu_vulkan_rt_store_emitters(float (*out)[16], int most);
 int xgpu_vulkan_rt_store_glows(float (*out)[16], int most);
 int xgpu_vulkan_rt_store_still_glows(float (*out)[16], uint32_t (*jobs)[4], int most);
+int xgpu_vulkan_rt_store_glow_maps_found(uint32_t at, uint32_t count);
 uint32_t xgpu_vulkan_rt_store_texels_in(const float (*boxes)[2][3], int count, uint32_t *list, uint32_t most);
 int xgpu_vulkan_rt_store_still(uint64_t hash[2], float (*boxes)[2][3], int most, int reset);
 int xgpu_vulkan_rt_store_still_entries(uint64_t *signatures, float (*boxes)[2][3], int most);
@@ -970,6 +971,14 @@ static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 			}
 			return;
 		}
+		/* (the additive ones' draw reads their maps: measured once each is
+		found, or at most LT2_BAKE_DIFFER_SECONDS in) */
+		for (index = 0; index < bake.glow_still && bake.waited < LT2_BAKE_DIFFER_SECONDS; index++)
+			if (!xgpu_vulkan_rt_store_glow_maps_found(glow_jobs[index][2], glow_jobs[index][3]))
+			{
+				bake.glows_made = 0;
+				return;
+			}
 		/* (the lamps' shown radiance reads their lightmap: measured once its
 		pages are loaded, or at most LT2_BAKE_DIFFER_SECONDS in) */
 		{
