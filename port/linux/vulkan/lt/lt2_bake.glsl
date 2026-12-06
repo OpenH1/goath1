@@ -284,7 +284,14 @@ vec4 lt2_bake_candidate_texel(rayQueryEXT q, vec3 d, vec2 cone, uint at)
 }
 
 // a candidate: taken (an opaque one, an alpha-tested one whose map passes), or not and through the light it lets
-// through (a transparent one's transmission, linear: lt/e1.frag's candidate_taken)
+// through (a transparent one's transmission, linear: lt/e1.frag's candidate_taken). An alpha-tested one's map is read
+// at its finest level, where the ray meets it: a ray has no footprint, and the texel's hundreds of samples, each through
+// its own point of the map, take the share of it that is open. Read at the cone's footprint (the receiving texel's
+// side, a tenth of a unit), the test took a mip in which the holes were gone: the Covenant's alpha grate (a P8 bump map
+// 38% open, its mips from 8x8 down solid: the palette's clear entries do not survive the averaging) was a wall, and
+// the circuits 9 cm behind it, a third of d20's and a50's lamps, lit nothing (the bake 2 to 4 stops under the
+// lightmap, its rare leaks the anchor's dark slashes). The near lamps' visibility read it so already (cone 0:
+// lt/lt2_bake_near.comp). A transparent one's transmission is a mean, at the footprint
 bool lt2_bake_candidate(rayQueryEXT q, vec3 d, vec2 cone, out vec3 through)
 {
     through = vec3(1.0);
@@ -292,7 +299,8 @@ bool lt2_bake_candidate(rayQueryEXT q, vec3 d, vec2 cone, out vec3 through)
         return true;
     uint at = lt2_bake_candidate_material(q);
     bool transparent = (table.words[at + 2u] & LT2_MATERIAL_TRANSPARENT) != 0u;
-    vec4 texel = !transparent || table.words[at + 4u] != 0u ? lt2_bake_candidate_texel(q, d, cone, at) : vec4(1.0);
+    vec4 texel = !transparent ? lt2_bake_candidate_texel(q, d, vec2(0.0), at) :
+        table.words[at + 4u] != 0u ? lt2_bake_candidate_texel(q, d, cone, at) : vec4(1.0);
     if (!transparent)
         return texel.a > uintBitsToFloat(table.words[at + 3u]);
     uint word = table.words[at + 15u];
