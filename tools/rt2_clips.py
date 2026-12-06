@@ -171,6 +171,11 @@ MOMENTS = {
          (30, cam(-70.0, 20.0, 3.4, 25, -9, 12))],
         "",
         "b30's beach in the sun: the Pelicans landing, a Warthog, an Elite, their shadows on the sand; a slow camera move"),
+    "b30_ring": (
+        "levels\\b30\\b30", 30, 33,
+        [(26, "ai_erase_all"), (29, cam(-73.0, 16.0, 3.4, 50, 22)), (30, cam(-73.0, 16.0, 3.4, 50, 22))],
+        "",
+        "b30's beach looking up at the ring overhead (a shadowless object of the sky's size: its glows light nothing)"),
     # (the landing zone's Covenant camp, beach_lz, placed afresh as the player lands (about 36 s), the marines taken
     # away so that it fires at the player, who cannot die; the player turned toward it)
     "b30_fight": (
