@@ -2850,8 +2850,10 @@ int pc_menu_goat_value(char const *name, char *value, unsigned long size)
 		return value[0] != 0;
 	if (goat_section_value(name, value, size))
 		return value[0] != 0;
+	/* (none while searching: the rows found are every tab's, so no tab is
+	drawn as the current one; choosing one clears the search) */
 	if (!strcmp(name, "goat.tab"))
-		snprintf(value, size, "%s", goat_tab_ids[PIN(goat.tab, 0, GOAT_TAB_COUNT - 1)]);
+		snprintf(value, size, "%s", goat_searching() ? "" : goat_tab_ids[PIN(goat.tab, 0, GOAT_TAB_COUNT - 1)]);
 	else if (!strcmp(name, "goat.tab_edited"))
 	{
 		short tab;
