@@ -779,6 +779,54 @@ real rasterizer_lens_flare_port_brightness(
 	return PIN(brightness / brightest, 0.0f, 1.0f);
 }
 
+/* port: the color a lens flare draws in at a light's color and scale, as
+rasterizer_lens_flares_draw has it: a reflection of no tint in the light's
+color, a tinted one in its tint (at the light's strength, its brightest
+component), the reflections mixed by how bright each draws at the scale.
+The enhanced dynamic lights light a lens-flare-only light in it
+(object_lights.c): the Banshee's cockpit light is white in its tag, and its
+flare, tinted, draws purple (#1856) */
+void rasterizer_lens_flare_port_color(
+	long lens_flare_index,
+	real light_scale,
+	real_rgb_color *color)
+{
+	struct lens_flare_definition *definition;
+	real strength = MAX(color->red, MAX(color->green, color->blue));
+	real_rgb_color mixed = { 0.0f, 0.0f, 0.0f };
+	real total = 0.0f;
+	long reflection_index;
+
+	if (lens_flare_index == NONE)
+		return;
+	definition = lens_flare_definition_get(lens_flare_index);
+	light_scale = PIN(light_scale, 0.0f, 1.0f);
+	for (reflection_index = 0; reflection_index < definition->reflections.count; reflection_index++)
+	{
+		struct lens_flare_reflection const *reflection = TAG_BLOCK_GET_ELEMENT(
+			&definition->reflections,
+			reflection_index,
+			struct lens_flare_reflection);
+		real drawn = reflection->brightness_lower_bounds +
+			(reflection->brightness_upper_bounds - reflection->brightness_lower_bounds) * light_scale;
+		boolean tinted = reflection->tint_color.alpha != 0.0f || reflection->tint_color.red != 0.0f ||
+			reflection->tint_color.green != 0.0f || reflection->tint_color.blue != 0.0f;
+
+		if (!(drawn > 0.0f))
+			continue;
+		mixed.red += drawn * (tinted ? PIN(reflection->tint_color.red, 0.0f, 1.0f) * strength : color->red);
+		mixed.green += drawn * (tinted ? PIN(reflection->tint_color.green, 0.0f, 1.0f) * strength : color->green);
+		mixed.blue += drawn * (tinted ? PIN(reflection->tint_color.blue, 0.0f, 1.0f) * strength : color->blue);
+		total += drawn;
+	}
+	if (total > 0.0f)
+	{
+		color->red = mixed.red / total;
+		color->green = mixed.green / total;
+		color->blue = mixed.blue / total;
+	}
+}
+
 /* port: how much of a flare's light is seen, 0 to 1: its occlusion tests'
 result (which its reflections are drawn by, rasterizer_lens_flares_draw),
 of the part of its test that could be counted. A test drawn counts only

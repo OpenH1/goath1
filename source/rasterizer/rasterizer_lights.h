@@ -61,6 +61,10 @@ void rasterizer_lens_flares_port_enumerate(
 real rasterizer_lens_flare_port_brightness(
 	long lens_flare_index,
 	real light_scale);
+void rasterizer_lens_flare_port_color(
+	long lens_flare_index,
+	real light_scale,
+	real_rgb_color *color);
 /* port: (rasterizer_xbox_lights.c, the sun's glow) */
 real rasterizer_lens_flare_port_visibility(
 	struct rasterizer_lens_flare_submit_parameters const *flare);

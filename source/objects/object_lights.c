@@ -1134,6 +1134,42 @@ static boolean light_port_flare_lights(
 		object->object.type == _object_type_weapon || object->object.type == _object_type_equipment;
 }
 
+/* port: whether a lens-flare-only light is one lamp's flare whose light the
+tags give already: its object has a dynamic light on the same function, so
+the two go on and off together (a Warthog's headlights: the white flares on
+its "headlights" markers and the spot that lights the road, "headlights
+light", both on the driver's seat). The enhanced dynamic lights light such
+a flare no more than Classic does: its lamp is lit by the dynamic light, and
+the flare's own made a second, white light under a driven Warthog (#1856).
+A flare on no function (the Monitor's glows beside its light, both always
+on) is not taken for the same lamp */
+static boolean light_port_flare_lit_by_tags(
+	struct light_datum const *light,
+	struct object_datum const *object)
+{
+	struct object_definition *definition = object_definition_get(object->definition_index);
+	short attachment_count = (short)MIN(definition->object.attachments.count, MAXIMUM_NUMBER_OF_ATTACHMENTS_PER_OBJECT);
+	short attachment_index;
+
+	if (light->function_index == NONE)
+		return FALSE;
+	for (attachment_index = 0; attachment_index < attachment_count; attachment_index++)
+	{
+		struct object_attachment_definition const *attachment = TAG_BLOCK_GET_ELEMENT(
+			&definition->object.attachments, attachment_index, struct object_attachment_definition);
+
+		if (attachment->type.group_tag == LIGHT_DEFINITION_TAG &&
+			attachment->type.index != NONE &&
+			attachment->type.index != light->definition_index &&
+			attachment->primary_scale_function_reference - 1 == light->function_index &&
+			TEST_FLAG(light_definition_get(attachment->type.index)->flags, _light_definition_dynamic_bit))
+		{
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
 /* port: how much of a weapon's glow its rounds leave (light_port_weapon_glow):
 the share of its magazine loaded, where the light's function is scaled by
 the weapon's ammunition (the needler's "needle glow" by the needles
@@ -1484,10 +1520,11 @@ void lights_preprocess_scene(
 		is only its lens flare's (a plasma bolt's: the game lights nothing
 		with them) lights too, by its tag's color and radius
 		(port/linux/game/dynamic_lights.c), and so does a unit's or an
-		item's (light_port_flare_lights) */
+		item's (light_port_flare_lights); not a flare whose lamp the tags
+		light with a dynamic light (light_port_flare_lit_by_tags) */
 		projectile_lights = !TEST_FLAG(light->flags, _point_light_dynamic_bit) && object &&
 			(object->object.type == _object_type_projectile || light_port_flare_lights(object)) &&
-			halo_dynamic_lights_enhanced();
+			halo_dynamic_lights_enhanced() && !light_port_flare_lit_by_tags(light, object);
 		if (light->color.red != 0.0f
 			|| light->color.green != 0.0f
 			|| light->color.blue != 0.0f)
@@ -1646,17 +1683,23 @@ void lights_preprocess_scene(
 					white its color fades to as its function goes to 0), and on
 					each marker of the attachment's name its flare is drawn on
 					(a Banshee's two wings, a Ghost's three running lights,
-					a Warthog's lamps), the light's brightness shared over them
+					a Pelican's thrusters), the light's brightness shared over them
 					in linear light (dynamic_lights_share); the first is the
 					game's rasterizer light, the others its copies
-					(dynamic_lights_copy). Not a first-person weapon's (its
-					flares are on the first-person model's markers, the light
-					about the hands), nor one that lights not its own object
-					(the renderer leaves out only the game's own light) */
+					(dynamic_lights_copy); in the color its flare draws in
+					(rasterizer_lens_flare_port_color: a tinted flare's tint,
+					the Banshee's cockpit's purple, not its tag's white). Not a
+					first-person weapon's (its flares are on the first-person
+					model's markers, the light about the hands), nor one that
+					lights not its own object (the renderer leaves out only the
+					game's own light) */
 					if (projectile_lights && object && light->parent_light_index == NONE)
 					{
 						real flare_scale = rasterizer_lens_flare_port_brightness(definition->lens_flare.index,
 							drawn_intensity);
+
+						rasterizer_lens_flare_port_color(definition->lens_flare.index, drawn_intensity,
+							&light_parameters.color);
 
 						if (!TEST_FLAG(light->flags, _point_light_attached_to_first_person_weapon_bit) &&
 							!TEST_FLAG(definition->flags, _light_definition_dont_light_own_object_bit))
