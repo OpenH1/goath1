@@ -48,6 +48,10 @@
 emission_scale = 1.0
 reason = "b40/c40 BSP 3's energy shaft is a light source, drawn bright; the level gave it no power"
 
+["levels/b40/shaders/b40_tubeenergy"]
+emission_scale = 6.0
+reason = "b40/c40's energy columns: two thin additive shells draw a small share of the light such a column throws (drawn 0.09)"
+
 ["scenery/vehicles/poa/shaders/poa engine exhaust"]
 emission_scale = 1.0
 reason = "a10 BSP 7: the Pillar of Autumn's engine exhaust is a light source; the level gave it no power"

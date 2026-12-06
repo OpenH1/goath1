@@ -231,11 +231,14 @@ what it draws, scene-referred (lt2_bake_glows), more than any light the
 lightmap tool gave it; apart from the anchor, lt/lt2_still.glsl's "the
 lamps apart") */
 #define LT2_BAKE_LAMP_GLOW 0x40000000u
-/* a glow's light: what it draws (linear) times this, scene-referred, as the
-objects' glows (xgpu_vulkan_lt2_lights.c's LT2_GLOW_EMISSION, lane D's: the
-same 48, the median of the campaign BSPs' measured lamp ratios), so a glow
-is as bright a light in every BSP, whatever lamps it has */
-#define LT2_BAKE_GLOW_EMISSION 48.0f
+/* a glow's light: what it draws (linear) times this, scene-referred, so a
+glow is as bright a light in every BSP, whatever lamps it has. Chosen by
+eye on b40's BSP 3 and 8 (2026-12-06: 48, the median of the campaign BSPs'
+lamp ratios and lane D's LT2_GLOW_EMISSION, lit their rooms barely; 250
+burns the discs out): the glows are apart from the anchor, which lifts
+the rest of the light to the lightmap's level, so they need more than the
+file lamps' own ratio to read as the room's lights */
+#define LT2_BAKE_GLOW_EMISSION 150.0f
 /* (a structure glow's file lamp: its lifted triangle's middle within this
 of the glow's, world units: lt_emitters.c lifts its triangles 0.01) */
 #define LT2_BAKE_GLOW_MATCH 0.05f
