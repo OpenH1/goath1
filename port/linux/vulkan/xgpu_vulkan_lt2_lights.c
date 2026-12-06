@@ -411,6 +411,12 @@ static void lt2d_glows(struct xgpu_vulkan_lt2_frame *frame)
 			come, waits) */
 			if (kept->asked && lt2d.glow_frame - kept->asked < (uint32_t)LT2_GLOW_TURNS)
 				continue;
+			/* (a GLOW instance whose maps are not all found yet waits for
+			them: summed before, its slots read no texel and it lit white, a
+			flash as it came into the frame) */
+			if (lt2d.jobs[j][15] == XGPU_VULKAN_RT_GLOW_ALL &&
+				!xgpu_vulkan_rt_store_glow_maps_found(lt2d.jobs[j][16], lt2d.jobs[j][17]))
+				continue;
 			was = best >= 0 ? &lt2d.kept[lt2d.job_kept[best]] : NULL;
 			if (!was || (!kept->asked && was->asked) || (kept->asked && was->asked && kept->asked < was->asked))
 				best = j;
