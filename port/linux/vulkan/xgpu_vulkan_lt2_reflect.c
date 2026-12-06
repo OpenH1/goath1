@@ -298,9 +298,13 @@ void xgpu_vulkan_lt2_reflect_draw(struct xgpu_vulkan_lt2_frame *frame)
 	reflect.image = xgpu_vulkan_lt2_image(reflect.image, XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
 	if (!reflect.image)
 		return;
-	/* (where either is not there, the stand-ins: no pixel's ratio known, an
-	anchored pixel's reflection classic's term alone) */
-	reflect.traced = xgpu_vulkan_lt2_image(reflect.traced, XGPU_VULKAN_FORMAT_RGBA32F, frame->width, frame->height);
+	/* (the traced image each anchored pixel's traced radiance, its ray's
+	direction and lobe, and its material, packed: lt/lt2_reflect_pixel.glsl's
+	lt2_reflect_traced_pack. Where either is not there, the stand-ins: no
+	pixel's ratio known, an anchored pixel's reflection classic's term
+	alone) */
+	reflect.traced = xgpu_vulkan_lt2_image(reflect.traced, XGPU_VULKAN_FORMAT_RGBA32_UINT, frame->width,
+		frame->height);
 	reflect.around = xgpu_vulkan_lt2_image(reflect.around, XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
 	/* (the list made larger as the frame grows; never smaller. The old one
 	is not freed: work in flight may still read it, and the backend has no

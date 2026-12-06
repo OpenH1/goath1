@@ -51,13 +51,13 @@ void main()
     float scale, shine;
     vec3 radiance = lt2_reflect_pixel(r, scale, shine);
     uint debug = pass.lane[LT2_LANE_REFLECT].w;
-    // (an anchored pixel: the reflect image takes classic's term, and the lane's traced image the traced radiance and
-    // the material, whose surface's mean the anchor kernel (lt2_reflect_anchor.comp) takes the ratio against, and
-    // multiplies the reflect image by: lt2_reflect_pixel.glsl's anchor)
+    // (an anchored pixel: the reflect image takes classic's term, and the lane's traced image the traced radiance, its
+    // ray's direction and lobe and the material, whose lobe's estimate the anchor kernel (lt2_reflect_anchor.comp) takes
+    // the ratio of against its surface's mean, and multiplies the reflect image by: lt2_reflect_pixel.glsl's anchor)
     bool anchored = lt2_reflect_scale_kind == LT2_REFLECT_SCALE_ANCHORED;
     if (anchored && (debug == 0u || debug == LT2_REFLECT_DEBUG_CONTENT))
-        imageStore(lt2_float_out[LT2_REFLECT_TRACED], pixel, vec4(lt2_reflect_anchor_traced,
-            float(lt2_reflect_anchor_material + 1u)));
+        imageStore(lt2_uint_out[LT2_REFLECT_TRACED], pixel, lt2_reflect_traced_pack(lt2_reflect_anchor_traced,
+            lt2_reflect_alpha, lt2_reflect_anchor_direction, lt2_reflect_anchor_material));
     if (debug == LT2_REFLECT_DEBUG_CLASSIC || debug == LT2_REFLECT_DEBUG_CONTENT)
     {
         // (the content's view is the anchor kernel's: black until it writes it)
