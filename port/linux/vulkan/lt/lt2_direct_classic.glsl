@@ -27,9 +27,15 @@
 #define LT2_FALLOFF_VALUES 32
 
 // a changing light's row's scale back to its colour as drawn (texel 7's z): c = (power z)^(1 / 2.2); -1 the power is
-// c (a block row's); 0 none (a panel, a fixture, an object's glow): its term is the physical light's gamma
+// c (a block row's); 0 none (a panel, a fixture, an object's glow): its term is the physical light's gamma.
+// The flashlight none too: a lamp in the hand, lit by its physical spot (inverse square from its lamp, its gel, its
+// traced shadow), so its pool brightens as it nears a surface (closer, crouched) and its shadows are as deep as its
+// pool is bright. Classic's fixed shape over its reach (T(d / r) from behind the eye) was the same faint pool at any
+// distance and its shadow only a cut in it (b40's dead Elite, crouched over: no shadow seen)
 float lt2_light_classic_scale(uint row)
 {
+    if ((lt2_light_flags(row) & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u)
+        return 0.0;
     return texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(7, int(row)), 0).z;
 }
 
