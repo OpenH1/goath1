@@ -140,9 +140,10 @@ float lt2_reflect_alpha2(Lt2ReflectPixel r, vec3 normal)
 // classic's own second view), one whose material is not known (no vis, no draw's: lt2_reflect_material), one the
 // material table gives a scale (the maintainer's, as it is). A model's material is its draw's, the first-person
 // weapon's too.
-// The trace writes classic's term to the reflect image and the traced radiance and the material to the lane's traced
-// image (LT2_REFLECT_TRACED); the anchor kernel takes the mean there and multiplies the reflect image by the ratio, and
-// keeps the mean (LT2_REFLECT_AROUND), which the mirrors at the output's resolution take their ratio against.
+// The trace writes classic's term to the reflect image and the traced radiance, its ray and lobe and the material to
+// the lane's traced image (LT2_REFLECT_TRACED); the anchor kernel takes the mean there and the lobe's estimate (below,
+// the content's confidence), multiplies the reflect image by their ratio, and keeps the mean (LT2_REFLECT_AROUND),
+// which the mirrors at the output's resolution take their ratio against.
 #define LT2_ANCHOR_CONTENT_MOST 4.0
 #define LT2_ANCHOR_HUE_MOST 2.0
 
@@ -165,11 +166,51 @@ vec3 lt2_reflect_content(vec3 traced, vec3 mean, out float content)
     return any(isnan(ratio)) || any(isinf(ratio)) ? vec3(1.0) : ratio;
 }
 
-// (the trace's: the anchored pixel's traced radiance and material, for the lane's traced image; the mirrors' at the
-// output's resolution set lt2_reflect_full, and take their ratio against the surface's mean at once)
-vec3 lt2_reflect_anchor_traced = vec3(0.0);
+// (the trace's: the anchored pixel's traced radiance, ray direction and material, for the lane's traced image; the
+// mirrors' at the output's resolution set lt2_reflect_full, and take their ratio against the surface's mean at once)
+vec3 lt2_reflect_anchor_traced = vec3(0.0), lt2_reflect_anchor_direction = vec3(0.0, 0.0, 1.0);
 uint lt2_reflect_anchor_material = LT2_SCALE_NONE;
 bool lt2_reflect_full = false;
+
+// The content's confidence. The trace casts one ray a pixel, along the mirror direction, at every roughness: the ray
+// stands for the pixel's whole lobe. Where the lobe is a mirror's, the ray is what the pixel reflects; where it is
+// wide, the ray is one sample of it, and its departure from the lobe's mean is the sample's, not content the surface
+// shows. Taken as the content, it drew d40's rough bumped engine-room floor (a dark room, a few lit things above it)
+// as hard contour lines: each bump's slope turned its one ray from a lit ceiling to a dark pipe, and the ratio swung
+// over its whole range from pixel to pixel, brighter and bluer on the whole than classic's smooth sheen. So the
+// anchor kernel (lt2_reflect_anchor.comp) takes the content as the lobe's own estimate: the rays of its window (the
+// surface's about the pixel) each weighed by the pixel's lobe at its direction, the GGX distribution at the half
+// angle between that ray's direction and the pixel's own, over its peak. A mirror's lobe weighs no ray but its own
+// (its content as traced: a lamp's sharp image); a wide one averages the rays it covers, and the more of the window's
+// rays fall within it, the nearer its content is to the surface's mean, its ratio to 1: classic's term, the lobe's
+// own in classic.
+// The lane's traced image (LT2_REFLECT_TRACED, RGBA32 uint): x the traced radiance's r and g (halves), y its b and the
+// lobe's alpha, z the ray's direction (octahedral), w the material plus 1 (0 not anchored)
+uvec4 lt2_reflect_traced_pack(vec3 traced, float alpha, vec3 d, uint material)
+{
+    return uvec4(packHalf2x16(traced.rg), packHalf2x16(vec2(traced.b, alpha)), packSnorm2x16(lt2_scale_fold(d)),
+        material + 1u);
+}
+
+// a traced image's texel: false where it is not anchored (or its radiance is not finite)
+bool lt2_reflect_traced_unpack(uvec4 words, out vec3 traced, out float alpha, out vec3 d, out uint material)
+{
+    vec2 rg = unpackHalf2x16(words.x), ba = unpackHalf2x16(words.y);
+    traced = vec3(rg, ba.x);
+    alpha = ba.y;
+    d = lt2_unfold(unpackSnorm2x16(words.z));
+    material = words.w - 1u;
+    return words.w != 0u && !any(isnan(traced)) && !any(isinf(traced));
+}
+
+// the pixel's lobe (GGX alpha) at a ray of direction d, the pixel's own ray own, over its peak: the GGX distribution at
+// the half angle between them (its cosine squared (1 + d.own) / 2), alpha^4 / (cos^2 (alpha^2 - 1) + 1)^2
+float lt2_reflect_lobe_weight(float alpha, vec3 own, vec3 d)
+{
+    float a2 = alpha * alpha, c2 = clamp(0.5 * (1.0 + dot(own, d)), 0.0, 1.0);
+    float denominator = c2 * (a2 - 1.0) + 1.0;
+    return a2 * a2 / max(denominator * denominator, 1.0e-12);
+}
 
 // A model's reflection in classic (rasterizer_xbox_models.c, its v1) is scaled by the object's reflection tint
 // (object_lights.c's build_distant_lights: the ground's diffuse texel and the lightmap's under the object, averaged
@@ -219,6 +260,7 @@ bool lt2_reflect_anchored(uint material, Lt2Vis seen, ivec2 light_pixel, vec3 p,
         classic *= lt2_reflect_lightmap_mask(at, seen);
     lt2_reflect_anchor_classic = classic;
     lt2_reflect_anchor_traced = max(traced, vec3(0.0));
+    lt2_reflect_anchor_direction = l;
     lt2_reflect_anchor_material = material;
     radiance = classic;
     if (lt2_reflect_full)
