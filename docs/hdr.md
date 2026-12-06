@@ -414,12 +414,6 @@ the stream's ring carries it, written by the host). A backend declares
 
 ## Tests
 
-- `tools/test_hdr_glows.py`: the glows' classification (a glow on an HDR
-  display, paper white's ceiling on an SDR one; self-illumination only on
-  an HDR one) and the expansion from the 8-bit frame's sum: a50's disc's
-  field past paper white, its lines and dots under it in the same order
-  and no nearer the field than the 8-bit frame has them, a sum past white
-  expanded as white is, a pixel past white not dimmed.
 - `tools/test_hdr.py`: the UI's white (its default paper white's, exactly;
   its ceiling the display's peak; the view shown as it was under it; the
   HUD's glows its ratio above it); the display's readout and log line;
@@ -453,6 +447,12 @@ the stream's ring carries it, written by the host). A backend declares
   draw; `tools/spirv_corpus`: every tag's SPIR-V valid for Vulkan 1.1.
 - `tools/test_metal_post_shaders.py`: the generated MSL is what the tool
   writes from the GLSL.
+- `tools/test_hdr_glows.py`: the glows' classification (a glow on an HDR
+  display, paper white's ceiling on an SDR one; self-illumination only on
+  an HDR one) and the expansion from the 8-bit frame's sum: a50's disc's
+  field past paper white, its lines and dots under it in the same order
+  and no nearer the field than the 8-bit frame has them, a sum past white
+  expanded as white is, a pixel past white not dimmed.
 - SDR identity: with `display.hdr` off, and `auto` on an SDR display, every
   frame's hash in `debug.determinism_log` matches master's.
 
