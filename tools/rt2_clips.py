@@ -297,6 +297,30 @@ MOMENTS = {
          (49, cam(269.48, -577.3, 23.87, 240, -9)), (50, cam(269.48, -577.3, 23.87, 270, -9, 10))],
         "",
         "b40's BSP 8 (cells x1.12): a lamp-lit room, live from its emitter file; a slow pan"),
+    # (b40's frozen pools, BSP 0 (levels\\b40\\shaders\\b40_cliff_ice at about (136, -62.6, -1) and (137, -38, -1)): the
+    # script's camera a unit over the ice, looking along it at a low angle, moved slowly sideways past it (lt2's
+    # reflections: the ice's Fresnel, its motion and stability)
+    "b40_ice": (
+        "levels\\b40\\b40", 50, 60,
+        [(46, "ai_erase_all"), (47, "switch_bsp 0"),
+         (49, cam(133.0, -74.0, 0.0, 90, -6)), (50, cam(141.0, -74.0, 0.0, 90, -6, 10))],
+        "",
+        "b40's frozen pools at a low angle, the camera moving slowly sideways past them"),
+    # (lt2's reflections on polished floors and water: the script's camera low over each, moved slowly sideways.
+    # d20's Covenant ship, BSP 3: a lamp-lit hall's floor (levels\\a50\\shaders\\covenant plate floor) at z -82.3)
+    "d20_covfloor": (
+        "levels\\d20\\d20", 8, 18,
+        [(3, "ai_erase_all"), (4, "switch_bsp 3"),
+         (7, cam(-21.0, -80.0, -81.6, 90, -6)), (8, cam(-9.0, -80.0, -81.6, 90, -6, 10))],
+        "",
+        "d20's Covenant ship: a lamp-lit hall's polished floor at a low angle, the camera moving slowly sideways"),
+    # (d40's open water, BSP 8: levels\\d40\\shaders\\d40_water at z -22.5 about (0, 760))
+    "d40_water": (
+        "levels\\d40\\d40", 7, 17,
+        [(3, "ai_erase_all"), (4, "switch_bsp 8"),
+         (6, cam(-10.0, 740.0, -18.0, 90, -8)), (7, cam(10.0, 740.0, -18.0, 90, -8, 10))],
+        "",
+        "d40's open water from a few units above it, the camera moving slowly sideways"),
     "c10_bsp1": (
         "levels\\c10\\c10", 50, 60,
         [(46, "ai_erase_all"), (47, "switch_bsp 1"),
