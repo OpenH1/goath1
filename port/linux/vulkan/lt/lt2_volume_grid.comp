@@ -11,8 +11,7 @@
 // pixel's read blends (lt/lt2_volume_sun.comp traces the sun along the pixels' own rays there).
 #version 460
 #extension GL_GOOGLE_include_directive : require
-#define LT2_OWN vec4 plane; vec4 atmospheric; vec4 planar; vec4 mode; vec4 screen; ivec4 corners; ivec4 sun; \
-    ivec4 full_rectangle;
+#define LT2_OWN vec4 plane; vec4 atmospheric; vec4 planar; vec4 mode; vec4 screen; ivec4 corners; ivec4 sun;
 #include "lt2_common.glsl"
 #include "lt2_volume.glsl"
 #include "lt2_lights.glsl"

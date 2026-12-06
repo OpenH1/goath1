@@ -10,8 +10,8 @@
 // then seen through the fog (lt/fog.glsl: the medium Halo's fog data describes, lit by the pass's light): the
 // transmittance T from the eye to the pixel's point, exact at its point, and the light the medium scatters toward the
 // eye in front of it, S (the light grid's fog layout, the old light pass's indirect_grid, read at the pixel's place and view
-// distance as the transparents read the grid; with lt2, plus lane V's first sun along the pixel's own ray where the
-// grid's cells are too coarse for its shadow's edge, lt/lt2_volume_sun.comp):
+// distance as the transparents read the grid; with lt2, plus lane V's first sun along the lighting texels' own rays
+// where the grid's cells are too coarse for its shadow's edge, lt/lt2_volume_sun.comp, upsampled with the light):
 //   linear' = T linear + S
 // written as the window's colour in Halo's gamma (its framebuffer's 1 / 2.2: what the passes it replaces wrote, the
 // structure's lightmap, diffuse texture, dynamic lights, specular lightmap, reflection mask and reflection passes and
@@ -140,8 +140,8 @@ float fog_screen_noise(vec2 screen, vec2 size)
     return 1.0 - pow(through, max(pass.fog_screen_count.y, 1.0));
 }
 
-// the pixel's light seen through the fog
-vec3 fogged(ivec2 pixel, uvec4 words, vec3 linear)
+// the pixel's light seen through the fog (air: lt2's sun in the fog at the pixel, lt2_light_both's)
+vec3 fogged(ivec2 pixel, uvec4 words, vec3 linear, vec3 air)
 {
     // (no grid this frame, the stand-in: the indirect light off, which draws no grid)
     if (textureSize(lt_grid, 0).x < 3 * GRID_WIDTH)
@@ -162,10 +162,10 @@ vec3 fogged(ivec2 pixel, uvec4 words, vec3 linear)
     float z;
     camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, p - eye, 1.0, z);
     vec3 scattered = fog_cells(z, 2).rgb;
-    // (lt2, sizes.y 1: lane V's first sun at the pixel's own ray where the grid's cells do not agree on it, the
-    // difference from their blend: lt/lt2_volume_sun.comp)
+    // (lt2, sizes.y 1: lane V's first sun along the lighting texels' own rays about the pixel where the grid's cells
+    // do not agree on it, the difference from their blend: lt/lt2_volume_sun.comp, lt2_light_both's air)
     if (pass.sizes.y == 1 && fog_present(fog) && (lt2_read_parameters().flags & LT2_READ_AIR) != 0u)
-        scattered = max(scattered + texelFetch(lt2_read_air, pixel, 0).rgb, vec3(0.0));
+        scattered = max(scattered + air, vec3(0.0));
     vec3 seen = fog_present(fog) ? fog_transmittance(fog, eye, p, z) * linear + scattered : linear;
     if (!screened)
         return seen;
@@ -203,8 +203,9 @@ void main()
     // (lt2, sizes.y 1: its light at the pixel from the lighting's resolution, both halves, lt/lt2_light_read.glsl; else
     // the bound light at the pixel)
     vec4 diffuse_light, reflected_light = vec4(0.0);
+    vec3 air = vec3(0.0);
     if (pass.sizes.y == 1)
-        lt2_light_both(pixel, diffuse_light, reflected_light);
+        lt2_light_both(pixel, diffuse_light, reflected_light, air);
     else
         diffuse_light = texelFetch(light, pixel, 0);
     vec3 lit = max(diffuse_light.rgb + decal.rgb, vec3(0.0)) * albedo.rgb, emitted = texelFetch(emission, pixel, 0).rgb;
@@ -255,5 +256,5 @@ void main()
     else if (textureSize(light, 0).x >= 2 * half_width)
         linear += max(texelFetch(light, pixel + ivec2(half_width, 0), 0).rgb, vec3(0.0)) *
             texelFetch(specular_albedo, pixel, 0).rgb;
-    result = vec4(pow(max(fogged(pixel, words, linear), vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
+    result = vec4(pow(max(fogged(pixel, words, linear, air), vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
 }
