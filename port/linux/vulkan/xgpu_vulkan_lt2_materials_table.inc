@@ -73,7 +73,7 @@ static const char lt2_materials_table[] =
 	"reflectance = 0.02\n"
 	"body = 1\n"
 	"bump_scale = 0.3\n"
-	"reason = \"d40's open sea (material water): the sky's reflection by Fresnel over the water's own colour (classic's look, its body); its ripple map, drawn for a cube lookup, turned each facet to another patch of sky at 0.3 of its slope a sea's long swell\"\n"
+	"reason = \"d40's open sea (material water): the sky's reflection by Fresnel over the water's own colour (classic's look, its body); its ripple map, drawn for a cube lookup, turned each facet to another patch of sky: kept at 0.3 of its slope, a sea's swell at this scale\"\n"
 	"\n"
 	"[\"levels/b30/shaders/metal plate floor\"]\n"
 	"roughness = 0.25\n"

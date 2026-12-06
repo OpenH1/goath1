@@ -71,7 +71,7 @@ roughness = 0.05
 reflectance = 0.02
 body = 1
 bump_scale = 0.3
-reason = "d40's open sea (material water): the sky's reflection by Fresnel over the water's own colour (classic's look, its body); its ripple map, drawn for a cube lookup, turned each facet to another patch of sky at 0.3 of its slope a sea's long swell"
+reason = "d40's open sea (material water): the sky's reflection by Fresnel over the water's own colour (classic's look, its body); its ripple map, drawn for a cube lookup, turned each facet to another patch of sky: kept at 0.3 of its slope, a sea's swell at this scale"
 
 ["levels/b30/shaders/metal plate floor"]
 roughness = 0.25
