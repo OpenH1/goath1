@@ -6741,7 +6741,7 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 	}
 	/* (the upscaled view whole, its lens flares over its tone map:
 	display.frame_generation's frame before its HUD is this one) */
-	if (record->phase == XGPU_MOTION_VIEW_DRAWN)
+	if (record->phase == XGPU_MOTION_NONE && record->pad == XGPU_MOTION_NONE_VIEW_DRAWN)
 	{
 		if (!stream.preparing && target && !target->depth && !target->multisampled)
 			xgpu_vulkan_framegen_view_redrawn(target->image);
@@ -8387,7 +8387,7 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 		frame.output == XGPU_HDR_OUTPUT_SDR ? XGPU_HDR_CAMERA_WHITE_NITS :
 		frame.paper_white * (frame.output == XGPU_HDR_OUTPUT_SCRGB ? 80.0f : 10000.0f));
 	/* (display.frame_generation's frame before its HUD: the tone mapped
-	view once its lens flares are added over it, MOTION _VIEW_DRAWN) */
+	view once its lens flares are added over it, XGPU_MOTION_NONE_VIEW_DRAWN) */
 	/* (the stream's targets again: the same, so that the pass goes on) */
 	targets_bind();
 }

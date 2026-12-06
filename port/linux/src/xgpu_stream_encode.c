@@ -1152,9 +1152,10 @@ void xgpu_backend_motion(int phase, xgpu_target target, const struct xgpu_motion
 	if (!stream.open)
 		return;
 	record_body = record(XGPU_STREAM_MOTION, sizeof(*record_body));
-	record_body->phase = (uint32_t)phase;
+	/* (the view whole: a record of phase NONE, marked) */
+	record_body->phase = (uint32_t)(phase == XGPU_MOTION_VIEW_DRAWN ? XGPU_MOTION_NONE : phase);
 	record_body->target = (uint32_t)target;
-	record_body->pad = 0;
+	record_body->pad = phase == XGPU_MOTION_VIEW_DRAWN ? XGPU_MOTION_NONE_VIEW_DRAWN : 0;
 	if (pass)
 	{
 		record_body->pass = *pass;

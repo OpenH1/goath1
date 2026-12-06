@@ -229,8 +229,8 @@ run); AMD FSR's frame generation is to come as another of the same generators (`
   recommended, never scRGB or scene-referred linear light; `DLSSG.ColorBuffersHDR` marks it. Our `display.hdr` back
   buffer is linear light (RGBA16F) until the frame's last pass (`xgpu_vulkan_post_encode`: the PQ encoding), and the
   view's tone map comes before the HUD. So an HDR frame is generated from its encoding: the frame before its HUD is
-  taken again after the tone map and the lens flares over it (MOTION `_VIEW_DRAWN`, SDR's too: the HUD's light is then
-  all that differs), and both it and the frame drawn go
+  taken again after the tone map and the lens flares over it (`XGPU_MOTION_VIEW_DRAWN`, SDR's too: the HUD's light is
+  then all that differs), and both it and the frame drawn go
   through the frame's last pass as the present draws it (`xgpu_vulkan.c`'s `frame_encoded`, at the picture's size)
   into images of their own; the generated frame and the encoded drawn one are presented as they are. scRGB's output
   (Windows' HDR swapchain where HDR10's is not offered) is linear light: none generated there, the log says so. An

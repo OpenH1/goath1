@@ -10052,7 +10052,7 @@ void halo_motion_resolve(short x0, short y0, short x1, short y1, float const rep
 
 /* ... and the window's view, upscaled and tone mapped, drawn whole: the
 lens flares added over it (source/render/render.c), the HUD next
-(xgpu_stream.h's MOTION _VIEW_DRAWN: display.frame_generation's frame before
+(xgpu_stream.h's XGPU_MOTION_VIEW_DRAWN: display.frame_generation's frame before
 its HUD is this one) */
 void halo_motion_view_drawn(void)
 {
