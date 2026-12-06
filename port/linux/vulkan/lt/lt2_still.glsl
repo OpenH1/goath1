@@ -598,7 +598,7 @@ bool lt2_still_sun_apart(out float alpha, out float alpha_lo)
 // (the scratch past alpha's: each lamp group's sums, lt/lt2_bake_power.comp's; then each group's power)
 #define LT2_POWER_GROUPS 4096u
 #define LT2_POWER_AT lt2_alpha_scratch()
-#define LT2_POWER_SCRATCH (LT2_POWER_GROUPS * 7u)
+#define LT2_POWER_SCRATCH (LT2_POWER_GROUPS * 9u)
 
 // whether the lamps are apart (lane row w bit 4: their powers made for the bake shown, xgpu_vulkan_lt2_bake.c)
 bool lt2_still_lamps_apart()

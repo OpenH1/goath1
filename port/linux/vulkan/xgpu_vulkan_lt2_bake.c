@@ -214,7 +214,7 @@ static uint32_t lt2_bake_alpha_texels(uint32_t texels)
 words: each lamp group's sums, then its power), in texels; the groups it
 holds, the texels a frame of its steps over the texels takes */
 #define LT2_BAKE_POWER_GROUPS 4096u
-#define LT2_BAKE_POWER_TEXELS ((LT2_BAKE_POWER_GROUPS * 7u + LT2_BAKE_TEXEL_BYTES / 4u - 1u) / (LT2_BAKE_TEXEL_BYTES / 4u))
+#define LT2_BAKE_POWER_TEXELS ((LT2_BAKE_POWER_GROUPS * 9u + LT2_BAKE_TEXEL_BYTES / 4u - 1u) / (LT2_BAKE_TEXEL_BYTES / 4u))
 #define LT2_BAKE_POWER_SLICE (1u << 17)
 /* a group's power held once it moves less than this in a round, or its
 mean error is under the second (log2: stops), and the rounds at most (a
@@ -2358,7 +2358,7 @@ static void lt2_bake_power(struct xgpu_vulkan_lt2_frame *frame)
 	}
 	if (bake.power_step == 4 || bake.power_step == 0)
 	{
-		if (!lt2_bake_run(frame, "lt2_bake_power.comp", 0u, LT2_BAKE_POWER_GROUPS * (bake.power_step == 4 ? 1u : 6u),
+		if (!lt2_bake_run(frame, "lt2_bake_power.comp", 0u, LT2_BAKE_POWER_GROUPS * (bake.power_step == 4 ? 1u : 8u),
 			0u, (uint32_t)bake.power_step, written))
 			return;
 		bake.power_step = bake.power_step == 4 ? 0 : 1;
@@ -2432,6 +2432,7 @@ static void lt2_bake_power(struct xgpu_vulkan_lt2_frame *frame)
 
 			memcpy(&power, &words[3 * k], sizeof(power));
 			memcpy(&error, &words[3 * k + 2], sizeof(error));
+			power = fabsf(power);
 			if (!(power > 0.0f))
 				continue;
 			fitted++;
@@ -2477,6 +2478,8 @@ static void lt2_bake_power_log(float most, int fitted)
 {
 	const uint32_t *words;
 	float powers[LT2_BAKE_POWER_GROUPS], shares[LT2_BAKE_POWER_GROUPS], total = 0.0f, seen, at[3] = { 0.0f, 0.0f, 0.0f };
+	float anchored_share = 0.0f;
+	int anchored = 0;
 	const float marks[3] = { 0.05f, 0.5f, 0.95f };
 	int order[LT2_BAKE_POWER_GROUPS], count = 0, k, m, swapped;
 
@@ -2488,8 +2491,15 @@ static void lt2_bake_power_log(float most, int fitted)
 	{
 		memcpy(&powers[count], &words[3 * k], sizeof(float));
 		memcpy(&shares[count], &words[3 * k + 1], sizeof(float));
-		if (!(shares[count] > 0.0f) || !(powers[count] > 0.0f))
+		if (!(shares[count] > 0.0f) || powers[count] == 0.0f || !isfinite(powers[count]))
 			continue;
+		/* (a group kept in the anchor: its power word negative) */
+		if (powers[count] < 0.0f)
+		{
+			powers[count] = -powers[count];
+			anchored++;
+			anchored_share += shares[count];
+		}
 		total += shares[count];
 		order[count] = count;
 		count++;
@@ -2516,8 +2526,10 @@ static void lt2_bake_power_log(float most, int fitted)
 			at[m++] = powers[order[k]];
 	}
 	host_logf(HOST_LOG_INFO, "vulkan: lt2 still: the lamps' powers, round %d: %d groups fitted (%.0f texels' share), "
-		"power x%.2f x%.2f x%.2f (5th, 50th, 95th percentile by share), the most moved %.3f stops", bake.power_round,
-		count, (double)total, (double)at[0], (double)at[1], (double)at[2], (double)most);
+		"power x%.2f x%.2f x%.2f (5th, 50th, 95th percentile by share), the most moved %.3f stops; %d groups (%.0f%% "
+		"of the share) kept in the anchor, their shape the lightmap's", bake.power_round, count, (double)total,
+		(double)at[0], (double)at[1], (double)at[2], (double)most, anchored, total > 0.0f ? 100.0 * anchored_share /
+		total : 0.0);
 }
 
 void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)

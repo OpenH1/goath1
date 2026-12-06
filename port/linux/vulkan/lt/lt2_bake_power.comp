@@ -55,6 +55,15 @@ layout(local_size_x = 64) in;
 #define LT2_POWER_LEAST_MOVES 0.05
 #define LT2_POWER_STEP 2.0
 #define LT2_POWER_MOST_POWER 1024.0
+// each group's sums in the scratch (four 64-bit sums: share x (the error + LT2_POWER_STOPS), share, share x how far
+// the error moves with the power, share x (the error + LT2_POWER_STOPS)^2), then each group's power after them all
+#define LT2_POWER_WORDS 8u
+// a group kept in the anchor (option 2 of #1785: its light the rest's, as #1843 has it): the spread of its texels'
+// error about their mean, at its fitted power, past this (stops, share-weighted RMS). A lamp whose traced light parts
+// from the lightmap's shape by more (a10's cryo bay: its halogens lighting their whole mounting wall white, its
+// fluorescents' floor a stop darker than its walls) is drawn wrong at any one power; one under it keeps its traced
+// shape, its pools and shadows
+#define LT2_POWER_ANCHORED 1.0
 // the bake's lamps over its bounce at a texel the fit takes (the lamps light it more)
 #define LT2_POWER_LAMPS_OVER 1.0
 
@@ -105,11 +114,22 @@ bool lt2_power_unseen(uint lamp)
     return (lt2_bake_word(LT2_BAKE_LAMPS_AT + lamp * 16u + 11u) & LT2_POWER_UNSEEN) != 0u;
 }
 
+// (a group's power word: its power, negative where the group is kept in the anchor)
+float lt2_power_word(uint group)
+{
+    return uintBitsToFloat(lt2_buffers[LT2_BUFFER_OWN_STILL].words[lt2_power_base() +
+        LT2_POWER_GROUPS * LT2_POWER_WORDS + group]);
+}
+
 float lt2_power_of(uint group)
 {
-    float p = uintBitsToFloat(lt2_buffers[LT2_BUFFER_OWN_STILL].words[lt2_power_base() + LT2_POWER_GROUPS * 6u +
-        group]);
+    float p = abs(lt2_power_word(group));
     return p > 0.0 && !isinf(p) && !isnan(p) ? p : 1.0;
+}
+
+bool lt2_power_anchored(uint group)
+{
+    return lt2_power_word(group) < 0.0;
 }
 
 void main()
@@ -118,14 +138,14 @@ void main()
     uint step = own.work.w & 15u;
     if (step == 0u)
     {
-        if (k < LT2_POWER_GROUPS * 6u)
+        if (k < LT2_POWER_GROUPS * LT2_POWER_WORDS)
             lt2_buffers[LT2_BUFFER_OWN_STILL].words[base + k] = 0u;
         return;
     }
     if (step == 4u)
     {
         if (k < LT2_POWER_GROUPS)
-            lt2_buffers[LT2_BUFFER_OWN_STILL].words[base + LT2_POWER_GROUPS * 6u + k] = floatBitsToUint(1.0);
+            lt2_buffers[LT2_BUFFER_OWN_STILL].words[base + LT2_POWER_GROUPS * LT2_POWER_WORDS + k] = floatBitsToUint(1.0);
         return;
     }
     if (step == 2u)
@@ -134,17 +154,24 @@ void main()
             return;
         // (the step, Newton's: the power by 2 to the mean error over how far it moves a stop, negative, at most
         // LT2_POWER_STEP; 1 where the group's texels are too few to tell)
-        float shares = lt2_power_sum(base + k * 6u + 2u), moves = lt2_power_sum(base + k * 6u + 4u);
-        float error = shares > 0.0 ? lt2_power_sum(base + k * 6u) / shares - LT2_POWER_STOPS : 0.0;
+        float shares = lt2_power_sum(base + k * LT2_POWER_WORDS + 2u), moves = lt2_power_sum(base + k * LT2_POWER_WORDS + 4u);
+        float error = shares > 0.0 ? lt2_power_sum(base + k * LT2_POWER_WORDS) / shares - LT2_POWER_STOPS : 0.0;
         float p = shares >= LT2_POWER_LEAST && moves > 0.0 ? lt2_power_of(k) *
             exp2(clamp(-error * shares / moves, -LT2_POWER_STEP, LT2_POWER_STEP)) : 1.0;
         p = !isinf(p) && !isnan(p) ? clamp(p, LT2_POWER_LEAST_POWER, LT2_POWER_MOST_POWER) : 1.0;
-        lt2_buffers[LT2_BUFFER_OWN_STILL].words[base + LT2_POWER_GROUPS * 6u + k] = floatBitsToUint(p);
+        // (the spread of its texels' error about their mean at the power it had: past LT2_POWER_ANCHORED, the group
+        // kept in the anchor, its power word negative)
+        float mean = error + LT2_POWER_STOPS;
+        float spread = shares > 0.0 ? sqrt(max(lt2_power_sum(base + k * LT2_POWER_WORDS + 6u) / shares - mean * mean,
+            0.0)) : 0.0;
+        bool anchored = shares >= LT2_POWER_LEAST && spread > LT2_POWER_ANCHORED;
+        lt2_buffers[LT2_BUFFER_OWN_STILL].words[base + LT2_POWER_GROUPS * LT2_POWER_WORDS + k] =
+            floatBitsToUint(anchored ? -p : p);
         // (w bit 4: a copy for the log, each group's power and share (0 a group not fitted), in the list's slot)
         if ((own.work.w & 16u) != 0u)
         {
             bool fitted = shares >= LT2_POWER_LEAST;
-            lt2_buffers[LT2_BAKE_LIST_BUFFER].words[3u * k] = floatBitsToUint(fitted ? p : 0.0);
+            lt2_buffers[LT2_BAKE_LIST_BUFFER].words[3u * k] = floatBitsToUint(fitted ? (anchored ? -p : p) : 0.0);
             lt2_buffers[LT2_BAKE_LIST_BUFFER].words[3u * k + 1u] = floatBitsToUint(fitted ? shares : 0.0);
             lt2_buffers[LT2_BAKE_LIST_BUFFER].words[3u * k + 2u] = floatBitsToUint(fitted ? error : 0.0);
         }
@@ -197,7 +224,6 @@ void main()
     float light[LT2_POWER_SAMPLES_TEXEL];
     uint lamp[LT2_POWER_SAMPLES_TEXEL];
     float all_lit = 0.0, glow_lit = 0.0;
-    bool holed = false;
     for (int m = 0; m < samples; m++)
     {
         vec3 toward;
@@ -214,7 +240,6 @@ void main()
             lt2_bake_lamps_which(lp, lp + flat_n * lt2_bake_lift(lp), ln, flat_n, vec2(wide, 0.0), h, toward, which);
         float c = lt2_luminance(f);
         light[m] = which == LT2_BAKE_NO_LAMP || !(c > 0.0) || isinf(c) ? 0.0 : c;
-        holed = holed || (light[m] > 0.0 && lt2_bake_holed);
         lamp[m] = which;
         all_lit += light[m];
         glow_lit += light[m] > 0.0 && lt2_power_glow(which) ? light[m] : 0.0;
@@ -226,11 +251,7 @@ void main()
         vec3 lightmap;
         float rest = max(lt2_luminance(e) - baked, 0.0) + lt2_luminance(lt2_still_sun_part(s.seen, n, n, false));
         float sun = lt2_luminance(lt2_still_sun_part(s.seen, n, n, true));
-        // (nor one a lamp lit through an alpha-tested surface's hole: the tool took the surface as solid to its lamps'
-        // light (a10's halogens behind their grates, the floor below them lit only by their bounce), so there the
-        // lightmap is not the light we trace, and the power that fits it would be wrong for the lamp's other texels.
-        // The holes' light stays, at the power the lamp's other texels give: the trace's visibility, Classic's level)
-        if (!(all_lit > 0.0) || holed || !(sun <= LT2_ALPHA_SUNLESS * (baked + rest)) ||
+        if (!(all_lit > 0.0) || !(sun <= LT2_ALPHA_SUNLESS * (baked + rest)) ||
             !lt2_still_lightmap_at(mesh, triangle, bary, lightmap))
             return;
         float page = lt2_luminance(lightmap);
@@ -272,9 +293,10 @@ void main()
             uint group = lt2_power_group(lamp[m]);
             float share = light[m] / all_lit;
             float own_share = baked * share * lt2_power_of(group) / max(powered, LT2_ANCHOR_FLOOR);
-            lt2_power_add(base + group * 6u, share * (stops + LT2_POWER_STOPS));
-            lt2_power_add(base + group * 6u + 2u, share);
-            lt2_power_add(base + group * 6u + 4u, share * clamp(own_share * moves, LT2_POWER_LEAST_MOVES, 1.0));
+            lt2_power_add(base + group * LT2_POWER_WORDS, share * (stops + LT2_POWER_STOPS));
+            lt2_power_add(base + group * LT2_POWER_WORDS + 2u, share);
+            lt2_power_add(base + group * LT2_POWER_WORDS + 4u, share * clamp(own_share * moves, LT2_POWER_LEAST_MOVES, 1.0));
+            lt2_power_add(base + group * LT2_POWER_WORDS + 6u, share * (stops + LT2_POWER_STOPS) * (stops + LT2_POWER_STOPS));
         }
         return;
     }
@@ -285,7 +307,8 @@ void main()
         if (!(c > 0.0))
             continue;
         lit += c;
-        if (lt2_power_unseen(lamp[m]))
+        // (an unseen card's light and a group's kept in the anchor stay in the rest, as baked)
+        if (lt2_power_unseen(lamp[m]) || lt2_power_anchored(lt2_power_group(lamp[m])))
             unseen += c;
         else if (lt2_power_glow(lamp[m]))
             powered += (own.work.w & LT2_POWER_REMASTER) != 0u ? c : 0.0;
