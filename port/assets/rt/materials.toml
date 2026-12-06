@@ -55,3 +55,34 @@ reason = "b40's frozen pools (second set): smooth clear ice, as b40_cliff_ice"
 roughness = 0.2
 reflectance = 0.018
 reason = "b40's frozen falls: ice with a rippled, run-off surface, glossy rather than a mirror"
+
+["levels/b40/shaders/b40_ctrlmirror"]
+roughness = 0.03
+reflectance = 0.04
+reason = "b40's control room glass panels (material glass, classic's lightmap mask off): polished glass, a clear mirror at grazing angles"
+
+["levels/b40/shaders/b40_ctrlmirrorb"]
+roughness = 0.03
+reflectance = 0.04
+reason = "b40's control room glass panels (second set), as b40_ctrlmirror"
+
+["levels/d40/shaders/d40_water"]
+roughness = 0.05
+reflectance = 0.02
+reason = "d40's open water (material water): calm water's reflection, faint head-on, strong at grazing angles"
+
+["levels/b30/shaders/metal plate floor"]
+roughness = 0.25
+reason = "the Forerunner polished floor plates (b30, a30, b40, c10, c20): classic's highlight lobe blurred them to 0.49; polished metal shows its surroundings"
+
+["levels/a50/shaders/covenant plate floor"]
+roughness = 0.22
+reason = "the Covenant ship's polished floors (a50, d20): classic's highlight lobe blurred them to 0.49"
+
+["levels/a50/shaders/covenant cor floor"]
+roughness = 0.22
+reason = "the Covenant ship's corridor floors (a50, d20): polished, as covenant plate floor"
+
+["levels/c20/shaders/metal flat generic-copper"]
+roughness = 0.3
+reason = "c20's Library floors and walls: brushed copper-toned metal, glossy rather than blurred to 0.49"
