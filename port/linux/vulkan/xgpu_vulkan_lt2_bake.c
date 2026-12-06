@@ -239,6 +239,10 @@ is as bright a light in every BSP, whatever lamps it has */
 /* (a structure glow's file lamp: its lifted triangle's middle within this
 of the glow's, world units: lt_emitters.c lifts its triangles 0.01) */
 #define LT2_BAKE_GLOW_MATCH 0.05f
+/* a glow's fixture (lt2_bake_glow_fixture): the share of its light thrown
+back onto what it is mounted on, and from how far off it, world units */
+#define LT2_BAKE_GLOW_BACK 0.5f
+#define LT2_BAKE_GLOW_LIFT 0.15f
 #define LT2_BAKE_SUNS 8
 /* (the sky's lights after the suns: 8 words each, lt/lt2_sky_tag.glsl's) */
 #define LT2_BAKE_SKY_AT (4u + LT2_BAKE_SUNS * 16u)
@@ -467,6 +471,11 @@ static struct
 	for, the list, its measure's buffer and submission, each one's drawn
 	emission (rgb) and area as measured, whether measured, the lamp ratio */
 	int remaster;
+	/* a glow's light over what it draws (HALO_LT2_GLOW_EMISSION, else
+	LT2_BAKE_GLOW_EMISSION); its fixture's light: the share of it thrown back
+	onto its mount (HALO_LT2_GLOW_BACK) from this far off it, world units
+	(HALO_LT2_GLOW_LIFT): lt2_bake_glow_fixture */
+	float glow_emission, glow_back, glow_lift;
 	uint64_t glows_made;
 	int glow_count, glows_measured;
 	/* (of them, the self-illuminated triangles first, then the structure's
@@ -605,6 +614,15 @@ static void lt2_bake_settings(void)
 	bake.remaster = !(given && *given && atoi(given) == 0);
 	host_logf(HOST_LOG_INFO, "vulkan: lt2: the Remaster's terms (the glows' light) %s (HALO_LT2_REMASTER)",
 		bake.remaster ? "on" : "off");
+	given = getenv("HALO_LT2_GLOW_EMISSION");
+	bake.glow_emission = given && atof(given) > 0.0 ? (float)atof(given) : LT2_BAKE_GLOW_EMISSION;
+	given = getenv("HALO_LT2_GLOW_BACK");
+	bake.glow_back = given && *given && atof(given) >= 0.0 ? (float)atof(given) : LT2_BAKE_GLOW_BACK;
+	given = getenv("HALO_LT2_GLOW_LIFT");
+	bake.glow_lift = given && atof(given) > 0.0 ? (float)atof(given) : LT2_BAKE_GLOW_LIFT;
+	host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: lit at their drawn radiance x%.3g (HALO_LT2_GLOW_EMISSION), %.3g of "
+		"it thrown back onto their mounts from %.3g wu off (HALO_LT2_GLOW_BACK, HALO_LT2_GLOW_LIFT)",
+		(double)bake.glow_emission, (double)bake.glow_back, (double)bake.glow_lift);
 	given = getenv("HALO_LT2_BAKE_MS");
 	bake.budget_ms = given && atof(given) > 0.0 ? (float)atof(given) : LT2_BAKE_BUDGET_MS;
 	given = getenv("HALO_LT2_BAKE_FRAME_MS");
@@ -1118,11 +1136,11 @@ static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 				"radiance over their drawn radiance, x%.3g to x%.3g; for reference: every glow is lit at its drawn "
 				"radiance x%.3g); %d triangles with no lamp's light (%.1f wu^2) (the Remaster's, %s: "
 				"HALO_LT2_REMASTER)", (double)bake.glow_ratio, shaders, (double)ratios[0], (double)ratios[shaders - 1],
-				(double)LT2_BAKE_GLOW_EMISSION, glows, (double)glow_area, bake.remaster ? "on" : "off");
+				(double)bake.glow_emission, glows, (double)glow_area, bake.remaster ? "on" : "off");
 		else
 			host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: no self-illuminated lamp in the BSP to take a ratio from; its %d "
 				"triangles with no lamp's light lit at their drawn radiance x%.3g", glows,
-				(double)LT2_BAKE_GLOW_EMISSION);
+				(double)bake.glow_emission);
 	}
 	bake.glows_measured = 1;
 	/* (the lamps made again with them, at the next look) */
@@ -1194,7 +1212,7 @@ static void lt2_bake_glows_decide(const struct xgpu_vulkan_lt_emitter *emitters,
 		int match = -1;
 
 		memcpy(&material, &g[11], sizeof(material));
-		scale = LT2_BAKE_GLOW_EMISSION * xgpu_vulkan_lt2_material_emission_scale(material);
+		scale = bake.glow_emission * xgpu_vulkan_lt2_material_emission_scale(material);
 		for (k = 0; k < 3; k++)
 			glow_light[index][k] = glow_drawn[index][k] > 0.0f && isfinite(glow_drawn[index][k]) ?
 				glow_drawn[index][k] * scale : 0.0f;
@@ -1260,8 +1278,87 @@ static void lt2_bake_glows_decide(const struct xgpu_vulkan_lt_emitter *emitters,
 	}
 	host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: %d of %d self-lit triangles (%d self-illuminated, %d additive) lit at "
 		"their drawn radiance x%.3g, luminance x area %.4g; in the place of %d self-illuminated lamps' and %d file "
-		"lamps' (%.4g)", lit, bake.glow_count, bake.glow_senv, bake.glow_still, (double)LT2_BAKE_GLOW_EMISSION, power,
+		"lamps' (%.4g)", lit, bake.glow_count, bake.glow_senv, bake.glow_still, (double)bake.glow_emission, power,
 		outshone_lamps, outshone_files, taken);
+	{
+		/* (the lit glows' shaders that give the most light: each one's light x
+		area and its colour, the light's shares in red, green and blue) */
+		static uint32_t shader[LT2_BAKE_GLOWS_MOST];
+		static double sum[LT2_BAKE_GLOWS_MOST][3];
+		int shaders = 0, best, shown;
+
+		for (index = 0; index < bake.glow_count; index++)
+		{
+			uint32_t material;
+
+			if (!glow_lit[index])
+				continue;
+			memcpy(&material, &glow_list[index][11], sizeof(material));
+			for (k = 0; k < shaders && shader[k] != material; k++)
+				;
+			if (k == shaders)
+			{
+				shader[shaders] = material;
+				sum[shaders][0] = sum[shaders][1] = sum[shaders][2] = 0.0;
+				shaders++;
+			}
+			for (best = 0; best < 3; best++)
+				sum[k][best] += (double)glow_light[index][best] * glow_list[index][7];
+		}
+		for (shown = 0; shown < 8 && shown < shaders; shown++)
+		{
+			double most = -1.0, total;
+			uint32_t keep_shader;
+			double keep[3];
+
+			best = shown;
+			for (k = shown; k < shaders; k++)
+				if (0.2126 * sum[k][0] + 0.7152 * sum[k][1] + 0.0722 * sum[k][2] > most)
+				{
+					most = 0.2126 * sum[k][0] + 0.7152 * sum[k][1] + 0.0722 * sum[k][2];
+					best = k;
+				}
+			keep_shader = shader[shown];
+			memcpy(keep, sum[shown], sizeof(keep));
+			shader[shown] = shader[best];
+			memcpy(sum[shown], sum[best], sizeof(keep));
+			shader[best] = keep_shader;
+			memcpy(sum[best], keep, sizeof(keep));
+			total = sum[shown][0] + sum[shown][1] + sum[shown][2];
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: lit %s: luminance x area %.4g, colour %.2f %.2f %.2f",
+				xgpu_vulkan_lt2_material_name(shader[shown]), most, total > 0.0 ? sum[shown][0] / total : 0.0,
+				total > 0.0 ? sum[shown][1] / total : 0.0, total > 0.0 ? sum[shown][2] / total : 0.0);
+		}
+	}
+}
+
+/* a glow's fixture: a flat light can light nothing in its own plane, so
+alone a glow on a wall leaves its wall dark around it, where a real fixture
+lights its wall through its housing and the air before it. Each lit glow
+also throws a share of its light back onto its mount: its triangle lifted
+off along its facing, turned to face back. (Every self-lit structure
+surface is mounted on the structure: a decal on its wall, or the wall
+itself.) */
+static void lt2_bake_glow_fixture(const float g[16], const float light[3])
+{
+	float c0[3], n[3], length, back[3];
+	int k;
+
+	if (!(bake.glow_back > 0.0f))
+		return;
+	n[0] = g[5] * g[10] - g[6] * g[9];
+	n[1] = g[6] * g[8] - g[4] * g[10];
+	n[2] = g[4] * g[9] - g[5] * g[8];
+	length = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+	if (!(length > 0.0f))
+		return;
+	for (k = 0; k < 3; k++)
+	{
+		c0[k] = g[k] + n[k] / length * bake.glow_lift;
+		back[k] = light[k] * bake.glow_back;
+	}
+	/* (its edges swapped: lit toward its mount) */
+	(void)lt2_bake_triangle(c0, g + 8, g + 4, back);
 }
 
 /* the lamps' words made again from what they come from, their hash; then
@@ -1328,7 +1425,10 @@ static void lt2_bake_lamps_make(void)
 	glows_from = bake.lamp_count;
 	for (index = 0; bake.remaster && bake.glows_measured && index < bake.glow_count; index++)
 		if (glow_lit[index])
+		{
 			(void)lt2_bake_triangle(glow_list[index], glow_list[index] + 4, glow_list[index] + 8, glow_light[index]);
+			lt2_bake_glow_fixture(glow_list[index], glow_light[index]);
+		}
 	marks[1] = bake.lamp_count;
 	lt2_bake_still_lights();
 	marks[2] = bake.lamp_count;
