@@ -11,11 +11,15 @@ Classified:
 - the suns: the list's directional records the lightmap lit directly
   (LIGHTMAP_DIRECT), but the sky's stand-ins (a level lit live: the dome and
   the wide fills, whose light is the sky map's: lt_sky_stand_in);
-- the still lights: the list's point, spot and panel records the game classed
-  still (XGPU_LT_LIGHT_STILL) and the backend has not seen change
-  (SCENE_LIGHT_STILL): kept for the map from the first list that has them,
-  out of view too, until one is seen to change (SCENE_LIGHT_DEMOTED: then it
-  is a changing light, and its box a change for the bake). The bake's;
+- the still lights: the BSP's point, spot and panel lights the game classed
+  still (XGPU_LT_LIGHT_STILL), every one whatever is in view, from its load
+  (the stream's still set: port/linux/game/lt_lights.c's still survey,
+  xgpu_vulkan_lt_still_set), and the fixtures' lights the lightmap holds;
+  kept for the map until one is seen to change in the list
+  (SCENE_LIGHT_DEMOTED: then it is a changing light, and its box a change
+  for the bake). The bake's. (A stream with no still set, a recording made
+  before it: the list's still records, kept from the first list that has
+  them);
 - the changing lights: the dynamic lights' block's rows (the lights the game
   draws this frame, the flashlights among them), each with its list record
   where it has one, but the still ones.
@@ -633,8 +637,52 @@ static int lt2_lightmap_fixture(const struct xgpu_stream_lt_light *light)
 	return (light->id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_FIXTURE && !(light->flags & XGPU_LT_LIGHT_UNSTABLE_ID);
 }
 
-/* the list's still records into the set, its demoted ones out of it (once a
-list) */
+/* a still light (a record of the BSP's still set, or of the list where the
+stream sends no set) into the set where it is not, not demoted, there is
+room and its gel is there (a gel not found yet: the light waits for it,
+never baked without it, and the bake waits for the light) */
+static void lt2_still_add(struct lt2_lights *lights, const struct lt2_lights_input *input,
+	const struct xgpu_stream_lt_light *light)
+{
+	float t[8][4];
+	int gel;
+
+	if ((light->flags & XGPU_LT_LIGHT_UNSTABLE_ID) || lt2_demoted(lights, light->id) ||
+		lt2_still_find(lights, light->id) >= 0 || lights->still_count >= LT2_LIGHTS_STILL_MOST)
+		return;
+	gel = light->gel_slot >= XGPU_LT_GEL_TEXTURE ?
+		lt2_gel(lights, input, (uint32_t)(light->gel_slot - XGPU_LT_GEL_TEXTURE)) : 0;
+	if (gel < 0)
+	{
+		if (input->gel_found && !input->gel_found(input->context, (uint32_t)(light->gel_slot - XGPU_LT_GEL_TEXTURE)))
+			lights->still_waiting++;
+		return;
+	}
+	lt2_from_record(light, gel, input->cookie_width, LT2_LIGHT_STILL, t);
+	memcpy(lights->rows[LT2_LIGHT_ROW_STILL + lights->still_count], t, sizeof(t));
+	memcpy(lights->still_ids[lights->still_count], light->id, sizeof(light->id));
+	lights->still_count++;
+	lt2_changed_light(lights, (const float (*)[4])t);
+}
+
+/* whether a record is one the still set takes: a point, spot or panel the
+game classed still, or a fixture's light the lightmap holds
+(lt2_lightmap_fixture) */
+static int lt2_still_kind(const struct xgpu_stream_lt_light *light, uint32_t bits, int from_set)
+{
+	if (light->kind != XGPU_LT_LIGHT_POINT && light->kind != XGPU_LT_LIGHT_SPOT && light->kind != XGPU_LT_LIGHT_PANEL)
+		return 0;
+	return (from_set ? (light->flags & XGPU_LT_LIGHT_STILL) != 0 : (bits & SCENE_LIGHT_STILL) != 0) ||
+		lt2_lightmap_fixture(light);
+}
+
+/* the still set (once a list): the BSP's still lights, every one whatever is
+in view (input->still_set: lt_lights.c's still survey), so that the set, and
+the bake's key, are the BSP's from its load, not what the player has looked
+at (lights first seen began a bake under way again, or baked their boxes
+again in play); a light of the list seen to change (demoted, a fixture's
+power or place) out of it for the map. A stream that sends no set (a
+recording made before it): the list's still records, as they are drawn */
 static void lt2_still_take(struct lt2_lights *lights, const struct lt2_lights_input *input)
 {
 	int index, fresh = input->listed > 0, forget = input->emitters_new;
@@ -656,6 +704,7 @@ static void lt2_still_take(struct lt2_lights *lights, const struct lt2_lights_in
 	}
 	if (forget || (fresh && input->cut && lights->list_seen))
 		lt2_lights_forget(lights);
+	/* (the list's lights seen to change: out of the set) */
 	for (index = 0; index < input->listed; index++)
 	{
 		const struct xgpu_stream_lt_light *light = &input->list[index];
@@ -665,54 +714,55 @@ static void lt2_still_take(struct lt2_lights *lights, const struct lt2_lights_in
 		if (light->kind != XGPU_LT_LIGHT_POINT && light->kind != XGPU_LT_LIGHT_SPOT &&
 			light->kind != XGPU_LT_LIGHT_PANEL)
 			continue;
-		if (bits & SCENE_LIGHT_DEMOTED)
+		if ((bits & SCENE_LIGHT_DEMOTED) ||
+			(!(bits & SCENE_LIGHT_STILL) && lt2_lightmap_fixture(light) && (bits & (SCENE_LIGHT_POWER | SCENE_LIGHT_PLACE))))
 		{
 			lt2_demote(lights, light->id);
 			at = lt2_still_find(lights, light->id);
 			if (at >= 0)
 				lt2_still_remove(lights, at);
-			continue;
 		}
-		/* (a fixture's light the lightmap holds, the game's class aside:
-		lt2_lightmap_fixture) */
-		if (!(bits & SCENE_LIGHT_STILL) && lt2_lightmap_fixture(light))
+	}
+	if (!input->still_set_sent)
+	{
+		for (index = 0; index < input->listed; index++)
 		{
-			at = lt2_still_find(lights, light->id);
-			if (bits & (SCENE_LIGHT_POWER | SCENE_LIGHT_PLACE))
-			{
-				lt2_demote(lights, light->id);
-				if (at >= 0)
-					lt2_still_remove(lights, at);
-				continue;
-			}
-			if (lt2_demoted(lights, light->id))
-				continue;
+			if (lt2_still_kind(&input->list[index], input->bits[index], 0))
+				lt2_still_add(lights, input, &input->list[index]);
 		}
-		else if (!(bits & SCENE_LIGHT_STILL))
-			continue;
-		if ((light->flags & XGPU_LT_LIGHT_UNSTABLE_ID) || lt2_still_find(lights, light->id) >= 0 ||
-			lights->still_count >= LT2_LIGHTS_STILL_MOST)
-			continue;
+		return;
+	}
+	/* (the BSP's set not whole yet: the bake waits for it) */
+	if (!input->still_set)
+	{
+		lights->still_waiting++;
+		return;
+	}
+	/* (another set: a new BSP's, or one whose objects a script made or took
+	away in play (d20's BSP 3 takes 12 ceiling lights away as its play
+	begins, after the loading screen lets go): what is not in it let go of,
+	its boxes the bake's to make again; what came taken below) */
+	if (input->still_set_version != lights->still_set_version)
+	{
+		lights->still_set_version = input->still_set_version;
+		for (index = lights->still_count - 1; index >= 0; index--)
 		{
-			float t[8][4];
-			int gel = light->gel_slot >= XGPU_LT_GEL_TEXTURE ?
-				lt2_gel(lights, input, (uint32_t)(light->gel_slot - XGPU_LT_GEL_TEXTURE)) : 0;
+			int other;
 
-			/* (a gel not found yet: the light waits for it, never baked
-			without it, and the bake waits for the light) */
-			if (gel < 0)
+			for (other = 0; other < input->still_set_count; other++)
 			{
-				if (input->gel_found && !input->gel_found(input->context,
-					(uint32_t)(light->gel_slot - XGPU_LT_GEL_TEXTURE)))
-					lights->still_waiting++;
-				continue;
+				if (input->still_set[other].id[0] == lights->still_ids[index][0] &&
+					input->still_set[other].id[1] == lights->still_ids[index][1])
+					break;
 			}
-			lt2_from_record(light, gel, input->cookie_width, LT2_LIGHT_STILL, t);
-			memcpy(lights->rows[LT2_LIGHT_ROW_STILL + lights->still_count], t, sizeof(t));
-			memcpy(lights->still_ids[lights->still_count], light->id, sizeof(light->id));
-			lights->still_count++;
-			lt2_changed_light(lights, (const float (*)[4])t);
+			if (other == input->still_set_count)
+				lt2_still_remove(lights, index);
 		}
+	}
+	for (index = 0; index < input->still_set_count; index++)
+	{
+		if (lt2_still_kind(&input->still_set[index], 0u, 1))
+			lt2_still_add(lights, input, &input->still_set[index]);
 	}
 }
 
@@ -795,8 +845,10 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 			const struct xgpu_stream_lt_light *r = &input->list[record];
 			int gel = 0;
 
-			/* (still: the bake's) */
-			if (input->bits && (input->bits[record] & SCENE_LIGHT_STILL))
+			/* (still: the bake's, where its still set has it; one it has not,
+			whose gel is not there yet or past the set's room, lit as a
+			changing light meanwhile) */
+			if (input->bits && (input->bits[record] & SCENE_LIGHT_STILL) && lt2_still_find(lights, r->id) >= 0)
 				continue;
 			if (r->gel_slot >= XGPU_LT_GEL_TEXTURE)
 				gel = lt2_gel(lights, input, (uint32_t)(r->gel_slot - XGPU_LT_GEL_TEXTURE));

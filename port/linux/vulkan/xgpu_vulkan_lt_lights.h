@@ -66,6 +66,14 @@ struct xgpu_vulkan_lt_object_lamp
 };
 const struct xgpu_vulkan_lt_object_lamp *xgpu_vulkan_lt_object_lamps(int window, int *count);
 
+/* the BSP's still lights, every one whatever is in view (xgpu_stream.h's
+XGPU_LT_LIGHT_STILL_SET and the records flagged XGPU_LT_LIGHT_SURVEYED:
+port/linux/game/lt_lights.c's still survey), once the set is whole: count of
+them, and its number (counted up each time a set is made whole); NULL, count
+0, while it is not. *sent: whether the stream has sent such a set (a
+recording made before them has none) */
+const struct xgpu_stream_lt_light *xgpu_vulkan_lt_still_set(int *count, int *version, int *sent);
+
 /* the window's last list's BSP default lighting (xgpu_stream.h's XGPU_LT
 _LIGHT_DEFAULT_LIGHTING): its ambient, its two distant lights' colours and
 the directions their light travels, as the tag stores them (display-encoded,

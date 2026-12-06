@@ -62,6 +62,17 @@ static struct xgpu_stream_lt_light *record(int index, int kind, float x, float y
 	return light;
 }
 
+/* whether the still set holds an id */
+static int still_has(const uint32_t id[2])
+{
+	int index;
+
+	for (index = 0; index < lights.still_count; index++)
+		if (lights.still_ids[index][0] == id[0] && lights.still_ids[index][1] == id[1])
+			return 1;
+	return 0;
+}
+
 /* the block's row of a record (its place and 1 / range) */
 static void row_of(int row, const struct xgpu_stream_lt_light *light)
 {
@@ -489,6 +500,83 @@ int main(void)
 	input_make(&input, 1, 1, 22);
 	lt2_lights_frame(&lights, &input);
 	CHECK(lights.still_count == 0);
+
+	/* the BSP's still set (the stream's, lt_lights.c's still survey): every
+	still light from the set whatever the list has, none before the set is
+	whole (the bake waits); a light of the list seen to change let go of; a
+	still light listed but not in the set (its gel not there) a changing
+	light; another set: what came taken, what went let go of */
+	{
+		static struct xgpu_stream_lt_light set[4];
+		uint32_t list_id_2002[2];
+		int k;
+
+		lt2_lights_reset(&lights);
+		for (k = 0; k < 4; k++)
+		{
+			set[k] = *record(k, XGPU_LT_LIGHT_POINT, (float)(10 * k), 0, 2, 5);
+			set[k].id[0] = 2000u + (uint32_t)k;
+			set[k].flags = XGPU_LT_LIGHT_STILL;
+		}
+		/* (a fixture's light the lightmap holds, not classed still) */
+		set[3].flags = 0;
+		set[3].id[1] = (uint32_t)XGPU_LT_LIGHT_SOURCE_FIXTURE << 24 | 1u;
+		/* (the set not whole yet: none taken, the bake waits) */
+		record(0, XGPU_LT_LIGHT_POINT, 0, 0, 2, 5)->id[0] = 2000u;
+		list[0].flags = XGPU_LT_LIGHT_STILL;
+		bits[0] = SCENE_LIGHT_NEW | SCENE_LIGHT_STILL;
+		row_of(0, &list[0]);
+		input_make(&input, 1, 1, 30);
+		input.still_set_sent = 1;
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.still_count == 0 && lights.still_waiting > 0);
+		CHECK(lights.changing == 1);
+		/* (whole: all four, the one in view no changing light) */
+		input_make(&input, 1, 1, 31);
+		input.still_set_sent = 1;
+		input.still_set = set;
+		input.still_set_count = 4;
+		input.still_set_version = 1;
+		bits[0] = SCENE_LIGHT_STILL;
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.still_count == 4 && lights.still_waiting == 0);
+		CHECK(lights.changing == 0);
+		/* (the same set again, the list empty: kept) */
+		input_make(&input, 0, 0, 32);
+		input.still_set_sent = 1;
+		input.still_set = set;
+		input.still_set_count = 4;
+		input.still_set_version = 1;
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.still_count == 4);
+		/* (the light in view seen to change: let go of for the map, a
+		changing light) */
+		bits[0] = SCENE_LIGHT_DEMOTED | SCENE_LIGHT_POWER;
+		list[0].power[0] = 2.0f;
+		input_make(&input, 1, 1, 33);
+		input.still_set_sent = 1;
+		input.still_set = set;
+		input.still_set_count = 4;
+		input.still_set_version = 1;
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.still_count == 3 && !still_has(set[0].id));
+		CHECK(lights.changing == 1);
+		/* (another set, set[2]'s object gone and a light come: the gone one
+		let go of, the new one taken; the demoted kept out) */
+		list_id_2002[0] = set[2].id[0];
+		list_id_2002[1] = set[2].id[1];
+		set[2] = set[3];
+		set[3] = *record(5, XGPU_LT_LIGHT_POINT, 50, 0, 2, 5);
+		set[3].id[0] = 2009u;
+		set[3].flags = XGPU_LT_LIGHT_STILL;
+		input_make(&input, 0, 0, 34);
+		input.still_set_sent = 1;
+		input.still_set = set;
+		input.still_set_count = 4;
+		input.still_set_version = 2;
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.still_count == 3 && !still_has(set[0].id) && still_has(set[3].id) && !still_has(list_id_2002));
+	}
 
 	if (failures)
 		printf("%d failures\n", failures);

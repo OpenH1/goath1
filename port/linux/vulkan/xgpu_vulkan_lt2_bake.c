@@ -195,8 +195,10 @@ sheets (b30's waves, a30's waterfalls) left out of the scene, so they cast
 no shadow (world_rt_game.c's material_transmission). 15: an alpha-tested
 surface's map tested at its finest level where a ray meets it, not at the
 texel's footprint (lt/lt2_bake.glsl's lt2_bake_candidate): the Covenant's
-grates let their circuits' light through */
-#define LT2_BAKE_VERSION 15u
+grates let their circuits' light through. 16: the still lights every one of
+the BSP's from its load, whatever is in view (lt_lights.c's still survey), so
+a key is the BSP's lights, not a view's */
+#define LT2_BAKE_VERSION 16u
 /* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's) */
 #define LT2_BAKE_TEXEL_BYTES 96u
 /* the words of lt/lt2_bake_alpha.comp's scratch past a lattice of texels
@@ -458,6 +460,10 @@ static struct
 	uint64_t hold_began, hold_moved;
 	double hold_done;
 	uint64_t hold_dropped, hold_said, hold_asked;
+	/* (the hold answered whole since it began: a BSP switched to ends its
+	wait at that answer, its frames shown from the next; xgpu_vulkan_lt2_
+	bake_holding) */
+	int hold_whole;
 	/* (letting go: the hold's end decided, its answer held until lt2's light
 	is whole again (lt2_bake_hold_light); when it was last asked; since when
 	the light has been waited for (0 not)) */
@@ -1597,10 +1603,16 @@ static void lt2_bake_boxes(void)
 
 	if (!bake.boxes_count && !bake.boxes_all)
 		return;
+	/* (a whole bake again, as a new lattice's: its key the lights it bakes,
+	its file read where there is one. It was the key of the lights the bake
+	began with, so a set changed in play wrote its bake under the load's
+	key, and the next load read it as the load's; and a change that comes
+	at each play (d20's BSP 3's lights a script takes away as its play
+	begins) is now read from its file the next time, not baked again) */
 	if (bake.boxes_all)
 	{
 		bake.boxes_all = bake.boxes_count = 0;
-		lt2_bake_start(0);
+		lt2_bake_full();
 		return;
 	}
 	list = malloc(sizeof(uint32_t) * bake.count);
@@ -1612,7 +1624,7 @@ static void lt2_bake_boxes(void)
 	if (found > bake.count / 3u)
 	{
 		free(list);
-		lt2_bake_start(0);
+		lt2_bake_full();
 		return;
 	}
 	if (found)
@@ -2472,8 +2484,12 @@ int xgpu_vulkan_lt2_bake_holding(void)
 {
 	/* (and only until the bake is whole: then every lane again, so that the
 	light is whole before the hold lets go, lt2_bake_hold_light) */
+	/* (nor once it has answered whole: a BSP switched to ends its wait at
+	that answer and its next frame is shown, whatever comes after it (d20's
+	BSP 3's lights a script takes away as its play begins: its bake begun
+	again a frame later, a held frame shown, its light left out) */
 	return bake.holding && bake.hold_asked && lt2_bake_now() - bake.hold_asked < 250000000ull &&
-		!xgpu_vulkan_lt2_bake_settled();
+		!bake.hold_whole && !xgpu_vulkan_lt2_bake_settled();
 }
 
 /* the share of the bake under way made (0 to 1; 1 whole, though it may not
@@ -2606,6 +2622,7 @@ uint32_t xgpu_vulkan_lt2_bake_hold(int screen)
 	if (!bake.holding)
 	{
 		bake.holding = 1;
+		bake.hold_whole = 0;
 		bake.hold_said = 0;
 		bake.hold_began = bake.hold_moved = now;
 		bake.hold_done = done;
@@ -2640,6 +2657,8 @@ uint32_t xgpu_vulkan_lt2_bake_hold(int screen)
 	}
 	permille = (uint32_t)(done * 1000.0);
 	seconds = left < 65535.0 ? (uint32_t)(left + 0.5) : 65535u;
+	if (kind == XGPU_STREAM_BAKE_HOLD_WHOLE)
+		bake.hold_whole = 1;
 	return XGPU_STREAM_BAKE_HOLD_HELD | kind | (permille > 1000u ? 1000u : permille) |
 		(seconds << XGPU_STREAM_BAKE_HOLD_SECONDS_SHIFT);
 }

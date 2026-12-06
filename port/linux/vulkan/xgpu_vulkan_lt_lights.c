@@ -11,7 +11,11 @@ The level's static light sources' triangles ride in the lists as records of
 kind XGPU_LT_LIGHT_EMITTER, a share of them a frame (port/linux/game/
 lt_emitters.c): taken out of the list here and gathered by their set's
 generation into one set, whole once every triangle has come
-(xgpu_vulkan_lt_emitters).
+(xgpu_vulkan_lt_emitters). So do the BSP's still lights, every one whatever is
+in view (port/linux/game/lt_lights.c's still survey): a record of kind
+XGPU_LT_LIGHT_STILL_SET, then its share of the set, flagged
+XGPU_LT_LIGHT_SURVEYED, gathered so too (xgpu_vulkan_lt_still_set), which lt2's
+bake takes its still lights from.
 
 Each window's list is also compared with its last, light by light by id
 (#1699: xgpu_vulkan_lt_light_changes): new, its power or colour changed, its
@@ -76,7 +80,81 @@ static struct
 	objects' glows, xgpu_vulkan_lt_object_lamps) */
 	struct xgpu_vulkan_lt_object_lamp lamps[4][XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM];
 	int lamp_counts[4];
+	/* the BSP's still set: its generation and size (still_sent: any
+	received), each light (had: come), how many have come, whether whole,
+	its number (counted up each time a set is whole); the share being read
+	(its next index, how many of it are left) */
+	uint32_t still_generation;
+	int still_sent, still_count, still_had_count, still_whole, still_version, still_next, still_left;
+	struct xgpu_stream_lt_light still_set[XGPU_STREAM_LT_STILL_MAXIMUM];
+	unsigned char still_had[XGPU_STREAM_LT_STILL_MAXIMUM];
 } lt_lights;
+
+/* a share of the BSP's still set begun (a new generation or size starts the
+set again; a set of none is whole) */
+static void lt_still_head(const struct xgpu_stream_lt_light *head)
+{
+	uint32_t generation = head->id[1] & 0xffffffu;
+	int count = (int)head->object;
+
+	lt_lights.still_left = 0;
+	if (count < 0 || count > XGPU_STREAM_LT_STILL_MAXIMUM || head->id[0] > (uint32_t)count ||
+		head->owner > (uint32_t)count)
+		return;
+	lt_lights.still_sent = 1;
+	if (generation != lt_lights.still_generation || count != lt_lights.still_count)
+	{
+		lt_lights.still_generation = generation;
+		lt_lights.still_count = count;
+		lt_lights.still_had_count = 0;
+		lt_lights.still_whole = 0;
+		memset(lt_lights.still_had, 0, sizeof(lt_lights.still_had));
+		if (!count)
+		{
+			lt_lights.still_whole = 1;
+			lt_lights.still_version++;
+			host_logf(HOST_LOG_INFO, "vulkan: light transport: the BSP's still lights received (none)");
+		}
+	}
+	lt_lights.still_next = (int)head->id[0];
+	lt_lights.still_left = (int)head->owner;
+}
+
+/* one of the share's lights into the set */
+static void lt_still_take(const struct xgpu_stream_lt_light *light)
+{
+	int index = lt_lights.still_next;
+
+	if (lt_lights.still_left <= 0 || index < 0 || index >= lt_lights.still_count)
+		return;
+	lt_lights.still_left--;
+	lt_lights.still_next = index + 1 < lt_lights.still_count ? index + 1 : 0;
+	lt_lights.still_set[index] = *light;
+	lt_lights.still_set[index].flags &= ~(uint32_t)XGPU_LT_LIGHT_SURVEYED;
+	if (lt_lights.still_had[index])
+		return;
+	lt_lights.still_had[index] = 1;
+	if (++lt_lights.still_had_count == lt_lights.still_count)
+	{
+		lt_lights.still_whole = 1;
+		lt_lights.still_version++;
+		host_logf(HOST_LOG_INFO, "vulkan: light transport: the BSP's still lights received (%d, generation %06x)",
+			lt_lights.still_count, lt_lights.still_generation);
+	}
+}
+
+const struct xgpu_stream_lt_light *xgpu_vulkan_lt_still_set(int *count, int *version, int *sent)
+{
+	*sent = lt_lights.on && lt_lights.still_sent;
+	*version = lt_lights.still_version;
+	if (!lt_lights.on || !lt_lights.still_whole)
+	{
+		*count = 0;
+		return NULL;
+	}
+	*count = lt_lights.still_count;
+	return lt_lights.still_set;
+}
 
 /* a light source's triangle into the set (a new generation starts it again) */
 static void lt_emitter_take(const struct xgpu_stream_lt_light *light)
@@ -343,6 +421,11 @@ void xgpu_vulkan_lt_lights_take(const struct xgpu_stream_lt_light *lights, uint3
 		{
 			if (in[index].kind == XGPU_LT_LIGHT_EMITTER)
 				lt_emitter_take(&in[index]);
+			/* (the BSP's still lights: their set, not the list's) */
+			else if (in[index].kind == XGPU_LT_LIGHT_STILL_SET)
+				lt_still_head(&in[index]);
+			else if (in[index].flags & XGPU_LT_LIGHT_SURVEYED)
+				lt_still_take(&in[index]);
 			else if (in[index].kind == XGPU_LT_LIGHT_DEFAULT_LIGHTING)
 			{
 				lt_lights.default_lighting[window] = in[index];
