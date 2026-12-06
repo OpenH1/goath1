@@ -55,7 +55,14 @@ enum
 	there is no bake (xgpu_vulkan_lt_lights.c's xgpu_vulkan_lt_default
 	_lighting) */
 	XGPU_LT_LIGHT_DEFAULT_LIGHTING,
+	/* a share of the BSP's still lights (lt_lights.c's still survey), not a
+	light of the list: id[1] the set's generation, object its size, id[0]
+	the share's first index, owner the share's count; its records follow
+	it, flagged XGPU_LT_LIGHT_SURVEYED */
+	XGPU_LT_LIGHT_STILL_SET,
 };
+/* the most lights the BSP's still set has (lt_lights.c's still survey) */
+#define XGPU_STREAM_LT_STILL_MAXIMUM 512
 /* an XGPU_LT_LIGHT_OBJECT_EMITTER record's flags (xgpu_stream.h's): an
 additive part drawn from both sides, which glows toward both */
 #define XGPU_LT_LAMP_TWO_SIDED 1u
@@ -98,6 +105,9 @@ enum
 	/* (xgpu_stream.h's: its emitter is the glowing thing itself, a sphere of
 	emitter_radius: a projectile's, a powerup's) */
 	XGPU_LT_LIGHT_GLOWING_EMITTER = 1 << 19,
+	/* (xgpu_stream.h's: one of the BSP's still lights, after an
+	XGPU_LT_LIGHT_STILL_SET record, not a light of the list) */
+	XGPU_LT_LIGHT_SURVEYED = 1 << 20,
 };
 
 /* an id's source (its high word's top byte; dynamic_lights.c's keys, as
@@ -111,6 +121,7 @@ enum
 	XGPU_LT_LIGHT_SOURCE_FRAME = 7,     /* low word: the light's place this frame (UNSTABLE_ID) */
 	XGPU_LT_LIGHT_SOURCE_EMITTER = 8,   /* an EMITTER's (its high word's low 24 bits the set's generation) */
 	XGPU_LT_LIGHT_SOURCE_FIXTURE = 9,   /* a light fixture's (dynamic_lights.c): low word its object's handle */
+	XGPU_LT_LIGHT_SOURCE_STILL_SET = 10, /* a STILL_SET record's (its high word's low 24 bits the set's generation) */
 };
 
 /* a gel_slot from here on: the gel's cube map, the ray-traced scene's

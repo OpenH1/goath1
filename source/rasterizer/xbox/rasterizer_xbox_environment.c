@@ -1320,13 +1320,30 @@ boolean rasterizer_environment_port_gel(
 	void const **attenuation)
 {
 	struct rasterizer_light_submit_parameters *light;
-	struct point_light_gel_parameters const *parameters;
-	real_matrix4x3 gel_rotation;
-	real yaw, pitch, roll;
 
 	if (light_index < 0 || light_index >= rasterizer_lights.light_count)
 		return FALSE;
 	light = &rasterizer_lights.lights[light_index];
+	if (!rasterizer_environment_port_gel_frame(light, forward, up, left))
+		return FALSE;
+	if (gel || attenuation)
+		rasterizer_environment_port_gel_textures(light->definition->gel.map.index, gel, attenuation);
+	return TRUE;
+}
+
+/* port: ... the gel frame of a light as submitted (rasterizer_environment_
+port_gel's; port/linux/game/lt_lights.c's still survey, of a light not
+submitted this frame); FALSE where it has no gel */
+boolean rasterizer_environment_port_gel_frame(
+	struct rasterizer_light_submit_parameters const *light,
+	real_vector3d *forward,
+	real_vector3d *up,
+	real_vector3d *left)
+{
+	struct point_light_gel_parameters const *parameters;
+	real_matrix4x3 gel_rotation;
+	real yaw, pitch, roll;
+
 	if (!light->definition || light->definition->gel.map.index == NONE)
 		return FALSE;
 	parameters = &light->definition->gel;
@@ -1341,9 +1358,26 @@ boolean rasterizer_environment_port_gel(
 	matrix4x3_transform_normal(&gel_rotation, &light->up, up);
 	cross_product3d(forward, up, left);
 	normalize3d(left);
-	if (gel || attenuation)
-		rasterizer_environment_port_gel_textures(parameters->map.index, gel, attenuation);
 	return TRUE;
+}
+
+/* port: ... whether a light definition's gel turns as the game's time goes
+(a yaw, pitch or roll of a period by a periodic function that is not one
+of the constant ones, one and zero: periodic_functions.c's first two), so
+that the light is not still (port/linux/game/lt_lights.c's lt_light_still) */
+#define PORT_GEL_CONSTANT_FUNCTIONS 2
+boolean rasterizer_environment_port_gel_turns(
+	void const *light_definition)
+{
+	struct point_light_definition const *definition = light_definition;
+	struct point_light_gel_parameters const *parameters;
+
+	if (!definition || definition->gel.map.index == NONE)
+		return FALSE;
+	parameters = &definition->gel;
+	return (parameters->yaw_period > 0.0f && parameters->yaw_function >= PORT_GEL_CONSTANT_FUNCTIONS) ||
+		(parameters->pitch_period > 0.0f && parameters->pitch_function >= PORT_GEL_CONSTANT_FUNCTIONS) ||
+		(parameters->roll_period > 0.0f && parameters->roll_function >= PORT_GEL_CONSTANT_FUNCTIONS);
 }
 
 /* port: ... a gel's texture (its bitmap group, its first) and the distance

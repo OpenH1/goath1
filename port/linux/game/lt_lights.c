@@ -753,20 +753,28 @@ static void lt_gather_default(struct lt_inputs *in)
 /* (object_lights.c) whether a light's colour and power change only with its
 object, and that object */
 boolean light_port_constant(long light_index, long *object_index);
+/* (object_lights.c) the rasterizer light the game would submit for a constant
+light, in view or not, and its enhanced lights' flags and cone */
+boolean light_port_still_submit(long light_index, struct rasterizer_light_submit_parameters *parameters, long *flags,
+	real *cone_scale, real *cone_offset);
 
 /* whether a light of the frame's can never change its power, colour or
 place (#1699; lt_lights_inputs.h's still): one the game's light datum is
 (a game light, a copy of one on another marker, a fixture's light datum),
 constant (attached, no function or change colour drives it:
 light_port_constant) on an object that never moves (world_rt_source_still:
-its marker's place fixed); a fixture's attachment that has no datum
-(dynamic_lights.c's datumless: its tag's colour and intensity) on such an
-object. Not the port's own lights (light_sources.c's), nor one with no id.
-A hint: the backend demotes one it sees change (xgpu_vulkan_lt_lights.c) */
-static unsigned int lt_light_still(unsigned int source, unsigned long long key)
+its marker's place fixed), whose gel (its tag's: definition, NULL none)
+does not turn (rasterizer_environment_port_gel_turns: an alarm's beams
+sweep); a fixture's attachment that has no datum (dynamic_lights.c's
+datumless: its tag's colour and intensity) on such an object. Not the
+port's own lights (light_sources.c's), nor one with no id. A hint: the
+backend demotes one it sees change (xgpu_vulkan_lt_lights.c) */
+static unsigned int lt_light_still(unsigned int source, unsigned long long key, void const *definition)
 {
 	long light = (long)(key & 0xffffffffull), object = NONE;
 
+	if (definition && rasterizer_environment_port_gel_turns(definition))
+		return 0;
 	switch (source)
 	{
 	case XGPU_LT_LIGHT_SOURCE_GAME:
@@ -782,6 +790,92 @@ static unsigned int lt_light_still(unsigned int source, unsigned long long key)
 	default:
 		return 0;
 	}
+}
+
+/* one light's inputs: the light as drawn (light), its key, object, owner
+and baked, and the rasterizer's light it is (drawn: the game's lights;
+NULL none), and what its tag, its datum, the gel pass and its object say
+of it. The frame's lights (lt_gather_lights) and the still survey's, of
+lights not drawn this frame (lt_still_survey), alike */
+static void lt_gather_one(struct lt_input_light *out, struct halo_dynamic_light const *light, unsigned long long key,
+	long object_index, unsigned long owner, unsigned char baked,
+	struct rasterizer_light_submit_parameters const *drawn)
+{
+	unsigned int source = (unsigned int)(key >> 56);
+	long carrier = object_index != NONE ? object_index : (source == 2 || source == 3) ? (long)(key & 0xffffffffull) :
+		NONE;
+	real_vector3d forward, up, left;
+
+	memset(out, 0, sizeof(*out));
+	memcpy(out->position, light->position, sizeof(out->position));
+	memcpy(out->axis, light->axis, sizeof(out->axis));
+	out->radius = light->radius;
+	memcpy(out->color, light->color, sizeof(out->color));
+	out->flags = (unsigned int)light->flags;
+	out->cone_scale = light->cone_scale;
+	out->cone_offset = light->cone_offset;
+	out->key[0] = (unsigned int)(key & 0xffffffffull);
+	out->key[1] = (unsigned int)(key >> 32);
+	out->object = (int)object_index;
+	out->owner = (unsigned int)owner;
+	out->baked = baked != 0;
+	out->gel_index = NONE;
+	if (drawn)
+	{
+		struct lt_light_definition const *definition =
+			(struct lt_light_definition const *)(void const *)drawn->definition;
+
+		out->has_drawn = TRUE;
+		out->drawn_up[0] = drawn->up.i;
+		out->drawn_up[1] = drawn->up.j;
+		out->drawn_up[2] = drawn->up.k;
+		if (definition)
+		{
+			out->has_definition = TRUE;
+			out->falloff_cosine = definition->runtime_cosine_falloff_angle;
+			out->cutoff_cosine = definition->runtime_cosine_cutoff_angle;
+			out->definition_flags = (unsigned int)definition->flags;
+			out->gel_index = (int)definition->gel_map.index;
+			out->specular_radius_multiplier = definition->specular_radius_multiplier;
+			out->gel_texture_slot = world_rt_gel_slot(out->gel_index);
+		}
+	}
+	if (source == XGPU_LT_LIGHT_SOURCE_GAME && light_data)
+	{
+		struct lt_light_datum const *datum = datum_try_and_get(light_data, (long)out->key[0]);
+
+		out->first_person = datum && TEST_FLAG(datum->flags, LT_LIGHT_DATUM_FIRST_PERSON_BIT);
+	}
+	if (drawn && rasterizer_environment_port_gel_frame(drawn, &forward, &up, &left))
+	{
+		real_point3d lamp;
+
+		out->has_gel = TRUE;
+		memcpy(out->gel_forward, &forward, sizeof(out->gel_forward));
+		memcpy(out->gel_up, &up, sizeof(out->gel_up));
+		memcpy(out->gel_left, &left, sizeof(out->gel_left));
+		if ((light->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT) && object_index != NONE &&
+			first_person_weapon_flashlight_lamp(object_index, &lamp))
+		{
+			out->has_lamp = TRUE;
+			memcpy(out->lamp, &lamp, sizeof(out->lamp));
+		}
+	}
+	if (carrier != NONE)
+	{
+		struct object_datum const *object = (struct object_datum const *)object_try_and_get(carrier);
+
+		out->carrier_exists = object != NULL;
+		out->carrier_projectile = object && object->object.type == _object_type_projectile;
+		/* (the carrier's own instances, dynamic_lights_owner's) */
+		out->carrier_owner = object ? (unsigned int)world_rt_owner(world_proxies_source_rays_object(carrier)) : 0;
+		/* (a projectile's light: the projectile is what glows, its
+		bounding sphere; so a powerup's own light (light_sources.c's),
+		its powerup glowing whole) */
+		if (out->carrier_projectile || (source == 2 && object && object->object.type == _object_type_equipment))
+			out->visible_radius = object->object.bounding_sphere_radius;
+	}
+	out->still = lt_light_still(source, key, drawn ? (void const *)drawn->definition : NULL);
 }
 
 /* the lights' part: each light as drawn and what its rasterizer light, its
@@ -802,87 +896,248 @@ static void lt_gather_lights(struct lt_inputs *in, struct lt_input_light *out_li
 	}
 	for (index = 0; index < count; index++)
 	{
-		struct halo_dynamic_light const *light = &lights[index];
-		struct lt_input_light *out = &out_lights[index];
-		unsigned long long key = keys[index];
-		unsigned int source = (unsigned int)(key >> 56);
-		long carrier = objects[index] != NONE ? objects[index] : (source == 2 || source == 3) ? (long)(key & 0xffffffffull) :
-			NONE;
-		real_vector3d forward, up, left;
-
-		memset(out, 0, sizeof(*out));
-		memcpy(out->position, light->position, sizeof(out->position));
-		memcpy(out->axis, light->axis, sizeof(out->axis));
-		out->radius = light->radius;
-		memcpy(out->color, light->color, sizeof(out->color));
-		out->flags = (unsigned int)light->flags;
-		out->cone_scale = light->cone_scale;
-		out->cone_offset = light->cone_offset;
-		out->key[0] = (unsigned int)(key & 0xffffffffull);
-		out->key[1] = (unsigned int)(key >> 32);
-		out->object = (int)objects[index];
-		out->owner = (unsigned int)owners[index];
-		out->baked = baked[index] != 0;
-		out->gel_index = NONE;
-		if (index < rasterizer_lights.light_count)
-		{
-			struct rasterizer_light_submit_parameters const *drawn = &rasterizer_lights.lights[index];
-			struct lt_light_definition const *definition =
-				(struct lt_light_definition const *)(void const *)drawn->definition;
-
-			out->has_drawn = TRUE;
-			out->drawn_up[0] = drawn->up.i;
-			out->drawn_up[1] = drawn->up.j;
-			out->drawn_up[2] = drawn->up.k;
-			if (definition)
-			{
-				out->has_definition = TRUE;
-				out->falloff_cosine = definition->runtime_cosine_falloff_angle;
-				out->cutoff_cosine = definition->runtime_cosine_cutoff_angle;
-				out->definition_flags = (unsigned int)definition->flags;
-				out->gel_index = (int)definition->gel_map.index;
-				out->specular_radius_multiplier = definition->specular_radius_multiplier;
-				out->gel_texture_slot = world_rt_gel_slot(out->gel_index);
-			}
-		}
-		if (source == XGPU_LT_LIGHT_SOURCE_GAME && light_data)
-		{
-			struct lt_light_datum const *datum = datum_try_and_get(light_data, (long)out->key[0]);
-
-			out->first_person = datum && TEST_FLAG(datum->flags, LT_LIGHT_DATUM_FIRST_PERSON_BIT);
-		}
-		if (index < game_count && rasterizer_environment_port_gel(index, &forward, &up, &left, NULL, NULL))
-		{
-			real_point3d lamp;
-
-			out->has_gel = TRUE;
-			memcpy(out->gel_forward, &forward, sizeof(out->gel_forward));
-			memcpy(out->gel_up, &up, sizeof(out->gel_up));
-			memcpy(out->gel_left, &left, sizeof(out->gel_left));
-			if ((light->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT) && objects[index] != NONE &&
-				first_person_weapon_flashlight_lamp(objects[index], &lamp))
-			{
-				out->has_lamp = TRUE;
-				memcpy(out->lamp, &lamp, sizeof(out->lamp));
-			}
-		}
-		if (carrier != NONE)
-		{
-			struct object_datum const *object = (struct object_datum const *)object_try_and_get(carrier);
-
-			out->carrier_exists = object != NULL;
-			out->carrier_projectile = object && object->object.type == _object_type_projectile;
-			/* (the carrier's own instances, dynamic_lights_owner's) */
-			out->carrier_owner = object ? (unsigned int)world_rt_owner(world_proxies_source_rays_object(carrier)) : 0;
-			/* (a projectile's light: the projectile is what glows, its
-			bounding sphere; so a powerup's own light (light_sources.c's),
-			its powerup glowing whole) */
-			if (out->carrier_projectile || (source == 2 && object && object->object.type == _object_type_equipment))
-				out->visible_radius = object->object.bounding_sphere_radius;
-		}
-		out->still = lt_light_still(source, key);
+		lt_gather_one(&out_lights[index], &lights[index], keys[index], objects[index], owners[index], baked[index],
+			index < rasterizer_lights.light_count ? &rasterizer_lights.lights[index] : NULL);
 	}
 	lt_gather_visible(out_lights, count);
+}
+
+/* ---------- the BSP's still lights, whatever is in view
+
+The ray-traced lighting's bake holds the still lights (lt2's lane D still
+set, xgpu_vulkan_lt2_lights_grid.c). It took them from the frame's list
+(above) as each was first drawn, so the set and its file's key were what
+the player had looked at: lights_preprocess_scene draws the lights of the
+clusters in view (structure_visibility_find_objects), and dynamic_lights.c
+the fixtures' within some 40 world units of the camera. A light first seen
+began a bake under way again (d20's lamps 5512 to 5565 as the camera
+turned: the whole BSP baked again under another key), or baked its boxes
+again in play, and a level's cached bake was read back only from the same
+view. So every still light of the BSP goes to the backend whatever is in
+view: the game's lights that are still (lt_light_still) and that
+lights_preprocess_scene would draw, as it would draw them this frame
+(object_lights.c's light_port_still_submit), and every light of a fixture
+the lightmap holds that dynamic_lights.c lights live, wherever the camera
+is (dynamic_lights_fixtures_survey), each in a cluster of the BSP; their
+records built as the frame's are (lt_gather_one, lt_lights_build_list), so
+a light drawn is the same record in the frame's list. Made again where what
+they come from changes (lt_still_fingerprint), its generation the records'
+hash. It rides in the lists as the level's light sources' triangles do, a
+share a frame (LT_STILL_A_FRAME): a record of kind XGPU_LT_LIGHT_STILL_SET
+(id[1] the set's generation, object its size, id[0] the share's first
+index, owner the share's count), then the share's records flagged
+XGPU_LT_LIGHT_SURVEYED, which the backend gathers into one set
+(xgpu_vulkan_lt_lights.c); a BSP of none says so, a set of none. */
+#define LT_STILL_A_FRAME 64
+
+/* (dynamic_lights.c) every fixture's light lit live, wherever the camera is */
+long dynamic_lights_fixtures_survey(struct halo_dynamic_light *lights, unsigned long long *keys, long *objects,
+	long most);
+
+static struct
+{
+	unsigned int fingerprint, generation;
+	int made, count, next, over_said;
+	struct lt_input_light inputs[XGPU_STREAM_LT_STILL_MAXIMUM];
+	struct xgpu_stream_lt_light built[XGPU_STREAM_LT_LIGHTS_MAXIMUM];
+	struct xgpu_stream_lt_light records[XGPU_STREAM_LT_STILL_MAXIMUM];
+	struct halo_dynamic_light fixtures[XGPU_STREAM_LT_STILL_MAXIMUM];
+	unsigned long long fixture_keys[XGPU_STREAM_LT_STILL_MAXIMUM];
+	long fixture_objects[XGPU_STREAM_LT_STILL_MAXIMUM];
+} lt_still;
+
+static unsigned int lt_still_mix(unsigned int hash, unsigned int value)
+{
+	return (hash ^ value) * 16777619u;
+}
+
+/* what the survey is made from: the scenario and its BSP, every light
+datum and the scenery and devices (whose attachments are the datumless
+fixtures), and what they are lit by (the level lit live, the enhanced
+lights, the falloff) */
+static unsigned int lt_still_fingerprint(struct lt_inputs const *in)
+{
+	struct object_iterator iterator;
+	unsigned int hash = 2166136261u;
+	long index;
+
+	hash = lt_still_mix(hash, (unsigned int)(unsigned long)global_scenario_try_and_get());
+	hash = lt_still_mix(hash, (unsigned int)global_structure_bsp_index);
+	hash = lt_still_mix(hash, (unsigned int)in->live);
+	hash = lt_still_mix(hash, (unsigned int)halo_dynamic_lights_enhanced());
+	hash = lt_still_mix(hash, (unsigned int)in->has_falloff);
+	for (index = light_data ? data_next_index(light_data, NONE) : NONE; index != NONE;
+		index = data_next_index(light_data, index))
+		hash = lt_still_mix(hash, (unsigned int)index);
+	object_iterator_new(&iterator, _object_mask_scenery | _object_mask_device, 0);
+	while (object_iterator_next(&iterator))
+		hash = lt_still_mix(hash, (unsigned int)iterator.index);
+	return hash;
+}
+
+/* how many of the survey's lights came and went since its last generation
+(by id), for its log */
+static void lt_still_changes(int *came, int *went)
+{
+	static unsigned int ids[XGPU_STREAM_LT_STILL_MAXIMUM][2];
+	static int count;
+	int index, other;
+
+	*came = lt_still.count;
+	*went = 0;
+	for (index = 0; index < count; index++)
+	{
+		for (other = 0; other < lt_still.count; other++)
+			if (lt_still.records[other].id[0] == ids[index][0] && lt_still.records[other].id[1] == ids[index][1])
+				break;
+		if (other < lt_still.count)
+			(*came)--;
+		else
+			(*went)++;
+	}
+	count = lt_still.count;
+	for (index = 0; index < count; index++)
+	{
+		ids[index][0] = lt_still.records[index].id[0];
+		ids[index][1] = lt_still.records[index].id[1];
+	}
+}
+
+/* the survey made (frame: the frame's inputs, for the falloff and the
+level's live lighting) */
+static void lt_still_survey(struct lt_inputs const *frame)
+{
+	static struct lt_inputs in;
+	int enhanced = halo_dynamic_lights_enhanced(), games = 0, written, index;
+	long fixtures, light_index;
+	unsigned int hash = 2166136261u;
+
+	memset(&in, 0, sizeof(in));
+	in.version = LT_INPUTS_VERSION;
+	in.window = frame->window;
+	in.live = frame->live;
+	in.has_falloff = frame->has_falloff;
+	memcpy(in.falloff, frame->falloff, sizeof(in.falloff));
+	/* (the game's lights, as lights_preprocess_scene and dynamic_lights.c
+	would make them: its flags and cone noted with the enhanced lights
+	only, dynamic_lights_note) */
+	for (light_index = light_data ? data_next_index(light_data, NONE) : NONE;
+		light_index != NONE && games < XGPU_STREAM_LT_STILL_MAXIMUM; light_index = data_next_index(light_data, light_index))
+	{
+		struct rasterizer_light_submit_parameters drawn;
+		struct halo_dynamic_light light;
+		struct location location;
+		unsigned long long key = ((unsigned long long)XGPU_LT_LIGHT_SOURCE_GAME << 56) |
+			((unsigned long long)(unsigned long)light_index & 0xffffffffull);
+		long flags, object_index;
+		real cone_scale, cone_offset;
+
+		if (!light_port_still_submit(light_index, &drawn, &flags, &cone_scale, &cone_offset) ||
+			!lt_light_still(XGPU_LT_LIGHT_SOURCE_GAME, key, drawn.definition))
+			continue;
+		scenario_location_from_point(&location, &drawn.position);
+		if (location.cluster_index == NONE)
+			continue;
+		(void)light_port_constant(light_index, &object_index);
+		light.position[0] = drawn.position.x;
+		light.position[1] = drawn.position.y;
+		light.position[2] = drawn.position.z;
+		light.radius = drawn.radius;
+		light.color[0] = drawn.color.red;
+		light.color[1] = drawn.color.green;
+		light.color[2] = drawn.color.blue;
+		light.axis[0] = drawn.forward.i;
+		light.axis[1] = drawn.forward.j;
+		light.axis[2] = drawn.forward.k;
+		light.flags = enhanced ? flags : 0;
+		light.cone_scale = enhanced ? cone_scale : 0.0f;
+		light.cone_offset = enhanced ? cone_offset : 1.0f;
+		lt_gather_one(&lt_still.inputs[games], &light, key, object_index,
+			enhanced ? world_rt_owner(world_proxies_source_rays_object(object_index)) : 0, 0, &drawn);
+		games++;
+	}
+	/* (the fixtures' lights the lightmap holds, after them) */
+	fixtures = dynamic_lights_fixtures_survey(lt_still.fixtures, lt_still.fixture_keys, lt_still.fixture_objects,
+		XGPU_STREAM_LT_STILL_MAXIMUM - games);
+	for (index = 0; index < (int)fixtures; index++)
+	{
+		lt_gather_one(&lt_still.inputs[games + index], &lt_still.fixtures[index], lt_still.fixture_keys[index],
+			lt_still.fixture_objects[index], 0, 0, NULL);
+	}
+	in.light_count = games + (int)fixtures;
+	in.game_count = games;
+	lt_gather_visible(lt_still.inputs, in.light_count);
+	written = lt_lights_build_list(&in, lt_still.inputs, lt_still.built);
+	/* (the still ones, and every fixture's the lightmap holds, whatever the
+	game classed it: what the bake's still set takes) */
+	lt_still.count = 0;
+	for (index = 0; index < written; index++)
+	{
+		struct xgpu_stream_lt_light *record = &lt_still.built[index];
+
+		if (record->kind != XGPU_LT_LIGHT_POINT && record->kind != XGPU_LT_LIGHT_SPOT &&
+			record->kind != XGPU_LT_LIGHT_PANEL)
+			continue;
+		if (!(record->flags & XGPU_LT_LIGHT_STILL) && (record->id[1] >> 24) != XGPU_LT_LIGHT_SOURCE_FIXTURE)
+			continue;
+		record->flags |= XGPU_LT_LIGHT_SURVEYED;
+		lt_still.records[lt_still.count++] = *record;
+	}
+	if (games + fixtures >= XGPU_STREAM_LT_STILL_MAXIMUM && !lt_still.over_said)
+	{
+		platform_log("lt lights: the BSP's still lights past %d: the rest not in the bake's set",
+			XGPU_STREAM_LT_STILL_MAXIMUM);
+		lt_still.over_said = 1;
+	}
+	for (index = 0; index < lt_still.count * (int)sizeof(lt_still.records[0]); index++)
+		hash = lt_still_mix(hash, ((unsigned char const *)lt_still.records)[index]);
+	hash = lt_still_mix(hash, (unsigned int)global_structure_bsp_index);
+	if ((hash & 0xffffffu ? hash & 0xffffffu : 1u) != lt_still.generation)
+	{
+		int came, went;
+
+		lt_still.generation = hash & 0xffffffu ? hash & 0xffffffu : 1u;
+		lt_still.next = 0;
+		lt_still_changes(&came, &went);
+		platform_log("lt lights: the BSP's still lights: %d (%d the game's, %ld fixtures'; %d came, %d went), "
+			"generation %06x", lt_still.count, games, fixtures, came, went, lt_still.generation);
+	}
+}
+
+/* this frame's share of the survey after count records (no more than
+maximum): the count with it */
+static int lt_still_append(struct lt_inputs const *frame, struct xgpu_stream_lt_light *lights, int count, int maximum)
+{
+	unsigned int fingerprint = lt_still_fingerprint(frame);
+	struct xgpu_stream_lt_light *head;
+	int share;
+
+	if (!lt_still.made || fingerprint != lt_still.fingerprint)
+	{
+		lt_still.made = 1;
+		lt_still.fingerprint = fingerprint;
+		lt_still_survey(frame);
+	}
+	if (count >= maximum)
+		return count;
+	head = &lights[count++];
+	share = lt_still.count - lt_still.next;
+	if (share > LT_STILL_A_FRAME)
+		share = LT_STILL_A_FRAME;
+	if (share > maximum - count)
+		share = maximum - count;
+	memset(head, 0, sizeof(*head));
+	head->id[0] = (unsigned int)lt_still.next;
+	head->id[1] = (unsigned int)XGPU_LT_LIGHT_SOURCE_STILL_SET << 24 | lt_still.generation;
+	head->kind = XGPU_LT_LIGHT_STILL_SET;
+	head->object = (unsigned int)lt_still.count;
+	head->owner = (unsigned int)share;
+	head->gel_slot = -1;
+	head->gel_tag = -1;
+	memcpy(&lights[count], &lt_still.records[lt_still.next], sizeof(lights[0]) * (size_t)share);
+	count += share;
+	lt_still.next = lt_still.count ? (lt_still.next + share) % lt_still.count : 0;
+	return count;
 }
 
 /* ---------- the dump */
@@ -1787,9 +2042,10 @@ static void lt_lights_frame_timed(struct halo_dynamic_light const *lights, unsig
 	which may place lights; lt2's bake waits for such a list) */
 	xgpu_backend_lt_level_started(game_time_get() >= 1);
 	/* (and this frame's share of the level's light sources' triangles, after
-	the lights: not in the dump) */
-	xgpu_backend_lt_lights(lt.lights, lt_lights_build_lamps(in, in_lamps, lt.lights, lt_emitters_append(lt.lights, written,
-		XGPU_STREAM_LT_LIGHTS_MAXIMUM), XGPU_STREAM_LT_LIGHTS_MAXIMUM), window, lt.frame);
+	the lights, and of the BSP's still lights: not in the dump) */
+	xgpu_backend_lt_lights(lt.lights, lt_lights_build_lamps(in, in_lamps, lt.lights, lt_still_append(in, lt.lights,
+		lt_emitters_append(lt.lights, written, XGPU_STREAM_LT_LIGHTS_MAXIMUM), XGPU_STREAM_LT_LIGHTS_MAXIMUM),
+		XGPU_STREAM_LT_LIGHTS_MAXIMUM), window, lt.frame);
 	lt_dump(written, window);
 }
 

@@ -646,9 +646,38 @@ static boolean dynamic_lights_baked_definition(char const *definition, float *in
 	return TRUE;
 }
 
+/* the still survey's fixtures (dynamic_lights_fixtures_survey): while
+lights is set, dynamic_lights_baked_add puts each baked light there instead,
+whatever the camera's distance and the window's room (most of them) */
+static struct
+{
+	struct halo_dynamic_light *lights;
+	unsigned long long *keys;
+	long *objects;
+	long count, most;
+} dynamic_lights_survey;
+
+/* whether an object is placed for the level, not one that is picked up,
+thrown or driven about: scenery, sound scenery and devices (machines among
+them: d20's BSP 3's ceiling lights; one its device group moves is seen to
+move and let go of by the backend), attached to nothing. Not an item lying
+about (b40's plasma pistols' lights, which come and go as they are picked
+up), a unit, a vehicle, a projectile. The still survey's fixtures are on
+such objects alone */
+static boolean dynamic_lights_object_stays(long object_index)
+{
+	struct object_datum const *object = object_index != NONE ?
+		(struct object_datum const *)object_try_and_get(object_index) : NULL;
+
+	if (!object || object->object.parent_object_index != NONE)
+		return FALSE;
+	return TEST_FLAG(_object_mask_scenery | _object_mask_device, object->object.type) ||
+		object->object.type == _object_type_sound_scenery;
+}
+
 /* one baked light as a light of the frame (the a50 rule: colour x
 intensity x LT_TOOL_K, the colour linearized keeping its luminance, a
-spot of the tag's cone); the count
+spot of the tag's cone), or the survey's (dynamic_lights_survey); the count
 after it */
 static long dynamic_lights_baked_add(long count, real_point3d const *position, real_vector3d const *forward,
 	float intensity, real_rgb_color const *color, float inner, float outer, long object_index,
@@ -662,7 +691,7 @@ static long dynamic_lights_baked_add(long count, real_point3d const *position, r
 	float colour[3], power[3], strongest, reach;
 	int channel;
 
-	if (count >= MAXIMUM_LIGHTS_PER_WINDOW)
+	if (count >= MAXIMUM_LIGHTS_PER_WINDOW && !dynamic_lights_survey.lights)
 		return count;
 	colour[0] = color->red;
 	colour[1] = color->green;
@@ -677,14 +706,22 @@ static long dynamic_lights_baked_add(long count, real_point3d const *position, r
 	reach = reach < DYNAMIC_LIGHTS_BAKED_REACH_LEAST ? DYNAMIC_LIGHTS_BAKED_REACH_LEAST :
 		reach > DYNAMIC_LIGHTS_BAKED_REACH_MOST ? DYNAMIC_LIGHTS_BAKED_REACH_MOST : reach;
 	vector_from_points3d(&render.camera.position, position, &to);
-	if (magnitude3d(&to) - reach > DYNAMIC_LIGHTS_BAKED_RANGE)
+	if (magnitude3d(&to) - reach > DYNAMIC_LIGHTS_BAKED_RANGE && !dynamic_lights_survey.lights)
 		return count;
 	scenario_location_from_point(&location, (real_point3d *)position);
 	if (location.cluster_index == NONE)
 		return count;
-	cluster_count = door_portals_clusters_in_sphere(location.cluster_index, (real_point3d *)position, reach,
-		MAXIMUM_CLUSTERS_PER_STRUCTURE, clusters);
-	out = &dynamic_lights.lights[count];
+	if (dynamic_lights_survey.lights)
+	{
+		if (dynamic_lights_survey.count >= dynamic_lights_survey.most || !dynamic_lights_object_stays(object_index))
+			return count;
+		out = &dynamic_lights_survey.lights[dynamic_lights_survey.count];
+		dynamic_lights_survey.keys[dynamic_lights_survey.count] = key;
+		dynamic_lights_survey.objects[dynamic_lights_survey.count] = object_index;
+		dynamic_lights_survey.count++;
+	}
+	else
+		out = &dynamic_lights.lights[count];
 	out->position[0] = position->x;
 	out->position[1] = position->y;
 	out->position[2] = position->z;
@@ -701,6 +738,10 @@ static long dynamic_lights_baked_add(long count, real_point3d const *position, r
 	out->cone_scale = 1.0f / (inner - outer);
 	out->cone_offset = -out->cone_scale * outer;
 	out->flags = 0;
+	if (dynamic_lights_survey.lights)
+		return count;
+	cluster_count = door_portals_clusters_in_sphere(location.cluster_index, (real_point3d *)position, reach,
+		MAXIMUM_CLUSTERS_PER_STRUCTURE, clusters);
 	dynamic_lights.owners[count] = 0;
 	dynamic_lights.objects[count] = object_index;
 	dynamic_lights.keys[count] = key;
@@ -811,11 +852,12 @@ static long dynamic_lights_fixtures(
 	struct dynamic_lights_light_datum const *light;
 	boolean logging = FALSE;
 
-	dynamic_lights_baked_object_count = 0;
+	if (!dynamic_lights_survey.lights)
+		dynamic_lights_baked_object_count = 0;
 	if (!dynamic_lights_baked_live() || !light_data)
 		return count;
 	/* (debug.dynamic_lights_log: each one, once a map) */
-	if (logged_scenario != (void const *)global_scenario_try_and_get())
+	if (!dynamic_lights_survey.lights && logged_scenario != (void const *)global_scenario_try_and_get())
 	{
 		logged_scenario = global_scenario_try_and_get();
 		logging = config_boolean("debug.dynamic_lights_log") != 0;
@@ -849,6 +891,25 @@ static long dynamic_lights_fixtures(
 			((unsigned long long)(unsigned long)iterator.datum_index & 0xffffffffull));
 	}
 	return dynamic_lights_datumless(count);
+}
+
+/* port/linux/game/lt_lights.c's still survey (the bake's still set, whatever
+is in view): every baked light lit live this frame would light
+(dynamic_lights_fixtures's, the light datums' and the datumless
+attachments'), wherever the camera is and whatever room the frame's window
+has, each in a cluster of the BSP, into lights, keys and objects (at most
+most of them); how many. None where they are not lit live */
+long dynamic_lights_fixtures_survey(struct halo_dynamic_light *lights, unsigned long long *keys, long *objects,
+	long most)
+{
+	dynamic_lights_survey.lights = lights;
+	dynamic_lights_survey.keys = keys;
+	dynamic_lights_survey.objects = objects;
+	dynamic_lights_survey.count = 0;
+	dynamic_lights_survey.most = most;
+	(void)dynamic_lights_fixtures(0);
+	dynamic_lights_survey.lights = NULL;
+	return dynamic_lights_survey.count;
 }
 
 static void dynamic_lights_shadowed(long count);

@@ -379,6 +379,8 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 			input.bits = NULL;
 	}
 	input.emitters_new = emitters_new != 0;
+	input.still_set = xgpu_vulkan_lt_still_set(&input.still_set_count, &input.still_set_version,
+		&input.still_set_sent);
 	if (block)
 	{
 		input.rows = (int)block->grid[0][3];

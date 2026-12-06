@@ -3572,3 +3572,72 @@ boolean light_port_constant(
 		light->function_index == NONE &&
 		light->color_function_index == NONE;
 }
+
+/* port (render-only, read only: port/linux/game/lt_lights.c's still survey,
+which gives the ray-traced lighting's bake every still light of the BSP
+whatever is in view): the rasterizer light lights_preprocess_scene submits
+for a constant light (light_port_constant) it draws, as it would draw it
+this frame wherever the view is: its colour and reach at its intensity (1:
+no function drives it, object_get_function_value), on its marker as drawn,
+and what it notes of it for the enhanced dynamic lights (its flags and
+cone, HALO_DYNAMIC_LIGHT_*). FALSE for one it would not draw: not dynamic,
+dark, reaching nowhere; the first-person flashlight (never on an object
+that stays) */
+boolean light_port_still_submit(
+	long light_index,
+	struct rasterizer_light_submit_parameters *parameters,
+	long *flags,
+	real *cone_scale,
+	real *cone_offset)
+{
+	struct light_datum const *light;
+	struct point_light_definition *definition;
+	struct object_marker drawn;
+	long object_index;
+	real intensity;
+	real_rgb_color color;
+	real radius;
+
+	if (!light_port_constant(light_index, &object_index) || !object_try_and_get(object_index))
+		return FALSE;
+	light = light_get(light_index);
+	definition = light_definition_get(light->definition_index);
+	if (!TEST_FLAG(light->flags, _point_light_dynamic_bit) ||
+		TEST_FLAG(definition->flags, _light_definition_is_first_person_flashlight_bit))
+	{
+		return FALSE;
+	}
+	object_get_function_value(object_index, light->function_index, &intensity);
+	rgb_colors_interpolate_and_scale(&color, definition->color_interpolation_flags, &definition->color_lower_bound,
+		&definition->color_upper_bound, global_real_rgb_white, intensity);
+	if (color.red == 0.0f && color.green == 0.0f && color.blue == 0.0f)
+		return FALSE;
+	radius = (definition->radius_modifier_lower_bound * (1.0f - intensity) +
+		definition->radius_modifier_upper_bound * intensity) * definition->radius;
+	if (!(radius > 0.0f))
+		return FALSE;
+	parameters->definition = definition;
+	parameters->position = light->position;
+	parameters->forward = light->forward;
+	parameters->up = light->up;
+	parameters->radius = radius;
+	parameters->color = color;
+	if (object_get_marker_by_name(object_index, object_get_attachment_marker_name(object_index,
+		light->attachment_marker_index), &drawn, 1) > 0)
+	{
+		parameters->position = drawn.matrix.position;
+		parameters->forward = drawn.matrix.forward;
+		parameters->up = drawn.matrix.up;
+	}
+	*flags = 0;
+	*cone_scale = 0.0f;
+	*cone_offset = 1.0f;
+	if (definition->runtime_cosine_falloff_angle != -1.0f)
+	{
+		*cone_scale = 1.0f / (definition->runtime_cosine_falloff_angle - definition->runtime_cosine_cutoff_angle);
+		*cone_offset = -(*cone_scale * definition->runtime_cosine_cutoff_angle);
+	}
+	if (!light_port_lights_structure(definition))
+		*flags |= HALO_DYNAMIC_LIGHT_MODELS_ONLY;
+	return TRUE;
+}

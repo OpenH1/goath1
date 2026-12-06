@@ -1870,7 +1870,19 @@ enum
 	members): the backend keeps the window's last (xgpu_vulkan_lt_lights.c's
 	xgpu_vulkan_lt_default_lighting) */
 	XGPU_LT_LIGHT_DEFAULT_LIGHTING,
+	/* a share of the BSP's still lights, not a light (port/linux/game/
+	lt_lights.c's still survey, lt_lights.h has its members): the share's
+	records follow it, flagged XGPU_LT_LIGHT_SURVEYED; the backend gathers
+	a set's by its generation (xgpu_vulkan_lt_lights.c's
+	xgpu_vulkan_lt_still_set). Added in 31 without raising the version, as
+	the kinds before it were: a stream before it has none, and the backend
+	then takes the list's still lights as they are drawn (a recording of 31
+	plays as it did); a host before it, which only an older replay of a
+	newer recording would be, keeps these records in the list as lights */
+	XGPU_LT_LIGHT_STILL_SET,
 };
+/* the most lights the BSP's still set has */
+#define XGPU_STREAM_LT_STILL_MAXIMUM 512
 /* an XGPU_LT_LIGHT_OBJECT_EMITTER record's flags: an additive part drawn
 from both sides, which glows toward both */
 #define XGPU_LT_LAMP_TWO_SIDED 1u
@@ -1912,6 +1924,11 @@ enum
 	lights from (lt/lt2_direct_classic.glsl); unset, a lamp of no size its
 	data gives (a light on a marker, an effect's light): a point */
 	XGPU_LT_LIGHT_GLOWING_EMITTER = 1 << 19,
+	/* one of the BSP's still lights, whatever is in view, after an
+	XGPU_LT_LIGHT_STILL_SET record: not a light of the list (the backend
+	takes it out into the set), the record it has in a list where it is
+	drawn */
+	XGPU_LT_LIGHT_SURVEYED = 1 << 20,
 };
 enum
 {
@@ -1922,6 +1939,7 @@ enum
 	XGPU_LT_LIGHT_SOURCE_FRAME = 7,
 	XGPU_LT_LIGHT_SOURCE_EMITTER = 8,
 	XGPU_LT_LIGHT_SOURCE_FIXTURE = 9,
+	XGPU_LT_LIGHT_SOURCE_STILL_SET = 10,
 };
 /* a record's gel_slot from here on: its gel's cube map, the ray-traced
 scene's texture slot gel_slot - XGPU_LT_GEL_TEXTURE (xgpu_world_rt_texture's),
