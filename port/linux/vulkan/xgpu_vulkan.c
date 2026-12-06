@@ -10937,7 +10937,15 @@ static float sdr_white_nits(void)
 an HDR colour space) */
 static int display_shows_hdr(void)
 {
-	return __atomic_load_n(&vk.window_hdr, __ATOMIC_ACQUIRE) && vk.surface_hdr;
+	/* (HALO_VULKAN_HDR_SURFACE=1, for pictures on a machine without an HDR
+	surface, offscreen: the surface taken to show HDR, the swapchain staying
+	SDR (hdr_output_choose), so that the front end draws the HDR frame, whose
+	half floats a replay's rt_frames "halves" reads) */
+	static int stand_in = -1;
+
+	if (stand_in < 0)
+		stand_in = getenv("HALO_VULKAN_HDR_SURFACE") && atoi(getenv("HALO_VULKAN_HDR_SURFACE")) ? 1 : 0;
+	return __atomic_load_n(&vk.window_hdr, __ATOMIC_ACQUIRE) && (vk.surface_hdr || stand_in);
 }
 
 /* the swapchain's output for the frames as they are: an HDR one where they

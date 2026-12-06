@@ -702,7 +702,9 @@ is then RGBA16F, an input attachment too.
   SDL's SDR white (or BT.2408's 203 nits where the system says none) times
   `display.hdr_paper_white`'s percent, at most the peak; the peak is SDL's
   headroom over its SDR white. `HALO_VULKAN_HDR_HEADROOM` stands in for SDL's (HDR on, that
-  headroom). The front end's `"auto"` follows what the renderer tells it
+  headroom); with `HALO_VULKAN_HDR_SURFACE=1` too, for pictures on a machine with no HDR surface
+  (the rigs, offscreen), the surface is taken to show HDR while the swapchain stays SDR: the frame
+  is drawn as for an HDR display, and a replay's `rt_frames` `"halves"` reads its values. The front end's `"auto"` follows what the renderer tells it
   (`host_render_stream_display_hdr`): the display shows HDR and the surface
   can.
 - On Linux only a Wayland window has an HDR state: SDL reads its display's
