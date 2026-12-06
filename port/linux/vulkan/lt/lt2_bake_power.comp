@@ -192,6 +192,7 @@ void main()
     float light[LT2_POWER_SAMPLES_TEXEL];
     uint lamp[LT2_POWER_SAMPLES_TEXEL];
     float all_lit = 0.0, glow_lit = 0.0;
+    bool holed = false;
     for (int m = 0; m < samples; m++)
     {
         vec3 toward;
@@ -199,6 +200,7 @@ void main()
         vec3 f = lt2_bake_lamps_which(p, origin, n, flat_n, vec2(wide, 0.0), h, toward, which);
         float c = lt2_luminance(f);
         light[m] = which == LT2_BAKE_NO_LAMP || !(c > 0.0) || isinf(c) ? 0.0 : c;
+        holed = holed || (light[m] > 0.0 && lt2_bake_holed);
         lamp[m] = which;
         all_lit += light[m];
         glow_lit += light[m] > 0.0 && lt2_power_glow(which) ? light[m] : 0.0;
@@ -210,7 +212,11 @@ void main()
         vec3 lightmap;
         float rest = max(lt2_luminance(e) - baked, 0.0) + lt2_luminance(lt2_still_sun_part(s.seen, n, n, false));
         float sun = lt2_luminance(lt2_still_sun_part(s.seen, n, n, true));
-        if (!(all_lit > 0.0) || !(sun <= LT2_ALPHA_SUNLESS * (baked + rest)) ||
+        // (nor one a lamp lit through an alpha-tested surface's hole: the tool took the surface as solid to its lamps'
+        // light (a10's halogens behind their grates, the floor below them lit only by their bounce), so there the
+        // lightmap is not the light we trace, and the power that fits it would be wrong for the lamp's other texels.
+        // The holes' light stays, at the power the lamp's other texels give: the trace's visibility, Classic's level)
+        if (!(all_lit > 0.0) || holed || !(sun <= LT2_ALPHA_SUNLESS * (baked + rest)) ||
             !lt2_still_lightmap_at(mesh, triangle, bary, lightmap))
             return;
         float page = lt2_luminance(lightmap);

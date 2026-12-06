@@ -275,6 +275,11 @@ vec4 lt2_bake_candidate_texel(rayQueryEXT q, vec3 d, vec2 cone, uint at)
     return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx * scale, dy * scale);
 }
 
+// whether the last lt2_bake_visible's ray went through an alpha-tested surface's hole (a grate's): the light the
+// tool's radiosity never let through such a surface, which it took as solid (a10's halogens behind their grates), so
+// that a fit of the lamps to the lightmap can leave it out (lt2_bake_power.comp)
+bool lt2_bake_holed = false;
+
 // a candidate: taken (an opaque one, an alpha-tested one whose map passes), or not and through the light it lets
 // through (a transparent one's transmission, linear: lt/e1.frag's candidate_taken)
 bool lt2_bake_candidate(rayQueryEXT q, vec3 d, vec2 cone, out vec3 through)
@@ -286,7 +291,11 @@ bool lt2_bake_candidate(rayQueryEXT q, vec3 d, vec2 cone, out vec3 through)
     bool transparent = (table.words[at + 2u] & LT2_MATERIAL_TRANSPARENT) != 0u;
     vec4 texel = !transparent || table.words[at + 4u] != 0u ? lt2_bake_candidate_texel(q, d, cone, at) : vec4(1.0);
     if (!transparent)
-        return texel.a > uintBitsToFloat(table.words[at + 3u]);
+    {
+        bool taken = texel.a > uintBitsToFloat(table.words[at + 3u]);
+        lt2_bake_holed = lt2_bake_holed || !taken;
+        return taken;
+    }
     uint word = table.words[at + 15u];
     vec3 let_through = (word >> LT2_TRANSMISSION_MODE_SHIFT) == LT2_TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
         unpackUnorm4x8(word).rgb * (255.0 / LT2_TRANSMISSION_SCALE) * texel.rgb;
@@ -299,6 +308,7 @@ bool lt2_bake_candidate(rayQueryEXT q, vec3 d, vec2 cone, out vec3 through)
 vec3 lt2_bake_visible(vec3 origin, vec3 d, float t_max, vec2 cone)
 {
     vec3 through = vec3(1.0);
+    lt2_bake_holed = false;
     rayQueryEXT q;
     LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, LT2_BAKE_MASK_TRACED, origin, 0.0,
         d, t_max))
