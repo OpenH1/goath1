@@ -155,20 +155,6 @@ MOMENTS = {
          (40, cam(156, -398, 22.5, 215, -15))],
         "",
         "b40's canyon by a Covenant torch, a held camera"),
-    # (a10's cryo deck by its spark spurts (scenery\emitters\sparks spurt, no light tag: lt_emitter_lights.h's), the
-    # five at about (-48.1, -3.9, 0.6), from above, a held camera)
-    "a10_sparks": (
-        "levels\\a10\\a10", 12, 16,
-        [(11.5, cam(-48.1, -0.6, 2.2, -90, -30))],
-        "",
-        "a10's cryo deck by its spark spurts, a held camera"),
-    # (c10's BSP 1 by its glowing drips (scenery\emitters\glowingdrip: lt_emitter_lights.h's), five at about
-    # (-38.5, -27.0, 9.0), a held camera)
-    "c10_drips": (
-        "levels\\c10\\c10", 50, 54,
-        [(46, "ai_erase_all"), (47, "switch_bsp 1"), (49, cam(-38.5, -21.5, 10.0, -90, -12))],
-        "",
-        "c10's glowing drips, a held camera"),
     "damnation_hall": (
         "local:damnation:slayer", 16, 22,
         [(15, cam(-2.0, -8.8, 6.5, 0, -10))],
