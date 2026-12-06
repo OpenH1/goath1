@@ -246,6 +246,45 @@ def test_depth_copies_drawn(tmp_path):
     assert "depth_copy_prepare();" in text[text.index("contact_shadows_prepare();\n\t\tdepth_copy_prepare();"):][:60]
 
 
+def test_contact_shadows_skip_the_first_person_weapon(tmp_path):
+    # #1861 (and #1847): the first-person weapon's pixels hold the depth of
+    # its own projection (xgpu_stream.h's "two projections"), which the
+    # world's unprojection puts about five times farther than the weapon,
+    # near the floor below it. The contact pass marched into that and drew
+    # the weapon's outline as a shadow on the floor under it. Its depth reads
+    # go through one function, which reads the stencil's first bit (the
+    # weapon's mark) beside the depth, from a stencil view at binding 2 of
+    # the same image, and reads a marked pixel as the sky's.
+    source = (ROOT / "tools/vulkan_post_shaders.py").read_text()
+    shader = source[source.index('CONTACT_SHADOWS = """'):]
+    shader = shader[:shader.index('"""\n', len('CONTACT_SHADOWS = """'))]
+    assert "layout(set = 1, binding = 2) uniform usampler2D stencil_texture;" in shader
+    depth_at = shader[shader.index("float depth_at(vec2 pixel)"):]
+    depth_at = depth_at[:depth_at.index("\n}\n")]
+    assert "if ((texelFetch(stencil_texture, texel, 0).r & 1u) != 0u)\n\\t\\treturn 1.0;" in depth_at
+    # (every read of the depth is depth_at's, after that test)
+    assert shader.count("texelFetch(depth_texture") == depth_at.count("texelFetch(depth_texture") == 2
+    assert depth_at.index("stencil_texture") < depth_at.index("depth_texture")
+    assembly = _disassembled(tmp_path, "contact_shadows_frag")
+    uint = re.search(r"^\s*(%\d+) = OpTypeInt 32 0$", assembly, re.M)[1]
+    assert re.search(r"OpTypeImage " + uint + r" 2D 0 0 0 1 Unknown", assembly)
+    stream = (ROOT / "port/linux/vulkan/xgpu_vulkan_stream.c").read_text()
+
+    def body(text, signature):
+        start = text.index(signature)
+        return text[start:text.index("\n}\n", start)]
+
+    contact = body(stream, "static void stream_contact_shadows(")
+    assert "target_stencil_sampled(depth)" in contact and "target_depth_sampled(" not in contact
+    assert "draw.textures[2].image = draw.textures[0].image;" in contact
+    assert "draw.textures[2].kind = XGPU_VULKAN_IMAGE_2D_STENCIL;" in contact
+    assert "xgpu_vulkan_image_copy_stencil(target->image, copy)" in \
+        body(stream, "static struct xgpu_vulkan_image *target_stencil_sampled(")
+    core = (ROOT / "port/linux/vulkan/xgpu_vulkan.c").read_text()
+    assert "sampled == VIEW_STENCIL ? VK_IMAGE_ASPECT_STENCIL_BIT :" in core
+    assert "view_make(image, VK_IMAGE_VIEW_TYPE_2D, 0, 1, VIEW_STENCIL)" in body(core, "static int texture_images(")
+
+
 def _native_cc():
     cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc")
     if not cc:
