@@ -208,6 +208,9 @@ struct lt2_lights_input
 	objects' glows no pixel can show are left out: lt2_lamps) */
 	float view[3][3];
 	int view_on;
+	/* the effects' and contrails' glows (XGPU_LT_LIGHT_SOURCE_EFFECT records)
+	left out (HALO_LT2_EFFECT_GLOWS=0: checking) */
+	int effect_glows_off;
 	int cut, emitters_new;
 	/* the BSP's still lights, every one whatever is in view
 	(xgpu_vulkan_lt_still_set: count of them, NULL while the set is not

@@ -210,6 +210,26 @@ MOMENTS = {
          (40, cam(3.0, -30.0, 88.8, 165, -18, 12))],
         "",
         "a50's opening at night: the Covenant's portable shields on the cliff, the ground about them; a slow pan"),
+    # (a50's Covenant camp at night, held still (ai_braindead), its effects made on cue on its actors: a plasma bolt's
+    # impact, a needle's burst, a fuel rod's blast, a Wraith mortar's; effects with no light part, lit by their glow:
+    # lt_lights.c's lt_glows_append)
+    "a50_blasts": (
+        "levels\\a50\\a50", 40, 50,
+        [(30, "set cheat_deathless_player true"), (36, "ai_erase_all"),
+         (37, "ai_place covenant_area2/grunts_middle"), (37, "ai_place covenant_area2/jackals_left"),
+         (37, "ai_place covenant_area2/elites_left"), (37.5, "ai_braindead covenant_area2 true"),
+         (39.5, cam(-4.0, -26.0, 90.0, 318, -12)),
+         (41, 'effect_new_on_object_marker "weapons\\plasma rifle\\effects\\impact stone" '
+              '(list_get (ai_actors covenant_area2/jackals_left) 0) ""'),
+         (43, 'effect_new_on_object_marker "weapons\\needler\\effects\\needle detonate" '
+              '(list_get (ai_actors covenant_area2/elites_left) 0) ""'),
+         (45, 'effect_new_on_object_marker "weapons\\fuel rod gun\\effects\\explosion" '
+              '(list_get (ai_actors covenant_area2/grunts_middle) 0) ""'),
+         (47.5, 'effect_new_on_object_marker "vehicles\\wraith\\effects\\wraith mortar explosion" '
+                '(list_get (ai_actors covenant_area2/jackals_left) 1) ""')],
+        "",
+        "a50's Covenant camp at night, a held camera: a plasma impact, a needle burst, a fuel rod blast and a Wraith "
+        "mortar blast made on cue on its actors"),
     # (a30's BSP 1, the emitter screen's first spot: a lamp-lit room with no solved file, black live before the one
     # rule; the sweep's scene_a30_bsp1)
     "a30_bsp1": (

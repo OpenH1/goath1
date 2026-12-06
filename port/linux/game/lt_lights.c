@@ -2207,7 +2207,8 @@ static void lt_glows_contrails(void)
 		int blend = lt_glowing_blend(lt_contrail_blend(definition)), instance, pieces, pass;
 		real length = 0.0f, along = 0.0f;
 		unsigned int object = 0xffffffffu, owner = 0;
-		int projectile = FALSE;
+		/* (one left by an object gone: a projectile's, as it may be) */
+		int projectile = TRUE;
 		float mean[3];
 
 		if (blend < 0 || !lt_sprite_mean(definition->bitmap.index, contrail->sequence_index,
@@ -2292,7 +2293,7 @@ static void lt_glows_contrails(void)
 								glow->now_radius = 0.5f * length / (real)pieces;
 								glow->object = object;
 								glow->owner = owner;
-								glow->projectile = projectile;
+								glow->projectile |= projectile;
 								glow->definition = contrail->definition_index;
 							}
 							along += span;

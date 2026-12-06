@@ -1116,7 +1116,7 @@ static int lt2_list_only(const struct lt2_lights_input *input, struct lt2_frame_
 {
 	int index, count = 0;
 
-	for (index = 0; input->list && index < input->listed && count < room; index++)
+	for (index = 0; input->list && !input->effect_glows_off && index < input->listed && count < room; index++)
 	{
 		const struct xgpu_stream_lt_light *r = &input->list[index];
 
