@@ -192,6 +192,8 @@ SCENES = {
     # unlit)
     "a10_cryo": {"level": "a10", "bsp": 0, "camera": (-62.25, 1.2, 0.91, 15, -9), "place": "indoor",
                  "what": "the cryo bay, a hangar-sized lit room", "xbox_staged": True},
+    "a10_halogen": {"level": "a10", "bsp": 0, "camera": (-51.0, 0.0, 1.6, 0, 30), "place": "indoor",
+                    "what": "a cryo bay halogen fixture close up, from below (lt2-emissives: is its lamp seen?)"},
     "a10_corridor": {"level": "a10", "bsp": 1, "camera": (-7.02, -2.9, 0.53, 180, -4), "place": "indoor",
                      "what": "a ship corridor, ceiling lamps, a door at its end", "xbox_staged": True},
     "a10_launch_bay": {"level": "a10", "bsp": 6, "camera": (-39.42, -57.67, 1.99, 171.3, -7.2), "place": "threshold",
