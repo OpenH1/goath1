@@ -105,11 +105,12 @@ renderer has it: Settings > Video > Frame Rate & Sync > Upscaler (`xgpu_backend_
 - **Frame order.** The window's 3D view is drawn at `display.render_scale`'s fraction of the screen's scale (the front
   end's targets of that scale: `d3d8_device.c`'s `temporal`). Then its motion is resolved, and FSR upscales colour,
   depth, motion, jitter and reset into the window of the back buffer at the display's scale. The tone map
-  (`display.hdr`'s, on FSR's output), the Panini pass, the HUD and the menus follow at the display's resolution.
+  (`display.hdr`'s, on FSR's output), the lens flares over it (unjittered: they test no depth, `docs/hdr.md`), the
+  Panini pass, the HUD and the menus follow at the display's resolution.
   FXAA, SMAA, MSAA and supersampling are off while it is on. At the native scale the two targets are one.
 - **Reactive mask.** The window's colour is copied after the level's transparent surfaces and fog
   (`motion_vectors_opaque`, `render.c`). Particles, effects, contrails, transparent objects, water decals, the dynamic
-  lights' glows and lens flares come after that. The SDK's generated mask marks where they changed the colour (tone
+  lights' glows and the sun's glow come after that; the lens flares are drawn after the upscale, outside it. The SDK's generated mask marks where they changed the colour (tone
   mapped, largest channel, 0.9 past 0.2). The first-person weapon and the objects write their own motion.
 - **Preparation.** A map prepared with a technique on also makes the objects' pipelines' motion variants. The
   enumeration's models are drawn as the window's objects are, and FSR's compute pipelines are made then too.
@@ -228,7 +229,8 @@ run); AMD FSR's frame generation is to come as another of the same generators (`
   recommended, never scRGB or scene-referred linear light; `DLSSG.ColorBuffersHDR` marks it. Our `display.hdr` back
   buffer is linear light (RGBA16F) until the frame's last pass (`xgpu_vulkan_post_encode`: the PQ encoding), and the
   view's tone map comes before the HUD. So an HDR frame is generated from its encoding: the frame before its HUD is
-  taken again after the tone map (the HUD's light is then all that differs), and both it and the frame drawn go
+  taken again after the tone map and the lens flares over it (MOTION `_VIEW_DRAWN`, SDR's too: the HUD's light is then
+  all that differs), and both it and the frame drawn go
   through the frame's last pass as the present draws it (`xgpu_vulkan.c`'s `frame_encoded`, at the picture's size)
   into images of their own; the generated frame and the encoded drawn one are presented as they are. scRGB's output
   (Windows' HDR swapchain where HDR10's is not offered) is linear light: none generated there, the log says so. An

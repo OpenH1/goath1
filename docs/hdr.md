@@ -15,9 +15,13 @@ highlights it cannot show.
   its highlights brighter. Surfaces, terrain, skin, the HUD and the menus
   sit at *paper white*, the display's SDR white, exactly where the SDR
   picture has them. The light the game adds on top goes past it: plasma,
-  explosions, muzzle flashes, the dynamic lights and their glows, lens
-  flares, the sun's glare and a sky's additive layers. Colours stay in
-  sRGB's gamut.
+  explosions, muzzle flashes, the dynamic lights and their glows, the sun's
+  glare and a sky's additive layers. Colours stay in sRGB's gamut.
+- **Lens flares** (a light fixture's flare, a muzzle flash's, a plasma
+  bolt's, the sun's) are added over the tone mapped view, as the Xbox added
+  them to its 8-bit frame: they add and clip at paper white, so a flare over
+  a bright surface has the white-hot core the original has (b40's floor
+  spotlights), and a pixel already past white keeps its light.
 - **Punchy**: the whole scene lifted, its bright parts more, each colour
   keeping its hue, and the highlights pushed further toward the peak.
 - **Glows**: the first-person weapon's numbers (the assault rifle's
@@ -76,14 +80,15 @@ highlights it cannot show.
   the self-illumination of models and level geometry toward
   self-illumination's 2 times paper white (`xgpu_hdr_self_illuminate_boost`),
   and, before the fixed-function blend adds it, the colour of a draw the
-  game marks as light (`HALO_HDR_KIND_EMITTER`: the lens flares and the
-  sun's glow, glows, self-illuminated particles; the first-person
-  weapon's toward the weapon's ceiling) toward the lights' 3 times
+  game marks as light (`HALO_HDR_KIND_EMITTER`: the sun's glow, glows,
+  self-illuminated particles; the first-person weapon's toward the
+  weapon's ceiling) toward the lights' 3 times
   (`xgpu_hdr_boost_emitter`). The level is in the tag's ceiling bits of
   the self-illumination's and the emitter's tags (`XGPU_HDR_BOOST`,
   `XGPU_HDR_EMITTER`), so a change makes those draws' pipelines again.
-  Not boosted: contrails and particle systems' particles (unmarked), and
-  an additive emitter that also writes alpha (blended in its shader).
+  Not boosted: contrails and particle systems' particles (unmarked), an
+  additive emitter that also writes alpha (blended in its shader), and the
+  lens flares, which are drawn over the tone mapped view at paper white.
 - **Highlight colors** (`display.hdr_gamut`, #1124): `srgb` (the default,
   the picture as before) or `expanded`. The frame is sRGB's, so no color
   past it exists; `expanded` makes the highlights more vivid on purpose.
@@ -140,12 +145,14 @@ The front end tags each draw into the HDR back buffer
   lightmap pass), and which of its combiner stages' constants are the
   self-illumination's colours;
 - whether the 3D view is being drawn or the HUD over it (after the tone
-  map).
+  map). The lens flares' category does not make the draws the view's: they
+  are drawn over the tone mapped view, as the HUD is (below).
 
 | Draws | Examples | Tag |
 | --- | --- | --- |
 | Opaque, alpha blends, multiplies, min, max | the structure, models, fog, smoke, text | none: they cannot leave [0, 1] |
-| Additive light in the 3D view | effects, particles, contrails, plasma shaders, light volumes, lens flares, the sun, the game's dynamic lights (diffuse and specular passes), the port's glows, a sky's additive layers | none: their light keeps going past white |
+| Additive light in the 3D view | effects, particles, contrails, plasma shaders, light volumes, the sun and its glow, the game's dynamic lights (diffuse and specular passes), the port's glows, a sky's additive layers | none: their light keeps going past white |
+| Lens flares, over the tone mapped view | a light fixture's, a muzzle flash's, a plasma bolt's, the sun's flare | ceiling at paper white: they clip at white as the Xbox's 8-bit frame clipped them |
 | A surface's look | double multiply decals and transparents; in Faithful the structure's specular lightmaps, reflections and mirrors, water's and glass's reflections; the fog screens | ceiling at paper white |
 | Over the tone mapped view | the HUD's bitmaps and meters, screen flashes, screen effects that add light, menus | ceiling at paper white |
 | The screen effects' passes | a scope's warp and mask, night vision: the view copied through the effect's target and back | unclamped: the view's light past white kept |
@@ -234,9 +241,24 @@ they were. The scope's reticle and frame are the HUD's, at paper white.
 
 ## The tone map and the encoding
 
-The tone map runs over each window's 3D view after its lens flares and
-before its anti-aliasing and the HUD (`halo_screen_tone_map`,
-`xgpu_backend_tone_map`). Given the mode and the peak *P* (the display's
+The tone map runs over each window's 3D view after the sun's glow and
+before its lens flares, its anti-aliasing and the HUD (`halo_screen_tone_map`,
+`xgpu_backend_tone_map`). The lens flares (their reflections: the sprites)
+are added over the tone mapped view (`rasterizer_lens_flares_port_draw`,
+`source/render/render.c`), in display-referred terms, as the Xbox added them
+to its 8-bit frame: each draw is tagged as the HUD's are, a ceiling at paper
+white blended in the shader, so a flare over a pixel under white adds until
+white, and over one past it adds nothing. The original's white-hot cores
+(b40's floor spotlights: the fixture's flare over its lit floor) are white,
+where a flare added before the tone map was compressed with the view's other
+light and kept its hue (pale cyan). The flares test no depth (their occlusion
+tests, in the view, say how much of each is seen), so with an upscaler they
+are drawn at the display's resolution, unjittered, outside its history. The
+sun's glow (depth tested, and it blurs the view) and a first-person
+reflection that tests the depth (the weapon's stencil rejects it, which an
+upscaled view's display targets do not hold) stay in the view, before the
+tone map. With `display.hdr_ui_nits` past paper white the flares, drawn
+after the tone map, are at the UI's white, as the screen flashes are. Given the mode and the peak *P* (the display's
 headroom over paper white; 1 on an SDR display):
 
 - linear light *L* = sRGB's curve inverted (extended past 1); the SDR
@@ -450,9 +472,8 @@ the stream's ring carries it, written by the host). A backend declares
   shields) and the lights' volumes (the plasma bolts', the needles', a
   Ghost's bolts) are light by their kind. Additive shaders without power
   (powerups, the warthog's dials, the KOTH hill) stay as the game blends
-  them; the effects' particles, contrails and lens flares too, whose
-  layers already pile up past white (explosions, muzzle flashes): a
-  ceiling would stop that. The first-person weapon's own glows keep their
+  them; the effects' particles and contrails too, whose layers already pile
+  up past white (explosions, muzzle flashes): a ceiling would stop that. The first-person weapon's own glows keep their
   ceiling.
 - **Self-illumination is found by drawing the pass twice in its shader.**
   A door's panel is one pass of an opaque model or structure, its
