@@ -1689,8 +1689,10 @@ static void hdr_output(struct xgpu_text *text, unsigned short hdr)
 {
 	int ceiling = XGPU_HDR_CEILING_OF(hdr);
 	int operation = XGPU_HDR_BLEND_OPERATION(hdr);
-	const char *source = hdr_factor(XGPU_HDR_BLEND_SOURCE(hdr));
-	const char *destination = hdr_factor(XGPU_HDR_BLEND_DESTINATION(hdr));
+	/* (a lens flare's blend is its own: its colour times its alpha, added;
+	XGPU_HDR_FLARE) */
+	const char *source = hdr_factor(XGPU_HDR_IS_FLARE(hdr) ? XGPU_BLEND_SOURCE_ALPHA : XGPU_HDR_BLEND_SOURCE(hdr));
+	const char *destination = hdr_factor(XGPU_HDR_IS_FLARE(hdr) ? XGPU_BLEND_ONE : XGPU_HDR_BLEND_DESTINATION(hdr));
 
 	if (!XGPU_HDR_SHADER_BLENDS(hdr))
 	{
@@ -1708,6 +1710,15 @@ static void hdr_output(struct xgpu_text *text, unsigned short hdr)
 		xgpu_text_append(text, "\toutput.color = source;\n");
 		return;
 	}
+	/* (a lens flare's colour gained by display.hdr_highlight_boost's level
+	before it is added, as an emitter's: XGPU_HDR_FLARE) */
+	if (XGPU_HDR_IS_FLARE(hdr) && XGPU_HDR_FLARE_BOOST(hdr))
+		xgpu_text_append(text,
+			"\t{\n"
+			"\t\tfloat3 boost_extra = source.rgb * %.6f;\n"
+			"\t\tsource.rgb += boost_extra * clamp((%.6f - max(source.r, max(source.g, source.b))) / "
+			"max(max(boost_extra.r, max(boost_extra.g, boost_extra.b)), 1.0e-6), 0.0, 1.0);\n"
+			"\t}\n", XGPU_HDR_BOOST_STEP * (float)XGPU_HDR_FLARE_BOOST(hdr), XGPU_HDR_CEILING_LIGHT_VALUE);
 	xgpu_text_append(text, "\t{\n\t\tfloat4 s = source, d = xgpu_destination;\n");
 	switch (operation)
 	{

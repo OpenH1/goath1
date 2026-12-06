@@ -1631,8 +1631,9 @@ reflections are added light, which the Xbox added to its 8-bit frame, where
 they clipped to white over a bright surface (the white-hot core of b40's
 floor spotlights). The view is drawn in HDR and tone mapped now (display.hdr,
 the ray-traced lighting), so most of them are drawn over the tone mapped
-view, where they add and clip as the Xbox's did (xgpu_hdr.h: a ceiling at
-paper white). They test no depth (their occlusion tests, in the view, say
+view, where they add and clip as the Xbox's did, at the display's white
+(xgpu_hdr.h's XGPU_HDR_FLARE: paper white on an SDR display, past it on an
+HDR one). They test no depth (their occlusion tests, in the view, say
 how much is seen), so they can be drawn there whatever the view's scale.
 The sun's glow, which tests the depth and blurs the view, and a first-person
 reflection that tests the depth (the weapon's stencil rejects it) stay in

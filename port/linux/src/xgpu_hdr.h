@@ -199,12 +199,28 @@ XGPU_HDR_ALPHA_LIMIT */
 #define XGPU_HDR_ALPHA_LIMIT 0x4000
 #define XGPU_HDR_LIGHTS 0x8000
 /* the shader blends the draw itself (its fixed-function blend is off; a
-blend operation a draw has: the operations past them, 6 and 7, are the
-tags below, whose ceiling's bits are a highlight boost's level) */
+blend operation a draw has, or a lens flare's, 5: the operations past them,
+6 and 7, are the tags below, whose ceiling's bits are a highlight boost's
+level) */
 #define XGPU_HDR_SHADER_BLENDS(hdr) (XGPU_HDR_BLEND_OPERATION(hdr) < 6 && \
 	(XGPU_HDR_CEILING_OF(hdr) != 0 || ((hdr) & XGPU_HDR_ALPHA_LIMIT) != 0))
 /* the draw is a glow, brightened toward its ceiling (xgpu_hdr_expand) */
-#define XGPU_HDR_GLOW(hdr) (XGPU_HDR_BLEND_OPERATION(hdr) < 6 && XGPU_HDR_CEILING_OF(hdr) >= XGPU_HDR_CEILING_WEAPON)
+#define XGPU_HDR_GLOW(hdr) (XGPU_HDR_BLEND_OPERATION(hdr) < 5 && XGPU_HDR_CEILING_OF(hdr) >= XGPU_HDR_CEILING_WEAPON)
+/* a lens flare added over the tone mapped view on an HDR display
+(source/rasterizer/rasterizer_lights.c, xgpu_hdr_classify): a blend
+operation no draw has, 5, with a ceiling (so the shader blends it), its
+blend the lens flares' own (the colour times its alpha, added: the widgets'
+D3DBLEND_SRCALPHA and ONE), display.hdr_highlight_boost's level in the
+source's bits: its colour gained by the level toward the lights' ceiling as
+an emitter's is, then added, each channel clipped at max(what the pixel
+had, the ceiling), as the Xbox's 8-bit frame clipped it at white: where
+the sum passes the ceiling its channels meet there, a white core, past
+paper white (xgpu_hdr_flare). On an SDR display a flare is a ceiling at
+paper white with its own blend: the 8-bit frame's clip */
+#define XGPU_HDR_FLARE(level) \
+	((unsigned short)(XGPU_HDR_BLEND((level), 0, 5) | XGPU_HDR_CEILING(XGPU_HDR_CEILING_LIGHT)))
+#define XGPU_HDR_IS_FLARE(hdr) (XGPU_HDR_BLEND_OPERATION(hdr) == 5 && XGPU_HDR_CEILING_OF(hdr) != 0)
+#define XGPU_HDR_FLARE_BOOST(hdr) XGPU_HDR_BLEND_SOURCE(hdr)
 /* the pixel stage unclamped above (a blend operation no draw has, without
 a ceiling or the alpha limit: no draw the shader blends) */
 #define XGPU_HDR_UNCLAMPED XGPU_HDR_BLEND(0, 0, 7)
@@ -679,6 +695,24 @@ static inline void xgpu_hdr_boost_emitter(float rgb[3], int level, int bound)
 	xgpu_hdr_boost_toward(rgb, none, level, xgpu_hdr_ceiling_value(bound));
 }
 
+/* a lens flare's pixel over the tone mapped view (XGPU_HDR_FLARE): its
+colour (source, the shader's in [0, 1], and its alpha) gained by the level
+as an emitter's toward the lights' ceiling, times its alpha, added to what
+the pixel had (had), each channel no further than max(had, the ceiling)
+(ceiling: XGPU_HDR_CEILING_LIGHT_VALUE on an HDR display; on an SDR one
+paper white's, the level 0: the 8-bit frame's sum clipped at white) */
+static inline void xgpu_hdr_flare(float rgb[3], const float had[3], const float source[4], int level, float ceiling)
+{
+	float gained[3];
+	int channel;
+
+	for (channel = 0; channel < 3; channel++)
+		gained[channel] = source[channel];
+	xgpu_hdr_boost_emitter(gained, level, XGPU_HDR_CEILING_LIGHT);
+	for (channel = 0; channel < 3; channel++)
+		rgb[channel] = fminf(fmaxf(had[channel] + gained[channel] * source[3], 0.0f), fmaxf(had[channel], ceiling));
+}
+
 /* the soft shoulder: identity to the knee, then toward the peak, never
 reaching it (Reinhard's, meeting the line at its slope) */
 static inline float xgpu_hdr_shoulder(float x, float knee, float peak)
@@ -1057,6 +1091,9 @@ struct xgpu_hdr_draw
 	/* a structure's lightmap pass lit by the enhanced dynamic lights */
 	int dynamic_lights;
 	int mode;
+	/* the display shows SDR (xgpu_backend_display_hdr: none): the lens
+	flares over the view clip at paper white (XGPU_HDR_FLARE) */
+	int sdr_output;
 	/* display.hdr_highlight_boost's level (0 none: XGPU_HDR_BOOST_MOST at
 	most) */
 	int boost;

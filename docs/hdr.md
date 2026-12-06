@@ -19,9 +19,13 @@ highlights it cannot show.
   glare and a sky's additive layers. Colours stay in sRGB's gamut.
 - **Lens flares** (a light fixture's flare, a muzzle flash's, a plasma
   bolt's, the sun's) are added over the tone mapped view, as the Xbox added
-  them to its 8-bit frame: they add and clip at paper white, so a flare over
-  a bright surface has the white-hot core the original has (b40's floor
-  spotlights), and a pixel already past white keeps its light.
+  them to its 8-bit frame, and clip as its did, against the display's
+  white: on an SDR display at paper white, the 8-bit frame's clip exactly;
+  on an HDR display at the lights' ceiling, 3 times paper white (or the
+  display's peak, the less), gained by the highlight boost. A flare over a
+  bright surface has the original's white-hot core (b40's floor
+  spotlights): its channels meet at the ceiling, past paper white on an HDR
+  display.
 - **Punchy**: the whole scene lifted, its bright parts more, each colour
   keeping its hue, and the highlights pushed further toward the peak.
 - **Glows**: the first-person weapon's numbers (the assault rifle's
@@ -80,15 +84,16 @@ highlights it cannot show.
   the self-illumination of models and level geometry toward
   self-illumination's 2 times paper white (`xgpu_hdr_self_illuminate_boost`),
   and, before the fixed-function blend adds it, the colour of a draw the
-  game marks as light (`HALO_HDR_KIND_EMITTER`: the sun's glow, glows,
-  self-illuminated particles; the first-person weapon's toward the
-  weapon's ceiling) toward the lights' 3 times
-  (`xgpu_hdr_boost_emitter`). The level is in the tag's ceiling bits of
-  the self-illumination's and the emitter's tags (`XGPU_HDR_BOOST`,
-  `XGPU_HDR_EMITTER`), so a change makes those draws' pipelines again.
-  Not boosted: contrails and particle systems' particles (unmarked), an
-  additive emitter that also writes alpha (blended in its shader), and the
-  lens flares, which are drawn over the tone mapped view at paper white.
+  game marks as light (`HALO_HDR_KIND_EMITTER`: the lens flares and the
+  sun's glow, glows, self-illuminated particles; the first-person
+  weapon's toward the weapon's ceiling) toward the lights' 3 times
+  (`xgpu_hdr_boost_emitter`; a lens flare's before the shader adds it over
+  the tone mapped view, `XGPU_HDR_FLARE`). The level is in the tag's
+  ceiling bits of the self-illumination's and the emitter's tags
+  (`XGPU_HDR_BOOST`, `XGPU_HDR_EMITTER`), in a flare's source bits, so a
+  change makes those draws' pipelines again. Not boosted: contrails and
+  particle systems' particles (unmarked), and an additive emitter that also
+  writes alpha (blended in its shader).
 - **Highlight colors** (`display.hdr_gamut`, #1124): `srgb` (the default,
   the picture as before) or `expanded`. The frame is sRGB's, so no color
   past it exists; `expanded` makes the highlights more vivid on purpose.
@@ -152,7 +157,7 @@ The front end tags each draw into the HDR back buffer
 | --- | --- | --- |
 | Opaque, alpha blends, multiplies, min, max | the structure, models, fog, smoke, text | none: they cannot leave [0, 1] |
 | Additive light in the 3D view | effects, particles, contrails, plasma shaders, light volumes, the sun and its glow, the game's dynamic lights (diffuse and specular passes), the port's glows, a sky's additive layers | none: their light keeps going past white |
-| Lens flares, over the tone mapped view | a light fixture's, a muzzle flash's, a plasma bolt's, the sun's flare | ceiling at paper white: they clip at white as the Xbox's 8-bit frame clipped them |
+| Lens flares, over the tone mapped view | a light fixture's, a muzzle flash's, a plasma bolt's, the sun's flare | SDR display: ceiling at paper white, the 8-bit frame's clip. HDR display: `XGPU_HDR_FLARE`, gained by the boost, each channel clipped at the lights' ceiling |
 | A surface's look | double multiply decals and transparents; in Faithful the structure's specular lightmaps, reflections and mirrors, water's and glass's reflections; the fog screens | ceiling at paper white |
 | Over the tone mapped view | the HUD's bitmaps and meters, screen flashes, screen effects that add light, menus | ceiling at paper white |
 | The screen effects' passes | a scope's warp and mask, night vision: the view copied through the effect's target and back | unclamped: the view's light past white kept |
@@ -246,19 +251,27 @@ before its lens flares, its anti-aliasing and the HUD (`halo_screen_tone_map`,
 `xgpu_backend_tone_map`). The lens flares (their reflections: the sprites)
 are added over the tone mapped view (`rasterizer_lens_flares_port_draw`,
 `source/render/render.c`), in display-referred terms, as the Xbox added them
-to its 8-bit frame: each draw is tagged as the HUD's are, a ceiling at paper
-white blended in the shader, so a flare over a pixel under white adds until
-white, and over one past it adds nothing. The original's white-hot cores
-(b40's floor spotlights: the fixture's flare over its lit floor) are white,
-where a flare added before the tone map was compressed with the view's other
-light and kept its hue (pale cyan). The flares test no depth (their occlusion
+to its 8-bit frame, and clipped as its sum was, each channel at
+max(what the pixel had, the display's white), blended in the shader. On an
+SDR display (the display shows no HDR: `xgpu_hdr_draw`'s `sdr_output`) that
+white is paper white, a ceiling with the flare's own blend: the 8-bit
+frame's clip. On an HDR display it is the lights' ceiling, 3 times paper
+white (`XGPU_HDR_FLARE`, `xgpu_hdr_flare`), and the flare's colour is
+first gained by `display.hdr_highlight_boost`'s level as an emitter's is:
+the flares go past paper white as far as the lights do, and the encoding's
+limit at the peak clips them there on a display of less headroom. Each
+channel is clipped alone, not its hue kept as a glow's is: where a flare's
+sum passes the ceiling its channels meet there, so the original's white-hot
+cores (b40's floor spotlights: the fixture's flare over its lit floor) are
+white, at the ceiling's brightness, where a flare added before the tone map
+was compressed with the view's other light and kept its hue (pale cyan). The flares test no depth (their occlusion
 tests, in the view, say how much of each is seen), so with an upscaler they
 are drawn at the display's resolution, unjittered, outside its history. The
 sun's glow (depth tested, and it blurs the view) and a first-person
 reflection that tests the depth (the weapon's stencil rejects it, which an
 upscaled view's display targets do not hold) stay in the view, before the
 tone map. With `display.hdr_ui_nits` past paper white the flares, drawn
-after the tone map, are at the UI's white, as the screen flashes are. Given the mode and the peak *P* (the display's
+after the tone map, are in the UI's units, as the screen flashes are. Given the mode and the peak *P* (the display's
 headroom over paper white; 1 on an SDR display):
 
 - linear light *L* = sRGB's curve inverted (extended past 1); the SDR
@@ -423,6 +436,14 @@ the stream's ring carries it, written by the host). A backend declares
 
 ## Tests
 
+- `tools/test_hdr_flares.py`: the lens flares over the tone mapped view:
+  their classification (an SDR display's ceiling at paper white with their
+  blend, an HDR display's `XGPU_HDR_FLARE` at each boost level, the sun's
+  glow in the view as before, the HUD at paper white), and the rule: on an
+  SDR display the 8-bit frame's sum clipped at white; on an HDR one never
+  dimmer than the pixel was, never past max(it, the ceiling), past paper
+  white where the sum is, white where every channel's sum passes the
+  ceiling, the boost brighter and still under it.
 - `tools/test_hdr.py`: the UI's white (its default paper white's, exactly;
   its ceiling the display's peak; the view shown as it was under it; the
   HUD's glows its ratio above it); the display's readout and log line;
@@ -447,9 +468,11 @@ the stream's ring carries it, written by the host). A backend declares
   leave the same values, none past its tag's limit; a screen effect's
   pass, unclamped, its colour past 1 in both; and a self-illuminated
   pass, the reference's values in both, past 1 only by its
-  self-illumination, and the same pass untagged the SDR frame's. Everywhere: the two
-  backends' tone map and encoding are one GLSL source but for the
-  uniforms' binding.
+  self-illumination, and the same pass untagged the SDR frame's; and a
+  lens flare (`XGPU_HDR_FLARE`, unboosted and at the most level,
+  interlocked too), the reference's sum in both, past 1, under its
+  ceiling. Everywhere: the two backends' tone map and encoding are one
+  GLSL source but for the uniforms' binding.
 - `port/linux/vulkan/tests/passes_test.c` (over a fake Vulkan): the local
   reads' barriers and input sets, the pipelines' blending, the swapchain's
   output for the frames and the display, the encoding, the tone map's

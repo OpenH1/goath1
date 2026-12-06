@@ -59,7 +59,8 @@ enum
 	_category_environment_fog,
 	_category_environment_fog_screen,
 	_category_water,
-	_category_screen_effect = 26,
+	_category_lens_flares = 25,
+	_category_screen_effect,
 	_category_hud,
 	_category_screen_flash,
 };
@@ -171,6 +172,22 @@ unsigned short xgpu_hdr_classify(const struct xgpu_hdr_draw *draw)
 	unsigned short hdr = 0;
 	int glow = XGPU_HDR_CEILING_NONE;
 
+	/* (the lens flares, added over the tone mapped view as the Xbox added
+	them to its 8-bit frame, clipped where they pass the display's white:
+	paper white on an SDR display, the lights' ceiling on an HDR one, gained
+	by display.hdr_highlight_boost there as an emitter's light is;
+	source/rasterizer/rasterizer_lights.c) */
+	if (draw->interface && draw->category == _category_lens_flares && colour && additive &&
+		!(draw->color_mask & XGPU_WRITE_ALPHA))
+	{
+		if (draw->sdr_output || source != XGPU_BLEND_SOURCE_ALPHA || destination != XGPU_BLEND_ONE)
+			hdr = (unsigned short)(XGPU_HDR_CEILING(XGPU_HDR_CEILING_PAPER_WHITE) |
+				XGPU_HDR_BLEND(source, destination, operation));
+		else
+			hdr = XGPU_HDR_FLARE(draw->boost < 0 ? 0 : draw->boost < XGPU_HDR_BOOST_MOST ? draw->boost :
+				XGPU_HDR_BOOST_MOST);
+		return hdr;
+	}
 	if (draw->kind & HALO_HDR_KIND_HUD_GLOW)
 		glow = XGPU_HDR_CEILING_HUD;
 	/* (the weapon's numbers, its ammunition counter: a lit screen, past
