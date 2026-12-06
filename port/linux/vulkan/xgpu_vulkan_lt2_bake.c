@@ -192,10 +192,12 @@ lightmap tool's reach (lt/lt2_common.glsl's LT2_SUN_TOOL_REACH). 13: half
 the lamps' candidates from each triangle's near lamps (lt/lt2_bake_near.comp):
 the same light, far less noise where a lamp is near. 14: alpha-blended
 sheets (b30's waves, a30's waterfalls) left out of the scene, so they cast
-no shadow (world_rt_game.c's material_transmission) */
-#define LT2_BAKE_VERSION 14u
-/* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's) */
-#define LT2_BAKE_TEXEL_BYTES 96u
+no shadow (world_rt_game.c's material_transmission). 15: each texel's suns
+seen (lt/lt2_still.glsl's word 24, in the file the moment's word's high
+half), which lane F's suns' rays leave out where none was */
+#define LT2_BAKE_VERSION 15u
+/* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's: 25 words) */
+#define LT2_BAKE_TEXEL_BYTES 100u
 /* the words of lt/lt2_bake_alpha.comp's scratch past a lattice of texels
 texels (lt/lt2_still.glsl's lt2_alpha_scratch: its histogram, then alpha,
 alpha_lo, the count, the texels' reach, then the local alpha's hash

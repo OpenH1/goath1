@@ -19,6 +19,8 @@
 
 // (lane B's: the vis's triangle, its corners and vertex normals: the shadow terminator's smooth origin)
 #include "lt2_vis.glsl"
+// (lane C's: the suns the bake found hidden, lt2_still_suns_unseen)
+#include "lt2_still.glsl"
 
 // a loop kept rolled ([[dont_unroll]]) where the includer enables GL_EXT_control_flow_attributes and says so with
 // LT2_ROLLED: lane F's kernels in their RADV form alone (LT_RQ_PROCEED_FIRST), where the rolled loops cut AMD's
@@ -692,7 +694,7 @@ bool lt2_shine_wide_suns_any()
 #define LT2_SUNS_ALL 3u
 
 vec4 lt2_suns_kinds(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v, inout vec3 shine, uint kinds,
-    out float weight)
+    uint unseen, out float weight)
 {
     vec3 light = vec3(0.0);
     float seen_sum = 0.0;
@@ -726,8 +728,9 @@ vec4 lt2_suns_kinds(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
                 continue;
             }
         }
-        // (none of its disk above the surface's horizon)
-        if (dot(r.n, f) <= -half_sin)
+        // (none of its disk above the surface's horizon, or none of it seen past the level's structure from about here:
+        // the bake's, lt2_direct_suns_unseen; its rays would all end on the BSP)
+        if (dot(r.n, f) <= -half_sin || (s < 32 && ((unseen >> uint(s)) & 1u) != 0u))
             continue;
 #ifdef LT_RQ_PROCEED_FIRST
         // (a sharp sun one ray to its middle, a wide one LT2_SUN_FILL_RAYS of the fixed pattern: one call of the ray,
@@ -771,10 +774,10 @@ vec4 lt2_suns_kinds(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
     return vec4(light, weight > 0.0 ? seen_sum / weight : 1.0);
 }
 
-vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v, inout vec3 shine)
+vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v, inout vec3 shine, uint unseen)
 {
     float weight;
-    return lt2_suns_kinds(r, pixel, alpha, normal, v, shine, LT2_SUNS_ALL, weight);
+    return lt2_suns_kinds(r, pixel, alpha, normal, v, shine, LT2_SUNS_ALL, unseen, weight);
 }
 
 // the suns at a pixel under lane C's anchor (its slot 1, lt/lt2_still.glsl's "the anchor" and "the sun apart"): a 0
@@ -783,34 +786,47 @@ vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
 // kept, their level, colour and bump response the lightmap's (0 where the pixel is the lightmap alone); a 2 the suns
 // apart: the narrow suns as traced, Classic's sun term times their visibility at the shaded normal, on top of the
 // lightmap's light without them, and the fills, which it holds, in its ratio as a 1's
-vec4 lt2_suns_anchored(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v, inout vec3 shine, vec4 anchor)
+vec4 lt2_suns_anchored(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v, inout vec3 shine, vec4 anchor,
+    uint unseen)
 {
     Lt2Receiver lit = r;
     lit.shaded = r.n;
     if (!(anchor.a > 0.0))
-        return lt2_suns_shine(r, pixel, alpha, normal, v, shine);
+        return lt2_suns_shine(r, pixel, alpha, normal, v, shine, unseen);
     if (!(anchor.a > 1.5))
     {
-        vec4 held = lt2_suns_shine(lit, pixel, alpha, normal, v, shine);
+        vec4 held = lt2_suns_shine(lit, pixel, alpha, normal, v, shine, unseen);
         return vec4(max(anchor.rgb, vec3(0.0)) * lt2_luminance(held.rgb), held.a);
     }
     float narrow_weight, wide_weight;
-    vec4 narrow = lt2_suns_kinds(r, pixel, alpha, normal, v, shine, LT2_SUNS_NARROW, narrow_weight);
+    vec4 narrow = lt2_suns_kinds(r, pixel, alpha, normal, v, shine, LT2_SUNS_NARROW, unseen, narrow_weight);
     // (a 3 and over: the narrow suns at most the anchor's a less 3, what the lightmap shows less its rest)
     float most = anchor.a - 3.0, narrow_light = lt2_luminance(narrow.rgb);
     if (anchor.a > 2.5 && narrow_light > most)
         narrow.rgb *= max(most, 0.0) / narrow_light;
-    vec4 wide = lt2_suns_kinds(lit, pixel, alpha, normal, v, shine, LT2_SUNS_WIDE, wide_weight);
+    vec4 wide = lt2_suns_kinds(lit, pixel, alpha, normal, v, shine, LT2_SUNS_WIDE, unseen, wide_weight);
     float weights = narrow_weight + wide_weight;
     return vec4(narrow.rgb + max(anchor.rgb, vec3(0.0)) * lt2_luminance(wide.rgb),
         weights > 0.0 ? (narrow.a * narrow_weight + wide.a * wide_weight) / weights : 1.0);
 }
 
-// the same without a highlight (lt2_direct_sun_full.comp's: the output's resolution has no shine image)
+// the same without a highlight (lt2_direct_sun_full.comp's: the output's resolution has no shine image), every sun
+// traced
 vec4 lt2_suns(Lt2Receiver r, ivec2 pixel)
 {
     vec3 shine = vec3(0.0);
-    return lt2_suns_shine(r, pixel, 0.0, vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, 1.0), shine);
+    return lt2_suns_shine(r, pixel, 0.0, vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, 1.0), shine, 0u);
+}
+
+// the suns the level's structure hides wholly about a receiver at the lighting's pixel (a bit each, lane D's order):
+// the bake's (lt2_still_suns_unseen) at the vis's point of the structure; none at an object's pixel or the weapon's,
+// whose rays start elsewhere, or where the bake cannot say. Its rays need not be traced: they would all be blocked
+uint lt2_direct_suns_unseen(ivec2 pixel, Lt2Receiver r)
+{
+    if (r.weapon || r.owner != 0u)
+        return 0u;
+    Lt2Vis v = lt2_vis_read(pixel);
+    return v.mesh == LT2_VIS_NONE ? 0u : lt2_still_suns_unseen(v.mesh, v.triangle, v.bary);
 }
 
 // the lane's row of the uniforms (xgpu_vulkan_lt2_direct.c's): x 1 where the suns are traced at the output's
@@ -1069,7 +1085,8 @@ vec4 lt2_direct_base(ivec2 pixel, Lt2Receiver r, float alpha, out vec3 shine, ou
     if (!lt2_suns_full())
     {
         // (lane C's anchor at a structure pixel: lt2_suns_anchored)
-        direct = lt2_suns_anchored(r, pixel, alpha, normal, v, shine, lt2_fetch(LT2_IMAGE_OWN_STILL + 1, pixel));
+        direct = lt2_suns_anchored(r, pixel, alpha, normal, v, shine, lt2_fetch(LT2_IMAGE_OWN_STILL + 1, pixel),
+            lt2_direct_suns_unseen(pixel, r));
     }
     if (lt2_still_lamps_at(pixel, lamps, d))
         still_shine = lt2_still_shine(lamps, d, r.n, normal, v, alpha);

@@ -14,7 +14,9 @@
 //     structure and the scenery that never moves), alpha-tested, tinted by the transparent surfaces it passes; its
 //     direction for the dominant direction;
 //   - each sun's visibility (lane D's first LT2_BAKE_SUNS_HELD suns: one ray a sun, along its axis where its disk is
-//     sharp, else a point of its disk, as lane F's lt2_suns draws them), for the bounce and the bake's readers;
+//     sharp, else a point of its disk, as lane F's lt2_suns draws them), for the bounce and the bake's readers; and
+//     whether it saw any of each of the first LT2_BAKE_SUNS_SEEN suns' (the texel's suns seen, a bit each: lane F
+//     traces no ray to a sun the still world hides from every sample about a point);
 //   - the gather: the sky's light, the glowing surfaces' (their emission as drawn, where no lamp of the bake's is
 //     theirs) and every bounce, two techniques by the balance heuristic: one cosine ray (at its hit the still world's
 //     light there, albedo times the bake's light at its texels, or at a hit of no texels its
@@ -655,21 +657,88 @@ vec3 lt2_bake_lamps(vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout u
 // A ray that leaves below the plane of the texel's triangle (face, its flat normal) starts lifted onto the smooth
 // surface (origin + lift), lane F's rule (lt/lt2_direct.glsl's lt2_receiver_lift); the others from origin (a hit's lift
 // none)
+// one sun's (s) visibility from origin, a point of its disk (xi) or its axis
+float lt2_bake_sun_seen(int s, vec3 origin, vec3 lift, vec3 face, vec3 n, vec2 cone, vec2 xi)
+{
+    Lt2Light sun = lt2_sun(s);
+    if (!(lt2_luminance(sun.colour.rgb) > 0.0) || sun.extent.x > LT2_BAKE_SUN_DOME_DIAMETER)
+        return 0.0;
+    float half_cos = cos(0.5 * max(sun.extent.x, 0.0)), half_sin = sqrt(max(1.0 - half_cos * half_cos, 0.0));
+    vec3 d = half_cos >= LT2_BAKE_SUN_SHARP_COS ? normalize(sun.axis.xyz) : lt2_sun_direction(s, xi);
+    if (!(dot(n, normalize(sun.axis.xyz)) > -half_sin && dot(n, d) > 0.0))
+        return 0.0;
+    return dot(lt2_bake_visible(origin + (dot(face, d) < 0.0 ? lift : vec3(0.0)), d, lt2_sun_reach(sun), cone),
+        vec3(1.0 / 3.0));
+}
+
 vec4 lt2_bake_suns_seen(vec3 origin, vec3 lift, vec3 face, vec3 n, vec2 cone, inout uint h)
 {
     vec4 seen = vec4(0.0);
     int suns = min(lt2_sun_count(), LT2_BAKE_SUNS_HELD);
     for (int s = 0; s < suns; s++)
     {
+        vec2 xi = vec2(lt2_bake_random(h), lt2_bake_random(h));
+        seen[s] = lt2_bake_sun_seen(s, origin, lift, face, n, cone, xi);
+    }
+    return seen;
+}
+
+// whether the level's own structure (the lattice's mesh, the BSP: never another instance, not a placement or an object,
+// which a script may move or take away) leaves the segment from origin along d for t_max open, its opaque triangles
+// alone (an alpha-tested or transparent one may be open to a ray at another footprint, lane F's). The hardware's opaque
+// walk of the structure's instances first; only where it ends on a placement's triangle, a walk of every triangle a
+// candidate, the BSP's opaque ones taken
+bool lt2_bake_bsp_open(vec3 origin, vec3 d, float t_max)
+{
+    uint bsp = table.words[LT2_BAKE_HEADER + 1u];
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullNoOpaqueEXT,
+        RT_MASK_STRUCTURE, origin, 0.0, d, t_max))
+    {
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+        return true;
+    if ((uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u)) == bsp)
+        return false;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsNoOpaqueEXT,
+        RT_MASK_STRUCTURE, origin, 0.0, d, t_max))
+    {
+        if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1 &&
+            (uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u)) == bsp)
+            rayQueryConfirmIntersectionEXT(q);
+    }
+    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+// the same at a texel's sample, and its suns seen (bits: lt/lt2_still.glsl's word 24): a sun's bit where the level's
+// own structure leaves its ray toward a point of its disk open (lt2_bake_bsp_open: no object, placement, alpha test or
+// transparent surface taken as blocking it, so that nothing a level does at run time, a door opened, a placement taken
+// away, uncovers what the bits say is hidden), whatever the texel's normal (a ray below the surface meets the surface
+// itself, as lane F's would, from the start it lifts as lane F does). The first LT2_BAKE_SUNS_HELD suns' where their
+// visibility is above 0 (the still world blocks more than the structure alone), else a ray each more; the rest's (to
+// LT2_BAKE_SUNS_SEEN) a ray each. Their disk's points from a hash of their own (more_h), so that h's draws, and with
+// them the rest of the sample, are as they were
+vec4 lt2_bake_suns_seen_bits(vec3 origin, vec3 lift, vec3 face, vec3 n, vec2 cone, inout uint h, uint more_h,
+    out uint bits)
+{
+    vec4 seen = lt2_bake_suns_seen(origin, lift, face, n, cone, h);
+    bits = 0u;
+    int suns = min(lt2_sun_count(), LT2_BAKE_SUNS_SEEN);
+    for (int s = 0; s < suns; s++)
+    {
+        vec2 xi = vec2(lt2_bake_random(more_h), lt2_bake_random(more_h));
+        if (s < LT2_BAKE_SUNS_HELD && seen[s] > 0.0)
+        {
+            bits |= 1u << uint(s);
+            continue;
+        }
         Lt2Light sun = lt2_sun(s);
         if (!(lt2_luminance(sun.colour.rgb) > 0.0) || sun.extent.x > LT2_BAKE_SUN_DOME_DIAMETER)
             continue;
-        float half_cos = cos(0.5 * max(sun.extent.x, 0.0)), half_sin = sqrt(max(1.0 - half_cos * half_cos, 0.0));
-        vec2 xi = vec2(lt2_bake_random(h), lt2_bake_random(h));
+        float half_cos = cos(0.5 * max(sun.extent.x, 0.0));
         vec3 d = half_cos >= LT2_BAKE_SUN_SHARP_COS ? normalize(sun.axis.xyz) : lt2_sun_direction(s, xi);
-        if (dot(n, normalize(sun.axis.xyz)) > -half_sin && dot(n, d) > 0.0)
-            seen[s] = dot(lt2_bake_visible(origin + (dot(face, d) < 0.0 ? lift : vec3(0.0)), d, lt2_sun_reach(sun),
-                cone), vec3(1.0 / 3.0));
+        if (lt2_bake_bsp_open(origin + (dot(face, d) < 0.0 ? lift : vec3(0.0)), d, lt2_sun_reach(sun)))
+            bits |= 1u << uint(s);
     }
     return seen;
 }
