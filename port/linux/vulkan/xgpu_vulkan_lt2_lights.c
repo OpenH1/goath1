@@ -140,10 +140,13 @@ the jobs, the buffers in turn (host memory: written by the CPU, the
 summaries by the GPU, read once it is done) */
 #define LT2_GLOW_KERNEL "lt2_lights_glow.comp"
 #define LT2_GLOW_SLOT (LT2_BUFFER_OWN_LIGHTS + 1)
-#define LT2_GLOW_JOBS 64
-#define LT2_GLOW_SUMMARY (LT2_GLOW_JOBS * XGPU_VULKAN_RT_GLOW_JOB_WORDS)
+#define LT2_GLOW_JOBS 256
+/* (the buffer's room for jobs, lt/lt2_lights_glow.comp's GLOW_JOBS: a
+frame's kernel sums at most LT2_GLOW_REFRESH of them) */
+#define LT2_GLOW_BUFFER_JOBS 64
+#define LT2_GLOW_SUMMARY (LT2_GLOW_BUFFER_JOBS * XGPU_VULKAN_RT_GLOW_JOB_WORDS)
 #define LT2_GLOW_SUMMARY_WORDS 12u
-#define LT2_GLOW_BYTES (4u * (LT2_GLOW_SUMMARY + LT2_GLOW_JOBS * LT2_GLOW_SUMMARY_WORDS))
+#define LT2_GLOW_BYTES (4u * (LT2_GLOW_SUMMARY + LT2_GLOW_BUFFER_JOBS * LT2_GLOW_SUMMARY_WORDS))
 #define LT2_GLOW_TURNS 4
 /* a glow's emitted radiance over what it draws (scene-referred over
 display-referred): a self-illuminated surface draws at most white, the
@@ -160,10 +163,10 @@ its owner: its glow's power, middle, weight and area in its mesh's space,
 which its instance's transform places each frame), and how many are summed
 again a frame (those with none first, then those summed longest ago): a
 glow's emission changes only as its colours or its glow's animation do, so
-the kernel sums each of the frame's 64 nearest glowing instances once in
+the kernel sums each of the frame's LT2_GLOW_JOBS nearest glowing instances once in
 LT2_GLOW_JOBS / LT2_GLOW_REFRESH frames, not every one every frame (0.58 ms
 a frame on an RTX 4090 at a50's firefight, 47 glowing objects) */
-#define LT2_GLOW_KEPT 256
+#define LT2_GLOW_KEPT 512
 #define LT2_GLOW_REFRESH 8
 struct lt2_glow_turn
 {
@@ -407,6 +410,12 @@ static void lt2d_glows(struct xgpu_vulkan_lt2_frame *frame)
 			/* (one asked for in the last few frames, its summary still to
 			come, waits) */
 			if (kept->asked && lt2d.glow_frame - kept->asked < (uint32_t)LT2_GLOW_TURNS)
+				continue;
+			/* (a GLOW instance whose maps are not all found yet waits for
+			them: summed before, its slots read no texel and it lit white, a
+			flash as it came into the frame) */
+			if (lt2d.jobs[j][15] == XGPU_VULKAN_RT_GLOW_ALL &&
+				!xgpu_vulkan_rt_store_glow_maps_found(lt2d.jobs[j][16], lt2d.jobs[j][17]))
 				continue;
 			was = best >= 0 ? &lt2d.kept[lt2d.job_kept[best]] : NULL;
 			if (!was || (!kept->asked && was->asked) || (kept->asked && was->asked && kept->asked < was->asked))

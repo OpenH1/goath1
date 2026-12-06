@@ -92,8 +92,11 @@ lt/lt2_direct_classic.glsl).
 #define LT2_GRID_X 64
 #define LT2_GRID_Y 64
 #define LT2_GRID_Z 32
-#define LT2_CELL_TEXELS 2
-#define LT2_CELL_CAP 24
+#define LT2_CELL_TEXELS 4
+/* a cell's lights, at most: a50's firefight's fullest cell listed 24, the
+last cap, its weakest left out of it (a light gone from a place as another
+came near) */
+#define LT2_CELL_CAP 56
 #define LT2_GRID_WIDTH (LT2_GRID_X * LT2_CELL_TEXELS)
 #define LT2_GRID_ROWS (LT2_GRID_Y * LT2_GRID_Z)
 #define LT2_COOKIE_SIZE 80
@@ -168,8 +171,9 @@ struct lt2_glow_in
 	this frame's): its light's identity with its owner */
 	uint32_t mesh;
 };
-/* the objects' glows taken as changing lights a frame, at most (the
-strongest at the view), and the least light (E / pi) a glow's reach goes
+/* the objects' glows (their emitters) a frame, at most: every one is
+taken as a changing light, the strongest at the view first while the
+changing lights' rows have room (LT2_LIGHTS_MOST); and the least light (E / pi) a glow's reach goes
 to, its range window's end: 1e-3, (11 / 255)^2.2 on a white surface lit
 by it alone, and its window already near 0 there; on a surface the level
 lights too, under the display's step. Its light seen to
@@ -177,7 +181,7 @@ the least step on black, (1 / 255)^2.2 (5.1e-6), took a needler's reach
 out to 150 to 190 world units once its light was scene-referred
 (xgpu_vulkan_lt2_lights.c's LT2_GLOW_EMISSION): every cell of a50's valley
 listed 16 glows, 900 past the cells' cap, for light no one sees */
-#define LT2_LAMP_LIGHTS 8
+#define LT2_LAMP_LIGHTS 256
 #define LT2_LAMP_LEAST 1.0e-3f
 
 /* a frame's inputs: the window's light list (its records, xgpu_vulkan_lt_lights;
@@ -288,10 +292,7 @@ struct lt2_lights
 	luminance (E / pi units) */
 	int lamps_taken;
 	float lamps_strongest;
-	/* the owners whose glows were taken the frame before: one keeps its
-	place against a newcomer up to twice as strong at the eye, so that two
-	near equals do not trade the last place frame by frame (a light
-	switched on and off) */
+	/* the emitters whose glows were taken this frame (their owners and meshes) */
 	uint32_t lamp_owners[LT2_LAMP_LIGHTS], lamp_meshes[LT2_LAMP_LIGHTS];
 	int lamp_owner_count;
 	/* the whole grid uploaded (the image made again) */

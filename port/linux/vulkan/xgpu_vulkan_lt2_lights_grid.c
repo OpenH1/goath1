@@ -34,8 +34,8 @@ Classified:
 #include <stdlib.h>
 #include <string.h>
 
-_Static_assert(LT2_GRID_X == 64 && LT2_GRID_Y == 64 && LT2_GRID_Z == 32 && LT2_CELL_TEXELS == 2 &&
-	LT2_CELL_CAP == 24, "lt/lt2_lights.glsl's grid");
+_Static_assert(LT2_GRID_X == 64 && LT2_GRID_Y == 64 && LT2_GRID_Z == 32 && LT2_CELL_TEXELS == 4 &&
+	LT2_CELL_CAP == 56, "lt/lt2_lights.glsl's grid");
 _Static_assert(LT2_LIGHTS_MOST <= 256, "a slot a byte");
 _Static_assert(LT2_COOKIE_ROWS * LT2_GRID_WIDTH * 16 >= LT2_COOKIE_SIZE * LT2_COOKIE_SIZE, "the cookie's rows");
 _Static_assert(LT2_COOKIE_SIZE * LT2_COOKIE_SIZE % 16 == 0 && LT2_FALLOFF_TEXEL / LT2_GRID_WIDTH < LT2_COOKIE_ROWS &&
@@ -917,7 +917,9 @@ own: a triangle of radiance L and area A sends L A cos into its hemisphere,
 L A / 4 over the whole sphere (L A / 2 glowing both ways), so in lt2's units
 (E / pi = P / d^2) P = sum L A k / pi, k a quarter or a half. Its reach where
 its light falls under LT2_LAMP_LEAST, its range window's end. The
-strongest LT2_LAMP_LIGHTS at the eye (P over the larger of its distance's
+glows all taken, none cut by a count (the eight strongest were, and a
+Jackal's shield's light went off and on as it lost and won the last place:
+the a50 playtest, 2026-12-06), the strongest at the eye first (P over the larger of its distance's
 square and its disk's) taken; the count added to out. A lamp on no object
 (owner 0: a glowing particle's sprite, a particle system's, a contrail's,
 lt_lights.c's lt_gather_particle_lamps and the rest) is no object's glow
@@ -938,8 +940,8 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 		owner's GLOW instances, which no ray meets; 0xffffffff its owner's
 		whole, a lamp's or a glow whose instance is not known) */
 		uint32_t instance, mesh;
-	} groups[64];
-	float rank[64];
+	} groups[LT2_LAMP_LIGHTS];
+	float rank[LT2_LAMP_LIGHTS];
 	int count = 0, index, k, taken = 0, chosen[LT2_LAMP_LIGHTS];
 
 	if (room <= 0)
@@ -969,7 +971,7 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 			;
 		if (group == count)
 		{
-			if (count == 64)
+			if (count == LT2_LAMP_LIGHTS)
 				continue;
 			memset(&groups[group], 0, sizeof(groups[group]));
 			groups[group].owner = glow->owner;
@@ -1010,7 +1012,7 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 			;
 		if (group == count)
 		{
-			if (count == 64)
+			if (count == LT2_LAMP_LIGHTS)
 				continue;
 			memset(&groups[group], 0, sizeof(groups[group]));
 			groups[group].owner = lamp->owner;
@@ -1043,27 +1045,19 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 		the view looks at) */
 		if (input->view_on && !lt2_sphere_in_view(input, groups[index].middle, sqrtf(p / LT2_LAMP_LEAST)))
 			rank[index] = 0.0f;
-		for (k = 0; k < lights->lamp_owner_count && (lights->lamp_owners[k] != groups[index].owner ||
-			lights->lamp_meshes[k] != groups[index].mesh); k++)
-			;
-		if (k < lights->lamp_owner_count)
-			rank[index] *= 2.0f;
 	}
-	for (taken = 0; taken < LT2_LAMP_LIGHTS && taken < room; taken++)
+	/* (the strongest first: an insertion) */
+	for (index = 0; index < count; index++)
 	{
-		int best = -1;
-
-		for (index = 0; index < count; index++)
-		{
-			for (k = 0; k < taken && chosen[k] != index; k++)
-				;
-			if (k == taken && rank[index] > 0.0f && (best < 0 || rank[index] > rank[best]))
-				best = index;
-		}
-		if (best < 0)
-			break;
-		chosen[taken] = best;
+		if (!(rank[index] > 0.0f))
+			continue;
+		for (k = taken; k > 0 && rank[chosen[k - 1]] < rank[index]; k--)
+			chosen[k] = chosen[k - 1];
+		chosen[k] = index;
+		taken++;
 	}
+	if (taken > room)
+		taken = room;
 	for (index = 0; index < taken; index++)
 	{
 		const float *p = groups[chosen[index]].power, *m = groups[chosen[index]].middle;

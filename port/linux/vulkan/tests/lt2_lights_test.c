@@ -30,8 +30,8 @@ static int failures;
 	} while (0)
 
 static struct lt2_lights lights;
-static struct xgpu_stream_lt_light list[64];
-static uint32_t bits[64];
+static struct xgpu_stream_lt_light list[96];
+static uint32_t bits[96];
 static float position[128][4], color[128][4], cone[128][4];
 
 static int found(void *context, uint32_t texture)
@@ -265,14 +265,14 @@ int main(void)
 	check_reach("a light demoted");
 
 	/* many lights in one place: the cap, strongest first */
-	for (index = 0; index < 40; index++)
+	for (index = 0; index < 70; index++)
 	{
 		record(5 + index, XGPU_LT_LIGHT_POINT, 20.0f + 0.01f * (float)index, -20.0f, 0.0f, 3.0f);
 		list[5 + index].power[0] = list[5 + index].power[1] = list[5 + index].power[2] = 1.0f + (float)index;
 		bits[5 + index] = SCENE_LIGHT_NEW;
 		row_of(3 + index, &list[5 + index]);
 	}
-	input_make(&input, 45, 43, 5);
+	input_make(&input, 75, 73, 5);
 	lt2_lights_frame(&lights, &input);
 	CHECK(lights.cells_over > 0 && lights.longest == LT2_CELL_CAP);
 	p[0] = 20.0f;

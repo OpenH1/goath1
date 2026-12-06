@@ -890,8 +890,11 @@ vec3 lt2_light_at(Lt2Light light, Lt2LightMore more, Lt2Receiver r, out vec3 to,
     to = lt2_light_point(light, more, lt2_light_centre(light, more, r.weapon), r.p, vec2(0.5));
     // (short of the emitter's body, its rays not to end inside it; an object's glow named by its emitter passes its
     // emitter, and its rays end at its middle: whatever else lies near it, a vehicle's legs about its glowing ring,
-    // shadows it)
-    short_by = (more.flags & LT2_LIGHT_FLAG_INSTANCES) != 0u ? 0.0 : max(light.extent.x, 0.0);
+    // shadows it. A glow whose emitter no ray meets (a GLOW instance with no rigid carrier: one riding a skinned body,
+    // a Jackal's shield's) passes nothing, so its rays stop short of its body as any light's: ending at its middle, on
+    // the shield's face, the shield shadowed its own light or not as the arm moved by a hair, a pool of blue light at
+    // the Jackal's feet on and off from one frame to the next (the a50 playtest, 2026-12-06))
+    short_by = (more.flags & LT2_LIGHT_FLAG_INSTANCES) != 0u && more.emitter != 0u ? 0.0 : max(light.extent.x, 0.0);
     // (an object's glow leaves its own glowing instances unlit: their light is their emission, and its middle is
     // inside them)
     if (int(light.axis.w + 0.5) == LT2_LIGHT_SUN || (more.unlit != 0u && more.unlit == r.owner) ||
