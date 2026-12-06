@@ -2034,7 +2034,7 @@ static struct
 	/* the one-time effects alive this frame and their places */
 	long alive[LT_GLOW_ALIVE], alive_definition[LT_GLOW_ALIVE];
 	real_point3d alive_place[LT_GLOW_ALIVE];
-	int alive_count;
+	int alive_count, effect_count;
 	/* the effects with a light of their own in the frame's list */
 	long lit[LT_INPUTS_LIGHTS_MOST];
 	int lit_count;
@@ -2118,12 +2118,13 @@ static void lt_glows_effects(void)
 	boolean going;
 	real_point3d position;
 
-	lt_glows.alive_count = 0;
+	lt_glows.alive_count = lt_glows.effect_count = 0;
 	for (handle = effects_port_next(NONE, &definition_index, &object_index, &going, &position); handle != NONE;
 		handle = effects_port_next(handle, &definition_index, &object_index, &going, &position))
 	{
 		struct lt_glow *glow;
 
+		lt_glows.effect_count++;
 		if (!effects_port_one_time(handle))
 			continue;
 		/* (an effect on a moving object moves with it) */
@@ -2481,8 +2482,8 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 
 		for (index = 0; index < LT_GLOWS_KEPT; index++)
 			kept += lt_glows.glows[index].handle != NONE;
-		platform_log("lt lights: glows: %d kept (%d one-time effects alive), %d effects and %d contrail pieces sent "
-			"now, %d this second; the strongest %.3g (%s)", kept, lt_glows.alive_count, taken[0], taken[1],
+		platform_log("lt lights: glows: %d kept (%d effects, %d one-time, dt %.4f), %d effects and %d contrail pieces sent "
+			"now, %d this second; the strongest %.3g (%s)", kept, lt_glows.effect_count, lt_glows.alive_count, (double)dt, taken[0], taken[1],
 			lt_glows.sent, (double)lt_glows.strongest,
 			lt_glows.strongest_kind ? "a contrail's" : "an effect's");
 		for (index = 0; index < chosen_count; index++)
