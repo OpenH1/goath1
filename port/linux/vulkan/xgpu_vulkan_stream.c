@@ -643,6 +643,12 @@ static struct
 	it draws no pipeline the map's preparation left out (a view not
 	composed: an error that fails the run, never the classic passes) */
 	int owned;
+	/* (M3) the view's colour target while another's draws come between
+	its own (a transparent's copy of the window for its refraction, water's:
+	set_targets away and back): the view's composed and owned, given back
+	when its colour is the target again (stream_set_targets) */
+	uint32_t away_color;
+	int away, away_composed, away_owned;
 	/* (M3) a surface the compose cannot light, in a composed view: one
 	that reads the world's light but has no material (compose_unlit),
 	said as an error once per material, or per pipeline where untagged */
@@ -763,6 +769,10 @@ static struct
 	uint32_t category;
 	unsigned long frame, cleared_frame;
 	float basis[6][3][3];
+	/* (a sky drawn into a window this frame, and that window's colour:
+	draw_input, xgpu_vulkan_lt_compose_clear) */
+	int window_drawn;
+	uint32_t window_color;
 } sky = { .category = XGPU_STREAM_CATEGORY_NONE };
 
 /* The ray-traced lighting's deferred decals (~/dev/rt2-rt-audit.md, group
@@ -1448,9 +1458,34 @@ static void stream_set_targets(void *context, const struct xgpu_stream_set_targe
 		(record->views == -2 ? 1 : record->base) == stream.base && record->hud_group == stream.hud_group;
 
 	(void)context;
-	/* (M3: another window's colour, not the composed one's view) */
+	/* (M3: another window's colour, not the composed one's view; the
+	composed view's own again, its composed and owned given back: a draw
+	into another target between its draws (a transparent's copy of the
+	window, which water's refraction samples) leaves the view what it was.
+	Kept off, the view's later draws took the classic passes the compose
+	had lit or the light pass's medium had replaced: c10's swamp fog pass
+	drawn over the composed structure after its water's copy, the
+	structure fogged twice and its models once) */
 	if (record->color != stream.color)
-		material.composed = material.owned = 0;
+	{
+		if (material.away && record->color == material.away_color)
+		{
+			material.composed = material.away_composed;
+			material.owned = material.away_owned;
+			material.away = 0;
+		}
+		else
+		{
+			if (!material.away && (material.owned || material.composed))
+			{
+				material.away = 1;
+				material.away_color = stream.color;
+				material.away_composed = material.composed;
+				material.away_owned = material.owned;
+			}
+			material.composed = material.owned = 0;
+		}
+	}
 	stream.color = record->color;
 	stream.depth = record->depth;
 	stream.samples = record->samples;
@@ -4374,6 +4409,13 @@ static void draw_input(const struct draw_input *input)
 		decal_run_end();
 		sky_capture(input);
 		return;
+	}
+	/* (a sky drawn into a window this frame: its pixels no surface covers
+	are the sky's, not the clear's; xgpu_vulkan_lt_compose_clear) */
+	if (sky.category == SKY_CATEGORY && !prepass.active)
+	{
+		sky.window_drawn = 1;
+		sky.window_color = stream.color;
 	}
 	/* (the pre-pass: the twins of the draws with the world's light, read
 	from their pixels, alone) */
@@ -8068,6 +8110,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		prepass.active = 1;
 		prepass.drawn_set = 0;
 		material.composed = material.owned = 0;
+		material.away = 0;
 		/* (a walk played twice: the pre-pass begun from the window's depth,
 		its own handed to the surfaces' walk at the END) */
 		{
@@ -8306,6 +8349,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 				decal.format = color->format;
 				memcpy(decal.rectangle, full, sizeof(decal.rectangle));
 				decal.pass = lt_pass;
+				xgpu_vulkan_lt_compose_clear(!(sky.window_drawn && sky.window_color == stream.color));
 				material.composed = xgpu_vulkan_lt_compose(color->image, color->format, full, &lt_pass,
 					prepass.inputs, decal.light, 0);
 			}
@@ -8641,6 +8685,10 @@ static void stream_frame_end(void *context)
 		xgpu_vulkan_fail("a frame of the loading screen's hold for lt2's bake shown: its light left out, the "
 			"structure with it");
 	lt2_held_frame = 0;
+	/* (a view's ownership given back within its frame alone; a window's
+	sky, its frame's) */
+	material.away = 0;
+	sky.window_drawn = 0;
 	stream.back_buffer = 0;
 	xgpu_vulkan_textures_frame_end();
 	/* (the GPU's time so far, for the guest: a report's) */

@@ -218,6 +218,45 @@ vec3 fogged(ivec2 pixel, uvec4 words, vec3 linear, vec3 air)
     return (1.0 - noise * ramp) * seen + noise * ramp * fog_medium(screen_cells.gba, screen_cells.r);
 }
 
+// a pixel the compose does not light (no surface of the material pass's) as (its colour by its coverage, its
+// coverage), blended over what is there:
+// - the window's clear, where the game drew no sky before the compose (pass.fog_screen_count.z 1): Halo clears the
+//   window to the atmospheric fog's colour (rasterizer_xbox.c's rasterizer_window_begin), the colour of the fog at
+//   the far clip, where its fog ends the view; with the light in the air that colour times the air's light over the
+//   open air's at the far clip there (fog_light_ratio), as the fog over the surfaces before it is. Left the game's,
+//   the far trees faded to the medium's colour under c10's canopy and the clear between them showed Classic's,
+//   brighter, in hard-edged patches;
+// - then Halo's fog screen over it (its layers blend over the whole window, and its ramp's pre-pass draws no surface
+//   there, so the layers' whole coverage N falls on it, R 1), its colour the medium's at the far clip (fog_medium).
+//   With the ray-traced lighting the layers are the medium's (xgpu_vulkan_stream.c's fog_screen_take) and the game
+//   draws none of them: without this, where nothing is drawn the screen was missing
+vec4 fog_undrawn(ivec2 pixel)
+{
+    if (textureSize(lt_grid, 0).x < 3 * GRID_WIDTH)
+        return vec4(0.0);
+    int last = GRID_HEIGHT * GRID_DEPTH;
+    Fog fog = Fog(texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL, last), 0), texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 1,
+        last), 0), texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 2, last), 0));
+    float far = texelFetch(lt_grid, ivec2(1, last), 0).y;
+    vec4 screen_ramp = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 4, last), 0);
+    bool clear = pass.fog_screen_count.z > 0.5 && fog_present(fog);
+    bool screened = screen_ramp.z > 0.0 && pass.fog_screen_count.x > 0.5;
+    vec4 over = vec4(0.0);
+    if (clear)
+        over = vec4(pow(fog_colour(fog.planar.z) * fog_light_ratio(far), vec3(1.0 / 2.2)),
+            1.0);
+    if (screened)
+    {
+        vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
+        vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+        float noise = fog_screen_noise(screen, size);
+        vec4 cells = fog_cells(far, 3);
+        // (premultiplied: the screen's colour by its coverage over what is under it, the clear's colour if taken)
+        over = vec4(noise * fog_medium(cells.gba, cells.r) + (1.0 - noise) * over.rgb, noise + (1.0 - noise) * over.a);
+    }
+    return over;
+}
+
 // a term's light in Halo's gamma (its framebuffer's, x^(1 / 2.2); signed: a model's emission may be): classic adds its
 // passes there, not in linear light. Its lightmap pass adds the self-illumination to the lightmap's light in its
 // combiners and the texture pass multiplies the sum by the texture; the specular passes and the reflection pass add
@@ -241,7 +280,15 @@ void main()
     vec4 albedo = texelFetch(diffuse_albedo, pixel, 0);
     uvec4 words = texelFetch(inputs, pixel, 0);
     if (albedo.a < 0.5 || (words.y & INPUT_PRESENT) == 0u)
-        discard;
+    {
+        // (no surface of the compose's: the clear's fog and the fog screen over it, blended, fog_undrawn; not again
+        // at the decals' pixels)
+        vec4 over = pass.sizes.x == 1 ? vec4(0.0) : fog_undrawn(pixel);
+        if (!(over.a > 0.0))
+            discard;
+        result = over;
+        return;
+    }
     vec4 decal = texelFetch(decals, pixel, 0);
     if (pass.sizes.x == 1 && decal.a <= 0.0)
         discard;
