@@ -2377,7 +2377,7 @@ static void lt2_bake_power(struct xgpu_vulkan_lt2_frame *frame)
 			if (!bake.power_dump)
 				bake.power_dump = xgpu_vulkan_buffer_create((8u + LT2_BAKE_POWER_DUMP_MOST * LT2_BAKE_POWER_DUMP_WORDS) *
 					(uint32_t)sizeof(uint32_t));
-			words = bake.power_dump ? xgpu_vulkan_buffer_contents(bake.power_dump) : NULL;
+			words = bake.power_dump ? (uint32_t *)(uintptr_t)xgpu_vulkan_buffer_contents(bake.power_dump) : NULL;
 			if (!words)
 				dumping = 0;
 			else if (bake.power_next == 0)
