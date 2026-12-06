@@ -227,6 +227,12 @@ struct stream_target
 	(draws, clears, copies into it) */
 	struct xgpu_vulkan_image *depth_copy, *depth_copied_from;
 	uint32_t depth_writes, depth_copied;
+	/* (a depth target) its stencil copied into depth_copy too
+	(target_stencil_sampled), as it was in stencil_copied_from when
+	depth_writes was stencil_copied and stencil_clears (its clears of the
+	stencil) stencil_copied_clears */
+	struct xgpu_vulkan_image *stencil_copy, *stencil_copied_from;
+	uint32_t stencil_copied, stencil_clears, stencil_copied_clears;
 	/* (a depth target) the image a clear of the game's last cleared whole
 	(NULL: none), depth_writes just after it, and the depth it cleared to:
 	where depth_writes is still that, the image holds that depth alone
@@ -1048,6 +1054,7 @@ static struct xgpu_vulkan_image *target_depth_sampled(struct stream_target *targ
 	{
 		target->depth_copy = target_image_make(target, 0);
 		target->depth_copied_from = NULL;
+		target->stencil_copy = NULL;
 		if (!target->depth_copy)
 			return NULL;
 	}
@@ -1063,6 +1070,31 @@ static struct xgpu_vulkan_image *target_depth_sampled(struct stream_target *targ
 		stream.depth_copies++;
 	}
 	return target->depth_copy;
+}
+
+/* target_depth_sampled's copy with the target's stencil copied into it too,
+for a draw that reads the first-person weapon's marks (the stencil's first
+bit) beside the depth (display.contact_shadows'): made again where the
+depth was written or the stencil cleared since. Only the weapon's draws,
+which write depth (first_person_latch), and clears change that bit; the
+decals' (the second) may be older. NULL where it cannot be made */
+static struct xgpu_vulkan_image *target_stencil_sampled(struct stream_target *target)
+{
+	struct xgpu_vulkan_image *copy = target_depth_sampled(target);
+
+	if (!copy || stream.preparing)
+		return copy;
+	if (target->stencil_copy != copy || target->stencil_copied_from != target->image ||
+		target->stencil_copied != target->depth_writes || target->stencil_copied_clears != target->stencil_clears)
+	{
+		if (!xgpu_vulkan_image_copy_stencil(target->image, copy))
+			return NULL;
+		target->stencil_copy = copy;
+		target->stencil_copied_from = target->image;
+		target->stencil_copied = target->depth_writes;
+		target->stencil_copied_clears = target->stencil_clears;
+	}
+	return copy;
 }
 
 static void composites_forget(uint32_t number)
@@ -1505,7 +1537,11 @@ static void stream_clear(void *context, const struct xgpu_stream_clear *record)
 		return;
 	/* (the first-person weapon's marks cleared: its pixels the world's) */
 	if (parts & XGPU_VULKAN_CLEAR_STENCIL)
+	{
 		stream.first_person_depth = 0;
+		if (target_get(stream.depth))
+			target_get(stream.depth)->stencil_clears++;
+	}
 	if (target_get(stream.color))
 		target_get(stream.color)->written++;
 	if ((parts & XGPU_VULKAN_CLEAR_DEPTH) && target_get(stream.depth))
@@ -6454,9 +6490,10 @@ static void stream_contact_shadows(void *context, const struct xgpu_stream_rt_sh
 	if (multisampled)
 		target_resolve(depth);
 	draw.textures[0].image = depth->image;
-	/* (the depth their attachment too: its copy, target_depth_sampled) */
+	/* (the depth their attachment too: its copy, with the stencil,
+	target_stencil_sampled) */
 	reads_depth = !multisampled;
-	if (reads_depth && (copy = target_depth_sampled(depth)) != NULL)
+	if (reads_depth && (copy = target_stencil_sampled(depth)) != NULL)
 	{
 		draw.textures[0].image = copy;
 		reads_depth = 0;
@@ -6466,6 +6503,12 @@ static void stream_contact_shadows(void *context, const struct xgpu_stream_rt_sh
 	draw.textures[1].image = contact_shadows.light;
 	draw.textures[1].kind = XGPU_VULKAN_IMAGE_2D;
 	draw.textures[1].sampler = xgpu_vulkan_contact_shadows_sampler();
+	/* (and the stencil of the depth read: the first-person weapon's pixels,
+	whose depth is of its own projection, marked by its first bit; a
+	multisampled target's resolved with its depth) */
+	draw.textures[2].image = draw.textures[0].image;
+	draw.textures[2].kind = XGPU_VULKAN_IMAGE_2D_STENCIL;
+	draw.textures[2].sampler = xgpu_vulkan_contact_shadows_sampler();
 	draw.dynamic = &dynamic;
 	draw.topology = XGPU_VULKAN_TOPOLOGY_TRIANGLES;
 	draw.count = 3;

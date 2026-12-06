@@ -1080,8 +1080,10 @@ struct xgpu_vulkan_image
 	VkImageAspectFlags aspect;
 	struct allocation memory;
 	/* sampled (depth alone for a depth/stencil image), an array's first
-	layer sampled as 2D, and attachment views (made on their first use) */
-	VkImageView sampled, sampled_2d;
+	layer sampled as 2D, a depth/stencil image's stencil sampled
+	(XGPU_VULKAN_IMAGE_2D_STENCIL), and attachment views (made on their
+	first use) */
+	VkImageView sampled, sampled_2d, sampled_stencil;
 	VkImageView *attachments;
 	uint32_t attachment_count;
 	/* a vertex stage samples it (xgpu_vulkan_image_vertex_read) */
@@ -5488,6 +5490,9 @@ static VkComponentSwizzle swizzle_of(uint32_t source)
 	return components[source & 3];
 }
 
+/* (view_make's sampled: a depth/stencil image's stencil) */
+#define VIEW_STENCIL 2
+
 static VkImageView view_make(const struct xgpu_vulkan_image *image, VkImageViewType type, uint32_t first_layer,
 	uint32_t layers, int sampled)
 {
@@ -5499,8 +5504,10 @@ static VkImageView view_make(const struct xgpu_vulkan_image *image, VkImageViewT
 	info.image = image->image;
 	info.viewType = type;
 	info.format = image->format;
-	info.subresourceRange.aspectMask = sampled && (image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ?
-		VK_IMAGE_ASPECT_DEPTH_BIT : image->aspect;
+	/* (sampled: a depth/stencil image's depth, or with VIEW_STENCIL its
+	stencil) */
+	info.subresourceRange.aspectMask = sampled == VIEW_STENCIL ? VK_IMAGE_ASPECT_STENCIL_BIT :
+		sampled && (image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT : image->aspect;
 	info.subresourceRange.baseMipLevel = 0;
 	info.subresourceRange.levelCount = sampled ? image->description.levels : 1;
 	info.subresourceRange.baseArrayLayer = first_layer;
@@ -5875,6 +5882,11 @@ void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image)
 		item.view = image->sampled_2d;
 		garbage_add(&item);
 	}
+	if (image->sampled_stencil)
+	{
+		item.view = image->sampled_stencil;
+		garbage_add(&item);
+	}
 	for (index = 0; index < image->attachment_count; index++)
 	{
 		if (image->attachments[index])
@@ -6077,7 +6089,8 @@ void xgpu_vulkan_image_make_levels(struct xgpu_vulkan_image *image, uint32_t fro
 }
 
 static int image_copy(struct xgpu_vulkan_image *source, uint32_t source_level, uint32_t source_layer,
-	struct xgpu_vulkan_image *destination, uint32_t destination_level, uint32_t destination_layer, int depth_alone);
+	struct xgpu_vulkan_image *destination, uint32_t destination_level, uint32_t destination_layer,
+	VkImageAspectFlags alone);
 
 void xgpu_vulkan_image_copy(struct xgpu_vulkan_image *source, uint32_t source_level, uint32_t source_layer,
 	struct xgpu_vulkan_image *destination, uint32_t destination_level, uint32_t destination_layer)
@@ -6101,14 +6114,29 @@ int xgpu_vulkan_image_copy_depth(struct xgpu_vulkan_image *source, struct xgpu_v
 	/* (each layer: the VR mode's eyes) */
 	for (layer = 0; layer < (source->description.depth_or_layers ? source->description.depth_or_layers : 1); layer++)
 	{
-		if (!image_copy(source, 0, layer, destination, 0, layer, 1))
+		if (!image_copy(source, 0, layer, destination, 0, layer, VK_IMAGE_ASPECT_DEPTH_BIT))
 			return 0;
 	}
 	return 1;
 }
 
+int xgpu_vulkan_image_copy_stencil(struct xgpu_vulkan_image *source, struct xgpu_vulkan_image *destination)
+{
+	if (!source || !destination || !(source->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ||
+		source->aspect != destination->aspect || source->description.format != destination->description.format ||
+		source->description.samples > 1 || destination->description.samples > 1 ||
+		source->description.width != destination->description.width ||
+		source->description.height != destination->description.height ||
+		source->description.depth_or_layers > 1 || destination->description.depth_or_layers > 1)
+	{
+		return 0;
+	}
+	return image_copy(source, 0, 0, destination, 0, 0, VK_IMAGE_ASPECT_STENCIL_BIT);
+}
+
 static int image_copy(struct xgpu_vulkan_image *source, uint32_t source_level, uint32_t source_layer,
-	struct xgpu_vulkan_image *destination, uint32_t destination_level, uint32_t destination_layer, int depth_alone)
+	struct xgpu_vulkan_image *destination, uint32_t destination_level, uint32_t destination_layer,
+	VkImageAspectFlags alone)
 {
 	VkCommandBuffer commands;
 	VkImageCopy copy;
@@ -6139,14 +6167,17 @@ static int image_copy(struct xgpu_vulkan_image *source, uint32_t source_level, u
 	image_use(source);
 	image_use(destination);
 	image_written(destination);
+	/* (a depth/stencil image's aspects one at a time; one alone: the
+	destination's other kept) */
 	if (source->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)
 	{
 		copy.srcSubresource.aspectMask = copy.dstSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-		vkCmdCopyImage(commands, source->image, VK_IMAGE_LAYOUT_GENERAL, destination->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+		if (alone != VK_IMAGE_ASPECT_STENCIL_BIT)
+			vkCmdCopyImage(commands, source->image, VK_IMAGE_LAYOUT_GENERAL, destination->image, VK_IMAGE_LAYOUT_GENERAL, 1,
+				&copy);
 		copy.srcSubresource.aspectMask = copy.dstSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
 	}
-	/* (the depth alone: the destination's stencil kept) */
-	if (!depth_alone || !(source->aspect & VK_IMAGE_ASPECT_DEPTH_BIT))
+	if (alone != VK_IMAGE_ASPECT_DEPTH_BIT || !(source->aspect & VK_IMAGE_ASPECT_DEPTH_BIT))
 		vkCmdCopyImage(commands, source->image, VK_IMAGE_LAYOUT_GENERAL, destination->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
 	image_transfer_done(commands, destination, source);
 	return 1;
@@ -9709,6 +9740,19 @@ static int texture_images(const struct xgpu_vulkan_texture textures[XGPU_VULKAN_
 			if (!image->sampled_2d)
 				return 0;
 			images[stage].imageView = image->sampled_2d;
+		}
+		/* (a depth/stencil image's stencil, read as unsigned integers: its
+		own image or none, never a stand-in, whose texels are not) */
+		if (texture->kind == XGPU_VULKAN_IMAGE_2D_STENCIL)
+		{
+			if (image != texture->image || !(image->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ||
+				image->description.type != XGPU_VULKAN_IMAGE_2D)
+				return 0;
+			if (!image->sampled_stencil)
+				image->sampled_stencil = view_make(image, VK_IMAGE_VIEW_TYPE_2D, 0, 1, VIEW_STENCIL);
+			if (!image->sampled_stencil)
+				return 0;
+			images[stage].imageView = image->sampled_stencil;
 		}
 		images[stage].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		sampled[stage] = image;
