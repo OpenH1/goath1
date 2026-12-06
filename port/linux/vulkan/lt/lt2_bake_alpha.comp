@@ -147,8 +147,8 @@ void main()
     // rest and its narrow suns: alpha is the lightmap's light over that, the ratio the anchor applies. Over the texel's
     // own light, alpha read high wherever the texel is darker than its texel's neighbourhood, as under b40's lit ledge,
     // and the anchor lit the underside a stop over the lightmap)
-    vec2 parts = vec2(lt2_luminance(e + lt2_still_sun_part(s.seen, n, n, false)),
-        lt2_luminance(lt2_still_sun_part(s.seen, n, n, true)));
+    vec3 parts = vec3(lt2_luminance(e + lt2_still_sun_part(s.seen, n, n, false)),
+        lt2_luminance(lt2_still_sun_part(s.seen, n, n, true)), 0.0);
     uint page_slot;
     vec2 size, uv[3];
     if (lt2_still_lightmap_page(mesh, triangle, page_slot, size, uv))

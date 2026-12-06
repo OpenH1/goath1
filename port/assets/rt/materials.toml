@@ -18,7 +18,12 @@
 #                     lane H's measured scale (classic's cube map's
 #                     brightness over what the trace sees)
 #   highlight_scale   0 or more: the lights' and suns' highlights times this
-#   emission_scale    0 or more: the material's emission times this
+#   emission_scale    0 or more: the material's emission times this, and so
+#                     the light its glow gives off (lt2's Remaster glows: a
+#                     self-illuminated shader with no radiosity power lights
+#                     at its drawn radiance times its BSP's lamp ratio,
+#                     xgpu_vulkan_lt2_bake.c's lt2_bake_glows; 0 none)
+#   reason            a string: why the entry is there (read past)
 #
 # For example:
 #
