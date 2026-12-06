@@ -849,7 +849,13 @@ transparent draws, over the pass's corners, kept for the technique's
 reactive mask: where they changed it; the pass's motion[0] the window, 0 to
 3), _UPSCALE (the technique: the window's view, resolved, into pad, the
 window's target at the display's scale: the pass is a struct
-xgpu_temporal_pass, its bytes the same). */
+xgpu_temporal_pass, its bytes the same). _NONE with pad
+XGPU_MOTION_NONE_VIEW_DRAWN: the upscaled view in target, tone mapped and
+its lens flares added over it, is whole, the HUD next
+(display.frame_generation's frame before its HUD is this one); the call's
+phase XGPU_MOTION_VIEW_DRAWN (xgpu_backend_motion). Not a phase of its own,
+which a host of an older stream would refuse: such a host takes it as
+_NONE, which does nothing there. */
 enum
 {
 	XGPU_MOTION_NONE,
@@ -859,6 +865,8 @@ enum
 	XGPU_MOTION_OPAQUE,
 	XGPU_MOTION_UPSCALE,
 };
+#define XGPU_MOTION_VIEW_DRAWN 0x100
+#define XGPU_MOTION_NONE_VIEW_DRAWN 1u
 /* the previous frame's registers' first, in CONSTANTS */
 #define XGPU_STREAM_PREVIOUS_CONSTANTS 192u
 /* the window's corners in its target's pixels (left, top, right, bottom);

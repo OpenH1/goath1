@@ -10,8 +10,8 @@
    "checksum": "e6ac8e18",
    "key": "25a70fe52ab055da",
    "draws": 537,
-   "words": 214419,
-   "size": 862020,
+   "words": 218128,
+   "size": 876856,
    "structures": [
     0,
     1,
@@ -21,9 +21,9 @@
     7,
     8
    ],
-   "tags": 8546,
+   "tags": 9118,
    "offset": 612,
-   "compressed_size": 128701
+   "compressed_size": 128900
   },
   {
    "map": "a30",
@@ -31,15 +31,15 @@
    "checksum": "5b4c2953",
    "key": "cc0ed62ef1451306",
    "draws": 507,
-   "words": 237871,
-   "size": 955588,
+   "words": 238682,
+   "size": 958832,
    "structures": [
     0,
     1
    ],
-   "tags": 8404,
-   "offset": 129313,
-   "compressed_size": 145934
+   "tags": 8976,
+   "offset": 129512,
+   "compressed_size": 144901
   },
   {
    "map": "a50",
@@ -47,17 +47,17 @@
    "checksum": "2ae9c2ed",
    "key": "a708876b22281b1a",
    "draws": 496,
-   "words": 230594,
-   "size": 926392,
+   "words": 230925,
+   "size": 927716,
    "structures": [
     0,
     1,
     2,
     3
    ],
-   "tags": 8500,
-   "offset": 275247,
-   "compressed_size": 138400
+   "tags": 9072,
+   "offset": 274413,
+   "compressed_size": 138468
   },
   {
    "map": "b30",
@@ -65,14 +65,14 @@
    "checksum": "cb35bb26",
    "key": "696397f230bb694b",
    "draws": 973,
-   "words": 329920,
-   "size": 1327512,
+   "words": 335160,
+   "size": 1348472,
    "structures": [
     0
    ],
-   "tags": 8514,
-   "offset": 413647,
-   "compressed_size": 220950
+   "tags": 9086,
+   "offset": 412881,
+   "compressed_size": 221026
   },
   {
    "map": "b40",
@@ -80,8 +80,8 @@
    "checksum": "580cd8d3",
    "key": "18e108c25bd71167",
    "draws": 975,
-   "words": 363044,
-   "size": 1460024,
+   "words": 366079,
+   "size": 1472164,
    "structures": [
     0,
     1,
@@ -92,9 +92,9 @@
     7,
     8
    ],
-   "tags": 8836,
-   "offset": 634597,
-   "compressed_size": 225536
+   "tags": 9408,
+   "offset": 633907,
+   "compressed_size": 228006
   },
   {
    "map": "beavercreek",
@@ -102,14 +102,14 @@
    "checksum": "a831a7bf",
    "key": "704a94571c3ababa",
    "draws": 480,
-   "words": 203193,
-   "size": 816660,
+   "words": 200185,
+   "size": 804628,
    "structures": [
     0
    ],
-   "tags": 6944,
-   "offset": 860133,
-   "compressed_size": 119935
+   "tags": 7516,
+   "offset": 861913,
+   "compressed_size": 118834
   },
   {
    "map": "bloodgulch",
@@ -117,14 +117,14 @@
    "checksum": "035e2da3",
    "key": "2d6c68e1bbec0344",
    "draws": 487,
-   "words": 196782,
-   "size": 791072,
+   "words": 197925,
+   "size": 795644,
    "structures": [
     0
    ],
-   "tags": 6995,
-   "offset": 980068,
-   "compressed_size": 115051
+   "tags": 7567,
+   "offset": 980747,
+   "compressed_size": 115541
   },
   {
    "map": "boardingaction",
@@ -132,14 +132,14 @@
    "checksum": "a0d614f5",
    "key": "cbaae29a6f5d138e",
    "draws": 468,
-   "words": 163618,
-   "size": 658264,
+   "words": 162150,
+   "size": 652392,
    "structures": [
     0
    ],
-   "tags": 6924,
-   "offset": 1095119,
-   "compressed_size": 102554
+   "tags": 7496,
+   "offset": 1096288,
+   "compressed_size": 101719
   },
   {
    "map": "c10",
@@ -147,8 +147,8 @@
    "checksum": "4a170f76",
    "key": "07607835a8582966",
    "draws": 519,
-   "words": 267260,
-   "size": 1073240,
+   "words": 273270,
+   "size": 1097280,
    "structures": [
     0,
     1,
@@ -156,9 +156,9 @@
     3,
     5
    ],
-   "tags": 8558,
-   "offset": 1197673,
-   "compressed_size": 162990
+   "tags": 9130,
+   "offset": 1198007,
+   "compressed_size": 168394
   },
   {
    "map": "c20",
@@ -166,17 +166,17 @@
    "checksum": "d22193c1",
    "key": "6deb50a97801d67a",
    "draws": 423,
-   "words": 172073,
-   "size": 691724,
+   "words": 172044,
+   "size": 691608,
    "structures": [
     0,
     1,
     2,
     3
    ],
-   "tags": 7049,
-   "offset": 1360663,
-   "compressed_size": 97084
+   "tags": 7621,
+   "offset": 1366401,
+   "compressed_size": 97409
   },
   {
    "map": "c40",
@@ -184,8 +184,8 @@
    "checksum": "61a4799d",
    "key": "5941cbf2763a2327",
    "draws": 963,
-   "words": 394453,
-   "size": 1585564,
+   "words": 396476,
+   "size": 1593656,
    "structures": [
     0,
     1,
@@ -195,9 +195,9 @@
     5,
     8
    ],
-   "tags": 8397,
-   "offset": 1457747,
-   "compressed_size": 249138
+   "tags": 8969,
+   "offset": 1463810,
+   "compressed_size": 246706
   },
   {
    "map": "carousel",
@@ -205,14 +205,14 @@
    "checksum": "b38b62c7",
    "key": "9c0d99d20c0127f6",
    "draws": 483,
-   "words": 156754,
-   "size": 630928,
+   "words": 156014,
+   "size": 627968,
    "structures": [
     0
    ],
-   "tags": 6905,
-   "offset": 1706885,
-   "compressed_size": 99939
+   "tags": 7477,
+   "offset": 1710516,
+   "compressed_size": 98754
   },
   {
    "map": "chillout",
@@ -220,14 +220,14 @@
    "checksum": "086c74ad",
    "key": "3107f6ecfba7ef7e",
    "draws": 482,
-   "words": 165082,
-   "size": 664232,
+   "words": 163779,
+   "size": 659020,
    "structures": [
     0
    ],
-   "tags": 6891,
-   "offset": 1806824,
-   "compressed_size": 101363
+   "tags": 7463,
+   "offset": 1809270,
+   "compressed_size": 101131
   },
   {
    "map": "d20",
@@ -235,17 +235,17 @@
    "checksum": "3c590eec",
    "key": "5c02e35ee9b575be",
    "draws": 514,
-   "words": 246451,
-   "size": 989964,
+   "words": 244692,
+   "size": 982928,
    "structures": [
     0,
     1,
     2,
     4
    ],
-   "tags": 7932,
-   "offset": 1908187,
-   "compressed_size": 146931
+   "tags": 8504,
+   "offset": 1910401,
+   "compressed_size": 145618
   },
   {
    "map": "d40",
@@ -253,8 +253,8 @@
    "checksum": "eb84833e",
    "key": "30cf73feb9802826",
    "draws": 575,
-   "words": 290500,
-   "size": 1166648,
+   "words": 289380,
+   "size": 1162168,
    "structures": [
     0,
     1,
@@ -265,9 +265,9 @@
     7,
     8
    ],
-   "tags": 8167,
-   "offset": 2055118,
-   "compressed_size": 168921
+   "tags": 8739,
+   "offset": 2056019,
+   "compressed_size": 169608
   },
   {
    "map": "damnation",
@@ -275,14 +275,14 @@
    "checksum": "911cd6ee",
    "key": "6162ab26e29bc27e",
    "draws": 517,
-   "words": 160223,
-   "size": 645076,
+   "words": 160168,
+   "size": 644856,
    "structures": [
     0
    ],
-   "tags": 6947,
-   "offset": 2224039,
-   "compressed_size": 99760
+   "tags": 7519,
+   "offset": 2225627,
+   "compressed_size": 100095
   },
   {
    "map": "hangemhigh",
@@ -290,14 +290,14 @@
    "checksum": "8313bd85",
    "key": "13d76efa4eab749a",
    "draws": 464,
-   "words": 150800,
-   "size": 606960,
+   "words": 150344,
+   "size": 605136,
    "structures": [
     0
    ],
-   "tags": 6870,
-   "offset": 2323799,
-   "compressed_size": 90201
+   "tags": 7442,
+   "offset": 2325722,
+   "compressed_size": 89602
   },
   {
    "map": "longest",
@@ -305,14 +305,14 @@
    "checksum": "df1deaa6",
    "key": "ee0d0864702ca2ea",
    "draws": 464,
-   "words": 152923,
-   "size": 615452,
+   "words": 153248,
+   "size": 616752,
    "structures": [
     0
    ],
-   "tags": 6885,
-   "offset": 2414000,
-   "compressed_size": 91354
+   "tags": 7457,
+   "offset": 2415324,
+   "compressed_size": 92169
   },
   {
    "map": "prisoner",
@@ -320,14 +320,14 @@
    "checksum": "b68da242",
    "key": "ed042f9186f23c9e",
    "draws": 476,
-   "words": 163191,
-   "size": 656620,
+   "words": 161810,
+   "size": 651096,
    "structures": [
     0
    ],
-   "tags": 6874,
-   "offset": 2505354,
-   "compressed_size": 98807
+   "tags": 7446,
+   "offset": 2507493,
+   "compressed_size": 99524
   },
   {
    "map": "putput",
@@ -335,14 +335,14 @@
    "checksum": "b3f87f50",
    "key": "dfdb778d1e3b3536",
    "draws": 453,
-   "words": 128070,
-   "size": 515952,
+   "words": 127403,
+   "size": 513284,
    "structures": [
     0
    ],
-   "tags": 6864,
-   "offset": 2604161,
-   "compressed_size": 76323
+   "tags": 7436,
+   "offset": 2607017,
+   "compressed_size": 76675
   },
   {
    "map": "ratrace",
@@ -350,14 +350,14 @@
    "checksum": "af5f3831",
    "key": "b6f6a8263a9ec076",
    "draws": 459,
-   "words": 130375,
-   "size": 525220,
+   "words": 128104,
+   "size": 516136,
    "structures": [
     0
    ],
-   "tags": 6899,
-   "offset": 2680484,
-   "compressed_size": 78388
+   "tags": 7471,
+   "offset": 2683692,
+   "compressed_size": 77378
   },
   {
    "map": "sidewinder",
@@ -365,14 +365,14 @@
    "checksum": "4f8e749d",
    "key": "5c3ed26fa9f54c6e",
    "draws": 485,
-   "words": 171508,
-   "size": 689960,
+   "words": 172877,
+   "size": 695436,
    "structures": [
     0
    ],
-   "tags": 6946,
-   "offset": 2758872,
-   "compressed_size": 110576
+   "tags": 7518,
+   "offset": 2761070,
+   "compressed_size": 111941
   },
   {
    "map": "ui",
@@ -380,14 +380,14 @@
    "checksum": "cdc1a39a",
    "key": "5fb33b34ce502dd6",
    "draws": 185,
-   "words": 31750,
-   "size": 128528,
+   "words": 32671,
+   "size": 132212,
    "structures": [
     0
    ],
-   "tags": 6170,
-   "offset": 2869448,
-   "compressed_size": 14400
+   "tags": 6742,
+   "offset": 2873011,
+   "compressed_size": 14335
   },
   {
    "map": "ui",
@@ -395,14 +395,14 @@
    "checksum": "cdc1a39a",
    "key": "eabdf81c4eb6083e",
    "draws": 199,
-   "words": 34795,
-   "size": 140820,
+   "words": 35049,
+   "size": 141836,
    "structures": [
     0
    ],
-   "tags": 6170,
-   "offset": 2883848,
-   "compressed_size": 16835
+   "tags": 6742,
+   "offset": 2887346,
+   "compressed_size": 17444
   },
   {
    "map": "wizard",
@@ -410,14 +410,14 @@
    "checksum": "2d5a08fc",
    "key": "6797f4c89b7e24cc",
    "draws": 466,
-   "words": 194763,
-   "size": 782828,
+   "words": 193178,
+   "size": 776488,
    "structures": [
     0
    ],
-   "tags": 6893,
-   "offset": 2900683,
-   "compressed_size": 111870
+   "tags": 7465,
+   "offset": 2904790,
+   "compressed_size": 111253
   }
  ]
 }

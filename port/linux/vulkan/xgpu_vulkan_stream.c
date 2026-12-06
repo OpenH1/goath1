@@ -6850,6 +6850,14 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 		view_stretch(record);
 		return;
 	}
+	/* (the upscaled view whole, its lens flares over its tone map:
+	display.frame_generation's frame before its HUD is this one) */
+	if (record->phase == XGPU_MOTION_NONE && record->pad == XGPU_MOTION_NONE_VIEW_DRAWN)
+	{
+		if (!stream.preparing && target && !target->depth && !target->multisampled)
+			xgpu_vulkan_framegen_view_redrawn(target->image);
+		return;
+	}
 	/* (the previous frame's registers this frame's, from the first: the
 	game sets some of them once) */
 	if (!motion.on)
@@ -8489,10 +8497,8 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 	xgpu_vulkan_post_tone_map(color_image, depth_image, record->corners, hdr,
 		frame.output == XGPU_HDR_OUTPUT_SDR ? XGPU_HDR_CAMERA_WHITE_NITS :
 		frame.paper_white * (frame.output == XGPU_HDR_OUTPUT_SCRGB ? 80.0f : 10000.0f));
-	/* (display.frame_generation: the frame before its HUD is the tone
-	mapped one, the HUD's light then drawn over it) */
-	if (color_image == target->image)
-		xgpu_vulkan_framegen_view_redrawn(target->image);
+	/* (display.frame_generation's frame before its HUD: the tone mapped
+	view once its lens flares are added over it, XGPU_MOTION_NONE_VIEW_DRAWN) */
 	/* (the stream's targets again: the same, so that the pass goes on) */
 	targets_bind();
 }

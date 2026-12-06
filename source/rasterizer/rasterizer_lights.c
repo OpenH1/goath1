@@ -427,6 +427,9 @@ static boolean local_lens_flare_untested[MAXIMUM_LENS_FLARES_PER_FRAME];
 /* port/linux/game/vr_render.c's */
 boolean vr_render_eye_pass(void);
 #endif
+/* port: the part of the lens flares rasterizer_lens_flares_draw draws
+(rasterizer_lens_flares_port_draw: all of them, outside it) */
+static short lens_flares_port_part = RASTERIZER_LENS_FLARES_PORT_ALL;
 
 /* ---------- private code */
 
@@ -1557,6 +1560,15 @@ void rasterizer_lens_flares_draw(
 										break;
 									}
 
+									/* port: drawn in its part alone
+									(rasterizer_lens_flares_port_draw) */
+									if (lens_flares_port_part != RASTERIZER_LENS_FLARES_PORT_ALL &&
+										(lens_flares_port_part == RASTERIZER_LENS_FLARES_PORT_VIEW) !=
+										(TEST_FLAG(reflection->flags, _lens_flare_reflection_zbuffer_bit) && first_person))
+									{
+										continue;
+									}
+
 									rasterizer_widget_set_tint_factor(tint_factor);
 									if (TEST_FLAG(reflection->flags, _lens_flare_reflection_zbuffer_bit) &&
 										(lens_flare_parameters->compressed_window_index & _lens_flare_first_person_weapon_flag))
@@ -1587,7 +1599,9 @@ void rasterizer_lens_flares_draw(
 		rasterizer_set_stencil_mode(RASTERIZER_STENCIL_MODE_NONE);
 		rasterizer_widget_end();
 
-		if (rasterizer_debug_options.lens_flare_sun_glow_enabled)
+		/* port: (the sun's glow, depth tested, in the view) */
+		if (rasterizer_debug_options.lens_flare_sun_glow_enabled &&
+			lens_flares_port_part != RASTERIZER_LENS_FLARES_PORT_OVER_VIEW)
 		{
 			for (lens_flare_index = 0; lens_flare_index < local_lens_flare_count; lens_flare_index++)
 			{
@@ -1608,6 +1622,29 @@ void rasterizer_lens_flares_draw(
 	}
 
 	rasterizer_profile_end(_rasterizer_profile_lens_flares);
+
+	return;
+}
+
+/* port: the lens flares in two parts (source/render/render.c). Their
+reflections are added light, which the Xbox added to its 8-bit frame, where
+they clipped to white over a bright surface (the white-hot core of b40's
+floor spotlights). The view is drawn in HDR and tone mapped now (display.hdr,
+the ray-traced lighting), so most of them are drawn over the tone mapped
+view, where they add and clip as the Xbox's did, at the display's white
+(xgpu_hdr.h's XGPU_HDR_FLARE: paper white on an SDR display, past it on an
+HDR one). They test no depth (their occlusion tests, in the view, say
+how much is seen), so they can be drawn there whatever the view's scale.
+The sun's glow, which tests the depth and blurs the view, and a first-person
+reflection that tests the depth (the weapon's stencil rejects it) stay in
+the view, before its tone map: RASTERIZER_LENS_FLARES_PORT_VIEW, then
+_OVER_VIEW */
+void rasterizer_lens_flares_port_draw(
+	short part)
+{
+	lens_flares_port_part = part;
+	rasterizer_lens_flares_draw();
+	lens_flares_port_part = RASTERIZER_LENS_FLARES_PORT_ALL;
 
 	return;
 }

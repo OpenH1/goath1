@@ -40,6 +40,16 @@ void rasterizer_lens_flares_submit_occlusion_tests(
 	void);
 void rasterizer_lens_flares_draw(
 	void);
+/* port: the lens flares' parts, in the view and over its tone map
+(rasterizer_lights.c, source/render/render.c) */
+enum
+{
+	RASTERIZER_LENS_FLARES_PORT_ALL = 0,
+	RASTERIZER_LENS_FLARES_PORT_VIEW,
+	RASTERIZER_LENS_FLARES_PORT_OVER_VIEW
+};
+void rasterizer_lens_flares_port_draw(
+	short part);
 /* port: (render_enumerate.c) */
 long rasterizer_lens_flares_port_count(
 	void);

@@ -109,13 +109,15 @@ drawn (halo_motion_resolve), or, without one, stretched into them after its
 tone map, anti-aliasing and panini, before the HUD (halo_screen_view_end):
 the screen's scale is the 3D view's while it draws (rendering:
 halo_screen_view_begin to the upscale or the stretch), the display's
-(display) otherwise. The HUD and menus are always drawn at the display's. */
+(display) otherwise. The HUD and menus are always drawn at the display's.
+upscaled: a technique upscaled the window's view, which is drawn whole once
+the lens flares over its tone map are (halo_motion_view_drawn). */
 static struct
 {
 	float factor;
 	float display[2];
-	BOOL rendering;
-} temporal = { 1.0f, { 1.0f, 1.0f }, FALSE };
+	BOOL rendering, upscaled;
+} temporal = { 1.0f, { 1.0f, 1.0f }, FALSE, FALSE };
 static long ui_offset;
 #define UI_OFFSET ((long)ui_offset)
 /* display.temporal_aa's technique (port/linux/game/motion_vectors.c: 0
@@ -580,6 +582,10 @@ static struct
 	int boost;
 	/* the draws' target is the HDR back buffer (bind_targets) */
 	BOOL target;
+	/* the display shows HDR (xgpu_backend_display_hdr, read between
+	frames): where it does not, what goes past paper white for an HDR
+	display's sake alone clips there (xgpu_hdr_classify) */
+	BOOL display;
 	/* the display's state, last logged; its peak and SDR white, last
 	logged, and the frames since (a change logged once it has held a
 	moment: a Mac's headroom follows its brightness as it is slid) */
@@ -630,8 +636,10 @@ void halo_hdr_category(int category)
 	/* (and to the backend, which times the GPU's work by it) */
 	category_send(category);
 	inputs.hdr_category = category;
-	/* (the 3D view's categories: past the clear, before the HUD's) */
-	if (category > 0 && category < 26)
+	/* (the 3D view's categories: past the clear, before the lens flares'
+	(25), which are drawn over the tone mapped view, as the HUD's are, or in
+	a view already begun: source/render/render.c, rasterizer_lights.c) */
+	if (category > 0 && category < 25)
 		inputs.hdr_view = TRUE;
 }
 
@@ -1211,6 +1219,7 @@ static unsigned short hdr_tag(const struct xgpu_pipeline_key *key)
 		draw.kind |= HALO_HDR_KIND_LIGHT;
 	draw.mode = hdr.mode;
 	draw.boost = hdr.boost;
+	draw.sdr_output = !hdr.display;
 	tag = xgpu_hdr_classify(&draw);
 	if (stars && !stars_said)
 	{
@@ -3430,6 +3439,7 @@ static void hdr_read(void)
 	if (halo_vr_running())
 		active = FALSE;
 #endif
+	hdr.display = display;
 	/* (display.hdr_paper_white, the percent of the system's white, only
 	while paper white is the system's) */
 	if (paper_white_nits > 0)
@@ -10008,6 +10018,7 @@ static void temporal_upscale(struct render_target_entry *source, short x0, short
 	xgpu_backend_temporal(source->target.number, destination->target.number, &pass);
 	destination->target.written = ++render_target_write_serial;
 	destination->last_rendered = device.frame + 1;
+	temporal.upscaled = TRUE;
 }
 
 void halo_motion_resolve(short x0, short y0, short x1, short y1, float const reproject[4][4], int history,
@@ -10043,6 +10054,21 @@ void halo_motion_resolve(short x0, short y0, short x1, short y1, float const rep
 	of it too) */
 	if (temporal_upscaling())
 		temporal_upscale(target, x0, y0, x1, y1, history, window, camera);
+}
+
+/* ... and the window's view, upscaled and tone mapped, drawn whole: the
+lens flares added over it (source/render/render.c), the HUD next
+(xgpu_stream.h's XGPU_MOTION_VIEW_DRAWN: display.frame_generation's frame before
+its HUD is this one) */
+void halo_motion_view_drawn(void)
+{
+	struct render_target_entry *target;
+
+	if (!temporal.upscaled)
+		return;
+	temporal.upscaled = FALSE;
+	if (device.gl_ready && (target = render_target_get(&device.back_buffer)))
+		xgpu_backend_motion(XGPU_MOTION_VIEW_DRAWN, target->target.number, NULL);
 }
 
 /* display.panini's pass over a window's 3D view (port/linux/game/panini.c),

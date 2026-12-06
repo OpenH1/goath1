@@ -6201,8 +6201,12 @@ static unsigned int hdr_output(struct module *m, unsigned short hdr, unsigned in
 	float knee = ceiling == XGPU_HDR_CEILING_LIGHT || ceiling == XGPU_HDR_CEILING_NUMERIC ? XGPU_HDR_EXPAND_LIGHT_KNEE :
 		XGPU_HDR_EXPAND_KNEE;
 	unsigned int d = *read = hdr_destination(m, options, frag_coord, store), v, rgb, had, alpha;
-	unsigned int source = fmul(m, 4, s, hdr_factor(m, XGPU_HDR_BLEND_SOURCE(hdr), s, d));
-	unsigned int destination = fmul(m, 4, d, hdr_factor(m, XGPU_HDR_BLEND_DESTINATION(hdr), s, d));
+	/* (a lens flare's blend is its own: its colour times its alpha, added;
+	XGPU_HDR_FLARE) */
+	unsigned int source = fmul(m, 4, s, hdr_factor(m, XGPU_HDR_IS_FLARE(hdr) ? XGPU_BLEND_SOURCE_ALPHA :
+		XGPU_HDR_BLEND_SOURCE(hdr), s, d));
+	unsigned int destination = fmul(m, 4, d, hdr_factor(m, XGPU_HDR_IS_FLARE(hdr) ? XGPU_BLEND_ONE :
+		XGPU_HDR_BLEND_DESTINATION(hdr), s, d));
 
 	switch (XGPU_HDR_BLEND_OPERATION(hdr))
 	{
@@ -6243,6 +6247,17 @@ static unsigned int hdr_output(struct module *m, unsigned short hdr, unsigned in
 
 		rgb = fscale(m, 3, rgb, op3(m, OP_SELECT, m->t_float, compare(m, OP_F_ORD_GREATER_THAN, brightest, limit),
 			fdiv(m, 1, limit, fmax_scalar(m, 1, brightest, 1.0e-6f)), constant_float(m, 1.0f)));
+	}
+	/* (a lens flare's: each channel's, what they have past it spilled into
+	the others: xgpu_hdr_flare) */
+	else if (XGPU_HDR_IS_FLARE(hdr))
+	{
+		unsigned int limit = fmax_scalar(m, 3, had, ceiling_value);
+		unsigned int past = fmax_scalar(m, 3, fsub(m, 3, rgb, limit), 0.0f);
+		unsigned int spill = fmul(m, 1, fadd(m, 1, fadd(m, 1, extract(m, past, 0), extract(m, past, 1)),
+			extract(m, past, 2)), constant_float(m, XGPU_HDR_FLARE_SPILL));
+
+		rgb = ext2(m, GLSL_F_MIN, m->t_v3, fadd(m, 3, rgb, splat(m, 3, spill)), limit);
 	}
 	else if (ceiling)
 		rgb = ext2(m, GLSL_F_MIN, m->t_v3, rgb, fmax_scalar(m, 3, had, ceiling_value));
@@ -7342,13 +7357,17 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	if (effect)
 		result = effect_fade(&m, options->effect_fade, result, effect_fade_value);
 	/* (an emitter's light gained by display.hdr_highlight_boost's level,
-	before the fixed function adds it: xgpu_hdr_boost_emitter) */
-	if (!program->source_blend && XGPU_HDR_IS_EMITTER(program->hdr))
+	before the fixed function adds it: xgpu_hdr_boost_emitter; a lens
+	flare's so before the shader adds it, XGPU_HDR_FLARE) */
+	if (!program->source_blend && (XGPU_HDR_IS_EMITTER(program->hdr) ||
+		(XGPU_HDR_IS_FLARE(program->hdr) && XGPU_HDR_FLARE_BOOST(program->hdr))))
 	{
 		unsigned int rgb = xyz(&m, result);
-		int bound = XGPU_HDR_EMITTER_BOUND(program->hdr);
+		int flare = XGPU_HDR_IS_FLARE(program->hdr);
+		int bound = flare ? XGPU_HDR_CEILING_LIGHT : XGPU_HDR_EMITTER_BOUND(program->hdr);
 
-		result = vec4_of(&m, fadd(&m, 3, rgb, boost_extra(&m, rgb, rgb, XGPU_HDR_BOOST_OF(program->hdr),
+		result = vec4_of(&m, fadd(&m, 3, rgb, boost_extra(&m, rgb, rgb, flare ? XGPU_HDR_FLARE_BOOST(program->hdr) :
+			XGPU_HDR_BOOST_OF(program->hdr),
 			bound == XGPU_HDR_CEILING_WEAPON ? XGPU_HDR_CEILING_WEAPON_VALUE : XGPU_HDR_CEILING_LIGHT_VALUE)),
 			extract(&m, result, 3));
 	}
