@@ -3222,7 +3222,7 @@ void xgpu_backend_lt_level_started(BOOL started)
 	record_body->value = started ? 1u : 0u;
 }
 
-void xgpu_backend_fog(const float values[5][4])
+void xgpu_backend_fog(const float values[5][4], float lit)
 {
 	struct xgpu_stream_fog *record_body;
 
@@ -3230,6 +3230,7 @@ void xgpu_backend_fog(const float values[5][4])
 		return;
 	record_body = record(XGPU_STREAM_FOG, sizeof(*record_body));
 	memset(record_body->pad, 0, sizeof(record_body->pad));
+	record_body->classic = lit < 0.0f ? 1.0f : lit > 1.0f ? 0.0f : 1.0f - lit;
 	memcpy(record_body->plane, values[0], sizeof(record_body->plane));
 	memcpy(record_body->atmospheric, values[1], sizeof(record_body->atmospheric));
 	memcpy(record_body->planar, values[2], sizeof(record_body->planar));
