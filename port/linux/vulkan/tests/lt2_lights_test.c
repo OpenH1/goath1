@@ -468,6 +468,28 @@ int main(void)
 			fabsf(lights.rows[LT2_LIGHT_ROW_CHANGING + found][1][0] - 0.5f) < 1.0e-6f);
 	}
 
+	/* a fixture's light the lightmap holds (its id's source FIXTURE), not
+	classed still: in the still set for the bake, and a changing light too;
+	seen to change power, let go of for the map */
+	lt2_lights_reset(&lights);
+	record(0, XGPU_LT_LIGHT_SPOT, 2, 3, 4, 6)->id[1] = (uint32_t)XGPU_LT_LIGHT_SOURCE_FIXTURE << 24 | 1u;
+	list[0].cone_inner = 0.9f;
+	list[0].cone_outer = 0.5f;
+	bits[0] = SCENE_LIGHT_NEW;
+	row_of(0, &list[0]);
+	input_make(&input, 1, 1, 20);
+	lt2_lights_frame(&lights, &input);
+	CHECK(lights.still_count == 1 && lights.still_ids[0][0] == 1000u);
+	CHECK(lights.changing == 1);
+	bits[0] = SCENE_LIGHT_POWER;
+	input_make(&input, 1, 1, 21);
+	lt2_lights_frame(&lights, &input);
+	CHECK(lights.still_count == 0 && lights.changing == 1);
+	bits[0] = 0;
+	input_make(&input, 1, 1, 22);
+	lt2_lights_frame(&lights, &input);
+	CHECK(lights.still_count == 0);
+
 	if (failures)
 		printf("%d failures\n", failures);
 	else

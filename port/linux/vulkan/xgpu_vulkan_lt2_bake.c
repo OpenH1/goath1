@@ -193,8 +193,11 @@ lightmap tool's reach (lt/lt2_common.glsl's LT2_SUN_TOOL_REACH). 13: half
 the lamps' candidates from each triangle's near lamps (lt/lt2_bake_near.comp):
 the same light, far less noise where a lamp is near. 14: alpha-blended
 sheets (b30's waves, a30's waterfalls) left out of the scene, so they cast
-no shadow (world_rt_game.c's material_transmission) */
-#define LT2_BAKE_VERSION 14u
+no shadow (world_rt_game.c's material_transmission). 15: an alpha-tested
+surface's map tested at its finest level where a ray meets it, not at the
+texel's footprint (lt/lt2_bake.glsl's lt2_bake_candidate): the Covenant's
+grates let their circuits' light through */
+#define LT2_BAKE_VERSION 15u
 /* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's) */
 #define LT2_BAKE_TEXEL_BYTES 96u
 /* the words of lt/lt2_bake_alpha.comp's scratch past a lattice of texels

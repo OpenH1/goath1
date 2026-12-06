@@ -98,17 +98,21 @@ vec2 lt2_probes_cone()
     return vec2(0.0, cone_spread(4.0 * PI / float(RAYS)));
 }
 
+// the cone an alpha-tested triangle's map is read with: none, its finest level where the ray meets it (a ray has no
+// footprint, and a map's coarse levels may have lost its holes: lt/lt2_bake.glsl's lt2_bake_candidate). The probes'
+// rays are the light's paths, not a picture
+#define LT2_PROBES_ALPHA_CONE vec2(0.0)
+
 // nothing of the still world between o and tmax along d (an alpha-tested triangle lets it by where its alpha fails, a
 // transparent one always)
 bool lt2_probes_open(vec3 o, vec3 d, float tmax)
 {
     rayQueryEXT q;
-    vec2 cone = lt2_probes_cone();
     LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, LT2_PROBES_MASK_STILL, o, 0.0,
         d, tmax))
     {
         if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-            lt2_vis_alpha_passes(q, d, cone))
+            lt2_vis_alpha_passes(q, d, LT2_PROBES_ALPHA_CONE))
             rayQueryConfirmIntersectionEXT(q);
     }
     return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
@@ -263,7 +267,7 @@ vec3 lt2_probes_gathered(vec3 o, vec3 d)
     LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, LT2_PROBES_MASK_STILL, o, 0.0, d, FAR))
     {
         if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-            lt2_vis_alpha_passes(q, d, cone))
+            lt2_vis_alpha_passes(q, d, LT2_PROBES_ALPHA_CONE))
             rayQueryConfirmIntersectionEXT(q);
     }
     if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
@@ -340,7 +344,7 @@ bool lt2_probes_floor(vec3 probe, out vec3 floor_light, out vec3 floor_n)
     LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, LT2_PROBES_MASK_STRUCTURE, probe, 0.0, d, FAR))
     {
         if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-            lt2_vis_alpha_passes(q, d, lt2_probes_cone()))
+            lt2_vis_alpha_passes(q, d, LT2_PROBES_ALPHA_CONE))
             rayQueryConfirmIntersectionEXT(q);
     }
     if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
@@ -405,7 +409,7 @@ void main()
     LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, LT2_PROBES_MASK_STILL, probe, 0.0, d, FAR))
     {
         if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-            lt2_vis_alpha_passes(q, d, lt2_probes_cone()))
+            lt2_vis_alpha_passes(q, d, LT2_PROBES_ALPHA_CONE))
             rayQueryConfirmIntersectionEXT(q);
     }
     vec3 light;
@@ -467,7 +471,9 @@ void main()
     {
         uint row = lt2_still_row(k);
         Lt2Light still = lt2_light_record(row);
-        if (int(still.axis.w) == LT2_LIGHT_SUN)
+        // (a fixture's light the lightmap holds: in the still set for the bake alone, lit live on the objects as a
+        // changing light, xgpu_vulkan_lt2_lights_grid.c's lt2_lightmap_fixture)
+        if (int(still.axis.w) == LT2_LIGHT_SUN || (lt2_light_flags(row) & LT2_LIGHT_FLAG_LIGHTMAP) != 0u)
             continue;
         vec3 to = still.position.xyz - probe;
         float distance = length(to);
