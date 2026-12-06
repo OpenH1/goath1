@@ -365,10 +365,27 @@ bool lt2_still_sun_at(uint mesh, uint triangle, vec3 bary, int sun, out float vi
 // (the material record's lightmap slot: xgpu_stream.h's struct xgpu_world_rt_material, word 14)
 #define LT2_STILL_MATERIAL_LIGHTMAP 14u
 // the low-pass's least (E / pi) and the most the lightmap may be brighter than it (8 stops) for the ratio to be
-// trusted; past either, the lightmap alone. The ratio's most: a pixel at most 3 stops over its texel's mean
+// trusted at all; past either, the lightmap alone. The ratio's most: a pixel at most 3 stops over its texel's mean
 #define LT2_ANCHOR_FLOOR 1.0e-6
 #define LT2_ANCHOR_RANGE 256.0
 #define LT2_ANCHOR_MOST 8.0
+// the stops under LT2_ANCHOR_RANGE over which the ratio is trusted less and less (lt2_still_anchor_trust)
+#define LT2_ANCHOR_SOFT_STOPS 2.0
+
+// how far the anchor's ratio is trusted where the lightmap is light times brighter than the bake's low-pass low: 1
+// up to 6 stops, falling to 0 at LT2_ANCHOR_RANGE's 8, the still light there the lightmap's and the anchored one mixed
+// by it (lt/lt2_still.comp). A bake far under the lightmap holds little of the light the lightmap does, from few of
+// its samples: the audit's halves (tools/lt2_audit.py, every campaign map) put one texel's noise at p90 0.2 stop where
+// the two agree, 0.5 at 2 to 3 stops, past 1 stop from 5 to 6 stops on. Trusted wholly up to 8 stops and not at all
+// past them, such a bake's rare samples flipped cells from one side to the other: d20's purple walls drew its few lit
+// texels as dark slashes, the cells about them anchored to a low-pass at the edge, those beside them the lightmap's. 0
+// where it is not trusted (the low-pass under LT2_ANCHOR_FLOOR, not finite)
+float lt2_still_anchor_trust(float light, float low)
+{
+    if (!(low > LT2_ANCHOR_FLOOR) || isinf(low) || !(light > 0.0))
+        return low > LT2_ANCHOR_FLOOR && !isinf(low) ? 1.0 : 0.0;
+    return clamp((log2(LT2_ANCHOR_RANGE) - log2(light / low)) / LT2_ANCHOR_SOFT_STOPS, 0.0, 1.0);
+}
 // lane C's own slot 1: the anchor's image (xgpu_vulkan_lt2_bake.c's): rgb the lightmap's light (its incident shading
 // in) over the low-pass at a structure pixel, a 1 where the pixel is anchored, 0 not
 #define LT2_IMAGE_STILL_ANCHOR (LT2_IMAGE_OWN_STILL + 1)

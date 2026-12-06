@@ -107,6 +107,11 @@ XGPU_WORLD_AO_MESH_INSTANCE_COLOURS; the current copy's start is a pass's unifor
 #define XGPU_SPIRV_RT_HIT_INSTANCE_ENTRIES (2u * 4096u)
 #define XGPU_SPIRV_RT_HIT_INSTANCE_COPY (2u * 4096u + 3u * 4096u * 4u)
 #define XGPU_SPIRV_RT_HIT_LEVEL 1.0f
+/* (an alpha-tested candidate's map's level: its finest, where the ray meets
+it. A ray has no footprint, and a map's coarse levels may have lost its
+holes: the Covenant's alpha grate, a P8 bump map, is solid from its 8x8
+level down: lt/lt2_bake.glsl's lt2_bake_candidate) */
+#define XGPU_SPIRV_RT_ALPHA_LEVEL 0.0f
 #define XGPU_SPIRV_BINDING_WORLD_SDF 1
 #define XGPU_SPIRV_BINDING_WORLD_AO 2
 #define XGPU_SPIRV_BINDING_WORLD_SDF_TABLE 3

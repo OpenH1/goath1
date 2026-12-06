@@ -7650,8 +7650,9 @@ A ray query's candidate in an instance's alpha-tested geometry (geometry
 1: a grate, a fence, a foliage card) is taken only where its material's
 alpha map passes the cutoff at the hit: the instance's mesh (its shader
 binding table offset), the mesh's record, the triangle's corners and their
-texture coordinates, its material's record, its alpha map sampled at a
-fixed level (no derivatives in the loop), as GLSL:
+texture coordinates, its material's record, its alpha map sampled at its
+finest level (XGPU_SPIRV_RT_ALPHA_LEVEL: no derivatives in the loop, and
+a ray has no footprint), as GLSL:
 
 bool passes = true;
 if (rayQueryGetIntersectionGeometryIndexEXT(q, false) == 1) {
@@ -7783,7 +7784,7 @@ static unsigned int rt_candidate_commits(struct module *m, struct words *locals,
 	operands[0] = sampled;
 	operands[1] = st;
 	operands[2] = IMAGE_OPERANDS_LOD;
-	operands[3] = constant_float(m, XGPU_SPIRV_RT_HIT_LEVEL);
+	operands[3] = constant_float(m, XGPU_SPIRV_RT_ALPHA_LEVEL);
 	texel = op(m, OP_IMAGE_SAMPLE_EXPLICIT_LOD, m->t_v4, 4, operands);
 	/* (never a transparent one: the structure's glass and water, which a
 	ray passes) */

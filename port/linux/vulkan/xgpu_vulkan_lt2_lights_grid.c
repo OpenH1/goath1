@@ -612,6 +612,27 @@ void lt2_lights_forget(struct lt2_lights *lights)
 	lights->demoted_count = 0;
 }
 
+/* whether a light is a fixture's the lightmap holds: dynamic_lights.c's baked
+lights (their ids' source FIXTURE), lit live at their light tags' radiosity,
+the lightmap tool's, which never changes. The bake's still set takes them
+whatever the game classed them (a light fixture a script or a device group
+could reach is not classed still, nor a fixture's light datum a function
+drives, though the light lit from it is its tag's radiosity): the anchor
+holds the bake's light in a ratio to the lightmap's (lt/lt2_still.glsl), and
+a bake without the lightmap's fixtures shaped their light by the lamps'
+alone. d20's and a50's ceiling spots (110 in view of d20's BSP 3, none still)
+lit the floor under them at the lightmap's 0.45 while the bake there held the
+grated circuits' 0.016, 4.8 stops under it, and the floor drew the circuits'
+crease along a triangle's edge as a dark line. They stay changing lights too:
+lane F lights the objects with them, and where the still light is not
+anchored, the structure (lt/lt2_direct.comp: held), so the probes leave them
+out (lt/lt2_probes_fill.comp). One seen to change place or power is let go
+of for the map, as a demoted one is */
+static int lt2_lightmap_fixture(const struct xgpu_stream_lt_light *light)
+{
+	return (light->id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_FIXTURE && !(light->flags & XGPU_LT_LIGHT_UNSTABLE_ID);
+}
+
 /* the list's still records into the set, its demoted ones out of it (once a
 list) */
 static void lt2_still_take(struct lt2_lights *lights, const struct lt2_lights_input *input)
@@ -652,8 +673,25 @@ static void lt2_still_take(struct lt2_lights *lights, const struct lt2_lights_in
 				lt2_still_remove(lights, at);
 			continue;
 		}
-		if (!(bits & SCENE_LIGHT_STILL) || (light->flags & XGPU_LT_LIGHT_UNSTABLE_ID) ||
-			lt2_still_find(lights, light->id) >= 0 || lights->still_count >= LT2_LIGHTS_STILL_MOST)
+		/* (a fixture's light the lightmap holds, the game's class aside:
+		lt2_lightmap_fixture) */
+		if (!(bits & SCENE_LIGHT_STILL) && lt2_lightmap_fixture(light))
+		{
+			at = lt2_still_find(lights, light->id);
+			if (bits & (SCENE_LIGHT_POWER | SCENE_LIGHT_PLACE))
+			{
+				lt2_demote(lights, light->id);
+				if (at >= 0)
+					lt2_still_remove(lights, at);
+				continue;
+			}
+			if (lt2_demoted(lights, light->id))
+				continue;
+		}
+		else if (!(bits & SCENE_LIGHT_STILL))
+			continue;
+		if ((light->flags & XGPU_LT_LIGHT_UNSTABLE_ID) || lt2_still_find(lights, light->id) >= 0 ||
+			lights->still_count >= LT2_LIGHTS_STILL_MOST)
 			continue;
 		{
 			float t[8][4];
