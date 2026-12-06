@@ -40,7 +40,7 @@ screen file's, set on each widget as the screen is made. -->
 		<on event="a" run="port screen do"/>
 		<on event="left_mouse" run="port screen do"/>
 	</widget>
-	<!-- Halo's title art, as the main menu has it (the vector element, drawn at the display's size:
+	<!-- Halo's title art, as the main menu has it (a painted PNG, 6x:
 	ce/bitmaps.xml's main_menu/halo_logo) -->
 	<widget name="screens/title_art" width="640" height="256" bitmap="main_menu/halo_logo"/>
 	<!-- a list: the d-pad, the stick and the wheel step its items -->
