@@ -186,6 +186,11 @@ Coords environment_coords(uint material, vec2 uv, vec2 dx, vec2 dy, uint frame_a
     Coords c;
     uint at = HIT_EVALS + material * 32u, frame = frame_at + material * 8u;
     vec2 base = uv + vec2(uintBitsToFloat(table.words[frame + 1u]), uintBitsToFloat(table.words[frame + 2u]));
+#ifdef MATERIAL_STILL_FRAME
+    // (still: no texture animation's offset, where the frame gives its still values)
+    if ((table.words[frame + 6u] >> 24) == 0xFFu)
+        base = uv;
+#endif
     vec2 scales[6] = vec2[6](vec2(1.0),
         vec2(uintBitsToFloat(table.words[at + 10u]), uintBitsToFloat(table.words[at + 11u])),
         vec2(uintBitsToFloat(table.words[at + 12u]), uintBitsToFloat(table.words[at + 13u])),
@@ -277,6 +282,16 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
         vec3 primary = eval_color(table.words[frame + 3u]).rgb;
         vec3 secondary = eval_color(table.words[frame + 4u]).rgb;
         float plasma = eval_color(table.words[frame + 5u]).a;
+#ifdef MATERIAL_STILL_FRAME
+        // (still: each animation at its mean over its period, where the frame gives them (xgpu_stream.h's
+        // xgpu_world_rt_material_frame): the same at every moment)
+        if ((table.words[frame + 6u] >> 24) == 0xFFu)
+        {
+            primary = eval_color(table.words[frame + 6u]).rgb;
+            secondary = eval_color(table.words[frame + 7u]).rgb;
+            plasma = eval_color(table.words[frame + 7u]).a;
+        }
+#endif
         vec3 plasma_on = eval_color(table.words[at + 20u]).rgb, plasma_off = eval_color(table.words[at + 21u]).rgb;
         // (combiner 0: the plasma's band about the map's alpha, both ways)
         float a0 = reg(plasma + 0.5 - i1.a), b0 = reg(i1.a + 0.5 - plasma);

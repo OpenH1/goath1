@@ -2487,13 +2487,19 @@ XGPU_SPIRV_RT_HIT_EVAL_FRAMES + index * 8): its base map's texture
 animation's offset (shader_environment_texture_animation_evaluate's u, v),
 its self-illumination's primary and secondary colours (D3DCOLOR, their
 animations' lerps as the lightmap pass makes them) and plasma value (its
-alpha byte, real_alpha_to_pixel32's) */
+alpha byte, real_alpha_to_pixel32's); and still, the same at every moment
+(each animation at its mean over its period, no texture animation's offset:
+what lt/lt2_glow_measure.comp measures, so the bake's glows are not one
+moment's): its primary colour with XGPU_WORLD_RT_FRAME_STILL in its alpha
+byte (a frame without it, an older recording's, has no still values), its
+secondary colour with the plasma value in its alpha byte */
+#define XGPU_WORLD_RT_FRAME_STILL 0xFF000000u
 struct xgpu_world_rt_material_frame
 {
 	uint32_t index;
 	float offset[2];
 	uint32_t primary, secondary, plasma;
-	uint32_t pad[2];
+	uint32_t still_primary, still_secondary_plasma;
 };
 /* a texture's slot (1 to XGPU_WORLD_RT_TEXTURES - 1) and what it is: an
 Xbox texture (stage's source XGPU_SOURCE_TEXTURE, its header's guest
