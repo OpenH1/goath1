@@ -1594,8 +1594,14 @@ static void world_rt_definition_glows(long definition, struct world_rt_definitio
 		}
 	}
 	if (entry->glow_count > 0)
-		platform_log("world ao: the ray-traced scene's %s: %ld glow meshes", world_rt_source_name(definition),
-			entry->glow_count);
+	{
+		long skinned = 0, index;
+
+		for (index = 0; index < entry->glow_count; index++)
+			skinned += entry->glows[index].skinned;
+		platform_log("world ao: the ray-traced scene's %s: %ld glow meshes (%ld skinned: their vertices blend)",
+			world_rt_source_name(definition), entry->glow_count, skinned);
+	}
 done:
 	world_rt_source_mesh_free(&glows);
 	world_rt_source_mesh_free(&part);

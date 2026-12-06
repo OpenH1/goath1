@@ -252,18 +252,18 @@ MOMENTS = {
     # camera beside it, low, on the ring and the legs. a50_shade_empty: the same Shade with no gunner, its pod low and
     # the ring squashed under it, hidden)
     "a50_shade_manned": (
-        "levels\\a50\\a50", 42, 44,
+        "levels\\a50\\a50", 44, 46,
         [(38, "ai_erase_all"), (38.5, "object_cannot_take_damage (players)"),
          (39, 'debug_object_place "vehicles\\c gun turret\\c gun turret 20.5 -27.7 89.6 90"'),
          (39.2, 'debug_object_place "characters\\grunt\\grunt seat CT-driver"'),
-         (39.5, cam(17.4, -27.7, 89.9, 0, -10))],
+         (43, cam(20.0, -27.62, 89.42, 0, -6))],
         "",
         "a50 at night: a grunt in a Shade, its pod raised, the cyan ring between the pod and the legs, a held camera"),
     "a50_shade_empty": (
-        "levels\\a50\\a50", 42, 44,
+        "levels\\a50\\a50", 44, 46,
         [(38, "ai_erase_all"), (38.5, "object_cannot_take_damage (players)"),
          (39, 'debug_object_place "vehicles\\c gun turret\\c gun turret 20.5 -27.7 89.6 90"'),
-         (39.5, cam(17.4, -27.7, 89.9, 0, -10))],
+         (43, cam(20.0, -27.62, 89.42, 0, -6))],
         "",
         "a50 at night: an empty Shade, its pod low and its ring hidden under it, a held camera"),
     "a10_cryo": (
