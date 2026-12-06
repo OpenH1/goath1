@@ -209,7 +209,36 @@ static struct
 	long lights[HALO_PORT_MAXIMUM_LIGHTS_PER_MAP][2];
 	long particles[HALO_PORT_MAXIMUM_PARTICLES][2];
 	long systems[HALO_PORT_MAXIMUM_PARTICLE_SYSTEMS][2];
+	/* (each effect as it made its parts: its handle, its tag, where it was,
+	whether it plays once; kept after it is gone, as an explosion's effect
+	ends in the tick it made its parts and they glow on) */
+	struct
+	{
+		long handle, definition;
+		real_point3d place;
+		boolean one_time;
+	} made[HALO_PORT_MAXIMUM_EFFECTS];
 } lt_effects = { NONE };
+
+/* (effects.c) */
+boolean effects_port_get(long effect_index, long *definition_index, real_point3d *position, boolean *one_time);
+
+static void lt_effect_made(long effect_index)
+{
+	long absolute = DATUM_INDEX_TO_ABSOLUTE_INDEX(effect_index);
+	long definition;
+	real_point3d place;
+	boolean one_time;
+
+	if (effect_index == NONE || absolute >= HALO_PORT_MAXIMUM_EFFECTS ||
+		lt_effects.made[absolute].handle == effect_index ||
+		!effects_port_get(effect_index, &definition, &place, &one_time))
+		return;
+	lt_effects.made[absolute].handle = effect_index;
+	lt_effects.made[absolute].definition = definition;
+	lt_effects.made[absolute].place = place;
+	lt_effects.made[absolute].one_time = one_time;
+}
 
 long lt_lights_effect_making(long effect_index)
 {
@@ -237,6 +266,7 @@ void lt_lights_effect_particle(long particle_index)
 		return;
 	lt_effects.particles[absolute][0] = particle_index;
 	lt_effects.particles[absolute][1] = lt_effects.making;
+	lt_effect_made(lt_effects.making);
 }
 
 void lt_lights_effect_particle_system(long system_index)
@@ -247,6 +277,7 @@ void lt_lights_effect_particle_system(long system_index)
 		return;
 	lt_effects.systems[absolute][0] = system_index;
 	lt_effects.systems[absolute][1] = lt_effects.making;
+	lt_effect_made(lt_effects.making);
 }
 
 /* the effect a particle system was made by (lt_lights_effect_particle_system), NONE none */
@@ -1973,11 +2004,12 @@ light falls under LT_GLOW_LEAST (lane D's LT2_LAMP_LEAST), an effect's the
 most it has reached, so its place in lane D's grid is made once, not each
 frame it fades.
 
-The budget, apart from the objects' glows': the strongest
-LT_GLOW_EFFECT_LIGHTS effects and LT_GLOW_CONTRAIL_LIGHTS contrail pieces
-at the eye (P over the larger of the distance squared and the radius
-squared), none whose reach can't be in view, one taken the frame before
-kept against a newcomer up to twice as strong (no popping). A
+No budget: every glow that lights is sent, and lane D's grid samples them
+as it does every light (none is left out by a count; the table holds
+LT_GLOWS_KEPT, the light list XGPU_STREAM_LT_LIGHTS_MAXIMUM). An effect
+is known by the parts it made (lt_effect_made): an explosion's effect ends
+in the tick it makes its parts, which glow on, so its light is theirs, at
+the place it made them. A
 projectile's trail whose light a world unit is under LT_GLOW_BEAM_LEAST is
 no light (a bullet's tracer: a streak too thin and brief to light
 anything); a vehicle's (a Banshee's wingtips) or a device's (c20's index
@@ -1987,9 +2019,7 @@ does not light its far side.
 
 HALO_LT_GLOWS=0 sends none; HALO_LT_GLOWS_LOG=1 logs each second the
 lights sent and the strongest. Render-only: nothing the game reads. */
-#define LT_GLOWS_KEPT 128
-#define LT_GLOW_EFFECT_LIGHTS 12
-#define LT_GLOW_CONTRAIL_LIGHTS 4
+#define LT_GLOWS_KEPT 512
 #define LT_GLOW_PIECES 4
 #define LT_GLOW_PIECE 8.0f
 #define LT_GLOW_EMISSION 48.0f
@@ -2001,7 +2031,6 @@ power over its length): a tracer's is about 0.04 (b30's assault rifle,
 measured), a Sentinel's beam's, from its tag, about 2.5 times that (twice
 as wide, white not yellow) */
 #define LT_GLOW_BEAM_LEAST 0.08f
-#define LT_GLOW_ALIVE 512
 
 struct lt_glow
 {
@@ -2017,9 +2046,9 @@ struct lt_glow
 	int projectile;
 	/* its tag (the log's) */
 	long definition;
-	/* taken the frame before; this frame's sums: power, the spread's (about
-	the place), a contrail piece's light-weighted middle */
-	int taken, now_any;
+	/* this frame's sums: power, the spread's (about the place), a contrail
+	piece's light-weighted middle */
+	int now_any;
 	float now_power[3];
 	double spread[2], middle[3], weight;
 	real now_radius;
@@ -2032,8 +2061,6 @@ static struct
 	int started, sent, strongest_kind;
 	float strongest;
 	/* the one-time effects alive this frame and their places */
-	long alive[LT_GLOW_ALIVE], alive_definition[LT_GLOW_ALIVE];
-	real_point3d alive_place[LT_GLOW_ALIVE];
 	int alive_count, effect_count;
 	/* the effects with a light of their own in the frame's list */
 	long lit[LT_INPUTS_LIGHTS_MOST];
@@ -2076,27 +2103,28 @@ static struct lt_glow *lt_glow_slot(long handle, unsigned int kind, boolean make
 }
 
 /* an effect's slot for a sprite of it: its own, else made where the effect
-is one alive this frame that plays once and has no light of its own */
+plays once and has no light of its own, at the place it made its parts
+(lt_effect_made: alive still or not) */
 static struct lt_glow *lt_glow_effect(long effect)
 {
 	struct lt_glow *glow;
+	long absolute = DATUM_INDEX_TO_ABSOLUTE_INDEX(effect);
 	int index;
 
-	if (effect == NONE)
+	if (effect == NONE || absolute >= HALO_PORT_MAXIMUM_EFFECTS)
 		return NULL;
 	for (index = 0; index < lt_glows.lit_count; index++)
 		if (lt_glows.lit[index] == effect)
 			return NULL;
 	if ((glow = lt_glow_slot(effect, 0, FALSE)) != NULL)
 		return glow;
-	for (index = 0; index < lt_glows.alive_count && lt_glows.alive[index] != effect; index++)
-		;
-	if (index == lt_glows.alive_count || !(glow = lt_glow_slot(effect, 0, TRUE)))
+	if (lt_effects.made[absolute].handle != effect || !lt_effects.made[absolute].one_time ||
+		!(glow = lt_glow_slot(effect, 0, TRUE)))
 		return NULL;
-	glow->place[0] = lt_glows.alive_place[index].x;
-	glow->place[1] = lt_glows.alive_place[index].y;
-	glow->place[2] = lt_glows.alive_place[index].z;
-	glow->definition = lt_glows.alive_definition[index];
+	glow->place[0] = lt_effects.made[absolute].place.x;
+	glow->place[1] = lt_effects.made[absolute].place.y;
+	glow->place[2] = lt_effects.made[absolute].place.z;
+	glow->definition = lt_effects.made[absolute].definition;
 	return glow;
 }
 
@@ -2134,12 +2162,7 @@ static void lt_glows_effects(void)
 			glow->place[1] = position.y;
 			glow->place[2] = position.z;
 		}
-		if (lt_glows.alive_count < LT_GLOW_ALIVE)
-		{
-			lt_glows.alive[lt_glows.alive_count] = handle;
-			lt_glows.alive_definition[lt_glows.alive_count] = definition_index;
-			lt_glows.alive_place[lt_glows.alive_count++] = position;
-		}
+		lt_glows.alive_count++;
 	}
 	for (handle = particle_data ? data_next_index(particle_data, NONE) : NONE; handle != NONE;
 		handle = data_next_index(particle_data, handle))
@@ -2316,9 +2339,8 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 {
 	static int on = -1, log = -1;
 	double seconds = ((double)game_time_get() + (double)game_time_get_tick_fraction()) / (double)TICKS_PER_SECOND;
-	float dt = 0.0f, a, half_angle;
-	float rank[LT_GLOWS_KEPT];
-	int index, k, taken[2] = { 0, 0 }, chosen[LT_GLOW_EFFECT_LIGHTS + LT_GLOW_CONTRAIL_LIGHTS], chosen_count = 0;
+	float dt = 0.0f, a;
+	int index, k, taken[2] = { 0, 0 }, chosen[LT_GLOWS_KEPT], chosen_count = 0;
 	unsigned int sky = lt_lights_real_sky() ? XGPU_LT_LIGHT_REAL_SKY : 0u;
 
 	if (on < 0)
@@ -2393,56 +2415,19 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 			glow->range = glow->kind == 0 && glow->range > reach ? glow->range : reach;
 		}
 	}
-	/* (the strongest at the eye, in view: the view's cone, wide enough for
-	any screen's shape) */
-	half_angle = atanf(tanf(0.5f * render.camera.vertical_field_of_view) * 2.6f);
+	/* (every one that lights: lane D's grid samples them as it does every
+	light, none left out by a count; a projectile's trail only past a
+	beam's light a world unit) */
 	for (index = 0; index < LT_GLOWS_KEPT; index++)
 	{
 		struct lt_glow const *glow = &lt_glows.glows[index];
-		float p = glow->handle == NONE ? 0.0f : lt_glow_luminance(glow->power), d2 = 0.0f, d, r2, toward = 0.0f;
+		float p = glow->handle == NONE ? 0.0f : lt_glow_luminance(glow->power);
 
-		rank[index] = 0.0f;
 		if (!(p > 0.0f) || !(glow->range > 0.0f) ||
 			(glow->kind != 0 && glow->projectile && !(p > LT_GLOW_BEAM_LEAST * 2.0f * glow->radius)))
 			continue;
-		for (k = 0; k < 3; k++)
-		{
-			float v = glow->place[k] - (&render.camera.position.x)[k];
-
-			d2 += v * v;
-			toward += v * (&render.camera.forward.i)[k];
-		}
-		d = sqrtf(d2);
-		/* (its reach's sphere wholly outside the view's cone) */
-		if (d > glow->range && acosf(fmaxf(-1.0f, fminf(1.0f, toward / d))) - asinf(glow->range / d) > half_angle)
-			continue;
-		r2 = glow->radius * glow->radius;
-		rank[index] = p / (d2 > r2 ? d2 : r2) * (glow->taken ? 2.0f : 1.0f);
-	}
-	for (;;)
-	{
-		int best = -1;
-
-		for (index = 0; index < LT_GLOWS_KEPT; index++)
-		{
-			int group = lt_glows.glows[index].kind != 0;
-
-			if (rank[index] > 0.0f && taken[group] < (group ? LT_GLOW_CONTRAIL_LIGHTS : LT_GLOW_EFFECT_LIGHTS) &&
-				(best < 0 || rank[index] > rank[best]))
-				best = index;
-		}
-		if (best < 0)
-			break;
-		taken[lt_glows.glows[best].kind != 0]++;
-		rank[best] = 0.0f;
-		chosen[chosen_count++] = best;
-	}
-	if (dt > 0.0f)
-	{
-		for (index = 0; index < LT_GLOWS_KEPT; index++)
-			lt_glows.glows[index].taken = FALSE;
-		for (index = 0; index < chosen_count; index++)
-			lt_glows.glows[chosen[index]].taken = TRUE;
+		taken[glow->kind != 0]++;
+		chosen[chosen_count++] = index;
 	}
 	for (index = 0; index < chosen_count && count < maximum; index++)
 	{
