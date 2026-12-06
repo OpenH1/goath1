@@ -494,6 +494,31 @@ vec3 lt2_bake_lamp(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, out
     return lt2_light_unshadowed(light, more, y, p, n, n);
 }
 
+// a lamp sample's receiver place: the texel's place q (barycentrics u, v of its triangle) moved across the
+// lightmap's texel about it, where that texel is wider than the lattice's own cell (wide, which q's hat already
+// spans): the lamp light a texel holds is the average over the surface its lightmap texel covers, not the light at
+// one point of it. A lamp beside a wall (a10's halogens 2 cm from their mounting, a texel some 0.26 wu across) lights
+// a point next to it many times what it gives the texel's surface on the whole: the point sample drew the wall white
+// where the lightmap's texel, and Classic, average it. A move that leaves the triangle keeps q. The texel's side in
+// the world: the triangle's area over its area in the page's texels (its lightmap coordinates by the page's size)
+vec2 lt2_bake_lamp_place(uint mesh, uint triangle, vec2 q, float wide, float area2, inout uint h)
+{
+    uint slot;
+    vec2 size, uv[3];
+    if (!lt2_still_lightmap_page(mesh, triangle, slot, size, uv))
+        return q;
+    vec2 a = (uv[1] - uv[0]) * size, b = (uv[2] - uv[0]) * size;
+    float det = a.x * b.y - a.y * b.x;
+    if (!(abs(det) > 1.0e-12))
+        return q;
+    float texel = sqrt(area2 / abs(det));
+    if (!(texel > wide))
+        return q;
+    vec2 s = vec2(lt2_bake_random(h), lt2_bake_random(h)) - 0.5;
+    vec2 moved = q + vec2(s.x * b.y - s.y * b.x, a.x * s.y - a.y * s.x) / det;
+    return moved.x >= 0.0 && moved.y >= 0.0 && moved.x + moved.y <= 1.0 && !any(isnan(moved)) ? moved : q;
+}
+
 // the still lamps' direct light at p (RIS: LT2_BAKE_CANDIDATES drawn by their power, one by its unshadowed light's
 // luminance over its density, one shadow ray from origin; unbiased), E / pi; its luminance times its unit direction
 // toward the light into toward, and the lamp it took into which (LT2_BAKE_NO_LAMP none)

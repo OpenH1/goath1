@@ -219,9 +219,22 @@ void main()
         distance(corner[2], corner[0])) / float(r);
     vec2 cone = vec2(wide, 0.0);
 
-    // the still lamps and the suns' visibility
+    // the still lamps (at a place of the lightmap texel's footprint: lt2_bake_lamp_place) and the suns' visibility
     vec3 toward;
-    vec3 lamps = lt2_bake_lamps(p, origin, n, flat_n, cone, h, toward);
+    vec2 at_lamp = lt2_bake_lamp_place(mesh, triangle, q, wide,
+        length(cross(corner[1] - corner[0], corner[2] - corner[0])), h);
+    vec3 lamps;
+    if (at_lamp == q)
+        lamps = lt2_bake_lamps(p, origin, n, flat_n, cone, h, toward);
+    else
+    {
+        vec3 lw = vec3(1.0 - at_lamp.x - at_lamp.y, at_lamp.x, at_lamp.y);
+        vec3 lp = lw.x * corner[0] + lw.y * corner[1] + lw.z * corner[2];
+        vec3 ln = normalize(lw.x * normal[0] + lw.y * normal[1] + lw.z * normal[2]);
+        if (dot(ln, flat_n) < 0.0)
+            ln = -ln;
+        lamps = lt2_bake_lamps(lp, lp + flat_n * lt2_bake_lift(lp), ln, flat_n, cone, h, toward);
+    }
     vec4 seen = lt2_bake_suns_seen(origin, lifted - p, flat_n, n, cone, h);
 
     // the gather: a cosine ray and a ray drawn from the sky's fills, the balance heuristic between them

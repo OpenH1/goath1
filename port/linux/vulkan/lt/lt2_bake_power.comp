@@ -164,13 +164,14 @@ void main()
     // (the lattice point, its interpolated normal and its triangle's own: the texel's light is at the interpolated one)
     uint record = mesh << 2, corners = table.words[record], attributes = table.words[record + 1u];
     uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
-    vec3 n = vec3(0.0), p = vec3(0.0), corner[3];
+    vec3 n = vec3(0.0), p = vec3(0.0), corner[3], normal[3];
     for (int c = 0; c < 3; c++)
     {
         uint v = table.words[corners + triangle * 3u + uint(c)];
         corner[c] = vec3(uintBitsToFloat(table.words[positions + 3u * v]),
             uintBitsToFloat(table.words[positions + 3u * v + 1u]), uintBitsToFloat(table.words[positions + 3u * v + 2u]));
-        n += bary[c] * lt2_unfold(unpackSnorm2x16(table.words[attributes + 6u * v + 2u]));
+        normal[c] = lt2_unfold(unpackSnorm2x16(table.words[attributes + 6u * v + 2u]));
+        n += bary[c] * normal[c];
         p += bary[c] * corner[c];
     }
     vec3 flat_n = cross(corner[1] - corner[0], corner[2] - corner[0]);
@@ -201,7 +202,16 @@ void main()
     {
         vec3 toward;
         uint which;
-        vec3 f = lt2_bake_lamps_which(p, origin, n, flat_n, vec2(wide, 0.0), h, toward, which);
+        // (at a place of the lightmap texel's footprint, as the bake's own samples: lt2_bake_lamp_place)
+        vec2 at_lamp = lt2_bake_lamp_place(mesh, triangle, b, wide,
+            length(cross(corner[1] - corner[0], corner[2] - corner[0])), h);
+        vec3 lw = vec3(1.0 - at_lamp.x - at_lamp.y, at_lamp.x, at_lamp.y);
+        vec3 lp = lw.x * corner[0] + lw.y * corner[1] + lw.z * corner[2];
+        vec3 ln = normalize(lw.x * normal[0] + lw.y * normal[1] + lw.z * normal[2]);
+        if (dot(ln, flat_n) < 0.0)
+            ln = -ln;
+        vec3 f = at_lamp == b ? lt2_bake_lamps_which(p, origin, n, flat_n, vec2(wide, 0.0), h, toward, which) :
+            lt2_bake_lamps_which(lp, lp + flat_n * lt2_bake_lift(lp), ln, flat_n, vec2(wide, 0.0), h, toward, which);
         float c = lt2_luminance(f);
         light[m] = which == LT2_BAKE_NO_LAMP || !(c > 0.0) || isinf(c) ? 0.0 : c;
         holed = holed || (light[m] > 0.0 && lt2_bake_holed);
