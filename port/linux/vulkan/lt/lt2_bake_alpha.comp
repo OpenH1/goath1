@@ -11,7 +11,7 @@
 // The scratch: the bake's texels' buffer past its last texel (lt2_alpha_scratch() words there, the buffer's room for
 // it: xgpu_vulkan_lt2_bake.c's), the bins, then alpha, alpha_lo, the texels counted.
 // The local alpha beside it (lt/lt2_still.glsl's lt2_alpha_at): the same texels' log2 ratio summed in a hash grid of
-// cells over the BSP by where the texel is, so the anchor's rest follows
+// cells over the BSP by where the texel is (two levels, fine and coarse: lt2_alpha_level), so the anchor's rest follows
 // Classic's level from place to place, which one ratio a BSP could not (a10's cryo bay 0.5 stops off its BSP's median,
 // b40's snow 2). A texel is sunless for both only where the structure shades it from the narrow suns
 // (alpha_structure_shades).
@@ -168,19 +168,23 @@ void main()
         return;
     uint fixed_ratio = uint(int(round(ratio * LT2_ALPHA_FIXED)));
     Lt2AlphaGrid g = lt2_alpha_grid();
-    uint key = lt2_alpha_key(g, lt2_alpha_cell_of(g, point), facing);
-    if (key == 0u)
-        return;
-    uint grid = at + LT2_ALPHA_GRID_AT, slot = lt2_alpha_hash(key);
-    for (uint probe = 0u; probe < LT2_ALPHA_PROBES; probe++)
+    // (its cell at both levels, fine and coarse: lt/lt2_still.glsl's lt2_alpha_level)
+    for (int level = 0; level < 2; level++)
     {
-        uint where = grid + 3u * ((slot + probe) & ((1u << lt2_alpha_slots_log2()) - 1u));
-        uint held = atomicCompSwap(lt2_buffers[LT2_BUFFER_OWN_STILL].words[where], 0u, key);
-        if (held == 0u || held == key)
+        uint key = lt2_alpha_key(g, level, lt2_alpha_cell_of(lt2_alpha_level(g, level), point), facing);
+        if (key == 0u)
+            continue;
+        uint grid = at + LT2_ALPHA_GRID_AT, slot = lt2_alpha_hash(key);
+        for (uint probe = 0u; probe < LT2_ALPHA_PROBES; probe++)
         {
-            atomicAdd(lt2_buffers[LT2_BUFFER_OWN_STILL].words[where + 1u], fixed_ratio);
-            atomicAdd(lt2_buffers[LT2_BUFFER_OWN_STILL].words[where + 2u], 1u);
-            return;
+            uint where = grid + 3u * ((slot + probe) & ((1u << lt2_alpha_slots_log2()) - 1u));
+            uint held = atomicCompSwap(lt2_buffers[LT2_BUFFER_OWN_STILL].words[where], 0u, key);
+            if (held == 0u || held == key)
+            {
+                atomicAdd(lt2_buffers[LT2_BUFFER_OWN_STILL].words[where + 1u], fixed_ratio);
+                atomicAdd(lt2_buffers[LT2_BUFFER_OWN_STILL].words[where + 2u], 1u);
+                break;
+            }
         }
     }
 }
