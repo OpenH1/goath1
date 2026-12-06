@@ -351,7 +351,7 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
     }
     // (a material the table gives a reflectance (F0: ice, water, glass, polished stone): the traced light as it is, by
     // Schlick's Fresnel at the view, in the place of classic's albedo, which the compose multiplies by and so is
-    // divided out here (its tint's hue kept), and of the anchor. Classic's view term was the art's (ice's head-on
+    // divided out here, and of the anchor. Classic's view term was the art's (ice's head-on
     // brighter than its grazing), the anchor the cube map's brightness: neither the material's. Physical: a clear
     // surface faint head-on and strong at grazing angles)
     float reflectance = material < LT2_SCALE_MATERIALS ? lt2_material_reflectance(material) : -1.0;
@@ -361,9 +361,10 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
             r.pixel).rgb;
         float c = 1.0 - clamp(dot(normal, v), 0.0, 1.0), c2 = c * c;
         float fresnel = reflectance + (1.0 - reflectance) * (c2 * c2 * c);
-        float divided = fresnel / max(lt2_luminance(albedo), 1.0e-3);
+        // (each channel's: a clear surface's reflection is the light's own colour, not the art's tint)
+        vec3 divided = fresnel / max(albedo, vec3(1.0e-4));
         lt2_reflect_scale_kind = LT2_REFLECT_SCALE_TABLE;
-        scale = divided;
+        scale = lt2_luminance(divided);
         vec3 radiance = traced * divided;
         shine = lt2_reflect_shine(r, normal, n, v, alpha, flags);
         return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : max(radiance, vec3(0.0));
