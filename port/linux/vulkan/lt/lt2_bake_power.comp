@@ -22,7 +22,7 @@
 // LT2_POWER_STOPS), share, share x how far the error moves with the power) as 64-bit fixed point (low and high words, the carry added by hand: no 64-bit or float
 // atomics on every GPU), then each group's power.
 // own.work: x the first texel, y the texels, z 0, w the step: 4 the powers 1, then each round 0 the sums cleared, 1
-// the texels' sums, 2 the groups' powers (bit 4: a copy for the log in the list's slot), till they hold
+// the texels' sums, 2 the groups' powers (bit 4: a copy for the rounds' test and the log in the list's slot: each group's power, share and mean error), till they hold
 // (xgpu_vulkan_lt2_bake.c's lt2_bake_power); then 3 the texels' powers. Bit 5 of steps 1 and 3: the Remaster's terms
 // on, the glows' power 1, else 0.
 #version 460
@@ -140,8 +140,9 @@ void main()
         if ((own.work.w & 16u) != 0u)
         {
             bool fitted = shares >= LT2_POWER_LEAST;
-            lt2_buffers[LT2_BAKE_LIST_BUFFER].words[2u * k] = floatBitsToUint(fitted ? p : 0.0);
-            lt2_buffers[LT2_BAKE_LIST_BUFFER].words[2u * k + 1u] = floatBitsToUint(fitted ? shares : 0.0);
+            lt2_buffers[LT2_BAKE_LIST_BUFFER].words[3u * k] = floatBitsToUint(fitted ? p : 0.0);
+            lt2_buffers[LT2_BAKE_LIST_BUFFER].words[3u * k + 1u] = floatBitsToUint(fitted ? shares : 0.0);
+            lt2_buffers[LT2_BAKE_LIST_BUFFER].words[3u * k + 2u] = floatBitsToUint(fitted ? error : 0.0);
         }
         return;
     }

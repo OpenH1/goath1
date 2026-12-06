@@ -216,10 +216,11 @@ holds, the texels a frame of its steps over the texels takes */
 #define LT2_BAKE_POWER_GROUPS 4096u
 #define LT2_BAKE_POWER_TEXELS ((LT2_BAKE_POWER_GROUPS * 7u + LT2_BAKE_TEXEL_BYTES / 4u - 1u) / (LT2_BAKE_TEXEL_BYTES / 4u))
 #define LT2_BAKE_POWER_SLICE (1u << 17)
-/* the powers held once no group's moves more than this in a round (log2:
-a hundredth of a stop), and the rounds at most (a bound, never reached by
-a fit that holds: each round multiplies a power by its ratio) */
+/* a group's power held once it moves less than this in a round, or its
+mean error is under the second (log2: stops), and the rounds at most (a
+bound a fit that holds does not reach) */
 #define LT2_BAKE_POWER_HELD 0.01f
+#define LT2_BAKE_POWER_ERROR 0.02f
 #define LT2_BAKE_POWER_ROUNDS 64
 /* (a lamp's group word's top bit: its surface draws no light of its own,
 xgpu_vulkan_lt_lights.h's unseen: its light stays the anchor's) */
@@ -2356,33 +2357,36 @@ static void lt2_bake_power(struct xgpu_vulkan_lt2_frame *frame)
 	}
 	if (bake.power_step == 5)
 	{
-		/* (the round's powers read back: held, each within
-		LT2_BAKE_POWER_HELD of the round before's, or the rounds'
-		bound reached; else another round) */
+		/* (the round's powers read back: held where each group's mean
+		error is within LT2_BAKE_POWER_ERROR or its power moved less than
+		LT2_BAKE_POWER_HELD (its texels' error hardly moves with it), or
+		the rounds' bound reached; else another round) */
 		const uint32_t *words;
 		float most = 0.0f;
-		int k, fitted = 0;
+		int k, fitted = 0, moving = 0;
 
 		if (bake.power_out_serial > xgpu_vulkan_completed())
 			return;
 		words = xgpu_vulkan_buffer_contents(bake.power_out);
 		for (k = 0; words && k < (int)LT2_BAKE_POWER_GROUPS; k++)
 		{
-			float power, change;
+			float power, change, error;
 
-			memcpy(&power, &words[2 * k], sizeof(power));
+			memcpy(&power, &words[3 * k], sizeof(power));
+			memcpy(&error, &words[3 * k + 2], sizeof(error));
 			if (!(power > 0.0f))
 				continue;
 			fitted++;
 			change = bake.power_before[k] > 0.0f ? fabsf(log2f(power / bake.power_before[k])) : 1.0f;
 			most = change > most ? change : most;
+			moving += fabsf(error) >= LT2_BAKE_POWER_ERROR && change >= LT2_BAKE_POWER_HELD;
 			bake.power_before[k] = power;
 		}
 		bake.power_round++;
 		lt2_bake_power_log(most, fitted);
-		if (most < LT2_BAKE_POWER_HELD || !words || bake.power_round >= LT2_BAKE_POWER_ROUNDS)
+		if (!moving || !words || bake.power_round >= LT2_BAKE_POWER_ROUNDS)
 		{
-			if (bake.power_round >= LT2_BAKE_POWER_ROUNDS && most >= LT2_BAKE_POWER_HELD)
+			if (moving)
 				host_logf(HOST_LOG_WARN, "vulkan: lt2 still: the lamps' powers still moving %.3f stops after %d rounds",
 					(double)most, bake.power_round);
 			bake.power_step = 3;
@@ -2395,7 +2399,7 @@ static void lt2_bake_power(struct xgpu_vulkan_lt2_frame *frame)
 	rounds' test and the log in host memory in the list's slot, which the
 	steps do not read) */
 	if (!bake.power_out)
-		bake.power_out = xgpu_vulkan_buffer_create(LT2_BAKE_POWER_GROUPS * 2u * (uint32_t)sizeof(uint32_t));
+		bake.power_out = xgpu_vulkan_buffer_create(LT2_BAKE_POWER_GROUPS * 3u * (uint32_t)sizeof(uint32_t));
 	if (!bake.power_out)
 		return;
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.power_out);
@@ -2424,8 +2428,8 @@ static void lt2_bake_power_log(float most, int fitted)
 		return;
 	for (k = 0; k < (int)LT2_BAKE_POWER_GROUPS; k++)
 	{
-		memcpy(&powers[count], &words[2 * k], sizeof(float));
-		memcpy(&shares[count], &words[2 * k + 1], sizeof(float));
+		memcpy(&powers[count], &words[3 * k], sizeof(float));
+		memcpy(&shares[count], &words[3 * k + 1], sizeof(float));
 		if (!(shares[count] > 0.0f) || !(powers[count] > 0.0f))
 			continue;
 		total += shares[count];
