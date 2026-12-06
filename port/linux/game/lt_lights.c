@@ -2467,8 +2467,8 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 
 		for (index = 0; index < LT_GLOWS_KEPT; index++)
 			kept += lt_glows.glows[index].handle != NONE;
-		platform_log("lt lights: glows: %d kept (%d effects, %d one-time, dt %.4f), %d effects and %d contrail pieces sent "
-			"now, %d this second; the strongest %.3g (%s)", kept, lt_glows.effect_count, lt_glows.alive_count, (double)dt, taken[0], taken[1],
+		platform_log("lt lights: glows: %d kept (%d effects, %d one-time, %d with lights of their own), %d effects and %d contrail pieces sent "
+			"now, %d this second; the strongest %.3g (%s)", kept, lt_glows.effect_count, lt_glows.alive_count, lt_glows.lit_count, taken[0], taken[1],
 			lt_glows.sent, (double)lt_glows.strongest,
 			lt_glows.strongest_kind ? "a contrail's" : "an effect's");
 		for (index = 0; index < chosen_count; index++)
