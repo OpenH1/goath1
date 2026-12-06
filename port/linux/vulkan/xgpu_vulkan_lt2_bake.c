@@ -222,6 +222,9 @@ bound a fit that holds does not reach) */
 #define LT2_BAKE_POWER_HELD 0.01f
 #define LT2_BAKE_POWER_ERROR 0.02f
 #define LT2_BAKE_POWER_ROUNDS 64
+/* (the debug dump's records, lt/lt2_bake_power.comp's LT2_POWER_DUMP_*) */
+#define LT2_BAKE_POWER_DUMP_MOST 65536u
+#define LT2_BAKE_POWER_DUMP_WORDS 14u
 /* (a lamp's group word's top bit: its surface draws no light of its own,
 xgpu_vulkan_lt_lights.h's unseen: its light stays the anchor's) */
 #define LT2_BAKE_LAMP_UNSEEN 0x80000000u
@@ -433,6 +436,13 @@ static struct
 	/* each group's power and its texels' share, as step 2 wrote them (host
 	memory, read once the GPU is done: the log's), its submission */
 	struct xgpu_vulkan_buffer *power_out;
+	/* the debug dump (HALO_LT2_POWER_DUMP="x0,y0,z0,x1,y1,z1,file"): the
+	texels in a box at the fitted powers, written to the file once a bake */
+	float power_dump_box[6];
+	char power_dump_path[512];
+	int power_dump_on, power_dump_state;
+	uint64_t power_dump_serial;
+	struct xgpu_vulkan_buffer *power_dump;
 	uint64_t power_out_serial;
 	/* the Remaster's terms (HALO_LT2_REMASTER, on unless 0: the glows'
 	light, #1804); the glows (lt2_bake_glows): the lattice they were listed
@@ -557,6 +567,10 @@ static void lt2_bake_settings(void)
 	bake.lamps_apart = !(given && *given && atoi(given) == 0);
 	host_logf(HOST_LOG_INFO, "vulkan: lt2 still: the lamps' direct light apart from the anchor, each lamp's power "
 		"anchored once, %s (HALO_LT2_LAMPS_APART)", bake.lamps_apart ? "on" : "off");
+	given = getenv("HALO_LT2_POWER_DUMP");
+	bake.power_dump_on = given && sscanf(given, "%f,%f,%f,%f,%f,%f,%511s", &bake.power_dump_box[0],
+		&bake.power_dump_box[1], &bake.power_dump_box[2], &bake.power_dump_box[3], &bake.power_dump_box[4],
+		&bake.power_dump_box[5], bake.power_dump_path) == 7;
 	given = getenv("HALO_LT2_BAKE_MS");
 	bake.budget_ms = given && atof(given) > 0.0 ? (float)atof(given) : LT2_BAKE_BUDGET_MS;
 	given = getenv("HALO_LT2_BAKE_FRAME_MS");
@@ -2314,6 +2328,21 @@ static void lt2_bake_power(struct xgpu_vulkan_lt2_frame *frame)
 	const uint32_t written = LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL);
 	uint32_t n, remaster = bake.remaster ? 32u : 0u;
 
+	if (bake.power_dump_state == 2 && bake.power_dump_serial <= xgpu_vulkan_completed())
+	{
+		const uint32_t *words = xgpu_vulkan_buffer_contents(bake.power_dump);
+		FILE *file = words ? fopen(bake.power_dump_path, "wb") : NULL;
+		uint32_t records = words ? (words[0] < LT2_BAKE_POWER_DUMP_MOST ? words[0] : LT2_BAKE_POWER_DUMP_MOST) : 0u;
+
+		if (file)
+		{
+			fwrite(words + 8, sizeof(uint32_t) * LT2_BAKE_POWER_DUMP_WORDS, records, file);
+			fclose(file);
+		}
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 still: the powers' dump, %u texels (of %u in the box), to %s", records,
+			words ? words[0] : 0u, bake.power_dump_path);
+		bake.power_dump_state = 3;
+	}
 	if (!bake.anchor_on || !bake.lamps_apart || bake.state != LT2_BAKE_WHOLE || bake.list_mode ||
 		(bake.power_made && bake.power_serial == bake.serial))
 		return;
@@ -2337,10 +2366,39 @@ static void lt2_bake_power(struct xgpu_vulkan_lt2_frame *frame)
 	}
 	if (bake.power_step == 1 || bake.power_step == 3)
 	{
+		int dumping = bake.power_step == 3 && bake.power_dump_on;
+		int ran;
+
 		n = bake.count - bake.power_next < LT2_BAKE_POWER_SLICE ? bake.count - bake.power_next : LT2_BAKE_POWER_SLICE;
-		if (n && !lt2_bake_run(frame, "lt2_bake_power.comp", bake.power_next, n, 0u, (uint32_t)bake.power_step |
-			remaster, written))
+		if (dumping)
+		{
+			uint32_t *words;
+
+			if (!bake.power_dump)
+				bake.power_dump = xgpu_vulkan_buffer_create((8u + LT2_BAKE_POWER_DUMP_MOST * LT2_BAKE_POWER_DUMP_WORDS) *
+					(uint32_t)sizeof(uint32_t));
+			words = bake.power_dump ? xgpu_vulkan_buffer_contents(bake.power_dump) : NULL;
+			if (!words)
+				dumping = 0;
+			else if (bake.power_next == 0)
+			{
+				words[0] = 0u;
+				memcpy(words + 1, bake.power_dump_box, sizeof(bake.power_dump_box));
+			}
+			if (dumping)
+				xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.power_dump);
+		}
+		ran = !n || lt2_bake_run(frame, "lt2_bake_power.comp", bake.power_next, n, 0u, (uint32_t)bake.power_step |
+			remaster | (dumping ? 128u : 0u), written | (dumping ? LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL + 2) : 0u));
+		if (dumping)
+			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.list);
+		if (!ran)
 			return;
+		if (dumping && bake.power_next + n >= bake.count)
+		{
+			bake.power_dump_state = 2;
+			bake.power_dump_serial = xgpu_vulkan_serial();
+		}
 		bake.power_next += n;
 		if (bake.power_next < bake.count)
 			return;

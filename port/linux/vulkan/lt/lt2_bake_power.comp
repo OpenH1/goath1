@@ -85,6 +85,10 @@ float lt2_power_sum(uint at)
 // on, 0 off: own.work.w's bit 5)
 #define LT2_POWER_GLOW 0x40000000u
 #define LT2_POWER_REMASTER 32u
+// (bit 7: the debug dump, HALO_LT2_POWER_DUMP)
+#define LT2_POWER_DUMP 128u
+#define LT2_POWER_DUMP_WORDS 14u
+#define LT2_POWER_DUMP_MOST 65536u
 uint lt2_power_group(uint lamp)
 {
     return (lt2_bake_word(LT2_BAKE_LAMPS_AT + lamp * 16u + 11u) & ~(LT2_POWER_UNSEEN | LT2_POWER_GLOW)) %
@@ -277,6 +281,61 @@ void main()
             powered += (own.work.w & LT2_POWER_REMASTER) != 0u ? c : 0.0;
         else
             powered += c * lt2_power_of(lt2_power_group(lamp[m]));
+    }
+    // (a debug dump, HALO_LT2_POWER_DUMP: the texels in a box, each's lightmap, rest, lamps as baked and at the fitted
+    // powers, its main group; into the list's slot: word 0 the count, 1-6 the box, records of LT2_POWER_DUMP_WORDS from
+    // word 8)
+    if (step == 3u && (own.work.w & LT2_POWER_DUMP) != 0u)
+    {
+        vec3 lo = vec3(uintBitsToFloat(lt2_buffers[LT2_BAKE_LIST_BUFFER].words[1u]),
+            uintBitsToFloat(lt2_buffers[LT2_BAKE_LIST_BUFFER].words[2u]),
+            uintBitsToFloat(lt2_buffers[LT2_BAKE_LIST_BUFFER].words[3u]));
+        vec3 hi = vec3(uintBitsToFloat(lt2_buffers[LT2_BAKE_LIST_BUFFER].words[4u]),
+            uintBitsToFloat(lt2_buffers[LT2_BAKE_LIST_BUFFER].words[5u]),
+            uintBitsToFloat(lt2_buffers[LT2_BAKE_LIST_BUFFER].words[6u]));
+        vec3 lightmap;
+        if (all(greaterThanEqual(p, lo)) && all(lessThanEqual(p, hi)) &&
+            lt2_still_lightmap_at(mesh, triangle, bary, lightmap))
+        {
+            float rest = max(lt2_luminance(e) - baked, 0.0) + lt2_luminance(lt2_still_sun_part(s.seen, n, n, false));
+            float sun = lt2_luminance(lt2_still_sun_part(s.seen, n, n, true));
+            uint top = LT2_BAKE_NO_LAMP;
+            float top_light = 0.0;
+            for (int m = 0; m < samples; m++)
+            {
+                float c = 0.0;
+                for (int o = 0; o < samples; o++)
+                    c += light[o] > 0.0 && lamp[o] != LT2_BAKE_NO_LAMP && lamp[m] != LT2_BAKE_NO_LAMP &&
+                        lt2_power_group(lamp[o]) == lt2_power_group(lamp[m]) ? light[o] : 0.0;
+                if (light[m] > 0.0 && c > top_light)
+                {
+                    top_light = c;
+                    top = lamp[m];
+                }
+            }
+            uint slot = atomicAdd(lt2_buffers[LT2_BAKE_LIST_BUFFER].words[0u], 1u);
+            if (slot < LT2_POWER_DUMP_MOST)
+            {
+                uint at = 8u + slot * LT2_POWER_DUMP_WORDS;
+                float fitted = lit > 0.0 ? baked * (powered + unseen) / lit : baked;
+                lt2_buffers[LT2_BAKE_LIST_BUFFER].words[at] = floatBitsToUint(p.x);
+                lt2_buffers[LT2_BAKE_LIST_BUFFER].words[at + 1u] = floatBitsToUint(p.y);
+                lt2_buffers[LT2_BAKE_LIST_BUFFER].words[at + 2u] = floatBitsToUint(p.z);
+                lt2_buffers[LT2_BAKE_LIST_BUFFER].words[at + 3u] = floatBitsToUint(n.z);
+                lt2_buffers[LT2_BAKE_LIST_BUFFER].words[at + 4u] = floatBitsToUint(lt2_luminance(lightmap));
+                lt2_buffers[LT2_BAKE_LIST_BUFFER].words[at + 5u] = floatBitsToUint(rest);
+                lt2_buffers[LT2_BAKE_LIST_BUFFER].words[at + 6u] = floatBitsToUint(sun);
+                lt2_buffers[LT2_BAKE_LIST_BUFFER].words[at + 7u] = floatBitsToUint(baked);
+                lt2_buffers[LT2_BAKE_LIST_BUFFER].words[at + 8u] = floatBitsToUint(fitted);
+                lt2_buffers[LT2_BAKE_LIST_BUFFER].words[at + 9u] = floatBitsToUint(lit > 0.0 ? unseen / lit : 0.0);
+                lt2_buffers[LT2_BAKE_LIST_BUFFER].words[at + 10u] = top == LT2_BAKE_NO_LAMP ? 0xFFFFFFFFu :
+                    lt2_bake_word(LT2_BAKE_LAMPS_AT + top * 16u + 11u);
+                lt2_buffers[LT2_BAKE_LIST_BUFFER].words[at + 11u] = floatBitsToUint(lit > 0.0 ? top_light / lit : 0.0);
+                lt2_buffers[LT2_BAKE_LIST_BUFFER].words[at + 12u] = floatBitsToUint(top == LT2_BAKE_NO_LAMP ? 0.0 :
+                    lt2_power_of(lt2_power_group(top)));
+                lt2_buffers[LT2_BAKE_LIST_BUFFER].words[at + 13u] = floatBitsToUint(lt2_luminance(e));
+            }
+        }
     }
     if (step == 3u)
     {
