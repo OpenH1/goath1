@@ -198,8 +198,9 @@ surface's map tested at its finest level where a ray meets it, not at the
 texel's footprint (lt/lt2_bake.glsl's lt2_bake_candidate): the Covenant's
 grates let their circuits' light through. 16: the still lights every one of
 the BSP's from its load, whatever is in view (lt_lights.c's still survey), so
-a key is the BSP's lights, not a view's */
-#define LT2_BAKE_VERSION 16u
+a key is the BSP's lights, not a view's. 17: every self-illuminated
+triangle's glow (LT2_BAKE_GLOWS_MOST), not the first 8192 */
+#define LT2_BAKE_VERSION 17u
 /* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's) */
 #define LT2_BAKE_TEXEL_BYTES 96u
 /* the words of lt/lt2_bake_alpha.comp's scratch past a lattice of texels
@@ -248,11 +249,20 @@ triangles, lane D's still lights */
 #define LT2_BAKE_SELF_LIT_MOST 8192
 #define LT2_BAKE_STILL_LIGHTS_MOST 1024
 /* the structure's self-illuminated triangles measured for the glows
-(lt2_bake_glows: the lamps among them and the glows), and the glows lit */
-#define LT2_BAKE_GLOWS_MOST 8192
+(lt2_bake_glows: the lamps among them and the glows), and the glows lit.
+The Covenant BSPs have up to 12,766 (d20's BSP 3; a50's 10,548): 8192
+dropped the last of them in the triangles' order, a third of d20's glow
+light and lamps from the ratio. Room for 2.5 times that; with the rest
+the lamps stay under lt/lt2_bake.glsl's 16 bits (LT2_BAKE_NEAR_NONE), and
+a BSP past it is logged (lt2_bake_glows) */
+#define LT2_BAKE_GLOWS_MOST 32768
 #define LT2_BAKE_LAMPS_MOST (XGPU_VULKAN_LT_EMITTERS_MAXIMUM + LT2_BAKE_SELF_LIT_MOST + LT2_BAKE_STILL_LIGHTS_MOST + \
 	LT2_BAKE_GLOWS_MOST)
 #define LT2_BAKE_LAMP_WORDS (LT2_BAKE_LAMPS_AT + LT2_BAKE_LAMPS_MOST * 18u)
+/* (a lamp's index in a triangle's near list is 16 bits, 0xFFFF none: every
+kind of lamp counts toward it, lt2_bake_triangle and lt2_bake_still_lights
+stopping at it) */
+_Static_assert(LT2_BAKE_LAMPS_MOST < 0xFFFF, "lt2's lamps past the near list's 16 bits");
 /* each structure triangle's near lamps' words, after the lamps' (lt/lt2_bake.glsl's LT2_BAKE_NEAR: past the alias
 table, so at most past LT2_BAKE_LAMP_WORDS) */
 #define LT2_BAKE_NEAR 32u
@@ -627,7 +637,14 @@ static int lt2_bake_triangle(const float c0[3], const float e1[3], const float e
 	float cross[3], area, power;
 
 	if (bake.lamp_count >= LT2_BAKE_LAMPS_MOST)
+	{
+		static int said;
+
+		if (!said++)
+			host_logf(HOST_LOG_WARN, "vulkan: lt2 bake: the lamps' room full (%d, LT2_BAKE_LAMPS_MOST: the near "
+				"list's 16-bit index): the rest give no light", LT2_BAKE_LAMPS_MOST);
 		return 0;
+	}
 	cross[0] = e1[1] * e2[2] - e1[2] * e2[1];
 	cross[1] = e1[2] * e2[0] - e1[0] * e2[2];
 	cross[2] = e1[0] * e2[1] - e1[1] * e2[0];
@@ -869,6 +886,13 @@ static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 		bake.glow_serial = 0;
 		bake.glow_ratio = 0.0f;
 		bake.glow_count = xgpu_vulkan_rt_store_glows(glow_list, LT2_BAKE_GLOWS_MOST);
+		if (bake.glow_count > LT2_BAKE_GLOWS_MOST)
+		{
+			host_logf(HOST_LOG_WARN, "vulkan: lt2 glows: %d self-illuminated triangles, room for %d "
+				"(LT2_BAKE_GLOWS_MOST): the last %d in the structure's order give no light and no ratio",
+				bake.glow_count, LT2_BAKE_GLOWS_MOST, bake.glow_count - LT2_BAKE_GLOWS_MOST);
+			bake.glow_count = LT2_BAKE_GLOWS_MOST;
+		}
 		/* (none yet: the hit table's materials may not be in it in the
 		lattice's first frames, so looked for again, till the bake's set is
 		taken as whole) */
@@ -1060,6 +1084,15 @@ static void lt2_bake_lamps_make(void)
 	}
 	marks[0] = bake.lamp_count;
 	lit_count = xgpu_vulkan_rt_store_emitters(self_lit, LT2_BAKE_SELF_LIT_MOST);
+	if (lit_count > LT2_BAKE_SELF_LIT_MOST)
+	{
+		static int said;
+
+		if (!said++)
+			host_logf(HOST_LOG_WARN, "vulkan: lt2 bake: %d self-illuminated lamp triangles, room for %d "
+				"(LT2_BAKE_SELF_LIT_MOST): the rest give no light", lit_count, LT2_BAKE_SELF_LIT_MOST);
+		lit_count = LT2_BAKE_SELF_LIT_MOST;
+	}
 	for (index = 0; index < lit_count; index++)
 		(void)lt2_bake_triangle(self_lit[index], self_lit[index] + 4, self_lit[index] + 8, self_lit[index] + 12);
 	/* (the glows, lit at their drawn radiance times the BSP's lamp ratio

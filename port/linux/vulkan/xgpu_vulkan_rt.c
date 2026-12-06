@@ -2706,7 +2706,8 @@ tree's), each as lt/lt2_bake.glsl's lamp record: its first corner and
 kind, its two edges (wound so that their cross is its lit side, its
 vertex normals' side) and area, its radiance (the evaluation's intensity,
 the shader's emitted radiance in the one unit: its pattern's mean),
-16 floats. The count (at most most) */
+16 floats. The count of them all: past most, only the first most are
+written (the caller says so) */
 static int rt_store_self_lit(float (*out)[16], int most, int glows);
 
 int xgpu_vulkan_rt_store_emitters(float (*out)[16], int most)
@@ -2718,7 +2719,7 @@ int xgpu_vulkan_rt_store_emitters(float (*out)[16], int most)
 radiosity power (the glows: lt2's Remaster light, lt/lt2_glow_measure.comp),
 each its record as above but its word 3 its triangle and word 11 its
 material (their bits), its radiance the intensity (0 a glow's) and word 15
-its radiosity power (0 a glow's). The count (at most most) */
+its radiosity power (0 a glow's). The count of them all, as above */
 int xgpu_vulkan_rt_store_glows(float (*out)[16], int most)
 {
 	return rt_store_self_lit(out, most, 1);
@@ -2738,7 +2739,7 @@ static int rt_store_self_lit(float (*out)[16], int most, int glows)
 	attributes = record[1];
 	materials = record[2];
 	positions = materials + (count + 1u) / 2u;
-	for (t = 0; t < count && found < most; t++)
+	for (t = 0; t < count; t++)
 	{
 		uint32_t material = (rt.hit_words[materials + t / 2u] >> ((t & 1u) * 16u)) & 0xFFFFu;
 		const uint32_t *eval;
@@ -2792,17 +2793,21 @@ static int rt_store_self_lit(float (*out)[16], int most, int glows)
 			memcpy(e1, e2, sizeof(e1));
 			memcpy(e2, swap, sizeof(e2));
 		}
-		memset(out[found], 0, sizeof(out[found]));
-		memcpy(out[found], p[0], sizeof(p[0]));
-		memcpy(out[found] + 4, e1, sizeof(e1));
-		out[found][7] = area;
-		memcpy(out[found] + 8, e2, sizeof(e2));
-		memcpy(out[found] + 12, radiance, sizeof(radiance));
-		if (glows)
+		/* (past the list's room: counted, not written) */
+		if (found < most)
 		{
-			memcpy(out[found] + 3, &t, sizeof(t));
-			memcpy(out[found] + 11, &material, sizeof(material));
-			out[found][15] = power;
+			memset(out[found], 0, sizeof(out[found]));
+			memcpy(out[found], p[0], sizeof(p[0]));
+			memcpy(out[found] + 4, e1, sizeof(e1));
+			out[found][7] = area;
+			memcpy(out[found] + 8, e2, sizeof(e2));
+			memcpy(out[found] + 12, radiance, sizeof(radiance));
+			if (glows)
+			{
+				memcpy(out[found] + 3, &t, sizeof(t));
+				memcpy(out[found] + 11, &material, sizeof(material));
+				out[found][15] = power;
+			}
 		}
 		found++;
 	}
