@@ -435,7 +435,8 @@ static struct xgpu_vulkan_image *target_image_make(const struct stream_target *t
     image->description.depth_or_layers = target->layers > 1 ? target->layers : 1;
     return image;
 }
-static int xgpu_vulkan_image_copy_depth(struct xgpu_vulkan_image *source, struct xgpu_vulkan_image *destination)
+/* (the copy drawn, or copied: xgpu_vulkan_stream.c, #1847) */
+static int depth_copy_make(struct xgpu_vulkan_image *source, struct xgpu_vulkan_image *destination)
 {
     (void)source; (void)destination;
     copies++;

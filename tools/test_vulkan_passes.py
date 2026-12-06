@@ -156,8 +156,9 @@ def test_post_shaders(tmp_path):
     modules = sorted(name for name in arrays if name.endswith(("_vert", "_frag")))
     # (and display.temporal_aa's motion resolve and debug.motion_vectors' view;
     # the loading screen's sharp frame, its caption and its picture; the MSAA
-    # resolve's mean of the samples' light, #1227; display.contact_shadows' pass)
-    assert modules == ["clear_frag", "contact_shadows_frag", "fxaa_frag", "hdr_encode_frag", "hdr_tone_map_frag", "hdr_tone_map_ms_frag",
+    # resolve's mean of the samples' light, #1227; display.contact_shadows' pass;
+    # the depth's copy drawn, #1847)
+    assert modules == ["clear_frag", "contact_shadows_frag", "depth_copy_frag", "fxaa_frag", "hdr_encode_frag", "hdr_tone_map_frag", "hdr_tone_map_ms_frag",
                        "loading_caption_frag", "loading_frag", "loading_picture_frag", "motion_resolve_frag", "motion_view_frag", "panini_frag", "post_vert", "resolve_light_frag", "rotate_frag", "smaa_blend_frag", "smaa_edges_frag",
                        "smaa_weights_frag"]
     validator = shutil.which("spirv-val")
@@ -168,6 +169,81 @@ def test_post_shaders(tmp_path):
         module = tmp_path / f"{name}.spv"
         module.write_bytes(struct.pack(f"<{len(arrays[name])}I", *arrays[name]))
         subprocess.run([validator, "--target-env", "vulkan1.1", str(module)], check=True)
+
+
+def _post_module(name):
+    text = (ROOT / "port/linux/vulkan/xgpu_vulkan_post_shaders.c").read_text()
+    body = re.search(r"const uint32_t " + name + r"\[\] =\n\{\n(.*?)\n\};", text, re.S)[1]
+    return [int(word, 16) for word in re.findall(r"0x([0-9a-f]{8})", body)]
+
+
+def _disassembled(tmp_path, name):
+    disassembler = shutil.which("spirv-dis")
+    if not disassembler:
+        pytest.skip("needs spirv-dis (SPIRV-Tools)")
+    words = _post_module(name)
+    module = tmp_path / f"{name}.spv"
+    module.write_bytes(struct.pack(f"<{len(words)}I", *words))
+    return subprocess.run([disassembler, "--raw-id", str(module)], check=True, capture_output=True,
+                          text=True).stdout
+
+
+def test_contact_shadows_casters_read_as_bits(tmp_path):
+    # A caster's darkness is three bytes packed in a word of the pass's block
+    # (rt_shadows_pack: red lowest, alpha 0), whose float view is a denormal
+    # for most darknesses. Read as a float and turned back into bits, a driver
+    # may flush it to zero or quiet it on the way (#1847's AMD driver was
+    # suspected): the block's casters are uvec4s, and nothing in the pass
+    # turns a float into a uint's bits.
+    source = (ROOT / "tools/vulkan_post_shaders.py").read_text()
+    shader = source[source.index('CONTACT_SHADOWS = """'):]
+    shader = shader[:shader.index('"""\n', len('CONTACT_SHADOWS = """'))]
+    assert "\\tuvec4 casters[CASTERS * 2];" in shader
+    assert "floatBitsToUint" not in shader
+    assembly = _disassembled(tmp_path, "contact_shadows_frag")
+    types = dict(re.findall(r"^\s*(%\d+) = (OpType\w+.*)$", assembly, re.M))
+    for result_type in re.findall(r"= OpBitcast (%\d+) ", assembly):
+        kind = types[result_type]
+        if kind.startswith("OpTypeVector"):
+            kind = types[kind.split()[1]]
+        assert kind.startswith("OpTypeFloat"), f"a bitcast into {kind}"
+    # (a darkness whose float view is a denormal comes through whole: the
+    # block's word is the packed one, unpacked as bytes)
+    darkness = 0x00402010
+    assert struct.unpack("<f", struct.pack("<I", darkness))[0] < 1.1754943508222875e-38
+    assert [((darkness >> (8 * channel)) & 0xFF) for channel in range(3)] == [0x10, 0x20, 0x40]
+
+
+def test_depth_copies_drawn(tmp_path):
+    # #1847 (and #1247's explosions): the copy of a depth target its own draws
+    # sample (target_depth_sampled), and the depth handed between the world
+    # ambient occlusion's pre-pass and the window, are drawn into the copy's
+    # depth attachment (DEPTH_COPY: its depth replaced by the depth it
+    # samples, ALWAYS, the stencil untouched), never a vkCmdCopyImage of the
+    # depth aspect alone, but where they cannot be drawn (a layered target,
+    # the pipeline not made yet)
+    assembly = _disassembled(tmp_path, "depth_copy_frag")
+    assert re.search(r"OpExecutionMode %\d+ DepthReplacing", assembly)
+    assert re.search(r"OpDecorate %\d+ BuiltIn FragDepth", assembly)
+    assert "Location" not in assembly
+    text = (ROOT / "port/linux/vulkan/xgpu_vulkan_stream.c").read_text()
+
+    def body(signature):
+        start = text.index(signature)
+        return text[start:text.index("\n}\n", start)]
+
+    for function in ("static struct xgpu_vulkan_image *target_depth_sampled(", "static uint32_t prepass_prime_begin(",
+                     "static void prepass_prime_end("):
+        assert "xgpu_vulkan_image_copy_depth" not in body(function)
+        assert "depth_copy_make(" in body(function)
+    make = body("static int depth_copy_make(")
+    assert make.count("xgpu_vulkan_image_copy_depth") == 1
+    assert "source->depth_or_layers <= 1" in make and "targets_bind();" in make
+    pipeline = body("static int depth_copy_pipeline(")
+    assert "pipeline->depth_function = XGPU_COMPARE_ALWAYS;" in pipeline
+    assert "pipeline->depth_write = 1;" in pipeline
+    assert "stencil" not in pipeline
+    assert "depth_copy_prepare();" in text[text.index("contact_shadows_prepare();\n\t\tdepth_copy_prepare();"):][:60]
 
 
 def _native_cc():
@@ -319,6 +395,7 @@ static void prepass_prepare(void) { }
 static void stream_lt_prepare(void) { }
 static void rt_shadows_prepare(void) { }
 static void contact_shadows_prepare(void) { }
+static void depth_copy_prepare(void) { }
 #define XGPU_VULKAN_CLEAR_COLOR 1
 #define XGPU_VULKAN_CLEAR_ALPHA 2
 static int xgpu_vulkan_clear_prepare(int parts) { (void)parts; return 1; }
