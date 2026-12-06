@@ -148,6 +148,10 @@ int xgpu_vulkan_fsr4_wanted(uint32_t vendor)
 	return 0;
 }
 
+void xgpu_vulkan_fsr4_stop(void)
+{
+}
+
 /* display.temporal_aa "dlss" (xgpu_vulkan_dlss.c): its module never loaded
 over the fake device */
 int xgpu_vulkan_dlss_load(void)

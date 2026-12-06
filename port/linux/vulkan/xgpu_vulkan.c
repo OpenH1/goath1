@@ -6900,6 +6900,11 @@ const void *xgpu_vulkan_readback_wait(struct xgpu_vulkan_readback *readback)
 	}
 }
 
+const void *xgpu_vulkan_readback_done(struct xgpu_vulkan_readback *readback)
+{
+	return readback && serial_passed(readback->serial) ? readback->mapped : NULL;
+}
+
 void xgpu_vulkan_readback_release(struct xgpu_vulkan_readback *readback)
 {
 	if (!readback)
@@ -16306,7 +16311,9 @@ void xgpu_vulkan_shutdown(void)
 		xgpu_vulkan_fence();
 	xgpu_vulkan_framegen_stop();
 	vkDeviceWaitIdle(vk.device);
-	/* (the pictures' threads done with what they read back) */
+	/* (the pictures' threads done with what they read back; FSR 4's check
+	of its picture lets go of its own: xgpu_vulkan_fsr4.c) */
+	xgpu_vulkan_fsr4_stop();
 	readbacks_stop();
 	xgpu_vulkan_pacing_stop();
 	xgpu_vulkan_pipeline_cache_save();
