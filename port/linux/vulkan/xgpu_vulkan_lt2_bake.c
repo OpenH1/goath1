@@ -164,6 +164,7 @@ int xgpu_vulkan_rt_store_info(uint32_t *mesh, uint32_t *triangles, uint64_t hash
 int xgpu_vulkan_rt_store_emitters(float (*out)[16], int most);
 int xgpu_vulkan_rt_store_glows(float (*out)[16], int most);
 int xgpu_vulkan_rt_store_glow_maps_found(uint32_t at, uint32_t count);
+int xgpu_vulkan_rt_store_material_maps_found(uint32_t material);
 int xgpu_vulkan_rt_store_object_glows(float (*out)[16], int most, uint64_t hash[2]);
 void xgpu_vulkan_rt_store_object_glows_baked(const uint32_t *objects, int count);
 uint32_t xgpu_vulkan_rt_store_texels_in(const float (*boxes)[2][3], int count, uint32_t *list, uint32_t most);
@@ -263,15 +264,14 @@ light and lamps from the ratio. Room for 2.5 times that; with the rest
 the lamps stay under lt/lt2_bake.glsl's 16 bits (LT2_BAKE_NEAR_NONE), and
 a BSP past it is logged (lt2_bake_glows) */
 #define LT2_BAKE_GLOWS_MOST 32768
-/* the still objects' glowing triangles (lt2_bake_object_glows), a
-two-sided one two lamps: a50's busiest BSP has about 200 glowing objects */
-#define LT2_BAKE_OBJECT_GLOWS_MOST 12288
 /* their emitted radiance over what they draw: lane D's (xgpu_vulkan_lt2_
 lights.c's LT2_GLOW_EMISSION), so a still object's glow lights as the same
 object's would moving */
 #define LT2_BAKE_OBJECT_GLOW_EMISSION 48.0f
-#define LT2_BAKE_LAMPS_MOST (XGPU_VULKAN_LT_EMITTERS_MAXIMUM + LT2_BAKE_SELF_LIT_MOST + LT2_BAKE_STILL_LIGHTS_MOST + \
-	LT2_BAKE_GLOWS_MOST + LT2_BAKE_OBJECT_GLOWS_MOST)
+/* (the lamps' room: what a near list's 16-bit index can name, 0xFFFF
+none; the still objects' glowing triangles (lt2_bake_object_glows) as many
+as there are, a two-sided one two lamps, within it: c10's BSP 1 has 16563) */
+#define LT2_BAKE_LAMPS_MOST 0xFFFEu
 #define LT2_BAKE_LAMP_WORDS (LT2_BAKE_LAMPS_AT + LT2_BAKE_LAMPS_MOST * 18u)
 /* (a lamp's index in a triangle's near list is 16 bits, 0xFFFF none: every
 kind of lamp counts toward it, lt2_bake_triangle and lt2_bake_still_lights
@@ -523,8 +523,10 @@ static float glow_list[LT2_BAKE_GLOWS_MOST][16];
 static float glow_drawn[LT2_BAKE_GLOWS_MOST][8];
 /* the still objects' glowing triangles (xgpu_vulkan_rt_store_object_glows'
 records) and each one's drawn emission (rgb, linear; w 1 measured) */
-static float object_glow_list[LT2_BAKE_OBJECT_GLOWS_MOST][16];
-static float object_glow_drawn[LT2_BAKE_OBJECT_GLOWS_MOST][4];
+/* (as many as are listed: object_glow_room) */
+static float (*object_glow_list)[16];
+static float (*object_glow_drawn)[4];
+static int *object_glow_kinds, object_glow_room;
 #define LT2_BAKE_OBJECT_GLOW_OBJECTS 4096
 static uint32_t object_glow_handles[LT2_BAKE_OBJECT_GLOW_OBJECTS];
 static float object_glow_boxes[LT2_BAKE_OBJECT_GLOW_OBJECTS][2][3];
@@ -1107,7 +1109,8 @@ static void lt2_bake_object_glows(struct xgpu_vulkan_lt2_frame *frame)
 	static uint32_t handles[LT2_BAKE_OBJECT_GLOW_OBJECTS];
 	static float boxes[LT2_BAKE_OBJECT_GLOW_OBJECTS][2][3], power[LT2_BAKE_OBJECT_GLOW_OBJECTS][4];
 	static float changed[LT2_BAKE_BOXES + 1][2][3];
-	static int kinds[LT2_BAKE_OBJECT_GLOWS_MOST], kinds_of[LT2_BAKE_OBJECT_GLOW_OBJECTS];
+	static int kinds_of[LT2_BAKE_OBJECT_GLOW_OBJECTS];
+	int *kinds = object_glow_kinds;
 	uint64_t now[2];
 	int index, k, count[2] = { 0, 0 }, objects = 0, found = 0, a, b;
 
@@ -1255,18 +1258,59 @@ static void lt2_bake_object_glows(struct xgpu_vulkan_lt2_frame *frame)
 	if (xgpu_vulkan_rt_store_object_glows(NULL, 0, now) < 0 ||
 		(!memcmp(now, bake.object_glows_hash, sizeof(now)) && bake.object_glows_measured))
 		return;
-	memcpy(bake.object_glows_hash, now, sizeof(now));
-	bake.object_glow_count = xgpu_vulkan_rt_store_object_glows(object_glow_list, LT2_BAKE_OBJECT_GLOWS_MOST, now);
-	if (bake.object_glow_count > LT2_BAKE_OBJECT_GLOWS_MOST)
+	/* (room for them all: the list, its measures and its jobs' buffers
+	grown to the count, no glow left out) */
+	found = xgpu_vulkan_rt_store_object_glows(NULL, 0, now);
+	if (found > object_glow_room)
 	{
-		host_logf(HOST_LOG_WARN, "vulkan: lt2 bake: %d still objects' glowing triangles, room for %d "
-			"(LT2_BAKE_OBJECT_GLOWS_MOST): the rest are lane D's", bake.object_glow_count, LT2_BAKE_OBJECT_GLOWS_MOST);
-		bake.object_glow_count = LT2_BAKE_OBJECT_GLOWS_MOST;
-	}
-	for (k = 0; k < 2; k++)
-		if (!bake.object_glow_buffers[k])
-			bake.object_glow_buffers[k] = xgpu_vulkan_buffer_create((1u + LT2_BAKE_OBJECT_GLOWS_MOST * 8u) *
+		float (*list)[16] = realloc(object_glow_list, sizeof(*list) * (size_t)found);
+		float (*drawn)[4] = list ? realloc(object_glow_drawn, sizeof(*drawn) * (size_t)found) : NULL;
+		int *jobs = drawn ? realloc(object_glow_kinds, sizeof(*jobs) * (size_t)found) : NULL;
+
+		if (list)
+			object_glow_list = list;
+		if (drawn)
+			object_glow_drawn = drawn;
+		if (jobs)
+			object_glow_kinds = jobs;
+		if (!jobs)
+		{
+			bake.object_glow_count = 0;
+			bake.object_glows_measured = 1;
+			return;
+		}
+		object_glow_room = found;
+		for (k = 0; k < 2; k++)
+		{
+			xgpu_vulkan_buffer_destroy(bake.object_glow_buffers[k]);
+			bake.object_glow_buffers[k] = xgpu_vulkan_buffer_create((1u + (uint32_t)found * 8u) *
 				(uint32_t)sizeof(uint32_t));
+		}
+		kinds = object_glow_kinds;
+	}
+	bake.object_glow_count = xgpu_vulkan_rt_store_object_glows(object_glow_list, object_glow_room, now);
+	if (bake.object_glow_count > object_glow_room)
+		bake.object_glow_count = object_glow_room;
+	found = 0;
+	/* (each one's maps found before it is measured: a map not yet looked
+	for reads as nothing, a50's shields' masks white; measured once they
+	are, or at most LT2_BAKE_DIFFER_SECONDS in) */
+	for (index = 0; index < bake.object_glow_count && bake.waited < LT2_BAKE_DIFFER_SECONDS; index++)
+	{
+		const float *one = object_glow_list[index];
+		uint32_t glows_at, word;
+
+		memcpy(&glows_at, one + 13, sizeof(glows_at));
+		memcpy(&word, one + 14, sizeof(word));
+		if (glows_at != 0xFFFFFFFFu ? !xgpu_vulkan_rt_store_glow_maps_found(glows_at, (word >> 16) & 0x7FFFu) :
+			!xgpu_vulkan_rt_store_material_maps_found(word & 0xFFFFu))
+		{
+			memset(bake.object_glows_hash, 0, sizeof(bake.object_glows_hash));
+			bake.object_glow_count = 0;
+			return;
+		}
+	}
+	memcpy(bake.object_glows_hash, now, sizeof(now));
 	if (!bake.object_glow_buffers[0] || !bake.object_glow_buffers[1])
 	{
 		bake.object_glow_count = 0;

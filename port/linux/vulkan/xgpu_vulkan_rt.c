@@ -2725,6 +2725,25 @@ int xgpu_vulkan_rt_store_glows(float (*out)[16], int most)
 	return rt_store_self_lit(out, most, 1);
 }
 
+/* whether a model material's evaluated maps are found (lt/lt2_bake_object_glow.comp's jobs, as
+xgpu_vulkan_rt_store_glow_maps_found for the glows' draws): each slot its evaluation names given and its image
+looked for, else the measure reads none of it */
+int xgpu_vulkan_rt_store_material_maps_found(uint32_t material)
+{
+	uint32_t map, slot;
+
+	if (!rt.ready || material >= XGPU_WORLD_RT_MATERIALS)
+		return 0;
+	for (map = 0; map < XGPU_WORLD_RT_EVAL_MAPS; map++)
+	{
+		slot = rt.eval_slots[material][map];
+		if (slot && slot < RT_TEXTURE_SLOTS &&
+			(rt.textures[slot].source == XGPU_STREAM_SOURCE_NONE || !rt.texture_views[slot]))
+			return 0;
+	}
+	return 1;
+}
+
 /* whether the glows' maps are found (lane C's measures: lt/lt2_bake_glow_draw.comp's jobs): count records from
 the hit table's word at, each of its map_count slots given and its image looked for (rt_textures_find's view, the
 stand-in where it has none). A slot not yet looked for (RT_TEXTURES_FOUND a frame) holds no view, and a measure
