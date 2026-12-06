@@ -36,11 +36,12 @@
 //
 // The grid, the old one's: XGPU_LT_GRID_WIDTH x HEIGHT columns over the window, DEPTH slices of view distance
 // logarithmic from the near clip to the far (camera[0].w, camera[1].w), 4 WIDTH x (HEIGHT DEPTH + 1) RGBA32F; a cell
-// (x, y, s) at row s HEIGHT + y: x its e0 and 1 (live), x + WIDTH its e1 (lane D's, copied), x + 2 WIDTH the fog's
-// in-scattered light from the eye to the cell's middle and the transmittance there, x + 3 WIDTH (0, the fog screen's
-// in-scattered light by its noise); the last row: 0 the output's window corners, 1 the near and far clip, 2 to 4 the
-// fog (struct Fog), 5 the open air's light and the atmosphere dominant, 6 the fog screen's ramp. No history, no noise:
-// one deterministic function of the frame.
+// (x, y, s) at row s HEIGHT + y: x its e0 and 1 (live), x + WIDTH its e1 (lane D's, copied), x + 2 WIDTH the light
+// in the fog from the eye to the cell's middle over the open air's (lt/lt2_volume_grid.comp) and the transmittance
+// there, x + 3 WIDTH (the fog screen's share of its coverage before the cell's middle, R, and its in-scattered light
+// by its noise); the last row: 0 the
+// output's window corners, 1 the near and far clip, 2 to 4 the fog (struct Fog), 5 the open air's light and the
+// atmosphere dominant, 6 the fog screen's ramp. No history, no noise: one deterministic function of the frame.
 
 #ifndef LT2_VOLUME_GLSL
 #define LT2_VOLUME_GLSL
