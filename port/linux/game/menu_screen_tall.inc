@@ -3390,6 +3390,7 @@ static void tall_search_begin(struct screen_tall *tall, short index)
 	struct screen_search *search = &tall->searches[index];
 	char words[MENU_SCREEN_MAXIMUM_TEXT];
 
+	platform_log("GMSDEBUG search begin %d shown %d", (int)index, (int)tall_shown(tall, search->block));
 	if (!tall_shown(tall, search->block))
 		return;
 	tall_search_end(tall);
@@ -3412,8 +3413,10 @@ static void tall_search_begin(struct screen_tall *tall, short index)
 		for (at = 0; words[at] && at < (long)NUMBEROF(tall_search_keys) - 1; at++)
 			tall_search_keys[at] = (wchar_t)(unsigned char)words[at];
 		tall_search_keys[at] = 0;
-		if (keyboard_field_launch(tall_search_keys, (word)sizeof(tall_search_keys), L"SEARCH",
-			L"Type the words to find"))
+		boolean launched = keyboard_field_launch(tall_search_keys, (word)sizeof(tall_search_keys), L"SEARCH",
+			L"Type the words to find");
+		platform_log("GMSDEBUG keyboard launched %d active %d", (int)launched, (int)keyboard_active());
+		if (launched)
 		{
 			tall->search_keyboard = (short)(index + 1);
 			return;
@@ -3432,6 +3435,7 @@ static void tall_search_keyboard_frame(struct screen_tall *tall)
 
 	if (!tall->search_keyboard || keyboard_active())
 		return;
+	platform_log("GMSDEBUG keyboard closed kept %d", (int)keyboard_last_kept());
 	if (keyboard_last_kept() && tall->search_keyboard <= tall->search_count)
 	{
 		for (at = 0; tall_search_keys[at] && at < (long)sizeof(words) - 1; at++)

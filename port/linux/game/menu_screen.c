@@ -3534,6 +3534,7 @@ boolean menu_screen_back(struct widget_instance *widget, struct event_record *ev
 		return TRUE;
 	}
 	/* (a tall screen's keys: its buttons' and its tabs') */
+	if (open && tall_of(open) && event->type == SCREEN_EVENT_BUTTON) platform_log("GMSDEBUG back button %d value %d", (int)event->data.button.index, (int)event->data.button.value);
 	if (open && tall_of(open) && tall_key(open, widget, event, deleted))
 		return TRUE;
 	if (!open || !open->back[0] || event->type != SCREEN_EVENT_BUTTON || event->data.button.value != 1 ||

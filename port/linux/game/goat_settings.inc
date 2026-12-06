@@ -119,8 +119,10 @@ static struct
 	short tab;
 	struct goat_row rows[GOAT_MAXIMUM_ROWS];
 	short count, first, chosen;
-	/* (the tab opened afresh: the focus on its first row) */
-	boolean refocus;
+	/* (the tab opened afresh: the focus on its first row; quiet, the first
+	row chosen while the focus stays where it is: a search's field typed
+	into) */
+	boolean refocus, refocus_quiet;
 	/* (a page section open, its place in the tab + 1, 0: none; and the
 	section's row to choose back from its page) */
 	short section, section_jump;
@@ -1061,7 +1063,7 @@ void pc_menu_goat_search_set(char const *text)
 	snprintf(goat_search.typed, sizeof(goat_search.typed), "%s", text ? text : "");
 	if (strcmp(was, goat_search.typed))
 	{
-		goat.refocus = TRUE;
+		goat.refocus = goat.refocus_quiet = TRUE;
 		goat.section = goat.section_jump = 0;
 	}
 }
@@ -2095,6 +2097,9 @@ while it is scrolled out of sight */
 static void goat_scroll_frame(struct menu_table_view *view)
 {
 	short shown = view->shown, focus;
+	/* (the focus given the chosen row only while the rows have it, or as
+	the tab opens afresh: not taken from the band's search or its link) */
+	boolean take = view->focused != NONE || (goat.refocus && !goat.refocus_quiet);
 
 	if (goat_scroll.step != view->step)
 		menu_scroll_init(&goat_scroll, goat.count, view->step, view->window);
@@ -2108,7 +2113,7 @@ static void goat_scroll_frame(struct menu_table_view *view)
 		boolean back = goat.section_jump != 0;
 		short fit = (short)MAX(1, (short)(view->window / view->step));
 
-		goat.refocus = FALSE;
+		goat.refocus = goat.refocus_quiet = FALSE;
 		goat_scroll.chosen = goat_first_row();
 		/* port: (Settings opened again: the tab's row it had last, in the
 		middle, goat_memory) */
@@ -2131,6 +2136,7 @@ static void goat_scroll_frame(struct menu_table_view *view)
 	}
 	else if (view->want != NONE && view->want >= 0 && view->want < goat.count)
 	{
+		take = TRUE;
 		menu_scroll_device(&goat_scroll);
 		goat_scroll.chosen = view->want;
 		menu_scroll_reveal(&goat_scroll, view->want);
@@ -2168,7 +2174,8 @@ static void goat_scroll_frame(struct menu_table_view *view)
 		MAX(0, goat.count - 1));
 	focus = (short)PIN(goat.chosen - goat.first, 0, MAX(0, shown - 1));
 	goat_scroll_told = (short)(goat.first + focus);
-	view->focus = focus;
+	if (take)
+		view->focus = focus;
 	view->count = goat.count;
 	view->first = goat.first;
 	view->chosen = goat.count ? goat.chosen : NONE;
