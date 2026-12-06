@@ -16,7 +16,7 @@
 //   surfaces' tints): what reaches the air of the cell's volume, not its middle alone, each point behind the surface
 //   drawn at its own pixel moved onto that surface, in front;
 // - the still light: lane G's probe grid (its harmonics, the bake's still lights and every bounce); past it the open
-//   air's, the sky's mean radiance;
+//   air's, the sky tag's mean radiance (own.sky: the sky the probes and the bake are lit by);
 // - the changing lights: the cell's list (lt2_lights_at), its strongest AIR_LIGHTS, unshadowed.
 // Each as E(n) = e0 + e1 . n over a plane's normal n: e0 the mean over every n, e1 three times the first moment of
 // its luminance, the old grid's terms (a light of irradiance P / pi head on from d: e0 += P / 4, e1 += lum(P) d / 2;
@@ -30,12 +30,11 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 // (lane F's kernels' own, which lt2_direct.glsl reads, then this one's)
-#define LT2_OWN uvec4 tiles; uvec4 lists; uvec4 air;
+#define LT2_OWN uvec4 tiles; uvec4 lists; uvec4 air; vec4 sky;
 #include "lt2_common.glsl"
 #include "lt2_lights.glsl"
 #include "lt2_direct.glsl"
 #include "lt2_movers.glsl"
-#include "sky.glsl"
 
 layout(local_size_x = 64) in;
 
@@ -111,15 +110,6 @@ void air_add(inout vec3 e0, inout vec3 e1, vec3 power, vec3 d)
 {
     e0 += power * 0.25;
     e1 += lt2_luminance(power) * 0.5 * d;
-}
-
-// the sky's mean radiance over the sphere (lt/sky.glsl's sky_mean, read from LT2_IMAGE_SKY: the open air's still
-// light, lt/lt2_volume.glsl's lt2_volume_sky_mean); 0 where the map is not made
-vec3 air_sky_mean()
-{
-    if (textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
-        return vec3(0.0);
-    return max(texelFetch(lt2_float[LT2_IMAGE_SKY], sky_level_texel(SKY_LEVELS, ivec2(0)), 0).rgb, vec3(0.0));
 }
 
 // the sun's rays a cell takes, from points spread through its volume (air_sun_point)
@@ -244,14 +234,19 @@ void main()
         air_add(e0, e1, sun.colour.rgb * through, d);
     }
     // (the still light: the probes' linear harmonics at the six axes, where the grid has them; past it, and where it
-    // has none about the cell, the open air's, the sky's mean radiance (lane V's reference light: lt/lt2_volume.glsl's
-    // L_open), blended into the probes' over the coarser box's last cells. With none there a cell the suns did not
-    // reach was black, which lane V reads as no light at all and carries the light of the cell before it, the open
-    // air's: the shadowed air past the grid (64 units about the eye across, 32 up and down) was lit where its suns'
-    // rays all met something and dark where one got through, blocks of cells showing in the fog (b40's canyon))
+    // has none about the cell, the open air's, the sky tag's mean radiance over the sphere (own.sky,
+    // xgpu_vulkan_lt2_sky_tag_mean: lane V's reference light, lt/lt2_volume.glsl's L_open, with the suns), blended into
+    // the probes' over the coarser box's last cells. With none there a cell the suns did not reach was black, which
+    // lane V reads as no light at all and carries the light of the cell before it, the open air's: the shadowed air
+    // past the grid (64 units about the eye across, 32 up and down) was lit where its suns' rays all met something and
+    // dark where one got through, blocks of cells showing in the fog (b40's canyon). The sky tag's, as the probes' own
+    // (lt/lt2_probes_fill.comp's lt2_probes_sky), not the drawn sky map's: the probes are lit by the tag's dome and
+    // fills, as the lightmap tool lit the level, and the drawn sky's mean is another light altogether (b40's night sky
+    // all but black, where its dome lights the canyon: the far air in the moon's shadow black past the probes' box, the
+    // air in it lit, the canyon's far fog dark against Classic's)
     {
         Lt2Harmonics h;
-        vec3 still = air_sky_mean();
+        vec3 still = max(own.sky.rgb, vec3(0.0));
         if (lt2_probe_harmonics(p, -unit, h))
         {
             vec3 px = lt2_harmonics_light(h, vec3(1.0, 0.0, 0.0)), nx = lt2_harmonics_light(h, vec3(-1.0, 0.0, 0.0));

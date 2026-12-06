@@ -66,6 +66,9 @@ struct volume_own
 	/* x lane D's stamp of the first sun's visibility this frame (0
 	none: no sun edges) */
 	int32_t sun[4];
+	/* the sky tag's mean radiance (xgpu_vulkan_lt2_sky_tag_mean; w 0):
+	the open air's light besides the suns, lt/lt2_volume.glsl's L_open */
+	float sky[4];
 };
 
 static struct
@@ -136,6 +139,7 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 	own.mode[2] = volume.g;
 	memcpy(own.corners, frame->pass->corners, sizeof(own.corners));
 	own.sun[0] = volume.lit && volume.sun_on ? (int32_t)xgpu_vulkan_lt2_lights_air_stamp() : 0;
+	xgpu_vulkan_lt2_sky_tag_mean(own.sky);
 	groups[0] = (XGPU_LT_GRID_WIDTH + 7) / 8;
 	groups[1] = (XGPU_LT_GRID_HEIGHT + 1 + 7) / 8;
 	groups[2] = 1;

@@ -19,8 +19,12 @@
 // The phase function is Henyey-Greenstein's of a modest g, to its first order, p = (1 + 3 g cos) / (4 pi), which with
 // e0 and e1 is exact for that order: the radiance scattered toward the eye along v is
 //   L = e0 max(1 + (3 g / 2) (e1 . v) / lum(e0), 0)
-// (a sun alone: P / 4 (1 + 3 g (d . v))). L_open is the open air's e0: the suns' P / 4 and the sky's mean radiance
-// (lt/sky.glsl's sky_mean): the old pass's fog reference. Averaged over where one looks the phase is isotropic, so open,
+// (a sun alone: P / 4 (1 + 3 g (d . v))). L_open is the open air's e0: the suns' P / 4 and the sky tag's mean
+// radiance over the sphere (own.sky: xgpu_vulkan_lt2_sky_tag_mean, its dome and wide fills, as the lightmap tool, the
+// bake and lane G's probes light the level; the same sky lane D's air takes past the probes), the same quantity as
+// a cell's e0. Not the drawn sky map's mean: the probes inside the air are lit by the tag's sky, so the drawn sky's
+// reference put the air in the shadows at a level of another light's (b40's night sky all but black, its dome not:
+// the canyon's far fog in the moon's shadow dark). Averaged over where one looks the phase is isotropic, so open,
 // unshadowed air shows exactly Halo's colour; air in a shadow keeps the still light's share (the haze under a canopy,
 // in a doorway's shadow, darker), the air the sun reaches through a gap the shaft; a lamp lights the haze about it.
 // Where the frame has no light (no sun and a black sky), or lane D's air is off, L / L_open is 1: Halo's fog as drawn.
@@ -37,7 +41,6 @@
 #define LT2_VOLUME_GLSL
 
 #include "lt2_volume_read.glsl"
-#include "sky.glsl"
 
 // lane D's light in the air (lt/lt2_lights_air.comp's AIR_IMAGE: 2 WIDTH wide, its e0 and e1; the stand-in where D
 // drew none)
@@ -45,10 +48,12 @@
 
 // the dispatch's own (xgpu_vulkan_lt2_volume.c's struct volume_own), which a kernel declares before it includes
 // lt2_common.glsl, as
-//   #define LT2_OWN vec4 plane; vec4 atmospheric; vec4 planar; vec4 mode; vec4 screen; ivec4 corners;
+//   #define LT2_OWN vec4 plane; vec4 atmospheric; vec4 planar; vec4 mode; vec4 screen; ivec4 corners; ivec4 sun;
+//   vec4 sky;
 // the fog (lt/fog.glsl's struct Fog); mode: x 1 lit (0: Halo's fog as drawn, L / L_open 1: the comparison), y the
 // atmosphere dominant (lt/fog.glsl's fog_eye_share), z the phase function's g; screen: the fog screen's ramp
-// (lt/fog.glsl's fog_screen_ramp; z 0 none); corners: the output's window corners (the draws' gl_FragCoord's)
+// (lt/fog.glsl's fog_screen_ramp; z 0 none); corners: the output's window corners (the draws' gl_FragCoord's); sun:
+// x lane D's stamp of the first sun's visibility (0 none); sky: the sky tag's mean radiance (L_open's, above)
 #ifndef LT2_OWN
 #error "lt2_volume.glsl: declare the dispatch's own first"
 #endif
@@ -56,14 +61,6 @@
 Fog lt2_volume_fog()
 {
     return Fog(own.plane, own.atmospheric, own.planar);
-}
-
-// the sky's mean radiance (lt/sky.glsl's sky_mean, read from LT2_IMAGE_SKY); 0 where the map is not made
-vec3 lt2_volume_sky_mean()
-{
-    if (textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
-        return vec3(0.0);
-    return max(texelFetch(lt2_float[LT2_IMAGE_SKY], sky_level_texel(SKY_LEVELS, ivec2(0)), 0).rgb, vec3(0.0));
 }
 
 #endif

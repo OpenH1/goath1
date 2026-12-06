@@ -6,7 +6,9 @@
 // lt2_bake_list_suns), bound for every lt2 kernel once the bake has a lattice. The radiance a ray that leaves the
 // scene brings back to the still world's light: the bake's gather (lt/lt2_bake.comp), lane G's probes
 // (lt/lt2_probes_fill.comp) and lt2's reference (lt/lt2_reference.comp), one rule for the still surfaces and the
-// objects among them. What a ray shows as the sky (the reflections) and the air's sky light stay the drawn sky's.
+// objects among them; and the air's (lane D's air past the probes and lane V's reference, by its mean over the sphere:
+// xgpu_vulkan_lt2_sky_tag_mean), so that the air the probes light and the air past them have one sky. What a ray
+// shows as the sky (the reflections) stays the drawn sky's.
 // After lt2_common.glsl.
 
 #ifndef LT2_SKY_TAG_GLSL

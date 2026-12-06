@@ -36,7 +36,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #define LT2_ROLLED
 #endif
-#define LT2_OWN vec4 plane; vec4 atmospheric; vec4 planar; vec4 mode; vec4 screen; ivec4 corners; ivec4 sun;
+#define LT2_OWN vec4 plane; vec4 atmospheric; vec4 planar; vec4 mode; vec4 screen; ivec4 corners; ivec4 sun; vec4 sky;
 #include "lt2_common.glsl"
 #include "lt2_volume.glsl"
 #include "lt2_lights.glsl"
@@ -146,7 +146,7 @@ vec3 volume_sun(ivec2 pixel, float seen)
         return vec3(0.0);
     int first = edges.x != 0u ? findLSB(edges.x) : 32 + findLSB(edges.y);
     // (the sun's light over the open air's along v, per unit of its visibility: lane V's, of the sun alone)
-    vec3 open = lt2_volume_sky_mean();
+    vec3 open = max(own.sky.rgb, vec3(0.0));
     for (int i = 0; i < lt2_sun_count(); i++)
         open += 0.25 * max(lt2_sun(i).colour.rgb, vec3(0.0));
     open = max(open, vec3(1.0e-6));
