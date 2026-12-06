@@ -456,8 +456,16 @@ whole multiples, then linear), else linear, in the stream's order */
 void xgpu_vulkan_image_stretch(struct xgpu_vulkan_image *source, const int32_t from[4],
 	struct xgpu_vulkan_image *destination, const int32_t to[4]);
 /* a multisampled image's samples resolved into an image of one (colour:
-averaged; depth and stencil: the first sample), in the stream's order */
+averaged; depth and stencil: the first sample), in the stream's order. A
+colour's is the mean of each pixel's light: its samples are each made that
+mean first (#1227), which loses each sample's own surface, so it is for a
+view drawn to its end. _kept leaves the samples as they were drawn,
+averaging their codes, for a view still being drawn into: a later pass of
+a surface over its own samples (the level's textures over its lightmap,
+depth-equal) would otherwise find another surface's light in them, a light
+outline at every edge (#1882) */
 void xgpu_vulkan_image_resolve(struct xgpu_vulkan_image *multisampled, struct xgpu_vulkan_image *image);
+void xgpu_vulkan_image_resolve_kept(struct xgpu_vulkan_image *multisampled, struct xgpu_vulkan_image *image);
 /* reads a layer's first level as rows of 4-byte pixels (BGRA8 images:
 BGRA; display.hdr's RGBA16F ones as BGRA too, clamped to [0, 1] as an SDR
 display shows them, or with tone_map tone mapped into it: xgpu_hdr.h's

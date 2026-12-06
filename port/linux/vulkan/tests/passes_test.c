@@ -4167,6 +4167,12 @@ static void resolve_light_test(void)
 		assert(hdr_write_image.imageView == samples.attachments[0]);
 		uniforms = (const float *)(post_ring + vk.bound.offsets[1]);
 		assert(uniforms[0] == 4.0f);
+		/* (a view still drawn into: resolved with its samples kept as
+		drawn, nothing drawn into them, #1882) */
+		memset(hdr_events, 0, sizeof(hdr_events));
+		discards_resolves = 0;
+		xgpu_vulkan_image_resolve_kept(&samples, &resolved);
+		assert(discards_resolves == 1 && vk.statistics.resolves_in_light == 1 && !strchr(hdr_events, 'D'));
 	}
 	free(samples.attachments);
 	free(resolved.attachments);
