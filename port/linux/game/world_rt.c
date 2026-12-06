@@ -1426,6 +1426,8 @@ of an object's additive parts, GLOW instances) */
 
 static struct world_ao_instance *world_rt_instance_add(long *count, unsigned long mesh, unsigned long owner,
 	unsigned int kind);
+static void world_rt_pose(struct world_rt_definition const *definition, unsigned long mesh, unsigned long owner,
+	unsigned long key, struct world_rt_pose *pose);
 
 /* (as drawn) a definition's additive parts' meshes (world_rt_source_model_
 glows), emitters alone: each node's triangles of one material (on their
