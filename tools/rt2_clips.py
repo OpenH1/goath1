@@ -219,6 +219,9 @@ MOMENTS = {
          (37, "ai_place covenant_area2/grunts_middle"), (37, "ai_place covenant_area2/jackals_left"),
          (37, "ai_place covenant_area2/elites_left"), (37.5, "ai_braindead covenant_area2 true"),
          (39.5, cam(-4.0, -26.0, 90.0, 318, -12)),
+         # (the impact and the burst from behind a boulder, which hides them: their light must not come through it;
+         # then above it, the blasts in view)
+         (44.5, cam(-4.0, -26.0, 97.0, 318, -38)),
          (41, 'effect_new_on_object_marker "weapons\\plasma rifle\\effects\\impact stone" '
               '(list_get (ai_actors covenant_area2/jackals_left) 0) ""'),
          (43, 'effect_new_on_object_marker "weapons\\needler\\effects\\needle detonate" '
@@ -228,8 +231,8 @@ MOMENTS = {
          (47.5, 'effect_new_on_object_marker "vehicles\\wraith\\effects\\wraith mortar explosion" '
                 '(list_get (ai_actors covenant_area2/jackals_left) 1) ""')],
         "",
-        "a50's Covenant camp at night, a held camera: a plasma impact, a needle burst, a fuel rod blast and a Wraith "
-        "mortar blast made on cue on its actors"),
+        "a50's Covenant camp at night: a plasma impact and a needle burst behind a boulder (41, 43 s), then from above "
+        "it a fuel rod blast and a Wraith mortar blast (45, 47.5 s), made on cue on its actors"),
     # (a30's BSP 1, the emitter screen's first spot: a lamp-lit room with no solved file, black live before the one
     # rule; the sweep's scene_a30_bsp1)
     "a30_bsp1": (
