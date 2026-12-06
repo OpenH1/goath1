@@ -25,7 +25,12 @@ filtered edge is lit, by texels that go on past the edge, and that has a
 gap within REACH texels inside it (lines across the whole box no brighter
 than BLACK, two or more; or else one no brighter than DARK and LIT darker
 than the edge) is moved into the gap: to its middle, at most two texels in
-from the gap's outer line, or the dark line's centre. The vertices past the
+from the gap's outer line, or the dark line's centre. Two texels is as far
+as the filter reaches at the second mip level (a texel of it two of the
+first, its taps one of its texels either side), and the cards are seen at
+the first two: a50's lobby disc, 75 texels across, covers about 250 pixels
+from the player's eyes and 50 from the room's far side. Half a texel would
+do for the first level alone, and a dark line has no room for more. The vertices past the
 new side are put on it; the others keep their coordinates. A side moved can
 open another's gap (a50's ring below is only clear of the panel's column),
 so the sides are tried again until none moves. Moving a side to where it
@@ -53,6 +58,7 @@ texture coordinates), so network games and the lightmaps are unchanged.
 #include "shaders/shader_definitions.h"
 #include "shaders/shader_texture_animation.h"
 #include "structures/structure_bsp_definitions.h"
+#include "tag_files/tag_files.h"
 #include "tag_files/tag_groups.h"
 
 #include "mods.h"
@@ -87,6 +93,8 @@ may reach (a card that tiles is no atlas picture) */
 /* the atlases kept while a bsp's materials are done, and the largest read */
 #define STRUCTURE_CARD_ATLASES 4
 #define STRUCTURE_CARD_LARGEST_MAP 4096
+/* the shaders whose cards a bsp's log names */
+#define STRUCTURE_CARD_SHADERS_NAMED 32
 
 enum
 {
@@ -95,6 +103,13 @@ enum
 	_structure_card_shader_type_transparent_chicago = 6,
 	_structure_card_framebuffer_blend_add = 3,
 	_structure_card_first_map_2d = 0,
+	/* (periodic_functions.c's constant functions; the maps' clamped flags) */
+	_structure_card_function_one = 0,
+	_structure_card_function_zero,
+	_structure_card_generic_map_u_clamped_bit = 1,
+	_structure_card_generic_map_v_clamped_bit,
+	_structure_card_chicago_map_u_clamped_bit = 2,
+	_structure_card_chicago_map_v_clamped_bit,
 	_structure_card_bitmap_type_2d = 0,
 
 	/* (bitmaps.c's formats, the swizzled flag) */
@@ -142,7 +157,8 @@ struct structure_card_generic_map
 
 struct structure_card_chicago_map
 {
-	byte reserved00[0x54];
+	word flags;
+	byte reserved02[0x54 - 0x02];
 	real map_u_scale, map_v_scale;
 	real map_u_offset, map_v_offset;
 	real map_rotation;
@@ -189,11 +205,35 @@ static struct
 	struct structure_card_atlas atlases[STRUCTURE_CARD_ATLASES];
 	long count;
 	long next;
+	/* the shaders whose cards were moved, and how many of each */
+	long shaders[STRUCTURE_CARD_SHADERS_NAMED];
+	long shader_cards[STRUCTURE_CARD_SHADERS_NAMED];
+	long shader_count;
 } structure_card_globals;
 
 /* ---------- private code */
 
 /* the shader's map, if it is a light card's (FALSE: not one) */
+/* an animation's term (a coordinate's shift, or degrees) when it never
+changes: its function one or zero and no object's function scaling it, or
+no amplitude (shader_texture_animation_evaluate) */
+static boolean animation_constant(
+	short source,
+	short function,
+	real scale,
+	real *value)
+{
+	if (scale == 0.0f || function == _structure_card_function_zero)
+	{
+		*value = 0.0f;
+		return TRUE;
+	}
+	if (source != 0 || function != _structure_card_function_one)
+		return FALSE;
+	*value = scale;
+	return TRUE;
+}
+
 static boolean card_map(
 	long shader_index,
 	struct structure_card_map *out)
@@ -201,7 +241,8 @@ static boolean card_map(
 	struct structure_card_shader const *shader;
 	struct tag_reference const *map;
 	struct shader_texture_animation const *animation;
-	real rotation;
+	real rotation, u_shift, v_shift, turn;
+	boolean clamped;
 
 	if (shader_index == NONE || !tag_index_is_group(shader_index, SHADER_DEFINITION_TAG))
 		return FALSE;
@@ -222,6 +263,8 @@ static boolean card_map(
 		map = &first->map;
 		animation = &first->map_animation;
 		rotation = first->map_rotation;
+		clamped = TEST_FLAG(first->flags, _structure_card_generic_map_u_clamped_bit) ||
+			TEST_FLAG(first->flags, _structure_card_generic_map_v_clamped_bit);
 		out->u_scale = first->map_u_scale;
 		out->v_scale = first->map_v_scale;
 		out->u_offset = first->map_u_offset;
@@ -234,19 +277,30 @@ static boolean card_map(
 		map = &first->map;
 		animation = &first->map_animation;
 		rotation = first->map_rotation;
+		clamped = TEST_FLAG(first->flags, _structure_card_chicago_map_u_clamped_bit) ||
+			TEST_FLAG(first->flags, _structure_card_chicago_map_v_clamped_bit);
 		out->u_scale = first->map_u_scale;
 		out->v_scale = first->map_v_scale;
 		out->u_offset = first->map_u_offset;
 		out->v_offset = first->map_v_offset;
 	}
-	/* (shader_texture_animation_evaluate: no rotation and no animation's
-	amplitude leave a vertex's coordinates times the scale plus the offset) */
-	if (map->index == NONE || !tag_index_is_group(map->index, STRUCTURE_CARD_BITMAP_GROUP_TAG) ||
-		rotation != 0.0f || animation->u_scale != 0.0f || animation->v_scale != 0.0f || animation->r_scale != 0.0f ||
-		out->u_scale == 0.0f || out->v_scale == 0.0f)
+	/* (shader_texture_animation_evaluate: with constant terms and the turn
+	whole, a vertex's coordinates times the scale plus the offset and the
+	shift. The tags' "one" functions shift by whole maps (a50's lamps: 1, 1
+	and 360 degrees), which the wrapping map does not show: the offsets are
+	taken less their whole maps, so that the card's box is in the map's) */
+	if (map->index == NONE || !tag_index_is_group(map->index, STRUCTURE_CARD_BITMAP_GROUP_TAG) || clamped ||
+		!animation_constant(animation->u_source, animation->u_function, animation->u_scale, &u_shift) ||
+		!animation_constant(animation->v_source, animation->v_function, animation->v_scale, &v_shift) ||
+		!animation_constant(animation->r_source, animation->r_function, animation->r_scale, &turn) ||
+		fmodf(rotation + turn, 360.0f) != 0.0f || out->u_scale == 0.0f || out->v_scale == 0.0f)
 	{
 		return FALSE;
 	}
+	out->u_offset += u_shift;
+	out->v_offset += v_shift;
+	out->u_offset -= (real)floor(out->u_offset);
+	out->v_offset -= (real)floor(out->v_offset);
 	out->bitmap = map->index;
 
 	return TRUE;
@@ -821,6 +875,22 @@ long structure_card_edges_material(
 	}
 	free(parents);
 	free(order);
+	if (cards)
+	{
+		for (index = 0; index < structure_card_globals.shader_count &&
+			structure_card_globals.shaders[index] != material->shader.index; index++)
+			;
+		if (index < structure_card_globals.shader_count)
+		{
+			structure_card_globals.shader_cards[index] += cards;
+		}
+		else if (index < STRUCTURE_CARD_SHADERS_NAMED)
+		{
+			structure_card_globals.shaders[index] = material->shader.index;
+			structure_card_globals.shader_cards[index] = cards;
+			structure_card_globals.shader_count++;
+		}
+	}
 
 	return cards;
 }
@@ -830,6 +900,13 @@ void structure_card_edges_done(
 {
 	long index;
 
+	/* (debug.txt: which cards were moved, to check that each is a lamp's or a
+	decal's card on an atlas) */
+	for (index = 0; index < structure_card_globals.shader_count; index++)
+	{
+		error(_error_silent, "structure: %ld light cards of %s kept off their atlas's next picture",
+			structure_card_globals.shader_cards[index], tag_get_name(structure_card_globals.shaders[index]));
+	}
 	for (index = 0; index < structure_card_globals.count; index++)
 		free(structure_card_globals.atlases[index].texels);
 	csmemset(&structure_card_globals, 0, sizeof(structure_card_globals));
@@ -840,7 +917,7 @@ void structure_card_edges_done(
 void structure_card_edges_fix(
 	struct structure_bsp *structure_bsp)
 {
-	long lightmap_index, cards = 0;
+	long lightmap_index;
 
 	if (!structure_bsp || !structure_bsp->lightmaps.address)
 		return;
@@ -854,13 +931,11 @@ void structure_card_edges_fix(
 			continue;
 		for (material_index = 0; material_index < lightmap->materials.count; material_index++)
 		{
-			cards += structure_card_edges_material(structure_bsp,
+			structure_card_edges_material(structure_bsp,
 				TAG_BLOCK_GET_ELEMENT(&lightmap->materials, material_index, struct structure_material));
 		}
 	}
 	structure_card_edges_done();
-	if (cards)
-		error(_error_silent, "structure: %ld light cards' texture edges kept off their atlas's next picture", cards);
 
 	return;
 }
