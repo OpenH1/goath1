@@ -199,6 +199,12 @@ vec3 lt2_bake_offset(vec3 p, vec3 n)
         abs(p.z) < origin ? p.z + float_scale * n.z : p_i.z);
 }
 
+// a ray's lift off a surface at p (lt/store_bake.glsl's store_lift, with the position's own float error far out)
+float lt2_bake_lift(vec3 p)
+{
+    return 0.004 + 2.0e-6 * max(max(abs(p.x), abs(p.y)), abs(p.z));
+}
+
 // ---------- the hit table's surfaces (lt/e1.frag's, for the bake's rays)
 
 // a ray cone's footprint on a triangle (lt/e1.frag's cone_footprint, which lt/material.glsl reads)
@@ -480,10 +486,13 @@ vec3 lt2_bake_lamp(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, out
 
 // the still lamps' direct light at p (RIS: LT2_BAKE_CANDIDATES drawn by their power, one by its unshadowed light's
 // luminance over its density, one shadow ray from origin; unbiased), E / pi; its luminance times its unit direction
-// toward the light into toward
-vec3 lt2_bake_lamps(vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout uint h, out vec3 toward)
+// toward the light into toward, and the lamp it took into which (LT2_BAKE_NO_LAMP none)
+#define LT2_BAKE_NO_LAMP 0xFFFFFFFFu
+vec3 lt2_bake_lamps_which(vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout uint h, out vec3 toward,
+    out uint which)
 {
     toward = vec3(0.0);
+    which = LT2_BAKE_NO_LAMP;
     uint count = lt2_bake_word(0u);
     float total = lt2_bake_float(2u);
     if (count == 0u || !(total > 0.0))
@@ -491,6 +500,7 @@ vec3 lt2_bake_lamps(vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout u
     uint alias_at = LT2_BAKE_LAMPS_AT + count * 16u;
     float sum = 0.0, chosen_target = 0.0;
     vec3 chosen_f = vec3(0.0), chosen_y = vec3(0.0);
+    uint chosen_k = LT2_BAKE_NO_LAMP;
     for (int m = 0; m < LT2_BAKE_CANDIDATES; m++)
     {
         uint bucket = min(uint(lt2_bake_random(h) * float(count)), count - 1u);
@@ -514,6 +524,7 @@ vec3 lt2_bake_lamps(vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout u
             chosen_target = target;
             chosen_f = f;
             chosen_y = y;
+            chosen_k = k;
         }
     }
     if (!(chosen_target > 0.0))
@@ -526,7 +537,14 @@ vec3 lt2_bake_lamps(vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout u
     vec3 e = chosen_f * (sum / (float(LT2_BAKE_CANDIDATES) * chosen_target)) * lt2_bake_visible(origin, d, length_to,
         cone);
     toward = lt2_luminance(e) * normalize(chosen_y - p);
+    which = chosen_k;
     return e;
+}
+
+vec3 lt2_bake_lamps(vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout uint h, out vec3 toward)
+{
+    uint which;
+    return lt2_bake_lamps_which(p, origin, n, flat_n, cone, h, toward, which);
 }
 
 // (lane F's lt/lt2_direct.glsl: a sun whose disk is narrower than this is traced along its axis; a sun as wide as the

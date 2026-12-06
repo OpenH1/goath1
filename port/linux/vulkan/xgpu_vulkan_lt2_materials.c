@@ -12,7 +12,8 @@ brightness). The table (port/assets/rt/materials.toml, embedded as
 xgpu_vulkan_lt2_materials_table.inc by tools/lt2_materials.py;
 HALO_LT2_MATERIALS=<file> reads another in its place) sets any of four
 values for a shader, by its tag path: roughness, reflection_scale,
-highlight_scale, emission_scale. The game names each material as it is made
+highlight_scale, emission_scale (and reason, a string saying why). The
+game names each material as it is made
 (xgpu_stream.h's LT_MATERIAL_NAMES: its evaluation's index and its shader's
 tag path), and each named material's entry, where there is one, goes into a
 buffer of eight words a material (lt/lt2_material.glsl's
@@ -144,6 +145,9 @@ static int materials_parse(const char *text, const char *source)
 			double read;
 			int field;
 
+			/* (an entry's reason: why it is there, for its readers alone) */
+			if (!strcmp(key, "reason"))
+				continue;
 			for (field = 0; field < MATERIALS_FIELDS && strcmp(key, materials_fields[field]); field++)
 				;
 			read = strtod(value, &end);
@@ -298,4 +302,20 @@ void xgpu_vulkan_lt2_materials_frame(struct xgpu_vulkan_lt2_frame *frame)
 {
 	if (materials.buffer)
 		xgpu_vulkan_lt2_set_buffer(frame, MATERIALS_BUFFER, materials.buffer);
+}
+
+/* a material's emission_scale, the table's where its entry sets it, else 1
+(the bake's glows' light, xgpu_vulkan_lt2_bake.c's lt2_bake_glows) */
+float xgpu_vulkan_lt2_material_emission_scale(uint32_t material)
+{
+	const uint32_t *words;
+	float value;
+
+	if (material >= MATERIALS_MOST)
+		return 1.0f;
+	words = &materials.words[material * MATERIALS_WORDS];
+	if (!(words[0] & (1u << 3)))
+		return 1.0f;
+	memcpy(&value, &words[1 + 3], sizeof(value));
+	return value >= 0.0f ? value : 1.0f;
 }
