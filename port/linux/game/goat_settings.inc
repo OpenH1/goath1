@@ -913,6 +913,164 @@ static boolean goat_pin_switch(char const *id)
 
 #include "goat_bind.inc"
 
+/* ---------- the search (screens/goat_settings.xml's <search value="goat.search">)
+
+What is typed in the band's field (a controller's on the on-screen keyboard,
+a touchscreen's at the top's right) finds rows across every tab but PINNED
+and HELP, each ranked by menu_search.c's score, as Settings' own search
+ranks them (a ref row's GOAT words for it too): the table lists them under
+their tabs' names as headings, the tab with the best match first, the best
+match first under each, each row the tab's own (its changes, its page, its
+pin as there). A tab chosen, or B, clears it. */
+#define GOAT_SEARCH_LENGTH 31
+
+static struct
+{
+	char typed[GOAT_SEARCH_LENGTH + 1];
+} goat_search;
+
+/* a row found: its tab, its score, and its place among those found in the
+tabs' order (its index in the list read) */
+struct goat_found
+{
+	short tab;
+	long score;
+	short order;
+};
+
+/* the rows found in the order the table lists them: by tab, the tab with
+the best score first (equal: the tabs' order), and in a tab the best score
+first (equal: the order read) */
+static void goat_search_order(struct goat_found *found, short count)
+{
+	long best[GOAT_TAB_COUNT];
+	short index, at;
+
+	for (index = 0; index < GOAT_TAB_COUNT; index++)
+		best[index] = 0;
+	for (index = 0; index < count; index++)
+	{
+		if (found[index].tab >= 0 && found[index].tab < GOAT_TAB_COUNT && found[index].score > best[found[index].tab])
+			best[found[index].tab] = found[index].score;
+	}
+	for (index = 1; index < count; index++)
+	{
+		struct goat_found entry = found[index];
+
+		for (at = index; at > 0; at--)
+		{
+			struct goat_found const *before = &found[at - 1];
+			boolean after;
+
+			if (best[before->tab] != best[entry.tab])
+				after = best[before->tab] > best[entry.tab];
+			else if (before->tab != entry.tab)
+				after = before->tab < entry.tab;
+			else if (before->score != entry.score)
+				after = before->score > entry.score;
+			else
+				after = before->order < entry.order;
+			if (after)
+				break;
+			found[at] = found[at - 1];
+		}
+		found[at] = entry;
+	}
+}
+
+/* the table's rows for what is typed: each tab's rows that match it (its
+refs' and links' a page shows, each once), under the tabs' names */
+static void goat_search_list(void)
+{
+	struct halo_menu_model const *model = menu_engine_model();
+	static struct goat_row rows[GOAT_MAXIMUM_ROWS];
+	static struct goat_found found[GOAT_MAXIMUM_ROWS];
+	char const *headings[GOAT_TAB_COUNT] = { NULL };
+	short count = 0, tab, index, last = NONE;
+	char name[32];
+
+	goat.count = 0;
+	for (tab = 0; model && tab < GOAT_TAB_COUNT; tab++)
+	{
+		struct halo_menu_model_screen const *screen;
+		long row_index;
+
+		if (tab == GOAT_TAB_PINNED || tab == GOAT_TAB_HELP || !goat_tab_shown(tab))
+			continue;
+		snprintf(name, sizeof(name), "goat/%s", goat_tab_ids[tab]);
+		if (!(screen = goat_model_screen(name)))
+			continue;
+		headings[tab] = screen->tab;
+		for (row_index = 0; row_index < screen->row_count && count < GOAT_MAXIMUM_ROWS / 2; row_index++)
+		{
+			struct halo_menu_model_row const *row = &model->rows[screen->first_row + row_index];
+			struct halo_menu_model_screen const *page = screen;
+			struct halo_menu_model_row const *shown = row;
+			long score;
+			short other;
+
+			if (!row->kind)
+				continue;
+			if (!strcmp(row->kind, "ref"))
+			{
+				page = goat_model_screen(row->open);
+				shown = goat_model_row(page, row->key);
+			}
+			else if (strcmp(row->kind, "link"))
+				continue;
+			if (!shown || !shown->label)
+				continue;
+			for (other = 0; other < count && rows[other].row != shown; other++)
+				;
+			if (other < count)
+				continue;
+			score = menu_search_score(shown, goat_search.typed);
+			if (row != shown && row->label)
+				score = MAX(score, menu_search_score(row, goat_search.typed));
+			if (!score)
+				continue;
+			memset(&rows[count], 0, sizeof(rows[count]));
+			rows[count].page = page;
+			rows[count].row = shown;
+			found[count].tab = tab;
+			found[count].score = score;
+			found[count].order = count;
+			count++;
+		}
+	}
+	goat_search_order(found, count);
+	for (index = 0; index < count && goat.count < GOAT_MAXIMUM_ROWS - 1; index++)
+	{
+		if (found[index].tab != last)
+		{
+			last = found[index].tab;
+			memset(&goat.rows[goat.count], 0, sizeof(goat.rows[goat.count]));
+			goat.rows[goat.count++].heading = headings[last] ? headings[last] : goat_tab_ids[last];
+		}
+		goat.rows[goat.count++] = rows[found[index].order];
+	}
+}
+
+/* what is typed (the field's, each letter as it is typed): the rows found
+listed from the first */
+void pc_menu_goat_search_set(char const *text)
+{
+	char was[GOAT_SEARCH_LENGTH + 1];
+
+	snprintf(was, sizeof(was), "%s", goat_search.typed);
+	snprintf(goat_search.typed, sizeof(goat_search.typed), "%s", text ? text : "");
+	if (strcmp(was, goat_search.typed))
+	{
+		goat.refocus = TRUE;
+		goat.section = goat.section_jump = 0;
+	}
+}
+
+static boolean goat_searching(void)
+{
+	return goat_search.typed[0] != 0;
+}
+
 /* the tab's rows, read again: its sections' headings (a section none of
 whose rows is shown, none) and the rows their pages show */
 static void goat_expand_list(void);
@@ -937,6 +1095,11 @@ static void goat_list(void)
 
 	goat.count = 0;
 	goat_pins_list();
+	if (goat_searching())
+	{
+		goat_search_list();
+		return;
+	}
 	if (goat.tab == GOAT_TAB_HELP)
 	{
 		goat_help_list();
@@ -2013,7 +2176,7 @@ static void goat_scroll_frame(struct menu_table_view *view)
 	view->offset = goat_scroll.offset;
 	view->content = goat_scroll.content;
 	/* port: (the tab's row chosen, kept for Settings opening again) */
-	if (goat.count && !goat.section && goat_row_at(goat.chosen))
+	if (goat.count && !goat.section && !goat_searching() && goat_row_at(goat.chosen))
 	{
 		goat_memory.known = TRUE;
 		goat_memory.tab = goat.tab;
@@ -2254,6 +2417,7 @@ static void goat_opened(void)
 	goat.section = goat.section_jump = 0;
 	goat.typing = goat.undo_row = 0;
 	goat.keyboard_up = FALSE;
+	goat_search.typed[0] = 0;
 	goat_notice_clear();
 	goat_notice_migrated();
 	goat_bind_reset();
@@ -2692,9 +2856,13 @@ int pc_menu_goat_value(char const *name, char *value, unsigned long size)
 		goat_pending_words(settings_pending.count, goat_restart_pending(), value, size);
 	else if (!strcmp(name, "goat.empty"))
 	{
-		if (!goat.count)
+		if (!goat.count && goat_searching())
+			snprintf(value, size, "No setting matches \"%s\".", goat_search.typed);
+		else if (!goat.count)
 			snprintf(value, size, "No settings here on this machine.");
 	}
+	else if (!strcmp(name, "goat.search"))
+		snprintf(value, size, "%s", goat_search.typed);
 	return value[0] != 0;
 }
 
@@ -2764,6 +2932,12 @@ int pc_menu_goat_action(struct widget_instance *widget, struct event_record *eve
 			/* (VR's, out of the headset, not: goat_tab_shown) */
 			if (!strcmp(name + 9, goat_tab_ids[index]) && goat_tab_shown(index))
 			{
+				/* (a tab chosen while searching: its own rows again) */
+				if (goat_searching())
+				{
+					goat_search.typed[0] = 0;
+					goat.refocus = TRUE;
+				}
 				if (goat.tab != index)
 				{
 					goat.tab = index;
@@ -2781,6 +2955,14 @@ int pc_menu_goat_action(struct widget_instance *widget, struct event_record *eve
 		/* (the B posted as KEEP or REVERT ran out, its pop-up closed already) */
 		if (goat_keep_stray_back())
 			return TRUE;
+		/* (a search's rows: the tab's again, the search cleared) */
+		if (goat_searching())
+		{
+			goat_search.typed[0] = 0;
+			goat.refocus = TRUE;
+			ui_play_audio_feedback_sound(SOUND_BACK);
+			return TRUE;
+		}
 		/* (on a HELP page past TOPICS: back a page) */
 		if (goat.tab == GOAT_TAB_HELP && goat_help_back_page(&goat_help_at))
 		{

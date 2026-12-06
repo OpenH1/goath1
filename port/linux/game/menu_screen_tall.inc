@@ -267,6 +267,15 @@ list's burger, three bars as tall as the arrows; the revert loop's line) */
 #define TALL_TITLE_RIGHT_ROOM 6
 #define TALL_ARROW_GAP 2
 #define TALL_SEARCH_GAP 2
+/* a search of the screen's own off a touchscreen (GOAT Settings'): in the
+band at its right, where the detail's right is, its word SEARCH and its glass,
+or its field this wide and its X; the detail's room left of it, the same gap
+between them */
+#define TALL_BAND_SEARCH_Y 12
+#define TALL_BAND_SEARCH_WIDTH 140
+#define TALL_BAND_SEARCH_WORD 76
+#define TALL_BAND_SEARCH_GAP 12
+#define TALL_BAND_SEARCH_ROOM (TALL_BAND_SEARCH_WIDTH + TALL_SEARCH_GAP + 16 + TALL_BAND_SEARCH_GAP)
 /* the words for no rows, the button under them */
 #define TALL_EMPTY_Y 220
 #define TALL_EMPTY_HEIGHT 80
@@ -773,6 +782,9 @@ struct screen_tall
 	struct screen_search searches[TALL_MAXIMUM_SEARCHES];
 	long search_count;
 	short search_editing;
+	/* (a controller's: the search the on-screen keyboard types for, + 1; 0
+	none) */
+	short search_keyboard;
 	/* the panels, their lines; the one shown (NONE before the first frame)
 	and its picture; the focus before another than the first was shown */
 	struct screen_line lines[TALL_MAXIMUM_LINES];
@@ -1182,7 +1194,16 @@ static void tall_build_header(struct screen_tall *tall, struct widget_instance *
 	struct menu_screen_block const *header = &file->blocks[header_index];
 	boolean touch = ui_widget_port_touch_menus() != 0;
 	long index;
+	/* (the detail's room: left of a search of the screen's own in the band,
+	tall_build_search's, off a touchscreen) */
+	short room = TALL_DETAIL_WIDTH;
 
+	for (index = 0; !touch && index < file->block_count; index++)
+	{
+		if (file->blocks[index].kind == MENU_SCREEN_SEARCH && file->blocks[index].parent < 0 &&
+			menu_screen_when(file->blocks[index].when))
+			room = (short)(TALL_DETAIL_WIDTH - TALL_BAND_SEARCH_ROOM);
+	}
 	tall->header = header;
 	if (header->empty)
 	{
@@ -1191,8 +1212,8 @@ static void tall_build_header(struct screen_tall *tall, struct widget_instance *
 		if (!touch && header->action)
 		{
 			tall->detail_bar = tall_add(tall, tall->body, tall_tag("bar"), 0, (short)(TALL_DETAIL_Y + tall->drop), 0, 0, 0, 0);
-			tall->detail = tall_add(tall, tall->detail_bar, tall_tag("header_detail_do"), TALL_DETAIL_X, (short)(TALL_DETAIL_Y + tall->drop),
-				106, 0, TALL_DETAIL_WIDTH, 0);
+			tall->detail = tall_add(tall, tall->detail_bar, tall_tag("header_detail_do"),
+				TALL_DETAIL_X, (short)(TALL_DETAIL_Y + tall->drop), 106, 0, room, 0);
 			if (tall->detail_bar && tall->detail)
 			{
 				tall->detail_bar->focused_child = tall->detail;
@@ -1201,15 +1222,16 @@ static void tall_build_header(struct screen_tall *tall, struct widget_instance *
 			/* (the key's cap in a text of its own, drawn from its left: a
 			cap in the right-aligned words is measured as its token's letters,
 			which cut them short) */
-			tall->detail_key = tall_add(tall, screen, tall_tag("header_detail_left"), TALL_DETAIL_X, (short)(TALL_DETAIL_Y + tall->drop),
-				106, 0, 0, 0);
+			tall->detail_key = tall_add(tall, screen, tall_tag("header_detail_left"),
+				TALL_DETAIL_X, (short)(TALL_DETAIL_Y + tall->drop), 106, 0, 0, 0);
 			tall_text_set(tall->detail_key, "%back-button");
 			visible_set_safe(tall->detail_key, FALSE);
 		}
 		else
 			tall->detail = touch ?
 				tall_add(tall, screen, tall_tag("header_detail_left"), TOUCH_DETAIL_X, TOUCH_DETAIL_Y, -106, 0, 0, 0) :
-				tall_add(tall, screen, tall_tag("header_detail"), TALL_DETAIL_X, (short)(TALL_DETAIL_Y + tall->drop), 106, 0, TALL_DETAIL_WIDTH, 0);
+				tall_add(tall, screen, tall_tag("header_detail"), TALL_DETAIL_X,
+					(short)(TALL_DETAIL_Y + tall->drop), 106, 0, room, 0);
 	}
 	for (index = 0; index < file->block_count; index++)
 	{
@@ -1358,6 +1380,31 @@ static void tall_build_search(struct screen_tall *tall, struct menu_screen_block
 		search->field_width_base = field_width;
 		search->field_grow = column->grow;
 		column->search = index;
+	}
+	else if (!ui_widget_port_touch_menus())
+	{
+		/* (off a touchscreen: in the band at its right, its word and glass
+		in a bar of their own in the body, reached as the band's other
+		blocks are, up from the tabs) */
+		char label[MENU_SCREEN_MAXIMUM_TEXT];
+		short right = (short)(TALL_DETAIL_X + TALL_DETAIL_WIDTH);
+		short y = (short)(TALL_BAND_SEARCH_Y + tall->drop);
+
+		search->list = tall_add(tall, tall->body, tall_tag("titles"), 0, y, 0, 0, 0, 0);
+		search->title = tall_add(tall, search->list, tall_tag("title_right"),
+			(short)(right - 16 - TALL_SEARCH_GAP - TALL_BAND_SEARCH_WORD), y, 106, 0, TALL_BAND_SEARCH_WORD, 0);
+		tall_text(tall, block->label ? block->label : "SEARCH", label, sizeof(label));
+		tall_text_set(search->title, label);
+		search->icon = tall_add(tall, search->list, tall_tag("search_icon"), (short)(right - 16), y, 106, 0, 0, 0);
+		search->field = tall_add(tall, search->list, tall_tag("search_field"),
+			(short)(right - 16 - TALL_SEARCH_GAP - TALL_BAND_SEARCH_WIDTH), y, 106, 0, TALL_BAND_SEARCH_WIDTH, 0);
+		search->clear = tall_add(tall, search->list, tall_tag("search_clear"), (short)(right - 16), y, 106, 0, 0, 0);
+		search->field_width_base = TALL_BAND_SEARCH_WIDTH;
+		search->field_grow = 0;
+		/* (its word a click's way in too, as its glass) */
+		tall_target(tall, search->title, _target_search_icon, index, NULL);
+		if (search->list)
+			search->list->focused_child = search->icon;
 	}
 	else
 	{
@@ -2668,6 +2715,7 @@ static boolean tall_build(struct screen_open *open, struct menu_screen const *sc
 	memset(tall, 0, sizeof(*tall));
 	tall->values.local_player_index = widget->local_player_index;
 	tall->search_editing = NONE;
+	tall->search_keyboard = 0;
 	tall->keys = screen->keys_extended != 0;
 	tall->keys_tab = NONE;
 	tall_screens[open_index] = tall;
@@ -3301,6 +3349,17 @@ words or is typed into (the words typed so far its value's, at once; the
 field left, its words kept, once the d-pad or a click, not the pointer
 passing, took the focus off it) */
 static struct screen_tall *tall_search_screen;
+/* (the on-screen keyboard's words for a search, its letters at most) */
+#define TALL_SEARCH_KEYS 32
+static wchar_t tall_search_keys[TALL_SEARCH_KEYS];
+
+/* whether a search is typed on the on-screen keyboard: with a controller's
+prompts (not the keyboard's, not a touchscreen's, whose own keyboard comes
+up for the field), while it is not up already */
+static boolean tall_search_keyboard_takes(boolean keyboard_prompts, boolean touch, boolean keyboard_up)
+{
+	return !keyboard_prompts && !touch && !keyboard_up;
+}
 
 static void tall_search_done(char const *text)
 {
@@ -3340,10 +3399,47 @@ static void tall_search_begin(struct screen_tall *tall, short index)
 	tall_focus(search->list, search->field);
 	tall_focus(tall->body, search->list);
 	tall_search_screen = tall;
-	tall->search_editing = index;
 	tall_binding(tall, search->block->value, words, sizeof(words));
-	pc_menu_text_field_begin(search->field, words, 31, tall_search_done);
 	ui_play_audio_feedback_sound(TALL_SOUND_FORWARD);
+	/* (a controller's prompts: the on-screen keyboard, as Settings' search
+	brings it up, its words the value as it closes with DONE,
+	tall_search_keyboard_frame) */
+	if (tall_search_keyboard_takes(halo_keyboard_prompts() != 0, ui_widget_port_touch_menus() != 0,
+		keyboard_active() != 0))
+	{
+		long at;
+
+		for (at = 0; words[at] && at < (long)NUMBEROF(tall_search_keys) - 1; at++)
+			tall_search_keys[at] = (wchar_t)(unsigned char)words[at];
+		tall_search_keys[at] = 0;
+		if (keyboard_field_launch(tall_search_keys, (word)sizeof(tall_search_keys), L"SEARCH",
+			L"Type the words to find"))
+		{
+			tall->search_keyboard = (short)(index + 1);
+			return;
+		}
+	}
+	tall->search_editing = index;
+	pc_menu_text_field_begin(search->field, words, 31, tall_search_done);
+}
+
+/* each frame: the on-screen keyboard a search brought up closed, its words
+(DONE's; B's leave the value as it was) the search's value */
+static void tall_search_keyboard_frame(struct screen_tall *tall)
+{
+	char words[TALL_SEARCH_KEYS];
+	long at;
+
+	if (!tall->search_keyboard || keyboard_active())
+		return;
+	if (keyboard_last_kept() && tall->search_keyboard <= tall->search_count)
+	{
+		for (at = 0; tall_search_keys[at] && at < (long)sizeof(words) - 1; at++)
+			words[at] = tall_search_keys[at] >= ' ' && tall_search_keys[at] <= '~' ? (char)tall_search_keys[at] : ' ';
+		words[at] = 0;
+		screen_value_set(tall->searches[tall->search_keyboard - 1].block->value, words);
+	}
+	tall->search_keyboard = 0;
 }
 
 /* a search's words cleared (left if typed into), its glass with the focus
@@ -3368,6 +3464,8 @@ static void tall_search_clear(struct screen_tall *tall, short index)
 static void tall_searches_frame(struct screen_tall *tall)
 {
 	long index;
+
+	tall_search_keyboard_frame(tall);
 
 	if (tall_search_editing(tall))
 	{
@@ -3522,7 +3620,7 @@ screen and nothing is typed into (the console, a chat's line, the on-screen
 keyboard, a text field, a search, the screen's chat; its keys passed to it
 then: halo_keyboard_menu_keys): Ctrl+Tab and Ctrl+Shift+Tab, Ctrl+Page Down and
 Ctrl+Page Up, and Ctrl+1 to 9 (9 the last) its tabs, the tab's do run as
-RB's (tall_key); Tab and Shift+Tab the next heading's group of its rows or
+RB's (tall_key); Ctrl+F its first search typed into; Tab and Shift+Tab the next heading's group of its rows or
 back, Page Down and Page Up a page of them, Home and End its first row and
 its last (tall_rows_frame moves the focus) */
 static void tall_keys_poll(struct screen_tall *tall, struct widget_instance *screen)
@@ -3549,6 +3647,12 @@ static void tall_keys_poll(struct screen_tall *tall, struct widget_instance *scr
 
 		if (modifiers & MENU_NAV_ALT)
 			continue;
+		/* (Ctrl+F: the screen's first search typed into, as "search next") */
+		if ((modifiers & MENU_NAV_CTRL) && key.key_code == _key_f && tall->search_count > 0)
+		{
+			tall_search_begin(tall, 0);
+			break;
+		}
 		if (tab != MENU_NAV_NONE)
 		{
 			/* (the keyboard's RB: the first controller's, as its keys'
