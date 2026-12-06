@@ -9068,7 +9068,11 @@ samples where it is still open, so that they are read where they are and
 may still be discarded after the resolve, and a transient image's too.
 Where the device has no local reads (Android's, and any without
 VK_KHR_dynamic_rendering_local_read), the resolve averages the codes as
-before. Depth and stencil keep their first sample. */
+before. Depth and stencil keep their first sample. Its samples made the
+mean, a pixel no longer knows which surface each was: a resolve of a view
+still being drawn into (xgpu_vulkan_image_resolve_kept: the contact
+shadows' light, between the level's lightmap pass and its textures) is made
+without it, its samples as they were drawn (#1882). */
 
 /* its pipeline, into a multisampled colour of its format and samples, with
 a depth attachment beside it or none and the motion's format (none 0),
