@@ -524,7 +524,9 @@ static struct structure_card_atlas const *atlas_get(
 	size = first_level_size(bitmap);
 	if (!size || bitmap->pixels_size < size)
 		return NULL;
-	pixels = malloc((size_t)bitmap->pixels_size);
+	/* (room for whole sectors: a read rounds its size up to them,
+	cache_file_read) */
+	pixels = malloc(((size_t)bitmap->pixels_size + 0x1FF) & ~(size_t)0x1FF);
 	atlas->texels = malloc((size_t)bitmap->width * bitmap->height);
 	if (!pixels || !atlas->texels)
 	{
