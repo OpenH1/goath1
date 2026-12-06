@@ -184,6 +184,17 @@ vec3 fogged(ivec2 pixel, uvec4 words, vec3 linear, vec3 air)
         if (pass.sizes.y == 1 && (lt2_read_parameters().flags & LT2_READ_AIR) != 0u)
             scattered = max(scattered + air, vec3(0.0));
         float transmittance = fog_transmittance(fog, eye, p, z);
+        {
+            vec4 o = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 3, last), 0);
+            vec2 f = fog_coverage(fog, eye, p, z);
+            vec2 sh = fog_shares(f, fog_eye_share(fog, eye, o.w));
+            vec3 classic = fog_colour(fog.planar.z) * sh.x + fog_colour(fog.planar.w) * sh.y;
+            const vec3 Y = vec3(0.2126, 0.7152, 0.0722);
+            float open = max(dot(o.rgb, Y), 1.0e-6);
+            vec4 e0 = fog_cells(0.97 * z, 0), e1 = fog_cells(0.97 * z, 1);
+            return vec3(dot(scattered, Y) / max(dot(classic, Y), 1.0e-6), max(e1.a - 2.0, 0.0) / open,
+                dot(e0.rgb, Y) / open);
+        }
         seen = transmittance * seen + (1.0 - transmittance) * fog_medium(scattered, 1.0 - transmittance);
     }
     if (!screened)
@@ -276,5 +287,5 @@ void main()
     else if (textureSize(light, 0).x >= 2 * half_width)
         linear += max(texelFetch(light, pixel + ivec2(half_width, 0), 0).rgb, vec3(0.0)) *
             texelFetch(specular_albedo, pixel, 0).rgb;
-    result = vec4(max(fogged(pixel, words, linear, air), vec3(0.0)), 1.0);
+    result = vec4(pow(max(fogged(pixel, words, linear, air), vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
 }
