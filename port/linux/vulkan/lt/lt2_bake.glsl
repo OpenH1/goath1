@@ -7,9 +7,10 @@
 // A sample of a texel (lt/lt2_bake.comp) takes, at a point of the texel's hat support (lt/store_bake.glsl's
 // placement: a sub-triangle about the lattice point, the hat's density in it, moved onto the surface the vertex
 // normals describe, Hanika 2021), at the triangle's interpolated normal:
-//   - the still lamps' direct light: RIS over LT2_BAKE_CANDIDATES lamps drawn by their power (the level's emissive
-//     triangles, each drawn by the solid angle it fills where that is well defined; lane D's still point, spot and
-//     panel lights, by lane D's own functions), one shadow ray through the still world (LT2_BAKE_MASK_STILL: the
+//   - the still lamps' direct light: RIS over LT2_BAKE_CANDIDATES lamps drawn half by their power, half from the
+//     texel's triangle's near lamps (lt2_bake_near_*: the lamps that can light it most, lt/lt2_bake_near.comp) (the
+//     level's emissive triangles, each drawn by the solid angle it fills where that is well defined; lane D's still
+//     point, spot and panel lights, by lane D's own functions), one shadow ray through the still world (LT2_BAKE_MASK_STILL: the
 //     structure and the scenery that never moves), alpha-tested, tinted by the transparent surfaces it passes; its
 //     direction for the dominant direction;
 //   - each sun's visibility (lane D's first LT2_BAKE_SUNS_HELD suns: one ray a sun, along its axis where its disk is
@@ -44,6 +45,13 @@
 // (lane D's still light: its index in lane D's still list, word 4; lt/lt2_lights.glsl evaluates it)
 #define LT2_BAKE_LAMP_STILL 3u
 #define LT2_BAKE_CANDIDATES 8
+// (each structure triangle's near lamps: LT2_BAKE_NEAR words a triangle after the lamps' alias table, each a lamp's
+// index (low 16 bits, LT2_BAKE_NEAR_NONE none) and the list's cumulative chance to it in 65535ths (high 16 bits),
+// the last 65535 where the list holds any; lt/lt2_bake_near.comp makes them, xgpu_vulkan_lt2_bake.c sizes them)
+#define LT2_BAKE_NEAR 32u
+#define LT2_BAKE_NEAR_NONE 0xFFFFu
+// (a triangle of none: a hit's, the reference's)
+#define LT2_BAKE_NO_TRIANGLE 0xFFFFFFFFu
 // (lane D's still light's profile's floor where its emitter has no radius: 1 / d^2 no nearer than this, world units^2)
 #define LT2_BAKE_LAMP_NEAREST2 0.0025
 // (a dispatch's threads a row: its groups of 64 in x at most 16384, rows in y)
@@ -478,25 +486,95 @@ vec3 lt2_bake_lamp(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, out
     return lt2_light_unshadowed(light, more, y, p, n, n);
 }
 
-// the still lamps' direct light at p (RIS: LT2_BAKE_CANDIDATES drawn by their power, one by its unshadowed light's
-// luminance over its density, one shadow ray from origin; unbiased), E / pi; its luminance times its unit direction
-// toward the light into toward
-vec3 lt2_bake_lamps(vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout uint h, out vec3 toward)
+// ---------- the near lamps: each structure triangle's list of the lamps that can light it most
+//
+// Drawn by power alone, a lamp a texel sits beside was among a sample's candidates only as often as its share of the
+// BSP's power (a10's cryo bay: a halogen's few triangles among hundreds of lamps), so a texel's lamps' light came from
+// a handful of its 640 samples, and the anchor's ratio drew that noise on the walls as streaks along the lattice's
+// cells (a10's bay wall between the halogens, b40's lamp-lit corridors). Half the candidates now come from the texel's
+// triangle's own list, each lamp by the most light it can give the triangle (lt2_bake_near_bound), half by power as
+// before: every lamp still has a chance, and each candidate's density is the mixture's, so the estimate stays unbiased.
+
+// the near lamps' words' first in the lamps' buffer (past the alias table)
+uint lt2_bake_near_at(uint count)
+{
+    return LT2_BAKE_LAMPS_AT + count * 18u;
+}
+
+// a triangle's near lamps' first word, false where it has none (no triangle, or its list empty)
+bool lt2_bake_near_list(uint triangle, uint count, out uint at)
+{
+    at = 0u;
+    if (triangle == LT2_BAKE_NO_TRIANGLE || triangle >= table.words[LT2_BAKE_HEADER + 2u])
+        return false;
+    at = lt2_bake_near_at(count) + triangle * LT2_BAKE_NEAR;
+    return (lt2_bake_word(at + LT2_BAKE_NEAR - 1u) >> 16) == 65535u;
+}
+
+// lamp k's chance in a triangle's list (0 not in it)
+float lt2_bake_near_chance(uint at, uint k)
+{
+    uint below = 0u;
+    for (uint m = 0u; m < LT2_BAKE_NEAR; m++)
+    {
+        uint word = lt2_bake_word(at + m), upto = word >> 16;
+        if ((word & 0xFFFFu) == k)
+            return float(upto - below) * (1.0 / 65535.0);
+        below = upto;
+    }
+    return 0.0;
+}
+
+// a lamp drawn from a triangle's list by u in [0, 1), and its chance there
+uint lt2_bake_near_draw(uint at, float u, out float chance)
+{
+    uint below = 0u, scaled = min(uint(u * 65535.0), 65534u);
+    for (uint m = 0u; m < LT2_BAKE_NEAR; m++)
+    {
+        uint word = lt2_bake_word(at + m), upto = word >> 16;
+        if (scaled < upto)
+        {
+            chance = float(upto - below) * (1.0 / 65535.0);
+            return word & 0xFFFFu;
+        }
+        below = upto;
+    }
+    chance = 0.0;
+    return LT2_BAKE_NEAR_NONE;
+}
+
+// the still lamps' direct light at p (RIS: LT2_BAKE_CANDIDATES drawn half by their power, half from the near lamps of
+// triangle (LT2_BAKE_NO_TRIANGLE: all by power), one by its unshadowed light's luminance over its density, one shadow
+// ray from origin; unbiased), E / pi; its luminance times its unit direction toward the light into toward
+vec3 lt2_bake_lamps_near(uint triangle, vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout uint h,
+    out vec3 toward)
 {
     toward = vec3(0.0);
     uint count = lt2_bake_word(0u);
     float total = lt2_bake_float(2u);
     if (count == 0u || !(total > 0.0))
         return vec3(0.0);
-    uint alias_at = LT2_BAKE_LAMPS_AT + count * 16u;
+    uint alias_at = LT2_BAKE_LAMPS_AT + count * 16u, near_at;
+    bool near = lt2_bake_near_list(triangle, count, near_at);
     float sum = 0.0, chosen_target = 0.0;
     vec3 chosen_f = vec3(0.0), chosen_y = vec3(0.0);
     for (int m = 0; m < LT2_BAKE_CANDIDATES; m++)
     {
-        uint bucket = min(uint(lt2_bake_random(h) * float(count)), count - 1u);
-        uint k = lt2_bake_random(h) < lt2_bake_float(alias_at + 2u * bucket) ? bucket :
-            lt2_bake_word(alias_at + 2u * bucket + 1u);
-        float chance = lt2_bake_float(LT2_BAKE_LAMPS_AT + k * 16u + 15u) / total;
+        uint k;
+        float listed = 0.0;
+        if (near && lt2_bake_random(h) < 0.5)
+            k = lt2_bake_near_draw(near_at, lt2_bake_random(h), listed);
+        else
+        {
+            uint bucket = min(uint(lt2_bake_random(h) * float(count)), count - 1u);
+            k = lt2_bake_random(h) < lt2_bake_float(alias_at + 2u * bucket) ? bucket :
+                lt2_bake_word(alias_at + 2u * bucket + 1u);
+            listed = near ? lt2_bake_near_chance(near_at, k) : 0.0;
+        }
+        if (k >= count)
+            continue;
+        float powered = lt2_bake_float(LT2_BAKE_LAMPS_AT + k * 16u + 15u) / total;
+        float chance = near ? 0.5 * (powered + listed) : powered;
         vec3 y;
         float density, bound;
         vec3 f = lt2_bake_lamp(k, p, n, flat_n, vec2(lt2_bake_random(h), lt2_bake_random(h)), y, density, bound);
@@ -527,6 +605,12 @@ vec3 lt2_bake_lamps(vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout u
         cone);
     toward = lt2_luminance(e) * normalize(chosen_y - p);
     return e;
+}
+
+// the same with every candidate drawn by power (a point of no texels' triangle: a hit's, the reference's)
+vec3 lt2_bake_lamps(vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout uint h, out vec3 toward)
+{
+    return lt2_bake_lamps_near(LT2_BAKE_NO_TRIANGLE, p, origin, n, flat_n, cone, h, toward);
 }
 
 // (lane F's lt/lt2_direct.glsl: a sun whose disk is narrower than this is traced along its axis; a sun as wide as the

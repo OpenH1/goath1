@@ -221,9 +221,9 @@ void main()
         distance(corner[2], corner[0])) / float(r);
     vec2 cone = vec2(wide, 0.0);
 
-    // the still lamps and the suns' visibility
+    // the still lamps (their candidates half from the triangle's near lamps) and the suns' visibility
     vec3 toward;
-    vec3 lamps = lt2_bake_lamps(p, origin, n, flat_n, cone, h, toward);
+    vec3 lamps = lt2_bake_lamps_near(triangle, p, origin, n, flat_n, cone, h, toward);
     vec4 seen = lt2_bake_suns_seen(origin, lifted - p, flat_n, n, cone, h);
 
     // the gather: a cosine ray and a ray drawn from the sky's fills, the balance heuristic between them

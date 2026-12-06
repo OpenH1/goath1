@@ -186,8 +186,10 @@ plane starts on the smoothed origin, lane F's rule (lt/lt2_direct.glsl's
 lt2_receiver_lift); the others from the flat point. 11: the sky's light the
 sky tag's, as the lightmap tool lit the level (its dome and its wide fills,
 lt2_bake_list_suns), not the drawn sky map's. 12: the suns' rays end at the
-lightmap tool's reach (lt/lt2_common.glsl's LT2_SUN_TOOL_REACH) */
-#define LT2_BAKE_VERSION 12u
+lightmap tool's reach (lt/lt2_common.glsl's LT2_SUN_TOOL_REACH). 13: half
+the lamps' candidates from each triangle's near lamps (lt/lt2_bake_near.comp):
+the same light, far less noise where a lamp is near */
+#define LT2_BAKE_VERSION 13u
 /* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's) */
 #define LT2_BAKE_TEXEL_BYTES 96u
 /* the words of lt/lt2_bake_alpha.comp's scratch past a lattice of texels
@@ -231,6 +233,9 @@ triangles, lane D's still lights */
 #define LT2_BAKE_STILL_LIGHTS_MOST 1024
 #define LT2_BAKE_LAMPS_MOST (XGPU_VULKAN_LT_EMITTERS_MAXIMUM + LT2_BAKE_SELF_LIT_MOST + LT2_BAKE_STILL_LIGHTS_MOST)
 #define LT2_BAKE_LAMP_WORDS (LT2_BAKE_LAMPS_AT + LT2_BAKE_LAMPS_MOST * 18u)
+/* each structure triangle's near lamps' words, after the lamps' (lt/lt2_bake.glsl's LT2_BAKE_NEAR: past the alias
+table, so at most past LT2_BAKE_LAMP_WORDS) */
+#define LT2_BAKE_NEAR 32u
 /* the settings' defaults: the texels the lattice may take (the old store's
 2M: its density by the lightmap's texel, #1706), the samples a texel, the
 first slice and its bounds (texel samples a frame), the frame time the
@@ -362,6 +367,11 @@ static struct
 	count, hash, and what they were made from (the emitters' set's number,
 	lane D's still lights' hash, the suns' hash) */
 	uint32_t lamp_used, lamp_count;
+	/* the lamps' buffer's room for the triangles' near lamps (triangles),
+	and the near lamps wanted and made (each lamps' upload or lattice one
+	more wanted: lt2_bake_near makes them before the bake's next pass) */
+	uint32_t near_room;
+	uint64_t near_wanted, near_made;
 	/* (the lamps' parts as last made, for the log's "begun again": the
 	emitters' triangles and their set's number, the structure's self-lit
 	triangles, lane D's still lights, the list's suns and sky lights; and a
@@ -860,7 +870,8 @@ static uint64_t lt2_bake_inputs(void)
 
 /* the bake's own kernels */
 static const char *const lt2_bake_kernels[] = { "lt2_bake.comp", "lt2_bake_clear.comp", "lt2_bake_freeze.comp",
-	"lt2_bake_smooth.comp", "lt2_bake_stitch.comp", "lt2_bake_pack.comp", "lt2_bake_unpack.comp" };
+	"lt2_bake_smooth.comp", "lt2_bake_stitch.comp", "lt2_bake_pack.comp", "lt2_bake_unpack.comp",
+	"lt2_bake_near.comp" };
 
 /* the bake's kernels' code into the key: each one's SPIR-V as built in, or
 the kernels' folder's file of it where one is there (HALO_LT_SHADER_DIR's,
@@ -1587,6 +1598,20 @@ static int lt2_bake_round_end(uint32_t pass)
 	return 0;
 }
 
+/* each structure triangle's near lamps made for the lamps and the lattice
+as they are, where they are not yet (lt/lt2_bake_near.comp), before any
+pass samples with them: FALSE not made (no pass this frame) */
+static int lt2_bake_near(struct xgpu_vulkan_lt2_frame *frame)
+{
+	if (bake.near_made == bake.near_wanted)
+		return 1;
+	if (bake.near_room < bake.triangles || !lt2_bake_run(frame, "lt2_bake_near.comp", 0u, bake.triangles, 0u, 0u,
+		LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL + 1)))
+		return 0;
+	bake.near_made = bake.near_wanted;
+	return 1;
+}
+
 /* this frame's slice of the bake: passes of one sample a texel, the
 rounds' freezes at their starts, the smoothing at the end */
 static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
@@ -1597,6 +1622,8 @@ static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 	uint64_t nanoseconds;
 	int measured;
 
+	if (!lt2_bake_near(frame))
+		return;
 	/* (the slice from the GPU time it may take: its least budget, more
 	where the frame (the backend's GPU time a frame, less the bake's own)
 	leaves room under the frame's time; at the measured rate, the first
@@ -1683,7 +1710,9 @@ static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 				bake.save_pending = !bake.list_mode;
 				bake.ready = 1;
 				bake.list_mode = 0;
-				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: whole");
+				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: whole (%u texels, %u samples each, %u lamps; %.3f ms of "
+					"GPU time a million texel samples, about %.1f s in all)", work, bake.samples, bake.lamp_count,
+					bake.ms_per_million, bake.ms_per_million * (double)work * (double)bake.samples * 1.0e-9);
 				break;
 			}
 			/* (the rounds: four freezes, each round twice the last, each
@@ -1834,6 +1863,23 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 			bake.state = LT2_BAKE_NONE;
 			return;
 		}
+		bake.near_wanted++;
+	}
+	/* (the lamps' buffer's room for the triangles' near lamps, made again
+	for more triangles, a quarter more: its lamps written again) */
+	if (bake.near_room < bake.triangles)
+	{
+		uint32_t room = bake.triangles + bake.triangles / 4u;
+		struct xgpu_vulkan_buffer *lamps = xgpu_vulkan_lt2_buffer((LT2_BAKE_LAMP_WORDS + room * LT2_BAKE_NEAR) *
+			(uint32_t)sizeof(uint32_t));
+
+		if (!lamps)
+			return;
+		xgpu_vulkan_lt2_buffer_free(bake.lamps);
+		bake.lamps = lamps;
+		bake.near_room = room;
+		bake.lamps_uploaded = 0;
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 1, bake.lamps);
 	}
 	/* (the still objects, XGPU_VULKAN_INSTANCE_STILL: their set in the
 	key; those that came or went since the last frame baked again, a
@@ -1906,6 +1952,7 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 	{
 		xgpu_vulkan_buffer_write(bake.lamps, 0, lamp_words, bake.lamp_used * (uint32_t)sizeof(uint32_t), 0);
 		bake.lamps_uploaded = 1;
+		bake.near_wanted++;
 	}
 	/* (a reload's bake kernel drawn from now (the replay's rt_reload,
 	debug.agent_link's reload): the bake begun again with it, its key with
@@ -2070,6 +2117,7 @@ void xgpu_vulkan_lt2_bake_prepare(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_stitch.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_pack.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_unpack.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_near.comp");
 }
 
 /* (not yet in the contract's header: lane G's) one more each time a bake is
