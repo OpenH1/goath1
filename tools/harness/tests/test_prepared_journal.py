@@ -190,6 +190,9 @@ KEPT_ELSEWHERE = {
                           "objects draw their motion: the backend's own record, sent again as a record plays",
     'halo_motion_objects': "the backend's motion target bound (its own record); the objects' span, which their "
                            "variants are derived from, is struct draw_inputs' motion_objects",
+    'halo_motion_view_drawn': "the upscaled view drawn whole (temporal.upscaled, set by the upscale): frame "
+                              "generation's marker, a MOTION record of the backend's own, no draw's pipeline built "
+                              "from it",
     'halo_target_detail': "the size in pixels of the targets the game makes from then on (the water's ripples, the "
                           "motion sensor's): a target is made as the game asks for it, played back or not, and a "
                           "pipeline is built from its format and samples, never its size",
