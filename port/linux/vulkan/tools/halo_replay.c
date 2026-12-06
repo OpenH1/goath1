@@ -63,6 +63,10 @@ static int vulkan_initialize(int window, int width, int height)
 	memset(&options, 0, sizeof(options));
 	options.cache_path = cache && *cache ? cache : NULL;
 	options.validation = validation && atoi(validation);
+	/* (HALO_GPU, the game's display.gpu variable: a device's index or a part
+	of its name, else auto; a rig pins it to keep off a GPU its other work
+	holds, tools/rig/README.md) */
+	options.gpu = getenv("HALO_GPU");
 	/* (its frames' GPU times) */
 	options.statistics = 1;
 	if (!xgpu_vulkan_initialize(&options))
