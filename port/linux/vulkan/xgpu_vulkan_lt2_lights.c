@@ -347,7 +347,9 @@ static void lt2d_glows_place(const float eye[3])
 			scale2 += (t[0][axis] * t[0][axis] + t[1][axis] * t[1][axis] + t[2][axis] * t[2][axis]) / 3.0f;
 		glow = &lt2d.glows[lt2d.glow_count++];
 		glow->owner = kept->key[0];
-		glow->instance = job[14];
+		/* (a GLOW instance's: none a ray meets) */
+		glow->instance = job[15] == XGPU_VULKAN_RT_GLOW_ALL ? LT2_GLOW_UNMET : job[14];
+		glow->mesh = job[12];
 		for (axis = 0; axis < 3; axis++)
 		{
 			glow->power[axis] = kept->power[axis] * scale2;
@@ -599,7 +601,8 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 			int taken = 0, k;
 
 			for (k = 0; k < lt2_lights.lamp_owner_count; k++)
-				taken |= lt2_lights.lamp_owners[k] == glow->owner;
+				taken |= lt2_lights.lamp_owners[k] == glow->owner &&
+					(lt2_lights.lamp_meshes[k] == glow->mesh || lt2_lights.lamp_meshes[k] == LT2_GLOW_UNMET);
 			host_logf(HOST_LOG_INFO, "vulkan: lt2: glow %d: owner %u instance %u at (%.2f %.2f %.2f) power (%.3g %.3g "
 				"%.3g) area %.3g%s", index, glow->owner, glow->instance, (double)glow->middle[0],
 				(double)glow->middle[1], (double)glow->middle[2], (double)glow->power[0], (double)glow->power[1],

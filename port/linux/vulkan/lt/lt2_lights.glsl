@@ -51,9 +51,8 @@ struct Lt2LightMore
     uint owner;       // the instance its shadow rays leave out (its object's, a held weapon's holder's; 0 none)
     uint carrier;     // the instance it is on, left out by its shadow rays too (0 none)
     uint id;          // its id's hash (20 bits; the block's light alone: 0x80000 | its row)
-    uvec2 instances;  // an object's glow (LT2_LIGHT_FLAG_INSTANCES): its glowing instances, first to last (the
-                      // scene's instance ids, as a ray query and the vis name them), which its rays pass and it leaves
-                      // unlit; (1, 0) none
+    uint emitter;     // an object's glow (LT2_LIGHT_FLAG_INSTANCES): its glowing instance's id plus one (the scene's,
+                      // as a ray query and the vis name it), which its rays pass and it leaves unlit; 0 none
 };
 #define LT2_LIGHT_FLAG_FIRST_PERSON 1u
 #define LT2_LIGHT_FLAG_FLASHLIGHT 2u
@@ -64,8 +63,9 @@ struct Lt2LightMore
 #define LT2_LIGHT_FLAG_BLOCK_ONLY 64u
 #define LT2_LIGHT_FLAG_SKY 128u
 #define LT2_LIGHT_FLAG_LIGHTMAP 256u
-// (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_INSTANCES: an object's glow, whose texels 5's and 6's w are its glowing
-// instances' first and last ids, not its owners: its holder, a held weapon's owner, is lit by it and shadows it)
+// (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_INSTANCES: an object's glow named by its emitter, texel 5's w its
+// glowing instance's id plus one (0 none: its emitter one no ray meets), not its owner: its holder, a held weapon's
+// owner, is lit by it and shadows it, a vehicle's legs about its glowing ring shadow it. Its rays end at its middle)
 #define LT2_LIGHT_FLAG_INSTANCES 1024u
 
 // (xgpu_vulkan_lt2_lights_grid.h's)
@@ -121,10 +121,10 @@ Lt2LightMore lt2_light_more(uint row)
     m.owner = uint(t6.w);
     m.carrier = uint(t7.x);
     m.id = uint(t7.y);
-    m.instances = uvec2(1u, 0u);
+    m.emitter = 0u;
     if ((m.flags & LT2_LIGHT_FLAG_INSTANCES) != 0u)
     {
-        m.instances = uvec2(m.unlit, m.owner);
+        m.emitter = m.unlit;
         m.unlit = m.owner = 0u;
     }
     return m;
@@ -348,7 +348,7 @@ vec3 lt2_light_irradiance(Lt2Light light, vec3 p, vec3 n)
     none.owner = 0u;
     none.carrier = 0u;
     none.id = 0u;
-    none.instances = uvec2(1u, 0u);
+    none.emitter = 0u;
     light.extent.y = 0.0;
     return lt2_light_unshadowed(light, none, light.position.xyz, p, n, n);
 }

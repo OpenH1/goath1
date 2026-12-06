@@ -132,10 +132,11 @@ enum
 	                                XGPU_LT_LIGHT_GLOWING_EMITTER (lt/lt2_direct_classic.glsl) */
 	LT2_LIGHT_LIGHTMAP = 256,    /* the lightmap holds its light (a fixture's the tool baked, lit live; a glow
 	                                standing where the lightmap lights): none where the still light is anchored */
-	LT2_LIGHT_INSTANCES = 1024   /* an object's glow: texel 5's and 6's w its glowing instances' first and last
-	                                ids (the ray-traced scene's), which its shadow rays pass and it leaves unlit,
-	                                not its owner's (a held weapon's owner is its holder's, who is lit by it and
-	                                shadows it) */
+	LT2_LIGHT_INSTANCES = 1024   /* an object's glow named by its emitter: texel 5's w its glowing instance's id
+	                                plus one (the ray-traced scene's; 0 none, its emitters a GLOW instance's no
+	                                ray meets), which its shadow rays pass and it leaves unlit, not its owner's
+	                                whole (a held weapon's owner is its holder's, who is lit by it and shadows
+	                                it; a vehicle's legs are its owner's too); its rays end at its middle */
 };
 
 /* an object's self-illuminated triangle this frame (the light list's
@@ -153,13 +154,18 @@ struct lt2_lamp_in
 two late): its owner, its power (sum of L A k / pi), the light-weighted
 middle of its glowing triangles and that weight (sum of luminance(L) A),
 its glowing area */
+#define LT2_GLOW_UNMET 0xfffffffeu
 struct lt2_glow_in
 {
 	uint32_t owner;
 	float power[3], middle[3], weight, area;
 	/* its instance's id in the frame's ray-traced scene (as a ray query
-	names it: xgpu_vulkan_rt.c's built id); 0xffffffff not known */
+	names it: xgpu_vulkan_rt.c's built id); LT2_GLOW_UNMET an instance no ray
+	meets (a GLOW instance: it blocks no light); 0xffffffff not known */
 	uint32_t instance;
+	/* its mesh's id, the same from frame to frame (an instance's id is
+	this frame's): its light's identity with its owner */
+	uint32_t mesh;
 };
 /* the objects' glows taken as changing lights a frame, at most (the
 strongest at the view), and the least light (E / pi) a glow's reach goes
@@ -285,7 +291,7 @@ struct lt2_lights
 	place against a newcomer up to twice as strong at the eye, so that two
 	near equals do not trade the last place frame by frame (a light
 	switched on and off) */
-	uint32_t lamp_owners[LT2_LAMP_LIGHTS];
+	uint32_t lamp_owners[LT2_LAMP_LIGHTS], lamp_meshes[LT2_LAMP_LIGHTS];
 	int lamp_owner_count;
 	/* the whole grid uploaded (the image made again) */
 	int all_dirty;

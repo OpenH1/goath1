@@ -441,6 +441,8 @@ int main(void)
 		int found = -1;
 
 		memset(glows, 0, sizeof(glows));
+		/* (instances not known: one light its owner's, its lamps with it) */
+		glows[0].instance = glows[1].instance = 0xffffffffu;
 		glows[0].owner = 4u;
 		glows[0].power[0] = glows[0].power[1] = glows[0].power[2] = 0.5f;
 		glows[0].middle[0] = 3.0f;
@@ -477,11 +479,17 @@ int main(void)
 		CHECK(found >= 0 && lights.slots[found].used && lights.slots[found].id[0] == 4u &&
 			fabsf(lights.rows[LT2_LIGHT_ROW_CHANGING + found][0][0] - 3.0f) < 1.0e-5f &&
 			fabsf(lights.rows[LT2_LIGHT_ROW_CHANGING + found][1][0] - 0.5f) < 1.0e-6f);
-		/* (its glowing instances, not its owner, are what its rays pass and
-		it leaves unlit: a held weapon's owner is its holder's, whose body
-		must take its light and cast its shadow) */
+		/* (its emitter, not its owner, is what its rays pass and it leaves
+		unlit: a held weapon's owner is its holder's, whose body must take
+		its light and cast its shadow; a vehicle's legs about its glowing
+		ring are its owner's too) */
 		glows[0].instance = 7u;
 		lt2_lights_frame(&lights, &input);
+		found = -1;
+		for (index = 0; index < lights.top; index++)
+			if (lights.slots[index].used && lights.slots[index].id[0] == 4u)
+				found = index;
+		CHECK(found >= 0);
 		if (found >= 0)
 		{
 			const float (*t)[4] = lights.rows[LT2_LIGHT_ROW_CHANGING + found];
@@ -489,7 +497,29 @@ int main(void)
 
 			memcpy(&flags, &t[4][3], sizeof(flags));
 			CHECK((flags & LT2_LIGHT_INSTANCES) && !(flags & LT2_LIGHT_PROJECTILE));
-			CHECK(t[5][3] == 7.0f && t[6][3] == 7.0f);
+			CHECK(t[5][3] == 8.0f && t[6][3] == 0.0f);
+		}
+		/* (two emitters of one owner, two lights: each passes its own
+		alone; one no ray meets names none) */
+		glows[1] = glows[0];
+		glows[1].instance = LT2_GLOW_UNMET;
+		glows[1].mesh = 3u;
+		input.glow_count = 2;
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.lamps_taken == 2);
+		{
+			int named = 0, none = 0;
+
+			for (index = 0; index < lights.top; index++)
+			{
+				const float (*t)[4] = lights.rows[LT2_LIGHT_ROW_CHANGING + index];
+
+				if (!lights.slots[index].used || lights.slots[index].id[0] != 4u)
+					continue;
+				named += t[5][3] == 8.0f;
+				none += t[5][3] == 0.0f;
+			}
+			CHECK(named == 1 && none == 1);
 		}
 	}
 
