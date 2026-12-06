@@ -139,6 +139,46 @@ bool lt2_specular_lightmap_at(Lt2Vis v)
         uintBitsToFloat(table.words[at + 24u]) > 0.0;
 }
 
+// lane G's share of the still light the objects leave at the pixel (movers' a), resolved: lane G turns each pixel's
+// pattern of rays by its place in a 4 x 4 block (lt/lt2_movers_main.glsl), so a pixel's own share holds the dither's
+// grain, and the 4 x 4 block about it together the whole pattern's directions. The share here is the block's mean:
+// the 5 x 5 about the pixel, its outer ring at half weight (its corners a quarter), so that every place in the block
+// weighs alike, whichever pixel it is centred on, and the mean is not moved half a pixel. A neighbour is taken only on
+// the pixel's own surface, the tests of the readers' joint upsample (lt/lt2_light_read.glsl): the pixel's owner (no
+// shadow of the floor onto the object that casts it, nor its own onto the floor), its point on the pixel's plane
+// within 3 tolerances (1% of the distance), weighed by exp(-plane^2), and its normal within 0.9 (no shadow across a
+// crease). The share, not the light: a texture's detail is never blurred. No noise, no history: the same every frame.
+// Not where lane G draws a debug view, nor with HALO_LT2_MOVERS_SKIP's 4 (the raw share, to compare)
+float lt2_movers_resolved(ivec2 pixel, float raw)
+{
+    uvec4 lane = pass.lane[LT2_LANE_MOVERS];
+    uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
+    if (lane.z != 0u || (lane.w & 4u) != 0u || (words.y & LT2_INPUT_PRESENT) == 0u)
+        return raw;
+    vec3 eye = pass.camera[0].xyz, n = lt2_unfold(unpackSnorm2x16(words.x));
+    float distance = uintBitsToFloat(words.z), tolerance = 0.01 * distance + 1.0e-4;
+    vec3 p = eye + lt2_pixel_ray(pixel, words.w) * distance;
+    float sum = 0.0, weight = 0.0;
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++)
+        {
+            ivec2 q = pixel + ivec2(x, y);
+            if (any(lessThan(q, pass.rectangle.xy)) || any(greaterThanEqual(q, pass.rectangle.zw)))
+                continue;
+            uvec4 w = lt2_fetch_uint(LT2_IMAGE_INPUTS, q);
+            if ((w.y & LT2_INPUT_PRESENT) == 0u || w.w != words.w ||
+                dot(lt2_unfold(unpackSnorm2x16(w.x)), n) < 0.9)
+                continue;
+            float plane = abs(dot(eye + lt2_pixel_ray(q, w.w) * uintBitsToFloat(w.z) - p, n)) / tolerance;
+            if (plane > 3.0)
+                continue;
+            float k = (abs(x) == 2 ? 0.5 : 1.0) * (abs(y) == 2 ? 0.5 : 1.0) * exp(-plane * plane);
+            sum += k * clamp(lt2_fetch(LT2_IMAGE_MOVERS, q).a, 0.0, 1.0);
+            weight += k;
+        }
+    return weight > 0.0 ? sum / weight : raw;
+}
+
 void main()
 {
     ivec2 pixel;
@@ -165,6 +205,7 @@ void main()
     Lt2Vis v = lt2_vis_read(pixel);
     vec4 still = lt2_fetch(LT2_IMAGE_STILL, pixel), direct = lt2_fetch(LT2_IMAGE_DIRECT, pixel);
     vec4 movers = lt2_fetch(LT2_IMAGE_MOVERS, pixel), reflected = lt2_fetch(LT2_IMAGE_REFLECT, pixel);
+    movers.a = lt2_movers_resolved(pixel, movers.a);
     vec3 diffuse = direct.rgb;
     // (a pixel with no triangle found but a surface the pre-pass drew is an object's: lane G's grid lights it, as
     // lane B's vis misses some scenery placements, docs/lt2-findings.md)
