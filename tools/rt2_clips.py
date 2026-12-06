@@ -246,6 +246,26 @@ MOMENTS = {
          (40, "debug_camera_set off")] + [(t, f"unit_set_desired_flashlight_state {PLAYER} 1") for t in (41, 42)],
         "40.5 aim=70.7,8.5",
         "a50's second boulder at night with black facets, at the flashlight's edge and past it, a held view"),
+    # (a50 at night, a Shade (vehicles\c gun turret) placed on the cliff where the a50_rock report stood, a grunt put in
+    # its seat (debug_object_place's "seat": the Shade's CT-driver), which raises its pod; the ring between the pod and
+    # the legs ("beam tendril", drawn adding, its vertices blended between the body and the turret) glows cyan. A held
+    # camera beside it, low, on the ring and the legs. a50_shade_empty: the same Shade with no gunner, its pod low and
+    # the ring squashed under it, hidden)
+    "a50_shade_manned": (
+        "levels\\a50\\a50", 42, 44,
+        [(38, "ai_erase_all"), (38.5, "object_cannot_take_damage (players)"),
+         (39, 'debug_object_place "vehicles\\c gun turret\\c gun turret 20.5 -27.7 89.6 90"'),
+         (39.2, 'debug_object_place "characters\\grunt\\grunt seat CT-driver"'),
+         (39.5, cam(17.4, -27.7, 89.9, 0, -10))],
+        "",
+        "a50 at night: a grunt in a Shade, its pod raised, the cyan ring between the pod and the legs, a held camera"),
+    "a50_shade_empty": (
+        "levels\\a50\\a50", 42, 44,
+        [(38, "ai_erase_all"), (38.5, "object_cannot_take_damage (players)"),
+         (39, 'debug_object_place "vehicles\\c gun turret\\c gun turret 20.5 -27.7 89.6 90"'),
+         (39.5, cam(17.4, -27.7, 89.9, 0, -10))],
+        "",
+        "a50 at night: an empty Shade, its pod low and its ring hidden under it, a held camera"),
     "a10_cryo": (
         "levels\\a10\\a10", 12, 24,
         [(11.5, cam(-52.0, 0.0, 0.6, 180, -12)),
