@@ -21,8 +21,8 @@ truth export's lights.json, so the two agree at a tick):
   pass and the enhanced flashlight have it); left = forward x up.
 - emitter: the middle of what emits, the position but for a first-person
   flashlight, whose gel is projected from behind the eye
-  (first_person_weapon_center_flashlight) and whose lamp is on the weapon in
-  hand (first_person_weapon_flashlight_lamp): E1's disk, its shadows' origin.
+  (first_person_weapon_center_flashlight) and whose lamp is its helmet light
+  (first_person_weapon_flashlight_lamp): E1's disk, its shadows' origin.
 - emitter_radius: what is seen to glow there (lt_lights_inputs.h's
   visible_radius): a projectile's light its projectile's bounding sphere,
   an effect's light the spread of its effect's glowing particles and

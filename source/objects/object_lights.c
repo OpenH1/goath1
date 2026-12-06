@@ -3548,6 +3548,36 @@ void lights_prepare_for_object_static(
 	return;
 }
 
+/* port (render-only, read only): the marker on an object's model its
+first-person flashlight is attached at (its tag's attachment: the cyborg's
+helmet light, where the third-person view and the other players see it);
+NULL none */
+char const *object_port_flashlight_marker(
+	long object_index)
+{
+	struct object_datum *object = object_try_and_get(object_index);
+	struct object_definition *definition;
+	short index;
+
+	if (!object)
+		return NULL;
+	definition = object_definition_get(object->definition_index);
+	for (index = 0; index < definition->object.attachments.count; index++)
+	{
+		struct object_attachment_definition *attachment = TAG_BLOCK_GET_ELEMENT(
+			&definition->object.attachments, index, struct object_attachment_definition);
+
+		if (attachment->type.group_tag == LIGHT_DEFINITION_TAG && attachment->type.index != NONE &&
+			TEST_FLAG(light_definition_get(attachment->type.index)->flags,
+				_light_definition_is_first_person_flashlight_bit))
+		{
+			return attachment->marker_name;
+		}
+	}
+
+	return NULL;
+}
+
 /* port (render-only, read only: #1699): whether a light's colour and power
 can change only with its object, never on their own: attached to an object
 (not an unattached light fading by its transition, parent_light_index its
