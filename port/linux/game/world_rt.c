@@ -1571,6 +1571,13 @@ static void world_rt_glows_add(struct world_rt_definition const *definition, lon
 		struct world_rt_source_map maps[4];
 		struct world_ao_instance *instance;
 
+		if (definition->definition >= 0 && strstr(world_rt_source_name(definition->definition), "field_generator") &&
+			world_rt.frame % 300 == 0)
+			platform_log("world rt: STG generator %08lx glow %ld: node %d of %d, region %d, shaded %d, destroyed %x, "
+				"permutation %d, glows %ld", (unsigned long)object_id, index, (int)mesh->node, (int)node_count,
+				(int)mesh->region, shaded, shaded ? (unsigned)shading.destroyed : 0u,
+				shaded && mesh->region >= 0 && mesh->region < 8 ? (int)shading.permutations[mesh->region] : -1,
+				world_rt.glow_count);
 		if (mesh->node >= node_count || world_rt.glow_count >= WORLD_RT_GLOWS)
 			continue;
 		if (shaded && mesh->region >= 0 && mesh->region < 8 &&
@@ -2602,6 +2609,10 @@ void world_rt_frame(unsigned long frame)
 		takes each glowing object as a light of its own, a needler's in its
 		holder's hand lighting the ground about it (xgpu_vulkan_rt.c's
 		xgpu_vulkan_rt_glowing), its holder left unlit by it (its owner) */
+		if (definition->glow_count > 0 && strstr(world_rt_source_name(object->definition), "field_generator") &&
+			world_rt.frame % 300 == 0)
+			platform_log("world rt: STG generator %08lx: kind %u, shadowless %d, fixture lit %d, pass %d",
+				(unsigned long)object->id, kind, (int)object->shadowless, fixture_lit, lt_lights_pass_on());
 		if (definition->glow_count > 0 && !object->shadowless && !fixture_lit &&
 			lt_lights_pass_on())
 			world_rt_glows_add(definition, object->id, owner, node_count, &count);
