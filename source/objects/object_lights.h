@@ -58,6 +58,12 @@ void light_port_follow_object(long light_index);
 (attached, no function or change colour drives them), and that object
 (render-only, read only) */
 boolean light_port_constant(long light_index, long *object_index);
+/* port: the rasterizer light the game would submit for a constant light,
+in view or not, and its enhanced lights' flags and cone (render-only, read
+only: port/linux/game/lt_lights.c's still survey) */
+struct rasterizer_light_submit_parameters;
+boolean light_port_still_submit(long light_index, struct rasterizer_light_submit_parameters *parameters, long *flags,
+	real *cone_scale, real *cone_offset);
 void lights_disconnect_from_structure_bsp(
 	void);
 void lights_reconnect_to_structure_bsp(

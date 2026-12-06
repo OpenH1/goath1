@@ -753,8 +753,10 @@ int lt_lights_build_lamps(struct lt_inputs const *in, struct lt_input_lamp const
 A frame's LT_INPUTS record (its header, lights and lamps) and the LT_LIGHTS
 table the game sent with it: the table built again by this code, the level's
 light sources' triangles (lt_emitters.c's, kind XGPU_LT_LIGHT_EMITTER: a
-share of its set each frame, not built here) taken from the recorded table
-in their place, after the lights. The count, or -1 where the inputs are not
+share of its set each frame, not built here) and the BSP's still lights'
+share (lt_lights.c's still survey: XGPU_LT_LIGHT_STILL_SET and the records
+flagged XGPU_LT_LIGHT_SURVEYED after it) taken from the recorded table in
+their place, after the lights. The count, or -1 where the inputs are not
 this layout's */
 __attribute__((visibility("default"))) int lt_lights_unit_version = LT_INPUTS_VERSION;
 
@@ -777,7 +779,8 @@ __attribute__((visibility("default"))) int lt_lights_unit_build(void const *reco
 	count = lt_lights_build_list(in, lights, out);
 	for (index = 0; index < recorded_count && count < XGPU_STREAM_LT_LIGHTS_MAXIMUM; index++)
 	{
-		if (recorded[index].kind == XGPU_LT_LIGHT_EMITTER)
+		if (recorded[index].kind == XGPU_LT_LIGHT_EMITTER || recorded[index].kind == XGPU_LT_LIGHT_STILL_SET ||
+			(recorded[index].flags & XGPU_LT_LIGHT_SURVEYED))
 			out[count++] = recorded[index];
 	}
 	return lt_lights_build_lamps(in, lamps, out, count, XGPU_STREAM_LT_LIGHTS_MAXIMUM);

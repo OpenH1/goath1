@@ -184,6 +184,14 @@ struct lt2_lights_input
 	const float *falloff;
 	float camera[3];
 	int cut, emitters_new;
+	/* the BSP's still lights, every one whatever is in view
+	(xgpu_vulkan_lt_still_set: count of them, NULL while the set is not
+	whole), the set's number (counted up each time one is whole), and
+	whether the stream sends such a set (a
+	recording made before it does not: the list's still lights are then
+	taken as they are drawn) */
+	const struct xgpu_stream_lt_light *still_set;
+	int still_set_count, still_set_version, still_set_sent;
 	/* a gel cube's scene texture slot found (its cube map made): the light
 	waits for it, dark */
 	int (*gel_found)(void *context, uint32_t texture);
@@ -234,6 +242,8 @@ struct lt2_lights
 	int origin[3], origin_set;
 	uint32_t serial, list_frame;
 	int list_seen;
+	/* the BSP's still set's number the still set was last made from */
+	int still_set_version;
 	/* the last list's still lights not in the set yet for want of their gel
 	(its texture not in the scene yet): the bake waits for them
 	(xgpu_vulkan_lt2_lights_still_whole) */
