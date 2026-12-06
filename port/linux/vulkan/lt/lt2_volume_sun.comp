@@ -152,7 +152,10 @@ vec3 volume_sun(ivec2 pixel, float seen)
     open = max(open, vec3(1.0e-6));
     vec3 d = normalize(sun.axis.xyz);
     float reach = LT2_SUN_AIR_REACH;
-    vec3 relative = 0.25 * power * max(1.0 + 3.0 * own.mode.z * dot(d, unit), 0.0) / open;
+    // (as the luminances' ratio, lane V's lt2_volume_light: each channel of the visibility weighed by the sun's
+    // power's share of its luminance, so that the difference is the cells' scalar's own)
+    vec3 relative = 0.25 * vec3(0.2126, 0.7152, 0.0722) * power * max(1.0 + 3.0 * own.mode.z * dot(d, unit), 0.0) /
+        max(lt2_luminance(open), 1.0e-6);
     float share = fog_eye_share(fog, eye, own.mode.y);
     vec3 atmospheric = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w);
     // (where in its last halving an edge is put: interleaved gradient noise, Jimenez 2014, the same every frame)
@@ -191,7 +194,7 @@ vec3 volume_sun(ivec2 pixel, float seen)
                 volume_sun_span(eye, ray, unit, seen, t + 0.5, t + 1.0, middle, end, o, near, far, d, reach);
             start = end;
             start_at = s + 1;
-            difference = relative * (pixel_light - volume_sun_cells(base.xy, f.xy, s));
+            difference = vec3(dot(relative, pixel_light - volume_sun_cells(base.xy, f.xy, s)));
         }
         before = after;
         after = next;

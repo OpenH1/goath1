@@ -11,7 +11,7 @@
 // in the sky's light (the tags' colours track their maps' light). The lit air keeps that medium and that colour, its
 // transmittance exactly Halo's, and only modulates each step's in-scattered light by the light at its place over the
 // open air's:
-//   S = sum over steps of (A ds_a + P ds_p) x L(x) / L_open
+//   S = sum over steps of (A ds_a + P ds_p) x lum(L(x)) / lum(L_open)
 // (ds the change of each fog's share, lt/fog.glsl's fog_shares, along the step; A, P the fogs' colours). L(x) is the
 // light in the air at the cell, lane D's (lt/lt2_lights_air.comp: the suns through their shadows, deterministic rays
 // from points spread through the cell; the still light from lane G's probes; the changing lights near it), as E(n) = e0 + e1 . n: e0 the light's
@@ -27,6 +27,9 @@
 // the canyon's far fog in the moon's shadow dark). Averaged over where one looks the phase is isotropic, so open,
 // unshadowed air shows exactly Halo's colour; air in a shadow keeps the still light's share (the haze under a canopy,
 // in a doorway's shadow, darker), the air the sun reaches through a gap the shaft; a lamp lights the haze about it.
+// The ratio is of the lights' luminances, a scalar: the fog keeps Halo's colour (its tag's), the trace and the lights
+// scale it, as lt2 takes Classic's colours and the trace's visibility. Per channel, a lamp-lit interior's fog took the
+// lamps' hue over the open air's (c10's facility's blue fog green against the sky tag's blue dome).
 // Where the frame has no light (no sun and a black sky), or lane D's air is off, L / L_open is 1: Halo's fog as drawn.
 //
 // The grid, the old one's: XGPU_LT_GRID_WIDTH x HEIGHT columns over the window, DEPTH slices of view distance
