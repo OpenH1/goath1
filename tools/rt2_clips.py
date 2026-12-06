@@ -294,7 +294,7 @@ MOMENTS = {
          (7, cam(-21.0, -80.0, -81.6, 90, -6)), (8, cam(-9.0, -80.0, -81.6, 90, -6, 10))],
         "",
         "d20's Covenant ship: a lamp-lit hall's polished floor at a low angle, the camera moving slowly sideways"),
-    # (c20's Library, BSP 0: levels\\b30\\shaders\\metal plate floor at z -4.6 about (0, -43))
+    # (c20's Library, BSP 0: levels\\b30\\shaders\\metal plate floor at z -4.6: a corridor by its lamps about (-30, -44))
     "c20_floor": (
         "levels\\c20\\c20", 6, 16,
         [(2, "ai_erase_all"), (3, "switch_bsp 0"),
