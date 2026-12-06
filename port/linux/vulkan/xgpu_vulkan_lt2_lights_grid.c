@@ -272,10 +272,11 @@ static void lt2_from_record(const struct xgpu_stream_lt_light *light, int gel, f
 		gel_code = (float)gel;
 		gel_width = light->gel_width;
 	}
-	else if (light->gel_slot >= 0 && light->gel_slot < XGPU_LT_GEL_TEXTURE &&
-		(light->gel_width > 0.0f || cookie_width > 0.0f))
+	else if (((light->gel_slot >= 0 && light->gel_slot < XGPU_LT_GEL_TEXTURE) ||
+		(light->flags & XGPU_LT_LIGHT_FLASHLIGHT)) && (light->gel_width > 0.0f || cookie_width > 0.0f))
 	{
-		/* (the flashlight table's slot: the one cookie, di.glsl's t5.y >= 0,
+		/* (the flashlight table's slot, or a flashlight whose gel cube is not
+		there: the one cookie, di.glsl's t5.y >= 0,
 		as wide as the cells' cookie is made (d3d8_device.c's
 		halo_dynamic_lights_gel): the list's records carry no width, so the
 		cookie went unread and the flashlight lit without its gel's rings) */
@@ -852,6 +853,9 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 				continue;
 			if (r->gel_slot >= XGPU_LT_GEL_TEXTURE)
 				gel = lt2_gel(lights, input, (uint32_t)(r->gel_slot - XGPU_LT_GEL_TEXTURE));
+			/* (the flashlight's gel cube not there yet: its cookie meanwhile) */
+			if (gel < 0 && (r->flags & XGPU_LT_LIGHT_FLASHLIGHT))
+				gel = 0;
 			if (gel < 0)
 				continue;
 			lt2_from_record(r, gel, input->cookie_width, 0u, light->t);

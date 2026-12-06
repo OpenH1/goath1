@@ -289,7 +289,8 @@ enum
 	LT2_BUFFER_OWN_MOVERS = 12,  /* 2 */
 	LT2_BUFFER_OWN_REFLECT = 14, /* 2 */
 	LT2_BUFFER_OWN_EFFECTS = 16, /* 4 */
-	LT2_BUFFERS = 20
+	LT2_BUFFER_EXPOSURE = 20,    /* the frame lane's, kept: the eye's exposure (lt/lt2_final.comp) */
+	LT2_BUFFERS = 21
 };
 /* a written slot in a dispatch's list: an image's slot, or a buffer's by
 LT2_WRITES_BUFFER(slot) */

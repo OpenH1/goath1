@@ -622,6 +622,32 @@ int main(void)
 		CHECK(lights.still_count == 3 && !still_has(set[0].id) && still_has(set[3].id) && !still_has(list_id_2002));
 	}
 
+	/* the view's flashlight lit through its gel cube itself where the scene
+	has it (its rings whole), its cookie while the cube is not there yet */
+	{
+		int k, cookie = 0, cube = 0;
+
+		record(0, XGPU_LT_LIGHT_SPOT, 0, 0, 0, 20)->flags = XGPU_LT_LIGHT_FLASHLIGHT;
+		list[0].cone_outer = 0.8f;
+		list[0].cone_inner = 0.9f;
+		list[0].gel_slot = XGPU_LT_GEL_TEXTURE + 99;
+		list[0].gel_width = 0.6f;
+		list[0].id[0] = 78u;
+		bits[0] = SCENE_LIGHT_NEW;
+		row_of(0, &list[0]);
+		input_make(&input, 1, 1, 35);
+		lt2_lights_frame(&lights, &input);
+		for (k = 0; k < (int)lights.changing; k++)
+			cookie |= lights.rows[LT2_LIGHT_ROW_CHANGING + k][3][1] == -1.0f;
+		CHECK(cookie);
+		list[0].gel_slot = XGPU_LT_GEL_TEXTURE + 6;
+		input_make(&input, 1, 1, 36);
+		lt2_lights_frame(&lights, &input);
+		for (k = 0; k < (int)lights.changing; k++)
+			cube |= lights.rows[LT2_LIGHT_ROW_CHANGING + k][3][1] > 0.0f;
+		CHECK(cube);
+	}
+
 	if (failures)
 		printf("%d failures\n", failures);
 	else

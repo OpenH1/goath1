@@ -28,6 +28,8 @@
 // draw: it shades the world, but the first-person weapon's points are where its own projection puts them, about the eye
 // and so inside that body, whose every ray would meet it; lt2_direct.glsl's LT2_MASK_PLAYER, the same rule)
 #define LT2_REFERENCE_PLAYER 0x08u
+// (xgpu_stream.h's first-person weapon and hands: lt2_direct.glsl's LT2_MASK_FIRST_PERSON)
+#define LT2_REFERENCE_FIRST_PERSON 0x04u
 uint lt2_reference_mask = 0xFFu;
 #include "lt2_still.glsl"
 #include "lt2_bake.glsl"
@@ -197,8 +199,11 @@ void main()
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + ivec2(pass.size.x, 0), vec4(0.0, 0.0, 0.0, 1.0));
         return;
     }
-    if (lt2_first_person(owner))
-        lt2_reference_mask = 0xFFu & ~LT2_REFERENCE_PLAYER;
+    // (the first-person weapon is drawn where its own projection puts it, about the eye: it is in the world only for
+    // its own pixels, as lt2's rays have it (lt2_direct.glsl's LT2_MASK_SHADOW and LT2_MASK_SUN leave it out). Its
+    // model in every world ray stood between the flashlight's lamp, beside the eye, and all it lit: c20's Library
+    // wall had a hundredth of lt2's flashlight light)
+    lt2_reference_mask = lt2_first_person(owner) ? 0xFFu & ~LT2_REFERENCE_PLAYER : 0xFFu & ~LT2_REFERENCE_FIRST_PERSON;
     uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x52454631u)).x;
     int bounces = max(int(own.seed.y), 1);
     vec3 view = normalize(pass.camera[0].xyz - p);

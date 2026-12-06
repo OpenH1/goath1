@@ -91,6 +91,10 @@ static struct
 	struct xgpu_vulkan_image *blank_float, *blank_uint;
 	struct xgpu_vulkan_buffer *blank_buffer;
 	struct xgpu_vulkan_image *final;
+	/* the eye's exposure and its meter, kept from frame to frame
+	(lt/lt2_final.comp's LT2_BUFFER_EXPOSURE); the frames drawn, its parity */
+	struct xgpu_vulkan_buffer *exposure;
+	unsigned exposure_frames;
 	int said_none, said_drawn, said_full;
 	/* the kept sets (lt2_set): each its key, its last submission, and the
 	scene's and the effects' structures' addresses it was written with */
@@ -1290,6 +1294,10 @@ void xgpu_vulkan_lt2_fill(struct xgpu_vulkan_lt2_frame *frame, int buffer_slot, 
 	lt2.vkCmdFillBuffer(commands, xgpu_vulkan_buffer_handle(buffer), offset, size ? size : VK_WHOLE_SIZE, value);
 }
 
+/* the eye's exposure buffer (lt/lt2_final.comp's LT2_EXPOSURE_BINS: 2
+parities x 64 bins x 2 words, then the exposure) */
+#define LT2_EXPOSURE_BYTES ((2u * 64u * 2u + 4u) * 4u)
+
 /* ---------- the frame */
 
 void xgpu_vulkan_lt2_prepare(void)
@@ -1601,6 +1609,17 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		return 0;
 	internal.images[LT2_IMAGE_FINAL] = lt2.final;
 	written = LT2_IMAGE_FINAL;
+	/* (the eye's exposure: 64 bins of two words for each parity, then the
+	exposure, zero at first: lt/lt2_final.comp) */
+	if (!lt2.exposure)
+	{
+		lt2.exposure = xgpu_vulkan_lt2_buffer(LT2_EXPOSURE_BYTES);
+		if (!lt2.exposure)
+			return 0;
+		internal.buffers[LT2_BUFFER_EXPOSURE] = lt2.exposure;
+		xgpu_vulkan_lt2_fill(&frame, LT2_BUFFER_EXPOSURE, 0, LT2_EXPOSURE_BYTES, 0u);
+	}
+	internal.buffers[LT2_BUFFER_EXPOSURE] = lt2.exposure;
 	{
 		struct xgpu_vulkan_image *suns = frame.scale > 1 ? xgpu_vulkan_lt2_direct_suns_full(&frame) : NULL;
 		struct xgpu_vulkan_image *mirrors = frame.scale > 1 ? internal.images[LT2_IMAGE_OWN_REFLECT + 3] : NULL;
@@ -1630,8 +1649,13 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		memcpy(own.full_corners, pass->corners, sizeof(own.full_corners));
 		own.read[0] = frame.scale;
 		own.read[1] = (mirrors ? 1 : 0) | (suns ? 2 : 0) | (air ? 4 : 0);
-		if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_final.comp", groups, &own, sizeof(own), &written, 1))
-			return 0;
+		own.read[2] = (int32_t)(lt2.exposure_frames++ & 1u);
+		{
+			int writes[2] = { LT2_IMAGE_FINAL, LT2_WRITES_BUFFER(LT2_BUFFER_EXPOSURE) };
+
+			if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_final.comp", groups, &own, sizeof(own), writes, 2))
+				return 0;
+		}
 		lt2.light_read.light = lt2.final;
 		lt2.light_read.reads[0] = internal.images[LT2_IMAGE_INPUTS];
 		lt2.light_read.reads[1] = internal.images[LT2_IMAGE_GUIDES];
