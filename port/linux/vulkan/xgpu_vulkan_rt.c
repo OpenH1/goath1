@@ -332,13 +332,16 @@ struct rt_mesh
 	uint32_t emitter_material_count, emitter_ranks;
 };
 
-/* a skinned object (its key's): its mesh, its structure (refit from the
-second time it is skinned), where its skinned positions are in the
-skinning's output (RT_NO_OUT: none yet), its nodes' frames as last given
-(their count) and whether they are yet to be skinned, and the skinning
-transforms it was last skinned in (not skinned again while it holds them:
-a biped standing still while it moves about). Kept while the instances
-name it (xgpu_vulkan_rt_instances) */
+/* a skinned object's mesh (its key's and mesh's: an object's model, and
+each of its glows whose vertices blend, world_rt.c's world_rt_definition_
+glows): its structure (refit from the second time it is skinned), where its
+skinned positions are in the skinning's output (RT_NO_OUT: none yet), its
+nodes' frames as last given (their count) and whether they are yet to be
+skinned, the skinning transforms it was last skinned in (not skinned again
+while it holds them: a biped standing still while it moves about), and how
+many times it was skinned (its pose's stamp: lt2's glow sums,
+xgpu_vulkan_rt_glowing). Kept while the instances name it
+(xgpu_vulkan_rt_instances) */
 #define RT_NO_OUT 0xFFFFFFFFu
 struct rt_skinned
 {
@@ -352,7 +355,7 @@ struct rt_skinned
 	float frames[XGPU_WORLD_RT_POSE_NODES][3][4];
 	uint32_t frame_count;
 	float last[XGPU_WORLD_RT_POSE_NODES][3][4];
-	uint32_t node_count;
+	uint32_t node_count, posed;
 };
 
 struct rt_scene
@@ -705,7 +708,7 @@ static struct
 /* ---------- memory */
 
 static void rt_skinned_release(uint32_t index);
-static struct rt_skinned *rt_skinned_find(uint32_t key);
+static struct rt_skinned *rt_skinned_find(uint32_t key, uint32_t mesh_id);
 static void rt_omm_free(struct rt_mesh *mesh);
 static void rt_emitters_gpu_again(void);
 static void rt_store_forget(void);
@@ -3052,9 +3055,10 @@ static const struct rt_mesh *rt_emitters_mesh(const struct xgpu_world_ao_instanc
 	mesh = rt.meshes[given->mesh];
 	if (!mesh || !mesh->indexed)
 		return NULL;
-	/* (an object's additive parts: a rigid mesh, its glows' alone) */
+	/* (an object's additive parts: its glows' alone, a skinned one's
+	posed with its object, its pad its key) */
 	if (given->kind == XGPU_WORLD_AO_INSTANCE_GLOW)
-		return mesh->skinned ? NULL : mesh;
+		return !mesh->skinned || given->pad ? mesh : NULL;
 	if (mesh->skinned)
 		return given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT && given->pad ? mesh : NULL;
 	return given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT && (given->pad & XGPU_WORLD_AO_INSTANCE_OWN_LIGHT) ? NULL : mesh;
@@ -4203,10 +4207,9 @@ static void rt_emitter_slot_words(uint32_t *words)
 		its instance's space; not yet skinned, not built: no light) */
 		if (rt.meshes[given->mesh]->skinned)
 		{
-			const struct rt_skinned *object = rt_skinned_find(given->pad);
+			const struct rt_skinned *object = rt_skinned_find(given->pad, given->mesh);
 
-			if (object && object->mesh == given->mesh && object->built && object->out_at != RT_NO_OUT &&
-				rt.outs.buffer)
+			if (object && object->built && object->out_at != RT_NO_OUT && rt.outs.buffer)
 				words[(uint32_t)slot * RT_EMITTER_SLOT_WORDS + 13u] = object->out_at;
 			else
 				words[(uint32_t)slot * RT_EMITTER_SLOT_WORDS + 12u] = RT_NOT_BUILT;
@@ -4229,17 +4232,24 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 		uint32_t job[XGPU_VULKAN_RT_GLOW_JOB_WORDS], first, number, entry;
 		float d2 = 0.0f;
 
+		const struct rt_skinned *posed = NULL;
+
 		/* (a rigid object's, a held weapon's or the body seen from in first
-		person, one casting no shadow, or a GLOW instance, built this frame;
-		not a light fixture lit live, whose light is its own (rt_emitters_mesh's
-		rule); not a skinned one, whose corners are the skinning's output, nor
-		the first-person weapon, which is its view's alone: its object, held,
-		is in the world too) */
+		person, one casting no shadow, or a GLOW instance, built this frame,
+		a blended glow's skinned (its corners the skinning's output, its
+		instance's space); not a light fixture lit live, whose light is its
+		own (rt_emitters_mesh's rule); not a skinned object's model, nor the
+		first-person weapon, which is its view's alone: its object, held, is
+		in the world too) */
 		if (given->kind != XGPU_WORLD_AO_INSTANCE_OBJECT && given->kind != XGPU_WORLD_AO_INSTANCE_PLAYER &&
 			given->kind != XGPU_WORLD_AO_INSTANCE_SHADOWLESS && given->kind != XGPU_WORLD_AO_INSTANCE_GLOW)
 			continue;
 		if (given->mesh >= XGPU_STREAM_WORLD_AO_MESHES || !(mesh = rt.meshes[given->mesh]) || !mesh->indexed ||
-			mesh->skinned || rt.built_of[index] == RT_NOT_BUILT)
+			rt.built_of[index] == RT_NOT_BUILT)
+			continue;
+		if (mesh->skinned && (given->kind != XGPU_WORLD_AO_INSTANCE_GLOW || !given->pad ||
+			!(posed = rt_skinned_find(given->pad, given->mesh)) || !posed->built || posed->out_at == RT_NO_OUT ||
+			!rt.outs.buffer))
 			continue;
 		if (given->kind != XGPU_WORLD_AO_INSTANCE_GLOW && (given->pad & XGPU_WORLD_AO_INSTANCE_OWN_LIGHT))
 			continue;
@@ -4251,6 +4261,12 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 		for (k = 0; k < 3; k++)
 			d2 += (given->transform[k][3] - eye[k]) * (given->transform[k][3] - eye[k]);
 		job[18] = 0xFFFFFFFFu;
+		/* (a skinned one's posed corners and pose's stamp) */
+		if (posed)
+		{
+			job[19] = posed->out_at + 1u;
+			job[20] = posed->posed;
+		}
 		if (given->kind == XGPU_WORLD_AO_INSTANCE_GLOW)
 		{
 			uint32_t other;
@@ -4258,14 +4274,19 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 			if (!rt.glow_count[index])
 				continue;
 			job[15] = XGPU_VULKAN_RT_GLOW_ALL;
-			/* (its carrier: its object's instance a ray meets on the node it
-			rides, the same owner's at the same transform; a needler's
-			crystals' its gun's) */
-			for (other = 0; other < rt.given_count; other++)
+			/* (its carrier: its object's rigid instance a ray meets on the node
+			it rides, the same owner's at the same transform; a needler's
+			crystals' its gun's. None of a skinned model, whose one instance
+			is all of it: a Shade's ring's light passing its legs and pod
+			lit the floor under an empty Shade; nor of a blended glow, which
+			rides no one part) */
+			for (other = 0; other < rt.given_count && !posed; other++)
 			{
 				const struct xgpu_world_ao_instance *part = &rt.given[other];
 
 				if (part->owner == given->owner && part != given && rt.built_of[other] != RT_NOT_BUILT &&
+					part->mesh < XGPU_STREAM_WORLD_AO_MESHES && rt.meshes[part->mesh] &&
+					!rt.meshes[part->mesh]->skinned &&
 					(part->kind == XGPU_WORLD_AO_INSTANCE_OBJECT || part->kind == XGPU_WORLD_AO_INSTANCE_PLAYER ||
 						part->kind == XGPU_WORLD_AO_INSTANCE_SHADOWLESS) &&
 					!memcmp(part->transform, given->transform, sizeof(given->transform)))
@@ -4904,37 +4925,30 @@ static void rt_skinned_release(uint32_t index)
 	rt.skinned[index] = rt.skinned[--rt.skinned_count];
 }
 
-/* the skinned object of a key (NULL none) */
-static struct rt_skinned *rt_skinned_find(uint32_t key)
+/* the skinned object of a key's mesh (NULL none) */
+static struct rt_skinned *rt_skinned_find(uint32_t key, uint32_t mesh_id)
 {
 	uint32_t index;
 
 	for (index = 0; index < rt.skinned_count; index++)
 	{
-		if (rt.skinned[index]->owner == key)
+		if (rt.skinned[index]->owner == key && rt.skinned[index]->mesh == mesh_id)
 			return rt.skinned[index];
 	}
 	return NULL;
 }
 
-/* the skinned object of a key with a mesh (made: NULL none can be; its
-output's slot taken as it is first skinned, rt_skinned_out) */
+/* the skinned object of a key's mesh (made: NULL none can be; its output's
+slot taken as it is first skinned, rt_skinned_out). A key has one for each
+of its skinned meshes (its model's, its blended glows'); one of a mesh the
+key's object no longer has (another object of its index) is let go of as
+the instances no longer name it */
 static struct rt_skinned *rt_skinned_of(uint32_t key, uint32_t mesh_id)
 {
-	struct rt_skinned *object;
-	uint32_t index;
+	struct rt_skinned *object = rt_skinned_find(key, mesh_id);
 
-	for (index = 0; index < rt.skinned_count; index++)
-	{
-		if (rt.skinned[index]->owner == key)
-		{
-			if (rt.skinned[index]->mesh == mesh_id)
-				return rt.skinned[index];
-			/* (another mesh's: an object of the key's index made again) */
-			rt_skinned_release(index);
-			break;
-		}
-	}
+	if (object)
+		return object;
 	if (rt.skinned_count >= RT_SKINNED)
 		return NULL;
 	object = calloc(1, sizeof(*object));
@@ -5212,6 +5226,7 @@ static void rt_skin(VkCommandBuffer commands)
 		memcpy(object->last, transforms, object->frame_count * 48u);
 		object->node_count = object->frame_count;
 		object->due = 0;
+		object->posed++;
 		if (mesh->vertex_count > most)
 			most = mesh->vertex_count;
 		/* (built now, refit from the next) */
@@ -5329,9 +5344,9 @@ static void rt_skin(VkCommandBuffer commands)
 built): its key's (its pad), of its mesh */
 static VkDeviceAddress rt_skinned_address(const struct xgpu_world_ao_instance *given)
 {
-	const struct rt_skinned *object = given->pad ? rt_skinned_find(given->pad) : NULL;
+	const struct rt_skinned *object = given->pad ? rt_skinned_find(given->pad, given->mesh) : NULL;
 
-	return object && object->mesh == given->mesh && object->built ? object->address : 0;
+	return object && object->built ? object->address : 0;
 }
 
 /* a mesh's build's input: its triangles, or an indexed one's positions
@@ -6849,9 +6864,10 @@ static void rt_scene_records(const struct rt_scene *scene)
 		record[SCENE_INSTANCE_SKINNED] = 0u;
 		if (mesh && mesh->skinned)
 		{
-			const struct rt_skinned *object = rt.given[index].pad ? rt_skinned_find(rt.given[index].pad) : NULL;
+			const struct rt_skinned *object = rt.given[index].pad ?
+				rt_skinned_find(rt.given[index].pad, rt.given[index].mesh) : NULL;
 
-			if (object && object->mesh == rt.given[index].mesh && object->built && object->out_at != RT_NO_OUT)
+			if (object && object->built && object->out_at != RT_NO_OUT)
 				record[SCENE_INSTANCE_SKINNED] = object->out_at + 1u;
 		}
 		/* (written only where it changed: the scene's copy holds what its
@@ -6946,9 +6962,9 @@ void xgpu_vulkan_rt_instances(const struct xgpu_world_ao_instance *instances, ui
 		const struct rt_mesh *mesh = instances[index].mesh < XGPU_STREAM_WORLD_AO_MESHES ?
 			rt.meshes[instances[index].mesh] : NULL;
 		struct rt_skinned *object = mesh && mesh->skinned && instances[index].pad ?
-			rt_skinned_find(instances[index].pad) : NULL;
+			rt_skinned_find(instances[index].pad, instances[index].mesh) : NULL;
 
-		if (object && object->mesh == instances[index].mesh)
+		if (object)
 			object->named = 1;
 	}
 	for (index = 0; index < rt.skinned_count;)

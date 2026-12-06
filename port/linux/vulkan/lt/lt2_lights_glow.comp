@@ -4,7 +4,7 @@
 // the lights' list to take as a lamp of its own (xgpu_vulkan_lt2_lights_grid.c's lt2_lamps). A group a job: one
 // glowing instance and material of the frame's (xgpu_vulkan_rt.c's xgpu_vulkan_rt_glowing: a rigid object's model
 // material whose self-illumination colour is not black, or a GLOW instance, an object's additive parts), its 64
-// threads each every 64th triangle of the instance's mesh. A triangle's radiance is the one a ray meeting it takes
+// threads each every 64th triangle of the instance's mesh (a blended glow's as posed now: lt/hit_skinned.glsl). A triangle's radiance is the one a ray meeting it takes
 // (lt/material.glsl's material_model, with its object's colours, at its middle over the whole triangle's footprint: its
 // texture's mean), or its glow's draw (glow_run, the old light tree's, copied) for a GLOW instance; lit by nothing (no
 // light it receives is in it: only its emission). Nothing is kept: the summary is the job's, read back by the CPU
@@ -26,7 +26,7 @@
 layout(local_size_x = 64) in;
 
 #define GLOW_WORDS lt2_buffers[LT2_BUFFER_OWN_LIGHTS + 1].words
-#define GLOW_JOB_WORDS 20u
+#define GLOW_JOB_WORDS 24u
 #define GLOW_JOBS 64u
 #define GLOW_SUMMARY (GLOW_JOBS * GLOW_JOB_WORDS)
 #define GLOW_SUMMARY_WORDS 12u
@@ -250,8 +250,10 @@ void main()
         c.custom = int(owner);
         c.geometry = 0;
         c.sbt = mesh;
-        // (a rigid object's job: its mesh's own corners, xgpu_vulkan_rt.c's xgpu_vulkan_rt_glowing)
-        c.instance = HIT_INSTANCE_UNKNOWN;
+        // (a rigid object's job: its mesh's own corners; a blended glow's, its corners as posed, in its instance's
+        // space: xgpu_vulkan_rt.c's xgpu_vulkan_rt_glowing)
+        uint posed = GLOW_WORDS[at + 19u];
+        c.instance = posed != 0u ? HIT_INSTANCE_POSED | posed : HIT_INSTANCE_UNKNOWN;
         c.barycentrics = vec2(1.0 / 3.0);
         c.to_world = to_world;
         for (uint triangle = thread; triangle < triangles; triangle += 64u)

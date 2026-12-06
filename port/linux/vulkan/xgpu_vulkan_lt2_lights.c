@@ -46,7 +46,10 @@ held weapon's too) summed on the GPU over its glowing triangles, each as a
 ray meeting it sees it (its emission alone: no light it receives), into a
 summary of fixed size in host memory, read once the GPU is done with it (a
 frame or two later), kept in its mesh's space and placed by the instance's
-transform each frame, summed again on a budget (LT2_GLOW_REFRESH), and taken
+transform each frame, summed again on a budget (LT2_GLOW_REFRESH; a glow
+whose vertices blend between nodes, posed with its object as its model is,
+first whenever its pose changes: the Shade's ring squashed under its
+lowered pod, full size as a gunner raises it), and taken
 by the lights' list as a light of its own (lt2_lamps: the strongest 8 at
 the eye, a point at the glow's light-weighted middle, its owner unlit by
 it). Said once a map: how many were taken and the strongest's power.
@@ -179,9 +182,9 @@ struct lt2_glow_turn
 struct lt2_glow_kept
 {
 	/* owner, mesh, material (XGPU_VULKAN_RT_GLOW_ALL: a GLOW instance's);
-	the frames it was last listed and last asked for (0 never); whether it
-	has a summary */
-	uint32_t key[3], seen, asked;
+	the frames it was last listed and last asked for (0 never); a blended
+	glow's pose's stamp as last asked for; whether it has a summary */
+	uint32_t key[3], seen, asked, posed;
 	int has;
 	float power[3], middle[3], weight, area;
 };
@@ -338,6 +341,15 @@ static void lt2d_glows_place(const float eye[3])
 			continue;
 		kept = &lt2d.kept[k];
 		kept->seen = lt2d.glow_frame;
+		/* (a blended glow posed anew: its sum, in its instance's space, is
+		its last pose's, so it is summed again first, as a new one is, once
+		the last asked for is done: a Shade's ring grows as its pod rises) */
+		if (job[19] && job[20] != kept->posed && (!kept->asked ||
+			lt2d.glow_frame - kept->asked >= (uint32_t)LT2_GLOW_TURNS))
+		{
+			kept->posed = job[20];
+			kept->asked = 0;
+		}
 		if (!kept->has)
 			continue;
 		memcpy(t, job, sizeof(t));

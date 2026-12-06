@@ -20,6 +20,9 @@
 #define HIT_SKINNED_WORDS 6u
 // an instance not known (a hit made of a job, not a ray's: lt2_lights_glow.comp's): read as its mesh's own
 #define HIT_INSTANCE_UNKNOWN 0xffffffffu
+// a job's posed corners named directly (a blended glow's, lt2_lights_glow.comp's): this bit with their first word in
+// the skinning's output plus 1
+#define HIT_INSTANCE_POSED 0x80000000u
 
 layout(set = 1, binding = 2, std430) readonly buffer HitSkinned
 {
@@ -27,11 +30,13 @@ layout(set = 1, binding = 2, std430) readonly buffer HitSkinned
 } hit_skinned;
 
 // the posed vertices' first word in the skinning's output, plus 1, of a built instance in the frame's scene copy (its
-// id, rayQueryGetIntersectionInstanceIdEXT's); 0 where it has none (a rigid instance, or not known)
+// id, rayQueryGetIntersectionInstanceIdEXT's), or as a job names them (HIT_INSTANCE_POSED); 0 where it has none (a
+// rigid instance, or not known)
 uint hit_skinned_at(uint instance)
 {
     if (instance >= SCENE_INSTANCES_MOST)
-        return 0u;
+        return instance != HIT_INSTANCE_UNKNOWN && (instance & HIT_INSTANCE_POSED) != 0u ? instance & ~HIT_INSTANCE_POSED :
+            0u;
     return table.words[pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
         instance * SCENE_INSTANCE_WORDS + SCENE_INSTANCE_SKINNED];
 }

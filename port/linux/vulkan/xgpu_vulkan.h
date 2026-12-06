@@ -1096,10 +1096,12 @@ index), its built id this frame, the material (XGPU_VULKAN_RT_GLOW_ALL: a
 GLOW instance's every triangle), a GLOW instance's glows' first word in the
 hit table and their count (0 0 another's), and a GLOW instance's carrier's
 built id (its object's instance a ray meets on the node it rides: the same
-owner's at the same transform; 0xFFFFFFFF none, or another's); count of
-them. Nothing is kept
+owner's at the same transform; 0xFFFFFFFF none, or another's), a blended
+glow's posed corners' first word in the skinning's output plus 1 (0 a rigid
+mesh's own) and its pose's stamp (it changes as the glow is posed anew), and
+three words unused; count of them. Nothing is kept
 in the hit table */
-#define XGPU_VULKAN_RT_GLOW_JOB_WORDS 20u
+#define XGPU_VULKAN_RT_GLOW_JOB_WORDS 24u
 #define XGPU_VULKAN_RT_GLOW_ALL 0xFFFFFFFFu
 int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_GLOW_JOB_WORDS], int most);
 /* (xgpu_vulkan_stream.c's, for xgpu_vulkan_rt.c) the skinning's compute

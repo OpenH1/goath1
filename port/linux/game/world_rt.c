@@ -95,7 +95,9 @@ enum
 tree's: its self-illuminated parts, rigid or skinned, each node's mesh's
 emitting triangles (the old light tree); its additive parts (transparent
 shaders drawn adding over it: a Pelican's bay lights) GLOW instances of
-emitter-only meshes, each of a node's triangles of one material, lit by the
+emitter-only meshes, each of a node's triangles of one material (or, where
+its vertices blend between nodes, one skinned mesh posed with the object),
+lit by the
 frame's glows (their shaders' draws as the object draws them now,
 halo_world_rt_glows: the old light tree's tree_glow). No object lamps are
 made here (world_rt_lamps: none) */
@@ -183,7 +185,10 @@ that node's space) and region (-1 any), its mesh's id, its material (the
 map's) and shader, and its maps' texture slots */
 struct world_rt_glow_mesh
 {
-	short node, region;
+	/* (skinned: its vertices blend between nodes, its one mesh in its
+	model's space, posed with its object on its first node, of triangles) */
+	short node, region, skinned;
+	long triangles;
 	unsigned short mesh;
 	long material, shader;
 	unsigned int slots[4];
@@ -1335,22 +1340,18 @@ void world_rt_face_out(struct world_rt_source_vertex const *vertices, unsigned l
 	}
 }
 
-/* (as drawn) a skinned definition's mesh: its model's
-whole, in its model's space, turned to face as its normals do, with each
-vertex's nodes and weight after it, then its nodes' count and default
-inverses, with which the renderer poses its objects from their nodes'
-frames (halo_world_rt_skinned_mesh). Its triangles (0 none) */
-static long world_rt_definition_skinned(struct world_rt_source_mesh *mesh, float (*inverses)[3][4],
-	struct world_rt_definition *entry)
+/* a skinned mesh sent (halo_world_rt_skinned_mesh): its triangles as they
+face, then each vertex's nodes and weight, its nodes' count and default
+inverses, with which the renderer poses each object of it from its nodes'
+frames. Its id (0 none) */
+static unsigned long world_rt_skinned_send(struct world_rt_source_mesh *mesh, float (*inverses)[3][4], short nodes)
 {
 	unsigned long size, id, skin_size = (unsigned long)mesh->vertex_count * 8 + 4 +
-		(unsigned long)entry->node_count * sizeof(*inverses);
-	unsigned int node_count = (unsigned int)entry->node_count;
+		(unsigned long)nodes * sizeof(*inverses);
+	unsigned int node_count = (unsigned int)nodes;
 	unsigned char *grown;
 	long index;
 
-	for (index = 0; index < mesh->triangle_count; index++)
-		world_rt_face_out(mesh->vertices, mesh->triangles[index]);
 	size = world_rt_blob(mesh);
 	if (!size)
 		return 0;
@@ -1365,10 +1366,10 @@ static long world_rt_definition_skinned(struct world_rt_source_mesh *mesh, float
 	for (index = 0; index < mesh->vertex_count; index++)
 	{
 		struct world_rt_source_vertex const *vertex = &mesh->vertices[index];
-		unsigned int nodes = (unsigned int)(vertex->nodes[0] < entry->node_count ? vertex->nodes[0] : 0) |
-			(unsigned int)(vertex->nodes[1] < entry->node_count ? vertex->nodes[1] : 0) << 8;
+		unsigned int vertex_nodes = (unsigned int)(vertex->nodes[0] < nodes ? vertex->nodes[0] : 0) |
+			(unsigned int)(vertex->nodes[1] < nodes ? vertex->nodes[1] : 0) << 8;
 
-		memcpy(world_rt.blob + size + index * 8, &nodes, 4);
+		memcpy(world_rt.blob + size + index * 8, &vertex_nodes, 4);
 		memcpy(world_rt.blob + size + index * 8 + 4, &vertex->weight, 4);
 	}
 	memcpy(world_rt.blob + size + (unsigned long)mesh->vertex_count * 8, &node_count, 4);
@@ -1378,6 +1379,23 @@ static long world_rt_definition_skinned(struct world_rt_source_mesh *mesh, float
 	if (!id)
 		return 0;
 	halo_world_rt_skinned_mesh(id, world_rt.blob, size + skin_size);
+	return id;
+}
+
+/* (as drawn) a skinned definition's mesh: its model's whole, in its
+model's space, turned to face as its normals do, skinned
+(world_rt_skinned_send). Its triangles (0 none) */
+static long world_rt_definition_skinned(struct world_rt_source_mesh *mesh, float (*inverses)[3][4],
+	struct world_rt_definition *entry)
+{
+	unsigned long id;
+	long index;
+
+	for (index = 0; index < mesh->triangle_count; index++)
+		world_rt_face_out(mesh->vertices, mesh->triangles[index]);
+	id = world_rt_skinned_send(mesh, inverses, entry->node_count);
+	if (!id)
+		return 0;
 	world_rt.count_triangles += mesh->triangle_count;
 	entry->meshes[0] = (unsigned short)id;
 	entry->skinned = 1;
@@ -1412,11 +1430,14 @@ static struct world_ao_instance *world_rt_instance_add(long *count, unsigned lon
 /* (as drawn) a definition's additive parts' meshes (world_rt_source_model_
 glows), emitters alone: each node's triangles of one material (on their
 corners' major node, in its space by its default inverse, as its render
-mesh's are; a skinned model's alike, its glow a rigid part of the node it
-follows), turned to face as their normals do; a material drawn from both
+mesh's are), turned to face as their normals do; a material drawn from both
 sides twice, the second facing the other way (the light tree's emitters
-light their front side). A material whose draw the light tree cannot run
-(world_rt_source_glow) has none */
+light their front side). A material whose vertices blend between nodes (the
+Shade's ring, between its body and its turret) is one skinned mesh in its
+model's space instead, posed with each object as its opaque skinned mesh is
+(world_rt_skinned_send): a glow rigid on its triangles' major nodes did not
+squash or move as it is drawn. A material whose draw the light tree cannot
+run (world_rt_source_glow) has none */
 static void world_rt_definition_glows(long definition, struct world_rt_definition *entry, float (*inverses)[3][4])
 {
 	struct world_rt_source_mesh glows, part;
@@ -1450,18 +1471,30 @@ static void world_rt_definition_glows(long definition, struct world_rt_definitio
 		struct world_rt_source_material const *source = &glows.materials[material];
 		struct world_rt_source_map maps[4];
 		struct world_rt_glow probe;
-		int two_sided = (source->flags & WORLD_RT_MATERIAL_TWO_SIDED) != 0, map;
-		short node_index;
+		int two_sided = (source->flags & WORLD_RT_MATERIAL_TWO_SIDED) != 0, map, blended = 0;
+		short node_index, last_node = (short)(entry->node_count - 1);
 
 		if (!world_rt_source_glow(source->shader, NULL, &probe, maps))
 			continue;
-		for (node_index = 0; node_index < entry->node_count; node_index++)
+		/* (blended: its one skinned mesh, node -1 its triangles of every
+		node, as the model has them) */
+		for (triangle = 0; triangle < glows.triangle_count && !blended; triangle++)
+		{
+			int corner;
+
+			for (corner = 0; corner < 3 && glows.triangle_materials[triangle] == material && !blended; corner++)
+				blended = world_rt_blended(&glows.vertices[glows.triangles[triangle][corner]], 1);
+		}
+		for (node_index = (short)(blended ? -1 : 0); node_index <= (blended ? -1 : last_node); node_index++)
 		{
 			struct world_rt_glow_mesh *grown;
 			struct world_rt_material made;
 			unsigned long id, size;
 			long found;
 			int side, new_one;
+			/* (a vertex's mark once taken: its node, past every node for a
+			blended mesh; -1 none yet) */
+			long stamp = node_index < 0 ? WORLD_RT_NODES : node_index;
 
 			part.vertex_count = part.triangle_count = 0;
 			memset(stamps, 0xFF, sizeof(*stamps) * (size_t)glows.vertex_count);
@@ -1471,23 +1504,28 @@ static void world_rt_definition_glows(long definition, struct world_rt_definitio
 				{
 					int corner;
 
-					if (glows.triangle_materials[triangle] != material || nodes[triangle] != node_index)
+					if (glows.triangle_materials[triangle] != material ||
+						(node_index >= 0 && nodes[triangle] != node_index))
 						continue;
 					for (corner = 0; corner < 3; corner++)
 					{
 						unsigned long vertex = glows.triangles[triangle][corner];
 						struct world_rt_source_vertex *out = &part.vertices[part.vertex_count];
 
-						if (!side && stamps[vertex] == node_index)
+						if (!side && stamps[vertex] == stamp)
 						{
 							part.triangles[part.triangle_count][corner] = (unsigned long)remap[vertex];
 							continue;
 						}
 						*out = glows.vertices[vertex];
-						world_rt_transformed(inverses[node_index], glows.vertices[vertex].position, 1, out->position);
-						world_rt_transformed(inverses[node_index], glows.vertices[vertex].normal, 0, out->normal);
-						world_rt_transformed(inverses[node_index], glows.vertices[vertex].tangent, 0, out->tangent);
-						world_rt_transformed(inverses[node_index], glows.vertices[vertex].binormal, 0, out->binormal);
+						if (node_index >= 0)
+						{
+							world_rt_transformed(inverses[node_index], glows.vertices[vertex].position, 1, out->position);
+							world_rt_transformed(inverses[node_index], glows.vertices[vertex].normal, 0, out->normal);
+							world_rt_transformed(inverses[node_index], glows.vertices[vertex].tangent, 0, out->tangent);
+							world_rt_transformed(inverses[node_index], glows.vertices[vertex].binormal, 0,
+								out->binormal);
+						}
 						world_rt_unit(out->normal);
 						world_rt_unit(out->tangent);
 						world_rt_unit(out->binormal);
@@ -1500,7 +1538,7 @@ static void world_rt_definition_glows(long definition, struct world_rt_definitio
 						}
 						else
 						{
-							stamps[vertex] = node_index;
+							stamps[vertex] = stamp;
 							remap[vertex] = part.vertex_count;
 						}
 						part.triangles[part.triangle_count][corner] = (unsigned long)part.vertex_count++;
@@ -1515,20 +1553,36 @@ static void world_rt_definition_glows(long definition, struct world_rt_definitio
 			part.opaque_count = part.triangle_count;
 			part.material_count = 1;
 			part.materials[0] = *source;
-			size = world_rt_blob(&part);
-			found = size ? world_rt_material(source, &source->maps[WORLD_RT_MAP_LIGHTMAP], &made, &new_one) : -1;
-			id = found >= 0 ? world_rt_id_take() : 0;
-			if (!id)
-				continue;
 			grown = realloc(entry->glows, sizeof(*entry->glows) * (size_t)(entry->glow_count + 1));
 			if (!grown)
 				continue;
-			halo_world_rt_mesh(id, world_rt.blob, size);
-			world_rt.count_triangles += part.triangle_count;
-			world_rt.render_bytes += (unsigned long long)part.triangle_count * WORLD_RT_TRIANGLE_BYTES;
 			entry->glows = grown;
+			/* (its material the map's once its mesh is laid out, which
+			sends it with the mesh where it is new; blended: skinned, its
+			bytes counted as each object of it is posed) */
+			if (node_index < 0)
+			{
+				id = world_rt_skinned_send(&part, inverses, entry->node_count);
+				found = id ? world_rt_material(source, &source->maps[WORLD_RT_MAP_LIGHTMAP], &made, &new_one) : -1;
+			}
+			else
+			{
+				size = world_rt_blob(&part);
+				found = size ? world_rt_material(source, &source->maps[WORLD_RT_MAP_LIGHTMAP], &made, &new_one) : -1;
+				id = found >= 0 ? world_rt_id_take() : 0;
+				if (id)
+				{
+					halo_world_rt_mesh(id, world_rt.blob, size);
+					world_rt.render_bytes += (unsigned long long)part.triangle_count * WORLD_RT_TRIANGLE_BYTES;
+				}
+			}
+			if (!id || found < 0)
+				continue;
+			world_rt.count_triangles += part.triangle_count;
 			grown = &entry->glows[entry->glow_count++];
-			grown->node = node_index;
+			grown->node = (short)(node_index < 0 ? 0 : node_index);
+			grown->skinned = node_index < 0;
+			grown->triangles = part.triangle_count;
 			grown->region = source->region;
 			grown->mesh = (unsigned short)id;
 			grown->material = found;
@@ -1551,9 +1605,11 @@ done:
 /* an object's glows this frame: a GLOW instance of each of its additive
 parts' meshes on its node as drawn (its region standing, at the
 permutation it was made of), with its glow as the object draws it now
-(world_rt_source_glow); the object then glows (world_rt_object_glows) */
+(world_rt_source_glow); a blended one's on its first node, posed with the
+object (its pose among the frame's, pose_count of them; its key the
+object's, with its own mesh); the object then glows (world_rt_object_glows) */
 static void world_rt_glows_add(struct world_rt_definition const *definition, long object_id, unsigned long owner,
-	short node_count, long *count)
+	short node_count, long *count, long *pose_count)
 {
 	struct world_rt_source_shading shading;
 	int shaded = world_rt_source_shading(object_id, &shading);
@@ -1573,6 +1629,8 @@ static void world_rt_glows_add(struct world_rt_definition const *definition, lon
 
 		if (mesh->node >= node_count || world_rt.glow_count >= WORLD_RT_GLOWS)
 			continue;
+		if (mesh->skinned && (*pose_count >= WORLD_RT_POSES || node_count < definition->node_count))
+			continue;
 		if (shaded && mesh->region >= 0 && mesh->region < 8 &&
 			((shading.destroyed & (1u << mesh->region)) || shading.permutations[mesh->region] != 0))
 			continue;
@@ -1583,6 +1641,12 @@ static void world_rt_glows_add(struct world_rt_definition const *definition, lon
 		if (!instance)
 			return;
 		world_rt_transform(&world_rt.frames[mesh->node], instance->transform);
+		if (mesh->skinned)
+		{
+			instance->pad = (unsigned int)object_id;
+			world_rt_pose(definition, mesh->mesh, owner, (unsigned long)object_id, &world_rt.poses[(*pose_count)++]);
+			world_rt.skinned_bytes += (unsigned long long)mesh->triangles * WORLD_RT_TRIANGLE_BYTES;
+		}
 		glow->instance = (unsigned int)(*count - 1);
 		glow->material = (unsigned int)mesh->material;
 		memcpy(glow->slots, mesh->slots, sizeof(glow->slots));
@@ -1904,15 +1968,16 @@ static void world_rt_player_posed(struct world_rt_pose const *pose)
 	}
 }
 
-/* a skinned object's pose: its nodes' frames as drawn (the renderer makes
-the skinning transforms from them and its mesh's default inverses) */
-static void world_rt_pose(struct world_rt_definition const *definition, unsigned long owner, unsigned long key,
-	struct world_rt_pose *pose)
+/* a skinned object's pose of one of its skinned meshes (its model's, or a
+blended glow's): its nodes' frames as drawn (the renderer makes the
+skinning transforms from them and the mesh's default inverses) */
+static void world_rt_pose(struct world_rt_definition const *definition, unsigned long mesh, unsigned long owner,
+	unsigned long key, struct world_rt_pose *pose)
 {
 	short node_index;
 
 	memset(pose, 0, 16);
-	pose->mesh = definition->meshes[0];
+	pose->mesh = (unsigned int)mesh;
 	pose->owner = (unsigned int)owner;
 	pose->node_count = (unsigned int)definition->node_count;
 	pose->key = (unsigned int)key;
@@ -2033,11 +2098,12 @@ static void world_rt_poses_send(long pose_count)
 		/* (its last: at the same place, as a frame's objects mostly are, else
 		found) */
 		last = -1;
-		if (index < world_rt.sent_pose_count && world_rt.sent_poses[index].key == pose->key)
+		if (index < world_rt.sent_pose_count && world_rt.sent_poses[index].key == pose->key &&
+			world_rt.sent_poses[index].mesh == pose->mesh)
 			last = index;
 		for (other = 0; last < 0 && other < world_rt.sent_pose_count; other++)
 		{
-			if (world_rt.sent_poses[other].key == pose->key)
+			if (world_rt.sent_poses[other].key == pose->key && world_rt.sent_poses[other].mesh == pose->mesh)
 				last = other;
 		}
 		if (last >= 0 && world_rt.sent_poses[last].mesh == pose->mesh && world_rt.sent_poses[last].owner == pose->owner &&
@@ -2548,7 +2614,8 @@ void world_rt_frame(unsigned long frame)
 			if (!instance)
 				continue;
 			world_rt_transform(&world_rt.frames[0], instance->transform);
-			world_rt_pose(definition, owner, (unsigned long)object->id, &world_rt.poses[pose_count++]);
+			world_rt_pose(definition, definition->meshes[0], owner, (unsigned long)object->id,
+				&world_rt.poses[pose_count++]);
 			instance->pad = (unsigned int)object->id;
 			/* (its glowing parts the light tree's emitters, read from its
 			skinning: xgpu_vulkan_rt.c's rt_emitters_mesh) */
@@ -2561,7 +2628,7 @@ void world_rt_frame(unsigned long frame)
 			xgpu_vulkan_rt_glowing) */
 			if (definition->glow_count > 0 && kind == WORLD_RT_OBJECT && !object->shadowless &&
 				!dynamic_lights_fixture_lit(object->id) && lt_lights_pass_on())
-				world_rt_glows_add(definition, object->id, owner, node_count, &count);
+				world_rt_glows_add(definition, object->id, owner, node_count, &count, &pose_count);
 			/* (measuring: whether the first-person body's nodes move) */
 			if (kind == WORLD_RT_PLAYER)
 				world_rt_player_posed(&world_rt.poses[pose_count - 1]);
@@ -2604,7 +2671,7 @@ void world_rt_frame(unsigned long frame)
 		xgpu_vulkan_rt_glowing), its holder left unlit by it (its owner) */
 		if (definition->glow_count > 0 && !object->shadowless && !fixture_lit &&
 			lt_lights_pass_on())
-			world_rt_glows_add(definition, object->id, owner, node_count, &count);
+			world_rt_glows_add(definition, object->id, owner, node_count, &count, &pose_count);
 	}
 	world_rt.adding_object = world_rt.adding_definition = -1;
 	/* (as drawn) the first-person weapon and hands as last drawn, their own
@@ -2634,7 +2701,7 @@ void world_rt_frame(unsigned long frame)
 				if (!instance)
 					continue;
 				world_rt_transform(&world_rt.frames[0], instance->transform);
-				world_rt_pose(definition, owner, owner, &world_rt.poses[pose_count++]);
+				world_rt_pose(definition, definition->meshes[0], owner, owner, &world_rt.poses[pose_count++]);
 				instance->pad = (unsigned int)owner;
 				continue;
 			}
