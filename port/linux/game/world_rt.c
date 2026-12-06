@@ -862,9 +862,16 @@ static void world_rt_material_eval_made(long index, struct world_rt_source_mater
 		/* (the map's first: the names of the map before forgotten) */
 		lt2_material_names_forget();
 	}
-	if (index < 0 || index >= WORLD_RT_MATERIALS || world_rt.eval_count >= WORLD_RT_MATERIALS ||
-		!world_rt_source_material_eval(source->shader, source->permutation, source->as_model, &eval))
+	if (index < 0 || index >= WORLD_RT_MATERIALS || world_rt.eval_count >= WORLD_RT_MATERIALS)
 		return;
+	if (!world_rt_source_material_eval(source->shader, source->permutation, source->as_model, &eval))
+	{
+		/* (named all the same: a glow's material, a transparent shader's
+		with no evaluation, is the material table's too, its emission_scale
+		read by the bake's and the objects' glows) */
+		lt2_material_named(index, source->shader);
+		return;
+	}
 	eval.record.index = (unsigned int)index;
 	/* (the cube map's, XGPU_WORLD_RT_EVAL_MAP_CUBE: a cube's slot, as a
 	gel's) */
@@ -899,9 +906,11 @@ stream's first frame has many) is sent before the draw that names it, not
 with the next frame's */
 static void world_rt_material_evals_send(void)
 {
-	if (!world_rt.eval_shaders || !world_rt.eval_count)
+	if (!world_rt.eval_shaders)
 		return;
 	lt2_material_names_send();
+	if (!world_rt.eval_count)
+		return;
 	world_rt_textures_frame();
 	halo_world_rt_material_evals(world_rt.evals, (unsigned long)world_rt.eval_count);
 	world_rt.eval_count = 0;
