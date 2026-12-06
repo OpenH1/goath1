@@ -10,10 +10,14 @@
 // The buffer (the list's slot, LT2_BAKE_LIST_BUFFER, host memory for this one dispatch): word 0 the count, then the
 // triangles (the structure's mesh's indices), then 8 words a triangle: its mean emission (rgb, linear), its area, its
 // mean shown radiance (rgb, linear), the share of its samples whose lightmap was there to read.
+// Each material is measured still (MATERIAL_STILL_FRAME): the same at every moment, so the bake's key is too.
 // own.work: y the count (lt2_bake_run's).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define LT2_OWN uvec4 work;
+// (each material as still: its animations at their means, no texture animation (lt/material.glsl), so what a glow
+// draws, and the bake's light of it and its key, are not the moment's it was measured at)
+#define MATERIAL_STILL_FRAME
 #include "lt2_common.glsl"
 #include "lt2_still.glsl"
 #include "lt2_bake.glsl"
