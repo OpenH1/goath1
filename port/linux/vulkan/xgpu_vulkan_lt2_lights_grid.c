@@ -618,6 +618,7 @@ static void lt2_still_take(struct lt2_lights *lights, const struct lt2_lights_in
 {
 	int index, fresh = input->listed > 0, forget = input->emitters_new;
 
+	lights->still_waiting = 0;
 	if (!input->bits)
 		return;
 	/* (a map let go of: the list after it compared with none, every light
@@ -660,9 +661,14 @@ static void lt2_still_take(struct lt2_lights *lights, const struct lt2_lights_in
 				lt2_gel(lights, input, (uint32_t)(light->gel_slot - XGPU_LT_GEL_TEXTURE)) : 0;
 
 			/* (a gel not found yet: the light waits for it, never baked
-			without it) */
+			without it, and the bake waits for the light) */
 			if (gel < 0)
+			{
+				if (input->gel_found && !input->gel_found(input->context,
+					(uint32_t)(light->gel_slot - XGPU_LT_GEL_TEXTURE)))
+					lights->still_waiting++;
 				continue;
+			}
 			lt2_from_record(light, gel, input->cookie_width, LT2_LIGHT_STILL, t);
 			memcpy(lights->rows[LT2_LIGHT_ROW_STILL + lights->still_count], t, sizeof(t));
 			memcpy(lights->still_ids[lights->still_count], light->id, sizeof(light->id));
@@ -695,7 +701,9 @@ static void lt2_suns(struct lt2_lights *lights, const struct lt2_lights_input *i
 		if (light->kind != XGPU_LT_LIGHT_DIRECTIONAL || !(light->flags & XGPU_LT_LIGHT_LIGHTMAP_DIRECT) ||
 			lt2_sky_stand_in(light))
 			continue;
-		lt2_set(t[0], light->forward[0], light->forward[1], light->forward[2], 0.0f);
+		/* (w its rays' reach, the tag's: lt/lt2_lights.glsl's lt2_sun_reach) */
+		lt2_set(t[0], light->forward[0], light->forward[1], light->forward[2],
+			light->range > 0.0f && light->range < 1.0e6f ? light->range : 0.0f);
 		lt2_set(t[1], light->power[0], light->power[1], light->power[2], cosf(0.5f * light->angular_diameter));
 		lt2_set(t[2], light->forward[0], light->forward[1], light->forward[2], (float)LT2_SHAPE_SUN);
 		lt2_set(t[3], light->angular_diameter, 0.0f, 0.0f, -1.0f);

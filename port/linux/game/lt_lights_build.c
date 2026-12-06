@@ -219,6 +219,9 @@ static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *ligh
 		lt_copy3(out->power, colour[0] * light->power * out->power_scale, colour[1] * light->power * out->power_scale,
 			colour[2] * light->power * out->power_scale);
 		out->angular_diameter = light->diameter;
+		/* (a sun's range: how far its shadow rays reach, the tag's test
+		distance, as the lightmap tool traced them; 0 not said) */
+		out->range = light->test_distance;
 		count++;
 	}
 	/* (lit live: the sky's outdoor ambient radiosity, a dome of that

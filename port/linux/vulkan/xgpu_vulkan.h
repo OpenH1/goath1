@@ -484,10 +484,13 @@ before. *format: its pixels' (XGPU_VULKAN_FORMAT_*: one of those four). xgpu_vul
 thread's (whose submission it waits for), waits for the GPU to have copied
 it and gives its rows from the first, NULL if they never come (the device
 lost, the renderer shut down); xgpu_vulkan_readback_release, on any thread,
-lets go of it, once, waited for or not */
+lets go of it, once, waited for or not; xgpu_vulkan_readback_done, on the
+render thread too, its rows if the GPU has copied it, else NULL, never
+waiting */
 struct xgpu_vulkan_readback;
 struct xgpu_vulkan_readback *xgpu_vulkan_readback_begin(struct xgpu_vulkan_image *image, uint32_t layer, int *format);
 const void *xgpu_vulkan_readback_wait(struct xgpu_vulkan_readback *readback);
+const void *xgpu_vulkan_readback_done(struct xgpu_vulkan_readback *readback);
 void xgpu_vulkan_readback_release(struct xgpu_vulkan_readback *readback);
 
 /* ---------- samplers */
@@ -894,7 +897,7 @@ these XGPU_VULKAN_LT2_READS more, from XGPU_VULKAN_BINDING_LT2_READ: the
 pre-pass's inputs and guides at the lighting's resolution, its inputs and
 guides at the output's, lane H's reflect image, its mirrors at the output's
 resolution, lane F's suns at the output's, lane V's sun in the fog at the
-output's; the bounced light's stand-in where none: xgpu_vulkan_lt2_read_set) */
+lighting's; the bounced light's stand-in where none: xgpu_vulkan_lt2_read_set) */
 #define XGPU_VULKAN_BINDING_LT2_READ 16
 #define XGPU_VULKAN_LT2_READS 8
 /* the bounced light the occlusion's sets name from now on (NULL: the

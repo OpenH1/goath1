@@ -1240,6 +1240,8 @@ static int lt2_dispatch_any(struct xgpu_vulkan_lt2_frame *frame, const char *ker
 		return 0;
 	commands = lt2_section(frame);
 	lt2.section_kernel = kernel;
+	/* (the effects' structure in the set: its slot read by this submission) */
+	xgpu_vulkan_lt2_effects_used(frame->effects);
 	dynamic = (uint32_t)internal->uniforms.offset;
 	xgpu_vulkan_work_timed(commands, kernel, 0);
 	lt2.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.kernels[k].pipeline);
@@ -1591,7 +1593,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	with it in the occlusion set (xgpu_vulkan_lt2_read_set): the lighting's
 	and the output's inputs and guides, lane H's reflect image and mirrors
 	(at the output's resolution, where it traced them), lane F's suns at the
-	output's (where on), lane V's sun in the fog at the output's (where drawn) */
+	output's (where on), lane V's sun in the fog at the lighting's (where
+	drawn: upsampled with the light) */
 	lt2.light_read_valid = 0;
 	lt2.final = xgpu_vulkan_lt2_image(lt2.final, XGPU_VULKAN_FORMAT_RGBA32F, frame.width * 2, frame.height + 1);
 	if (!lt2.final)

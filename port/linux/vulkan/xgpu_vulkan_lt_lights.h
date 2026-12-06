@@ -15,6 +15,11 @@ here. Render thread alone.
 /* the stream's LT_LIGHTS (host_render_stream.h's lt_lights), its count,
 window and lights checked by the decoder */
 void xgpu_vulkan_lt_lights_receive(void *context, const struct xgpu_stream_lt_lights *record);
+/* the stream's LT_LEVEL_STARTED; and whether the lists are of the level as
+it starts (its first tick run: 1 where the stream never said, a recording
+of a build before it) */
+void xgpu_vulkan_lt_level_started_receive(void *context, int started);
+int xgpu_vulkan_lt_level_started(void);
 /* the same for a list in the host's memory (count records for window, the
 game's count of lists sent): the replay's light-list unit's (port/tools/
 replay, HALO_LT_UNIT), which builds the list again from its inputs */

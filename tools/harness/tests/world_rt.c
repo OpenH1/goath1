@@ -295,6 +295,11 @@ void world_rt_source_still_forget(void)
 {
 }
 
+/* (the placed objects held as the still bake has them: world_rt_game.c's) */
+void world_rt_source_still_check(void)
+{
+}
+
 int world_rt_source_placed(long object_index)
 {
 	(void)object_index;

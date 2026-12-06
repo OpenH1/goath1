@@ -520,6 +520,10 @@ struct xgpu_vulkan_lt2_light
 };
 enum { LT2_LIGHT_POINT, LT2_LIGHT_SPOT, LT2_LIGHT_PANEL, LT2_LIGHT_SUN };
 int xgpu_vulkan_lt2_lights_still(const struct xgpu_vulkan_lt2_light **lights);
+/* whether the still set is whole: no light of the last list waiting for its
+gel's texture to come into the scene (lane C's bake begins once it is,
+xgpu_vulkan_lt2_bake.c's lt2_bake_inputs_whole) */
+int xgpu_vulkan_lt2_lights_still_whole(void);
 /* changes since the frame before, for lane C's bake_changed: boxes of what a
 light's change reaches (count 0: none) */
 int xgpu_vulkan_lt2_lights_changed(const float (**boxes)[2][3]);
@@ -598,13 +602,19 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_volume_prepare(void);
 /* (the frame lane's) whether this frame made the fog's grid */
 int xgpu_vulkan_lt2_volume_drawn(void);
-/* the first sun's light in the fog at the output's resolution where the
+/* the first sun's light in the fog at the lighting's resolution where the
 grid's cells are too coarse for it (lt/lt2_volume_sun.comp: RGBA16F, rgb what
-the compose adds to the grid's fog), this frame's; NULL none */
+the compose adds to the grid's fog, upsampled with the light), this frame's;
+NULL none */
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_volume_sun(void);
 /* the effects' structure the dispatches bind at set 0 binding 8 from now
 (VK_NULL_HANDLE: the scene's in its place) */
 void xgpu_vulkan_lt2_set_effects_structure(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure);
+/* a dispatch recorded with structure (the frame's effects' structure) in
+its set: the slot that holds it read by the submission being recorded, so
+that no later frame builds into it, or writes its quads, before the GPU is
+past that submission (xgpu_vulkan_lt2_effects.c) */
+void xgpu_vulkan_lt2_effects_used(VkAccelerationStructureKHR structure);
 
 /* ---------- lane H: reflect (xgpu_vulkan_lt2_reflect.c, lt/lt2_reflect.frag)
 

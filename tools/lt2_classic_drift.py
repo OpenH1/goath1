@@ -137,12 +137,18 @@ LEVELS = {
     "a30": {"opening": 20.0, "start_bsp": 1},
     "c10": {"opening": 40.0, "start_bsp": 0},
     "d40": {"opening": 7.0, "start_bsp": 0},
+    "b40": {"opening": 20.0, "start_bsp": 0},
     # the objects' runs (OBJECT_SCENES): a level played again with its AI kept, a run of its own (its recording is
     # not the level's: the level's keys, and lt2's recordings of them, stay as they are); "map" is the level played
     "b30_objects": {"map": "b30", "start_bsp": 0, "objects": True,
                     # (a Warthog by the landing zone, where the marines run to from the Pelicans)
                     "cues": [(27, 'debug_object_place "vehicles\\warthog\\warthog -57.5 34.0 1.6 120"')]},
     "a10_objects": {"map": "a10", "start_bsp": 0, "objects": True, "cues": []},
+    # the glowing surfaces' runs (#1785): b40's lamps and fixtures, a50's lift and lobby (the play tests of
+    # 2026-12-05); runs of their own, so the level's keys stay as they are. b40's switch always cued
+    "b40": {"opening": 40.0, "start_bsp": -1},
+    "b40_glows": {"map": "b40", "opening": 40.0, "start_bsp": -1},
+    "a50_glows": {"map": "a50", "opening": 40.0, "start_bsp": 0, "bake_wait": 10.0},
 }
 # the objects' scenes: the world all but stopped before each shot (game_speed OBJECT_SPEED from OBJECT_LEAD seconds of
 # the scenario's clock before it, the speed put back after it), so that its moving bipeds stand still for lt2's
@@ -186,6 +192,8 @@ SCENES = {
     # unlit)
     "a10_cryo": {"level": "a10", "bsp": 0, "camera": (-62.25, 1.2, 0.91, 15, -9), "place": "indoor",
                  "what": "the cryo bay, a hangar-sized lit room", "xbox_staged": True},
+    "a10_halogen": {"level": "a10", "bsp": 0, "camera": (-51.0, 0.0, 1.6, 0, 30), "place": "indoor",
+                    "what": "a cryo bay halogen fixture close up, from below: its lamps behind their grate"},
     "a10_corridor": {"level": "a10", "bsp": 1, "camera": (-7.02, -2.9, 0.53, 180, -4), "place": "indoor",
                      "what": "a ship corridor, ceiling lamps, a door at its end", "xbox_staged": True},
     "a10_launch_bay": {"level": "a10", "bsp": 6, "camera": (-39.42, -57.67, 1.99, 171.3, -7.2), "place": "threshold",
@@ -205,6 +213,10 @@ SCENES = {
                     "what": "F8 11.26.16 toward the sun"},
     "d40_dark": {"level": "d40", "bsp": 4, "camera": (-92.43, -5.21, 8.11, 300, -9), "place": "indoor",
                  "what": "a dark maintenance room lit by yellow ceiling lamps"},
+    # b40: the canyon's cliff up its face in the moon's shadow (the 2026-12-05 playtest's F8 14.07.57: the lit fog's
+    # bands)
+    "b40_f8_cliff": {"level": "b40", "bsp": 0, "camera": (35.542, -61.452, 0.186, 355.8, 45.7), "place": "outdoor",
+                     "what": "F8 14.07.57, the cliff's fog"},
     # the objects' scenes (the objects' runs, LEVELS' "objects"): bipeds, vehicles and weapons in frame, the AI kept,
     # each shot at its second "at" of the scenario's clock; camera None is the player's own view (the first-person
     # weapon). All staged: the scripts' moments and a placed Warthog, so the Xbox's certification of them is to come
@@ -225,6 +237,27 @@ SCENES = {
     "a10_obj_pod": {"level": "a10_objects", "bsp": 0, "camera": (-55.0, -1.0, 0.7, 120, -6), "at": 15.0,
                     "place": "indoor", "objects": True, "xbox_staged": True,
                     "what": "the player's model in the opened cryo pod, the crewman at its console"},
+    # b40: bsp 3's lamp-lit wall, its round lamps and floor fixture (the play test's F8s of 2026-12-05 11.19.13,
+    # 11.18.13, 11.18.33)
+    "b40_f8_wall": {"level": "b40", "bsp": 3, "camera": (48.185, 21.738, 48.62, 268.9, 5.2), "place": "indoor",
+                    "what": "bsp 3's lamp-lit wall (F8 11.19.13)"},
+    "b40_f8_lamps": {"level": "b40", "bsp": 3, "camera": (37.721, 30.866, 48.57, 275.2, 29.5), "place": "outdoor",
+                     "what": "round wall lamps (F8 11.18.13)"},
+    "b40_f8_floor": {"level": "b40", "bsp": 3, "camera": (40.157, 35.389, 48.62, 147.1, -14.5), "place": "outdoor",
+                     "what": "the floor fixture (F8 11.18.33)"},
+    # the glowing surfaces (#1785): the play tests' F8 cameras of 2026-12-05
+    "b40_lamp_yellow": {"level": "b40_glows", "bsp": 3, "camera": (37.721, 30.866, 48.57, 275.2, 29.5),
+                        "place": "outdoor", "what": "a round yellow wall lamp in its cup (F8 11.18.13)"},
+    "b40_spotlight": {"level": "b40_glows", "bsp": 3, "camera": (40.157, 35.389, 48.62, 147.1, -14.5),
+                      "place": "outdoor", "what": "the cyan floor fixture on the bridge (F8 11.18.33)"},
+    "b40_platform": {"level": "b40_glows", "bsp": 4, "camera": (22.788, -104.374, 48.662, 345.7, -69.2),
+                     "place": "indoor", "what": "a lamp-lit platform by a door, looking down (F8 14.04.38)"},
+    "b40_cave_lamp": {"level": "b40_glows", "bsp": 0, "camera": (188.378, -233.639, -10.426, 13.7, 23.6),
+                      "place": "outdoor", "what": "a lamp over the tank's ledge (F8 14.17.15)"},
+    "a50_lift_beam": {"level": "a50_glows", "bsp": 0, "camera": (36.781, 30.036, 102.974, 210.4, -5.7),
+                      "place": "outdoor", "what": "the gravity lift's beam (F8 11.08.41)"},
+    "a50_lobby_discs": {"level": "a50_glows", "bsp": 1, "camera": (-8.776, 16.415, -21.177, 182.4, -28.9),
+                        "place": "indoor", "what": "the ship lobby's glowing floor discs (F8 11.15.19)"},
 }
 # --objects' scenes
 OBJECT_SCENES = tuple(name for name, scene in SCENES.items() if scene.get("objects"))
