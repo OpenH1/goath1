@@ -57,7 +57,10 @@ space, a step at a time projected into the depth: a step behind what the
 depth holds, by less than a guessed thickness, is in shadow. Its steps are
 the same for every pixel (no noise, which no pass after it averages under
 SMAA: #1290's dotted fringe), and its normal comes from the nearer of each
-pair of neighbours, never across an object's outline. Drawn after
+pair of neighbours, never across an object's outline. The first-person
+weapon's pixels (the stencil's first bit, which it reads beside the depth)
+are no part of the world to it: their depth is the weapon's own
+projection's (#1861). Drawn after
 the classic receivers, it writes the light taken before them (its second
 texture) times its shadow, and the blend keeps the lesser of that and the
 pixel: the darker of the two shadows, not both. Its uniforms are a block of
@@ -724,7 +727,8 @@ void main()
 # bounds the viewport's pixels (x0, y0, x1, y1). Each caster two vec4s:
 # its bounding sphere, and its direction's x and y, its darkness's bits
 # (red lowest). The light before the classic receivers (set 1, binding 1),
-# by texel, at the pixel's place.
+# by texel, at the pixel's place. The depth's stencil (set 1, binding 2),
+# whose first bit marks the first-person weapon's pixels.
 CONTACT_SHADOWS = """#version 450
 const int STEPS = 12;
 const int CASTERS = 48;
@@ -741,14 +745,23 @@ layout(std140, set = 0, binding = 1) uniform ContactUniforms
 };
 layout(set = 1, binding = 0) uniform sampler2D depth_texture;
 layout(set = 1, binding = 1) uniform sampler2D light_texture;
+layout(set = 1, binding = 2) uniform usampler2D stencil_texture;
 layout(location = 0) out vec4 result;
 
+// (the world's depth at a pixel: the first-person weapon's pixels, the
+// stencil's first bit, hold its own projection's depth, which the world's
+// unprojection puts about five times farther than the weapon, near the
+// floor below it (#1861): read as the sky's, nothing known of the world
+// behind them)
 float depth_at(vec2 pixel)
 {
+\tivec2 texel = ivec2(pixel);
+\tif ((texelFetch(stencil_texture, texel, 0).r & 1u) != 0u)
+\t\treturn 1.0;
 #if REVERSED_DEPTH
-\treturn 1.0 - texelFetch(depth_texture, ivec2(pixel), 0).r;
+\treturn 1.0 - texelFetch(depth_texture, texel, 0).r;
 #else
-\treturn texelFetch(depth_texture, ivec2(pixel), 0).r;
+\treturn texelFetch(depth_texture, texel, 0).r;
 #endif
 }
 

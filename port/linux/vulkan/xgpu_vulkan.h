@@ -322,6 +322,9 @@ into the texture (xgpu_vulkan_image_resolve) before anything reads it. */
 enum
 {
 	XGPU_VULKAN_IMAGE_2D, XGPU_VULKAN_IMAGE_3D, XGPU_VULKAN_IMAGE_CUBE, XGPU_VULKAN_IMAGE_2D_ARRAY,
+	/* (a texture's kind alone: a 2D depth/stencil image's stencil, which a
+	usampler2D reads) */
+	XGPU_VULKAN_IMAGE_2D_STENCIL,
 };
 
 enum
@@ -436,6 +439,10 @@ void xgpu_vulkan_image_copy(struct xgpu_vulkan_image *source, uint32_t source_le
 same format, size and layers (each layer), the destination's stencil kept,
 in the stream's order; 0 where it cannot */
 int xgpu_vulkan_image_copy_depth(struct xgpu_vulkan_image *source, struct xgpu_vulkan_image *destination);
+/* copies the stencil of one single-sampled depth/stencil image of one layer
+into another of the same format and size, the destination's depth kept, in
+the stream's order; 0 where it cannot */
+int xgpu_vulkan_image_copy_stencil(struct xgpu_vulkan_image *source, struct xgpu_vulkan_image *destination);
 /* copies a rectangle (x0, y0, x1, y1) of a colour image's layer into the
 same place of another's first layer, of the same format, in the stream's
 order */
