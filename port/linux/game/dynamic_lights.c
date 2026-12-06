@@ -1426,9 +1426,10 @@ its wearer, its own first-person weapon and hands, and its own body left
 out. The game puts its light on the view's own axis, behind the eye
 (first_person_weapon_center_flashlight): its gel is projected from there,
 as the game's pass projects it, but a shadow cast from there is always
-hidden behind what casts it, so its shadows are cast from its lamp on the
-weapon in hand, at its barrel (first_person_weapon_flashlight_lamp), below
-and beside the eye, where a shadow shows beside what casts it. With
+hidden behind what casts it, so its shadows are cast from its lamp, the
+helmet light (first_person_weapon_flashlight_lamp: the unit's flashlight
+marker, else the weapon in hand's barrel), beside the eye, where a shadow
+shows beside what casts it. With
 HALO_FLASHLIGHT_SHADOWS_OFF=1 (measuring) it casts none. */
 
 /* (frames: a flashlight seen this recently keeps the ray-traced scene

@@ -58,6 +58,9 @@ void light_port_follow_object(long light_index);
 (attached, no function or change colour drives them), and that object
 (render-only, read only) */
 boolean light_port_constant(long light_index, long *object_index);
+/* port: the marker an object's first-person flashlight is attached at on
+its model (its helmet light), NULL none (render-only, read only) */
+char const *object_port_flashlight_marker(long object_index);
 /* port: the rasterizer light the game would submit for a constant light,
 in view or not, and its enhanced lights' flags and cone (render-only, read
 only: port/linux/game/lt_lights.c's still survey) */
