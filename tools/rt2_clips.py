@@ -252,6 +252,17 @@ MOMENTS = {
          (12, cam(-51.0, -2.2, 1.5, 158, -16, 12))],
         "",
         "a10's cryo deck, live: the floor grates, the ceiling lamps, the pods and panels; a slow camera move"),
+    "a10_sparks": (
+        "levels\\a10\\a10", 12, 16,
+        [(11.5, cam(-47.22, -1.18, 0.99, -110, -9)), (12, cam(-47.22, -1.18, 0.99, -110, -9))],
+        "",
+        "a10's cryo deck: a placed sparks emitter at -48.1 -3.6 0.6 (its scenario placement), the camera 2.6 off it"),
+    "c10_drips": (
+        "levels\\c10\\c10", 50, 54,
+        [(46, "ai_erase_all"), (47, "switch_bsp 1"),
+         (49, cam(-17.76, 19.63, 39.48, -80, 69)), (50, cam(-17.76, 19.63, 39.48, -80, 69))],
+        "",
+        "c10's BSP 1: the ring of glowing drips at -17.6 18.7 41.9 (its scenario placement), the camera 2.6 below"),
     "a10_shine": (
         "levels\\a10\\a10", 12, 24,
         [(11.5, cam(-54.0, 4.0, 1.6, -90, -15)),
