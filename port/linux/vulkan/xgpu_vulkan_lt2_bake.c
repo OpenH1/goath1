@@ -163,6 +163,7 @@ int xgpu_vulkan_rt_store_dump(const char *path, const uint32_t *lamps, uint32_t 
 int xgpu_vulkan_rt_store_info(uint32_t *mesh, uint32_t *triangles, uint64_t hash[2]);
 int xgpu_vulkan_rt_store_emitters(float (*out)[16], int most);
 int xgpu_vulkan_rt_store_glows(float (*out)[16], int most);
+int xgpu_vulkan_rt_store_glow_maps_found(uint32_t at, uint32_t count);
 int xgpu_vulkan_rt_store_object_glows(float (*out)[16], int most, uint64_t hash[2]);
 void xgpu_vulkan_rt_store_object_glows_baked(const uint32_t *objects, int count);
 uint32_t xgpu_vulkan_rt_store_texels_in(const float (*boxes)[2][3], int count, uint32_t *list, uint32_t most);

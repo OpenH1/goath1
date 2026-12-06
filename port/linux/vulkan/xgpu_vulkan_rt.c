@@ -2725,6 +2725,30 @@ int xgpu_vulkan_rt_store_glows(float (*out)[16], int most)
 	return rt_store_self_lit(out, most, 1);
 }
 
+/* whether the glows' maps are found (lane C's measures: lt/lt2_bake_glow_draw.comp's jobs): count records from
+the hit table's word at, each of its map_count slots given and its image looked for (rt_textures_find's view, the
+stand-in where it has none). A slot not yet looked for (RT_TEXTURES_FOUND a frame) holds no view, and a measure
+then reads no texel of it: a50's field generators' shields measured clamped white for their mask and offset maps
+not yet found, where the draw is purple. A measure waits for them, as for the lightmap's pages */
+int xgpu_vulkan_rt_store_glow_maps_found(uint32_t at, uint32_t count)
+{
+	uint32_t index, k;
+
+	if (!rt.ready || !rt.hit_words)
+		return 0;
+	for (index = 0; index < count; index++)
+	{
+		struct xgpu_world_rt_glow glow;
+
+		memcpy(&glow, rt.hit_words + at + index * XGPU_WORLD_RT_GLOW_WORDS, sizeof(glow));
+		for (k = 0; k < glow.map_count && k < 4u; k++)
+			if (glow.slots[k] && glow.slots[k] < RT_TEXTURE_SLOTS &&
+				(rt.textures[glow.slots[k]].source == XGPU_STREAM_SOURCE_NONE || !rt.texture_views[glow.slots[k]]))
+				return 0;
+	}
+	return 1;
+}
+
 static int rt_store_self_lit(float (*out)[16], int most, int glows)
 {
 	const uint32_t *record;
