@@ -373,24 +373,23 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
         // (a dielectric's (F0 under LT2_REFLECT_CONDUCTOR: no clear material reflects more head-on), each channel's:
         // its reflection is the light's own colour over the whole surface, classic's albedo divided out whole)
         vec3 divided = fresnel / max(albedo, vec3(1.0e-4));
-        // (a conductor's (polished metal): F0 tinted by the surface's own colour (the diffuse albedo's hue), Schlick's
-        // per channel, and only classic's view term divided out (its tint by the view's cosine squared and brightness:
-        // lt/material.glsl's reflection pass, words 22 and 23), so that the art's specular mask (where the metal is
-        // bare and where it is worn, painted or grated) stays)
+        // (a conductor's (polished metal): F0 tinted by the shader's own reflection tint (its specular colours,
+        // perpendicular and parallel, lerped by the view's cosine squared as classic's reflection pass does, words 22
+        // and 23: Covenant metal's purple, the Forerunner's cool grey), Schlick's per channel toward white at grazing,
+        // and only classic's view term (that tint by its brightness) divided out, so that the art's specular mask
+        // (where the metal is bare and where it is worn, painted or grated) stays)
         if (reflectance >= LT2_REFLECT_CONDUCTOR && material < LT2_SCALE_MATERIALS)
         {
-            vec3 diffuse = lt2_fetch(lt2_reflect_full ? LT2_IMAGE_FULL_DIFFUSE_ALBEDO : LT2_IMAGE_DIFFUSE_ALBEDO,
-                r.pixel).rgb;
-            vec3 hue = diffuse / max(max(diffuse.r, max(diffuse.g, diffuse.b)), 1.0e-4);
-            vec3 f0 = lt2_luminance(diffuse) > 1.0e-4 ? clamp(reflectance * hue / max(lt2_luminance(hue), 1.0e-3),
-                0.0, 1.0) : vec3(reflectance);
-            vec3 tinted = f0 + (1.0 - f0) * edge;
             uint at = LT2_EVAL_WORDS(material);
             vec3 axis = normalize(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz));
             float f = clamp(dot(normal, -axis), -1.0, 1.0);
             f = clamp(f * f, 0.0, 1.0);
             vec4 tint = clamp((1.0 - f) * eval_color(table.words[at + 23u]) + f * eval_color(table.words[at + 22u]),
                 -1.0, 1.0);
+            vec3 colour = pow(clamp(tint.rgb, 0.0, 1.0), vec3(2.2));
+            vec3 f0 = lt2_luminance(colour) > 1.0e-4 ? clamp(reflectance * colour / lt2_luminance(colour), 0.0, 1.0) :
+                vec3(reflectance);
+            vec3 tinted = f0 + (1.0 - f0) * edge;
             vec3 view_term = pow(clamp(tint.rgb * tint.a, 0.0, 1.0), vec3(2.2));
             fresnel = lt2_luminance(tinted);
             divided = tinted / max(view_term, vec3(1.0e-3));
