@@ -254,5 +254,18 @@ int main(int argc, char *argv[])
 			break;
 		}
 	}
-	return host_render_replay_main(argc, argv, &vulkan_platform);
+	index = host_render_replay_main(argc, argv, &vulkan_platform);
+#ifndef _WIN32
+	/* (ended as the game ends, host_exit's _exit: the backend's shutdown
+	destroys no device, so the driver's own threads may still run (NVIDIA's
+	compiles a pipeline again, optimized, on threads of its own after it
+	is made); exit()'s teardown of the libraries under them crashed about
+	one replay in three as it ended, SIGSEGV in NVIDIA's SPIR-V compiler's
+	thread, or glibc's "double free or corruption", after a whole replay,
+	its pictures and numbers already out) */
+	fflush(NULL);
+	_exit(index);
+#else
+	return index;
+#endif
 }

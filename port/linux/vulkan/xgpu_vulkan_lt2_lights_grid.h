@@ -130,8 +130,13 @@ enum
 	LT2_LIGHT_SKY = 128,         /* a sun of a level lit live */
 	LT2_LIGHT_GLOWING = 512,     /* its emitter glows whole: a sphere of its radius (texel 3's x), the list's
 	                                XGPU_LT_LIGHT_GLOWING_EMITTER (lt/lt2_direct_classic.glsl) */
-	LT2_LIGHT_LIGHTMAP = 256     /* the lightmap holds its light (a fixture's the tool baked, lit live; a glow
+	LT2_LIGHT_LIGHTMAP = 256,    /* the lightmap holds its light (a fixture's the tool baked, lit live; a glow
 	                                standing where the lightmap lights): none where the still light is anchored */
+	LT2_LIGHT_INSTANCES = 1024   /* an object's glow named by its emitter: texel 5's w its glowing instance's id
+	                                plus one (the ray-traced scene's; 0 none, its emitters a GLOW instance's no
+	                                ray meets), which its shadow rays pass and it leaves unlit, not its owner's
+	                                whole (a held weapon's owner is its holder's, who is lit by it and shadows
+	                                it; a vehicle's legs are its owner's too); its rays end at its middle */
 };
 
 /* an object's self-illuminated triangle this frame (the light list's
@@ -149,17 +154,31 @@ struct lt2_lamp_in
 two late): its owner, its power (sum of L A k / pi), the light-weighted
 middle of its glowing triangles and that weight (sum of luminance(L) A),
 its glowing area */
+#define LT2_GLOW_UNMET 0xfffffffeu
 struct lt2_glow_in
 {
 	uint32_t owner;
 	float power[3], middle[3], weight, area;
+	/* its instance's id in the frame's ray-traced scene (as a ray query
+	names it: xgpu_vulkan_rt.c's built id), a GLOW instance's (which no ray
+	meets) its carrier's, the part it rides, whose body holds its light's
+	middle; LT2_GLOW_UNMET a GLOW instance with none; 0xffffffff not known */
+	uint32_t instance;
+	/* its mesh's id, the same from frame to frame (an instance's id is
+	this frame's): its light's identity with its owner */
+	uint32_t mesh;
 };
 /* the objects' glows taken as changing lights a frame, at most (the
 strongest at the view), and the least light (E / pi) a glow's reach goes
-to: the display's least step in linear light, (1 / 255)^2.2, past which its
-light is not seen */
-#define LT2_LAMP_LIGHTS 16
-#define LT2_LAMP_LEAST 5.0773e-6f
+to, its range window's end: 1e-3, (11 / 255)^2.2 on a white surface lit
+by it alone, and its window already near 0 there; on a surface the level
+lights too, under the display's step. Its light seen to
+the least step on black, (1 / 255)^2.2 (5.1e-6), took a needler's reach
+out to 150 to 190 world units once its light was scene-referred
+(xgpu_vulkan_lt2_lights.c's LT2_GLOW_EMISSION): every cell of a50's valley
+listed 16 glows, 900 past the cells' cap, for light no one sees */
+#define LT2_LAMP_LIGHTS 8
+#define LT2_LAMP_LEAST 1.0e-3f
 
 /* a frame's inputs: the window's light list (its records, xgpu_vulkan_lt_lights;
 its change bits, xgpu_vulkan_lt_light_changes: SCENE_LIGHT_*, NULL none; the
@@ -183,6 +202,12 @@ struct lt2_lights_input
 	NULL none) */
 	const float *falloff;
 	float camera[3];
+	/* the view's pyramid from the eye (camera): its middle's, right's and
+	down's vectors, a ray at the screen's (x, y) in -1 to 1 along middle +
+	x right + y down (lt/camera.glsl's camera_ray), and whether given (the
+	objects' glows no pixel can show are left out: lt2_lamps) */
+	float view[3][3];
+	int view_on;
 	int cut, emitters_new;
 	/* the BSP's still lights, every one whatever is in view
 	(xgpu_vulkan_lt_still_set: count of them, NULL while the set is not
@@ -263,6 +288,12 @@ struct lt2_lights
 	luminance (E / pi units) */
 	int lamps_taken;
 	float lamps_strongest;
+	/* the owners whose glows were taken the frame before: one keeps its
+	place against a newcomer up to twice as strong at the eye, so that two
+	near equals do not trade the last place frame by frame (a light
+	switched on and off) */
+	uint32_t lamp_owners[LT2_LAMP_LIGHTS], lamp_meshes[LT2_LAMP_LIGHTS];
+	int lamp_owner_count;
 	/* the whole grid uploaded (the image made again) */
 	int all_dirty;
 };

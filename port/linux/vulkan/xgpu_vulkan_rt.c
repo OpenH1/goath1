@@ -4250,11 +4250,30 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 		job[14] = rt.built_of[index];
 		for (k = 0; k < 3; k++)
 			d2 += (given->transform[k][3] - eye[k]) * (given->transform[k][3] - eye[k]);
+		job[18] = 0xFFFFFFFFu;
 		if (given->kind == XGPU_WORLD_AO_INSTANCE_GLOW)
 		{
+			uint32_t other;
+
 			if (!rt.glow_count[index])
 				continue;
 			job[15] = XGPU_VULKAN_RT_GLOW_ALL;
+			/* (its carrier: its object's instance a ray meets on the node it
+			rides, the same owner's at the same transform; a needler's
+			crystals' its gun's) */
+			for (other = 0; other < rt.given_count; other++)
+			{
+				const struct xgpu_world_ao_instance *part = &rt.given[other];
+
+				if (part->owner == given->owner && part != given && rt.built_of[other] != RT_NOT_BUILT &&
+					(part->kind == XGPU_WORLD_AO_INSTANCE_OBJECT || part->kind == XGPU_WORLD_AO_INSTANCE_PLAYER ||
+						part->kind == XGPU_WORLD_AO_INSTANCE_SHADOWLESS) &&
+					!memcmp(part->transform, given->transform, sizeof(given->transform)))
+				{
+					job[18] = rt.built_of[other];
+					break;
+				}
+			}
 			job[16] = RT_HIT_GLOWS + rt.glow_copy * RT_GLOW_COPY + (uint32_t)rt.glow_first[index] * XGPU_WORLD_RT_GLOW_WORDS;
 			job[17] = rt.glow_count[index];
 			first = number = 0;
