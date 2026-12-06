@@ -1012,6 +1012,12 @@ nothing more */
 noted */
 #define ACQUIRE_PART_NS 100000000ull
 #define ACQUIRE_STALL_NS 2000000000ull
+/* a wait for the GPU that has not ended by this is reported (serial_wait):
+what the submission it waits for held, still waited for */
+#define SERIAL_STALL_NS 10000000000ull
+/* the named work a submission's report lists (serial_stalled) */
+#define SLOT_WORKS 48
+#define SLOT_WORK_NAME 40
 /* the upload ring */
 #define RING_SIZE (128u * 1024 * 1024)
 /* (bytes past the ring's end, read by none, so that every range of the
@@ -1199,6 +1205,17 @@ struct slot
 	its pool, and those used since it was reset */
 	VkCommandBuffer *secondaries;
 	uint32_t secondary_count, secondary_used;
+	/* for a wait's report, should the GPU not finish it (serial_stalled):
+	the frame it was recorded in, the semaphores its submission waited for
+	and signalled besides the timeline, and the named work recorded into it
+	in order (xgpu_vulkan_work_timed: each kernel launched, the scene's
+	builds), each with how many times in a row, and the names past
+	SLOT_WORKS */
+	uint64_t frame;
+	VkSemaphore waited, signalled;
+	uint32_t buffers, work_count, works_dropped;
+	char works[SLOT_WORKS][SLOT_WORK_NAME];
+	uint32_t work_times[SLOT_WORKS];
 };
 
 /* HALO_VULKAN_DISCARDS: a piece of the main command buffer's work, in its
@@ -2207,10 +2224,96 @@ static int serial_passed(uint64_t serial)
 static void garbage_collect(void);
 static void ring_reclaim(void);
 
+static void kt_stalled(uint64_t serial);
+
+/* (serial_wait) the GPU has not passed serial in SERIAL_STALL_NS: what is
+known of it logged, for a GPU that hangs (an endless shader, a dispatch
+beyond the device's limits: the driver may stop the work and never signal
+the timeline, nor say the device is lost) to be found: the timeline's
+value as the driver gives it now, the stuck submission's frame, semaphores
+and named work, and where debug.kernel_times times its frame, the first of
+its timestamps the GPU never wrote */
+static void serial_stalled(uint64_t serial)
+{
+	const struct slot *slot = &vk.slots[serial % SLOTS];
+	uint64_t value = 0;
+	VkResult result = vkGetSemaphoreCounterValue(vk.device, vk.timeline, &value);
+	char line[512];
+	size_t used;
+	uint32_t index;
+
+	host_logf(HOST_LOG_ERROR, "vulkan: the GPU has not passed serial %llu in %llu s: the timeline at %llu (%s), "
+		"%llu passed, %llu taken, frame %llu", (unsigned long long)serial,
+		(unsigned long long)(SERIAL_STALL_NS / 1000000000ull), (unsigned long long)value, result_name(result),
+		(unsigned long long)vk.completed, (unsigned long long)vk.serial, (unsigned long long)vk.frame);
+	if (slot->serial != serial)
+	{
+		host_logf(HOST_LOG_ERROR, "vulkan: serial %llu: its slot holds %llu now, nothing more known",
+			(unsigned long long)serial, (unsigned long long)slot->serial);
+		return;
+	}
+	/* (submit's: the one queue, a present's acquire semaphore waited for at
+	the transfer stage, its presentable semaphore signalled; none of the
+	frames without a present) */
+	host_logf(HOST_LOG_ERROR, "vulkan: serial %llu: frame %llu's, on the one queue, %u command buffers, "
+		"waited for %s semaphore %p, signalled %s semaphore %p besides the timeline", (unsigned long long)serial,
+		(unsigned long long)slot->frame, slot->buffers, slot->waited ? "the acquire" : "no",
+		(void *)(uintptr_t)slot->waited, slot->signalled ? "the presentable" : "no",
+		(void *)(uintptr_t)slot->signalled);
+	used = 0;
+	line[0] = 0;
+	for (index = 0; index < slot->work_count; index++)
+	{
+		int wrote = slot->work_times[index] > 1 ?
+			snprintf(line + used, sizeof(line) - used, "%s%s x%u", used ? ", " : "", slot->works[index],
+				slot->work_times[index]) :
+			snprintf(line + used, sizeof(line) - used, "%s%s", used ? ", " : "", slot->works[index]);
+
+		if (wrote < 0 || (size_t)wrote >= sizeof(line) - used)
+		{
+			host_logf(HOST_LOG_ERROR, "vulkan: serial %llu's work: %s", (unsigned long long)serial, line);
+			used = 0;
+			line[0] = 0;
+			index--;
+			continue;
+		}
+		used += (size_t)wrote;
+	}
+	host_logf(HOST_LOG_ERROR, "vulkan: serial %llu's work: %s%s (%u more not named)", (unsigned long long)serial,
+		line, slot->work_count ? "" : "none named", slot->works_dropped);
+	kt_stalled(serial);
+}
+
+/* (xgpu_vulkan_work_timed) named work recorded into the submission being
+recorded, for serial_stalled */
+static void slot_work(const char *name)
+{
+	struct slot *slot = vk.recording ? vk.slot : NULL;
+	char text[SLOT_WORK_NAME];
+
+	if (!slot || !name)
+		return;
+	if (vk.pass_owner && strcmp(vk.pass_owner, name))
+		snprintf(text, sizeof(text), "%s %s", vk.pass_owner, name);
+	else
+		snprintf(text, sizeof(text), "%s", name);
+	if (slot->work_count && !strcmp(slot->works[slot->work_count - 1], text))
+		slot->work_times[slot->work_count - 1]++;
+	else if (slot->work_count < SLOT_WORKS)
+	{
+		memcpy(slot->works[slot->work_count], text, sizeof(text));
+		slot->work_times[slot->work_count++] = 1;
+	}
+	else
+		slot->works_dropped++;
+}
+
 /* waits until the GPU has passed serial */
 static void serial_wait(uint64_t serial)
 {
 	VkSemaphoreWaitInfo info;
+	VkResult result;
+	uint64_t stalled;
 	double started;
 
 	if (serial_passed(serial))
@@ -2221,7 +2324,18 @@ static void serial_wait(uint64_t serial)
 	info.pSemaphores = &vk.timeline;
 	info.pValues = &serial;
 	started = host_load_trace_enabled() ? host_load_trace_clock(CLOCK_MONOTONIC) : -1.0;
-	check(vkWaitSemaphores(vk.device, &info, UINT64_MAX), "vkWaitSemaphores");
+	/* (a wait the GPU has not ended in SERIAL_STALL_NS: reported, then
+	waited for still) */
+	result = vkWaitSemaphores(vk.device, &info, SERIAL_STALL_NS);
+	if (result == VK_TIMEOUT)
+	{
+		serial_stalled(serial);
+		for (stalled = 1; (result = vkWaitSemaphores(vk.device, &info, SERIAL_STALL_NS)) == VK_TIMEOUT; stalled++)
+			;
+		host_logf(HOST_LOG_WARN, "vulkan: serial %llu passed after %llu s more", (unsigned long long)serial,
+			(unsigned long long)(stalled * (SERIAL_STALL_NS / 1000000000ull)));
+	}
+	check(result, "vkWaitSemaphores");
 	if (started >= 0.0)
 	{
 		double finished = host_load_trace_clock(CLOCK_MONOTONIC);
@@ -2596,6 +2710,9 @@ static void recording_begin(void)
 	vk.slot = slot;
 	slot->serial = vk.serial;
 	slot->ring_end = 0;
+	slot->frame = vk.frame;
+	slot->waited = slot->signalled = VK_NULL_HANDLE;
+	slot->buffers = slot->work_count = slot->works_dropped = 0;
 	vkResetCommandPool(vk.device, slot->pool, 0);
 	/* (only the pools sets were allocated from: the others are empty) */
 	if (slot->descriptor_pool_dirty)
@@ -4441,6 +4558,43 @@ static void kt_measured(uint64_t serial, double milliseconds)
 	}
 }
 
+/* (serial_stalled) where the frame debug.kernel_times times holds serial:
+the first timestamp, in the order recorded, the GPU has not written, and
+the one before it; the work between them, or before the first unwritten,
+is what has not ended (the order recorded is not quite the order run: with
+discards, the passes are played at the submission) */
+static void kt_stalled(uint64_t serial)
+{
+	static uint64_t times[KT_QUERIES][2];
+	uint32_t index, written = 0;
+	VkResult result;
+
+	if (!kt.every)
+		return;
+	if (!(kt.active || kt.pending) || serial < kt.first_serial || (kt.pending && serial > kt.serial) || !kt.used)
+	{
+		host_logf(HOST_LOG_ERROR, "vulkan: serial %llu: not in a frame debug.kernel_times times",
+			(unsigned long long)serial);
+		return;
+	}
+	result = vkGetQueryPoolResults(vk.device, kt.pool, 0, kt.used, sizeof(times[0]) * kt.used, times,
+		sizeof(times[0]), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+	if (result != VK_SUCCESS && result != VK_NOT_READY)
+	{
+		host_logf(HOST_LOG_ERROR, "vulkan: serial %llu: its frame's timestamps not read (%s)",
+			(unsigned long long)serial, result_name(result));
+		return;
+	}
+	for (index = 0; index < kt.used; index++)
+		written += times[index][1] != 0;
+	for (index = 0; index < kt.used && times[index][1]; index++)
+		;
+	host_logf(HOST_LOG_ERROR, "vulkan: serial %llu: frame %llu's timestamps: %u of %u written; the first not, "
+		"#%u, ends %s; the one before it ends %s", (unsigned long long)serial, (unsigned long long)kt.frame,
+		written, kt.used, index, index < kt.used ? xgpu_vulkan_kernel_label_text(kt.labels[index]) : "(none)",
+		index ? xgpu_vulkan_kernel_label_text(kt.labels[index - 1]) : "(none)");
+}
+
 static void kt_collect(void)
 {
 	static uint64_t times[KT_QUERIES][2];
@@ -4633,6 +4787,8 @@ static void timing_draw_mark(VkCommandBuffer commands, int after)
 
 void xgpu_vulkan_work_timed(VkCommandBuffer commands, const char *name, int after)
 {
+	if (!after)
+		slot_work(name);
 	kt_named(commands, name, after);
 	if (!timing.active)
 		return;
@@ -10536,6 +10692,9 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 	info.signalSemaphoreCount = signal_semaphore ? 2 : 1;
 	info.pSignalSemaphores = signals;
 	/* (one at a time with display.frame_generation's presenting thread) */
+	vk.slot->waited = wait_semaphore;
+	vk.slot->signalled = signal_semaphore;
+	vk.slot->buffers = count;
 	xgpu_vulkan_framegen_queue_lock();
 	check(vkQueueSubmit(vk.queue, 1, &info, VK_NULL_HANDLE), "vkQueueSubmit");
 	xgpu_vulkan_framegen_queue_unlock();
