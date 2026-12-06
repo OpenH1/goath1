@@ -720,9 +720,8 @@ static void goat_dimmed_reason(struct goat_row const *listed, char *text, unsign
 	}
 }
 
-/* a dimmed row's help: its reason first, on a line of its own (a long
-help is cut short at the panel's foot, and the reason is what the player
-needs) */
+/* a dimmed row's help: its reason first (a long help is cut short at the
+panel's foot, and the reason is what the player needs) */
 static void goat_help_reason_first(struct goat_row const *listed, char *value, unsigned long size)
 {
 	char reason[160], rest[1024];
@@ -733,7 +732,7 @@ static void goat_help_reason_first(struct goat_row const *listed, char *value, u
 	if (!reason[0])
 		return;
 	snprintf(rest, sizeof(rest), "%s", value);
-	snprintf(value, size, "%s%s%s", reason, rest[0] ? "|" : "", rest);
+	snprintf(value, size, "%s%s%s", reason, rest[0] ? " " : "", rest);
 }
 
 /* a choice row's setting (NULL: none, or not a choice), and its value's

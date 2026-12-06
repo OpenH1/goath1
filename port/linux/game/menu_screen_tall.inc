@@ -3510,7 +3510,10 @@ static void tall_search_key_frame(struct screen_tall *tall, struct screen_search
 		words[word] = (unsigned short)search->title->parameters.text_box.text[word];
 	words[word] = 0;
 	word = pc_menu_text_width(search->title, words);
-	advance = (short)(tall_prompt_end(search->key_name, "", !halo_keyboard_prompts()) - tall_small_width(" "));
+	/* (a controller's picture with a gap of its own after it: its trigger's
+	reaches past tall_prompt_end's advance) */
+	advance = (short)(tall_prompt_end(search->key_name, "", !halo_keyboard_prompts()) - tall_small_width(" ") +
+		(halo_keyboard_prompts() ? 0 : TALL_SEARCH_GAP + 4));
 	box->x = (short)(title->x + tall_width(tall, search->title) - word - advance);
 	box->at_x = (short)(box->x + (title->at_x - title->x));
 	search->key->horizontal_offset = box->at_x;
