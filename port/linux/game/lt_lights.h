@@ -139,7 +139,8 @@ struct xgpu_stream_lt_light
 	float position[3], emitter_radius;
 	/* its frame, as drawn (a gel's turned by the gel's functions; a sun's
 	forward toward the sun); range: the range window's radius,
-	(1 - (d / range)^4)^2 (0 a sun) */
+	(1 - (d / range)^4)^2; a sun's, how far its shadow rays reach (its
+	sky tag's test distance; 0 not said) */
 	float forward[3], range;
 	/* up and the cone's inner cosine (full light; -1 none) */
 	float up[3], cone_inner;

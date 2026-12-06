@@ -234,6 +234,25 @@ bool lt2_still_shaded(Lt2Still s, vec3 n, vec3 shaded, out vec3 e, out vec3 lamp
 // the suns' direct light at a receiver of geometric normal n and shaded normal shaded from the visibilities seen (lane
 // D's suns' first LT2_BAKE_SUNS_HELD; their light as lane F's lt2_suns has it: power x the shaded cosine at the axis x
 // the share seen, none where the whole disk is below n's horizon), E / pi
+// (the narrow suns' alone, the sky's sun, narrow true, or the fills' alone, LT2_SUN_FILL_NARROWEST)
+vec3 lt2_still_sun_part(vec4 seen, vec3 n, vec3 shaded, bool narrow)
+{
+    vec3 light = vec3(0.0);
+    int suns = min(lt2_sun_count(), LT2_BAKE_SUNS_HELD);
+    for (int s = 0; s < suns; s++)
+    {
+        Lt2Light sun = lt2_sun(s);
+        if ((sun.extent.x < LT2_SUN_FILL_NARROWEST) != narrow)
+            continue;
+        vec3 f = normalize(sun.axis.xyz);
+        float half_cos = cos(0.5 * max(sun.extent.x, 0.0)), half_sin = sqrt(max(1.0 - half_cos * half_cos, 0.0));
+        if (dot(n, f) <= -half_sin)
+            continue;
+        light += sun.colour.rgb * max(dot(shaded, f), 0.0) * seen[s];
+    }
+    return light;
+}
+
 vec3 lt2_still_sun_light(vec4 seen, vec3 n, vec3 shaded)
 {
     vec3 light = vec3(0.0);
@@ -349,6 +368,204 @@ bool lt2_still_anchor_on()
     return (pass.lane[LT2_LANE_STILL].w & 2u) != 0u;
 }
 
+// ---------- the sun apart (the maintainer's rule, 2026-12-05: shadows and visibility from the trace, Classic the
+// reference for the light terms): lane F's narrow suns (the sky's sun, not its fills: LT2_SUN_FILL_NARROWEST) are
+// Classic's sun term (lane D's, at the strength the lightmap shows, lt_sun_k.c) times their traced visibility, added on
+// top, never through the anchor's ratio. The rest of the light, the bake's (its lamps', every bounce, its fills'), is
+// taken at Classic's level by alpha, the lightmap's light over the bake's: where the bake holds no narrow sun, the
+// pixel's own ratio, exact (the lightmap holds no sun there either); where it does, the local alpha, the ratio at the
+// texels about the point the structure shades from the suns (lt2_alpha_at: a hash grid of cells over the BSP, as fine
+// as the lattice there; the BSP's median, alpha, where no cell near holds any; lt/lt2_bake_alpha.comp, once a whole
+// bake is there); and never more than the lightmap's whole light. The lightmap is never parted into its sun and the
+// rest texel by texel where it holds a sun: a texel holds one number, and every way of parting it read the bake's
+// shadows or its bounce as the tool's sun somewhere (b30's gate black, a30's ravine 0.7 stops dark). Through the
+// anchor's ratio a traced sun took Classic's level where the bake's low-pass held a sun the lightmap did not (a30's
+// square and its dark rim). The narrow suns at most what the lightmap shows less the rest (lane row w bit 3, on unless
+// HALO_LT2_SUN_CAP=0): Classic's brightness where the sun reaches, its shadows the trace's (the anchor's a 3 and over:
+// lt/lt2_direct.glsl's lt2_suns_anchored)
+// (the scratch past the bake's texels: lt/lt2_bake_alpha.comp's histogram, then alpha, alpha_lo, the count)
+#define LT2_ALPHA_BINS 256u
+#define LT2_ALPHA_PER_STOP 16.0
+#define LT2_ALPHA_STOPS 8.0
+// (the local alpha: a hash grid of LT2_ALPHA_CELL cells, each the texels with no sun in it, the sum of their log2
+// ratio (fixed point, LT2_ALPHA_FIXED a stop) and their count, a cell and facing (lt2_alpha_facing) at a time;
+// lt2_alpha_slots() slots of three words, a key its cell's index in the BSP's grid (lt2_alpha_grid) and its facing,
+// plus 1 (0 an empty slot), found by linear probing: 12 MB)
+#define LT2_ALPHA_CELL 1.0
+#define LT2_ALPHA_FIXED 1024.0
+// (the table's slots: twice the lattice's texels (a texel fills one cell at the most), a power of two, at least
+// 2^LT2_ALPHA_SLOTS_LEAST_LOG2 (xgpu_vulkan_lt2_bake.c's lt2_bake_alpha_words the same): half full at the most, a walk
+// ends at an empty slot within a few probes, and LT2_ALPHA_PROBES bounds it whatever the fill. A fixed table a big
+// lattice fills makes every insert, and every lookup of a cell not there, walk all its probes)
+#define LT2_ALPHA_SLOTS_LEAST_LOG2 16u
+#define LT2_ALPHA_PROBES 16u
+// (the grid's reach, the BSP's own: its texels' least and most world unit on each axis (lt/lt2_bake_alpha.comp's mode
+// 3), each biased by LT2_ALPHA_BIAS and the least as its complement, so that both are an atomicMax over a cleared word)
+#define LT2_ALPHA_BOUNDS_AT (LT2_ALPHA_BINS + 4u)
+#define LT2_ALPHA_BIAS 1073741824
+#define LT2_ALPHA_GRID_AT (LT2_ALPHA_BINS + 10u)
+// (the grid's cells past the texels' reach on each side, the neighbours lt2_alpha_at reads; the keys a grid may have
+// at the most, its cells times six facings under 2^32: past that its cells grow)
+#define LT2_ALPHA_MARGIN 2
+#define LT2_ALPHA_KEYS 4.0e9
+// the table's slots, log2 (lt2_alpha_slots_log2) and the scratch's words for the lattice's texels
+uint lt2_alpha_slots_log2()
+{
+    uint wanted = max(2u * table.words[LT2_BAKE_HEADER + 3u], 1u << LT2_ALPHA_SLOTS_LEAST_LOG2);
+    return uint(findMSB(wanted - 1u)) + 1u;
+}
+
+uint lt2_alpha_scratch()
+{
+    return LT2_ALPHA_GRID_AT + 3u * (1u << lt2_alpha_slots_log2());
+}
+// (the least light a lightmap page's texel stands for, luminance in the compose's linear space: half the first step of
+// the pages' r5g6b5 (red and blue 0.5 / 31, green 0.5 / 63), ^2.2; a 0 texel is under it, not none: the pixel's own
+// ratio, lt/lt2_still.comp's)
+#define LT2_ALPHA_PAGE_LEAST 5.0e-5
+// (a texel with no sun: its suns' light under this share of the rest of its light)
+#define LT2_ALPHA_SUNLESS 0.02
+// (the texels with no sun alpha takes at the least)
+#define LT2_ALPHA_LEAST 1000u
+
+// a surface's facing among six (+-x, +-y, +-z: its normal's largest axis), the cells' second key: a floor, a wall and a
+// ceiling in one cell are each lit their own way (a10's cryo bay's floor took its walls' ratio, 1.3 stops dark)
+uint lt2_alpha_facing(vec3 n)
+{
+    vec3 a = abs(n);
+    uint axis = a.x >= a.y && a.x >= a.z ? 0u : a.y >= a.z ? 1u : 2u;
+    return axis * 2u + (n[axis] < 0.0 ? 1u : 0u);
+}
+
+// the local alpha's grid: the BSP's reach (its texels', LT2_ALPHA_MARGIN cells about it) in cells of LT2_ALPHA_CELL,
+// or larger where a BSP's are too many for a key (b30's and d40's outdoor BSPs span 2000 units: the levels are not
+// within any fixed reach, and a Custom Edition map's may be anywhere); size 0 where no texel set it
+struct Lt2AlphaGrid
+{
+    vec3 origin;
+    float cell;
+    uvec3 size;
+};
+
+Lt2AlphaGrid lt2_alpha_grid()
+{
+    Lt2AlphaGrid g;
+    uint at = table.words[LT2_BAKE_HEADER + 3u] * LT2_BAKE_TEXEL_WORDS + LT2_ALPHA_BOUNDS_AT;
+    ivec3 lo, hi;
+    for (int c = 0; c < 3; c++)
+    {
+        lo[c] = int(~lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + uint(c)]) - LT2_ALPHA_BIAS;
+        hi[c] = int(lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + 3u + uint(c)]) - LT2_ALPHA_BIAS;
+    }
+    g.origin = vec3(lo - LT2_ALPHA_MARGIN);
+    g.cell = LT2_ALPHA_CELL;
+    g.size = uvec3(0u);
+    if (lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + 3u] == 0u || any(lessThan(hi, lo)))
+        return g;
+    vec3 reach = vec3(hi - lo) + 1.0 + 2.0 * float(LT2_ALPHA_MARGIN);
+    g.cell = max(LT2_ALPHA_CELL, pow(reach.x * reach.y * reach.z * 6.0 / LT2_ALPHA_KEYS, 1.0 / 3.0));
+    g.size = uvec3(ceil(reach / g.cell));
+    return g;
+}
+
+// a point's cell in the grid
+ivec3 lt2_alpha_cell_of(Lt2AlphaGrid g, vec3 p)
+{
+    return ivec3(floor((p - g.origin) / g.cell));
+}
+
+// a cell's key, its index in the grid and a facing (0: outside the grid)
+uint lt2_alpha_key(Lt2AlphaGrid g, ivec3 cell, uint facing)
+{
+    if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(uvec3(cell), g.size)))
+        return 0u;
+    return ((uint(cell.z) * g.size.y + uint(cell.y)) * g.size.x + uint(cell.x)) * 6u + facing + 1u;
+}
+
+uint lt2_alpha_hash(uint key)
+{
+    return (key * 2654435761u) >> (32u - lt2_alpha_slots_log2());
+}
+
+// a cell's log2 alpha and its count (0 none) in the grid past the bake's texels (lt/lt2_bake_alpha.comp's)
+float lt2_alpha_cell(Lt2AlphaGrid g, ivec3 cell, uint facing, out uint count)
+{
+    count = 0u;
+    uint key = lt2_alpha_key(g, cell, facing);
+    if (key == 0u)
+        return 0.0;
+    uint grid = table.words[LT2_BAKE_HEADER + 3u] * LT2_BAKE_TEXEL_WORDS + LT2_ALPHA_GRID_AT;
+    uint slot = lt2_alpha_hash(key);
+    for (uint probe = 0u; probe < LT2_ALPHA_PROBES; probe++)
+    {
+        uint at = grid + 3u * ((slot + probe) & ((1u << lt2_alpha_slots_log2()) - 1u));
+        uint held = lt2_buffers[LT2_BUFFER_OWN_STILL].words[at];
+        if (held == 0u)
+            return 0.0;
+        if (held == key)
+        {
+            count = lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + 2u];
+            return count > 0u ? float(int(lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + 1u])) /
+                (LT2_ALPHA_FIXED * float(count)) : 0.0;
+        }
+    }
+    return 0.0;
+}
+
+// the local alpha at a point of a surface of normal n: the cells of its facing about it (the eight about its cell's
+// corner nearest it, by their trilinear weights, the ones with texels), else the 27 about its own cell, else fallback
+// (the BSP's)
+float lt2_alpha_at(vec3 p, vec3 n, float fallback)
+{
+    uint facing = lt2_alpha_facing(n);
+    Lt2AlphaGrid grid = lt2_alpha_grid();
+    vec3 g = (p - grid.origin) / grid.cell - 0.5;
+    ivec3 base = ivec3(floor(g));
+    vec3 f = g - vec3(base);
+    float sum = 0.0, weights = 0.0;
+    for (int k = 0; k < 8; k++)
+    {
+        ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
+        uint count;
+        float l = lt2_alpha_cell(grid, base + o, facing, count);
+        vec3 w3 = mix(1.0 - f, f, vec3(o));
+        float w = w3.x * w3.y * w3.z;
+        if (count > 0u && w > 0.0)
+        {
+            sum += w * l;
+            weights += w;
+        }
+    }
+    if (!(weights > 0.0))
+    {
+        ivec3 own_cell = lt2_alpha_cell_of(grid, p);
+        for (int k = 0; k < 27; k++)
+        {
+            uint count;
+            float l = lt2_alpha_cell(grid, own_cell + ivec3(k % 3, (k / 3) % 3, k / 9) - 1, facing, count);
+            if (count > 0u)
+            {
+                sum += float(count) * l;
+                weights += float(count);
+            }
+        }
+    }
+    return weights > 0.0 ? exp2(sum / weights) : fallback;
+}
+
+// whether the suns are apart (lane row w bit 2, the bake's alpha made for the bake shown: xgpu_vulkan_lt2_bake.c), and
+// its alpha and alpha_lo; false where not (no alpha yet, or too few texels with no sun to tell: the whole ratio)
+bool lt2_still_sun_apart(out float alpha, out float alpha_lo)
+{
+    alpha = alpha_lo = 0.0;
+    if ((pass.lane[LT2_LANE_STILL].w & 4u) == 0u)
+        return false;
+    uint at = table.words[LT2_BAKE_HEADER + 3u] * LT2_BAKE_TEXEL_WORDS + LT2_ALPHA_BINS;
+    alpha = uintBitsToFloat(lt2_buffers[LT2_BUFFER_OWN_STILL].words[at]);
+    alpha_lo = uintBitsToFloat(lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + 1u]);
+    return alpha > 0.0 && alpha_lo > 0.0 && !isinf(alpha) && !isnan(alpha) && !isnan(alpha_lo);
+}
+
 // a triangle's lightmap page: its texture slot, its size in texels and its corners' lightmap coordinates (the
 // vertices' fifth word, two signed 16-bit values over 32767: world_rt.c's lightmap_uv); false where it has none: no
 // page, or the slot's texels not in the hit set (its texture the stand-in, not the page's size)
@@ -430,32 +647,34 @@ float lt2_still_incident(uint mesh, uint triangle, vec3 bary, vec3 shaded)
     return isnan(shading) ? 1.0 : pow(shading, 2.2);
 }
 
-// the bake's whole still light at a point of a triangle for a receiver of normal n (its lamps, every bounce, the suns'
-// direct light by their baked visibility), its luminance, E / pi: the anchor's low-pass's measure; false none
-bool lt2_still_flat_at(uint triangle, vec2 bary, vec3 n, out float light)
+// the bake's still light at a point of a triangle for a receiver of normal n, its luminance, E / pi, in two parts: x
+// its lamps', every bounce and the fills' direct light, y the narrow suns' direct light, by their baked visibility:
+// the anchor's low-pass's measure; false none
+bool lt2_still_flat_at(uint triangle, vec2 bary, vec3 n, out vec2 light)
 {
-    light = 0.0;
+    light = vec2(0.0);
     Lt2Still s;
     vec3 e, lamps;
     if (!lt2_bake_read(triangle, bary, false, s) || !lt2_still_shaded(s, n, n, e, lamps))
         return false;
-    light = dot(e + lt2_still_sun_light(s.seen, n, n), vec3(0.2126, 0.7152, 0.0722));
-    return !isnan(light) && !isinf(light);
+    light = vec2(dot(e + lt2_still_sun_part(s.seen, n, n, false), vec3(0.2126, 0.7152, 0.0722)),
+        dot(lt2_still_sun_part(s.seen, n, n, true), vec3(0.2126, 0.7152, 0.0722)));
+    return !any(isnan(light)) && !any(isinf(light));
 }
 
-// the bake's light low-passed over the lightmap's texel at barycentrics bary of a triangle of the bake's structure
-// (centre: the bake's flat light there, as lt2_still_flat_at has it): a tent a texel wide each way along the page's
-// texel axes (taps half a texel apart, weights 1 2 1), where the bake's lattice is finer than the page; else the bake
-// itself, which is then no finer than the lightmap. The texel's axes in barycentrics: the inverse of the triangle's
-// lightmap coordinates' Jacobian. The taps go in pairs opposite each other about the pixel, each pair drawn in toward
-// it as far as keeps both on the triangle (near an edge, a pair along it whole, one across it short): the kernel stays
-// symmetric, so a gradient's mean over it is the pixel's own light, and it changes smoothly over the triangle, so the
-// ratio does too. A tap off the triangle left out alone made the kernel one-sided near the edges (a lightmap texel is
-// often as wide as a wall's triangles), its mean the light a half texel off to one side, and taps left out in whole
-// pairs made the kernel jump where each pair left: the ratio drew the triangles on smooth walls as streaks and wedges
-// (a10's bay, its back wall under the windows) and, where the light fell steeply, lit their edges (b30's ground under
-// the Warthog, lane F's sun taken in that ratio)
-float lt2_still_low_pass(uint triangle, vec3 bary, vec3 n, float centre, vec2 size, vec2 uv[3])
+// the bake's light low-passed over the lightmap's texel at barycentrics bary of a triangle of the bake's structure, in
+// lt2_still_flat_at's two parts (centre: the bake's flat light there, as lt2_still_flat_at has it): a tent a texel wide
+// each way along the page's texel axes (taps half a texel apart, weights 1 2 1), where the bake's lattice is finer than
+// the page; else the bake itself, which is then no finer than the lightmap. The texel's axes in barycentrics: the
+// inverse of the triangle's lightmap coordinates' Jacobian. The taps go in pairs opposite each other about the pixel,
+// each pair drawn in toward it as far as keeps both on the triangle (near an edge, a pair along it whole, one across it
+// short): the kernel stays symmetric, so a gradient's mean over it is the pixel's own light, and it changes smoothly
+// over the triangle, so the ratio does too. A tap off the triangle left out alone made the kernel one-sided near the
+// edges (a lightmap texel is often as wide as a wall's triangles), its mean the light a half texel off to one side, and
+// taps left out in whole pairs made the kernel jump where each pair left: the ratio drew the triangles on smooth walls
+// as streaks and wedges (a10's bay, its back wall under the windows) and, where the light fell steeply, lit their edges
+// (b30's ground under the Warthog, lane F's sun taken in that ratio)
+vec2 lt2_still_low_pass(uint triangle, vec3 bary, vec3 n, vec2 centre, vec2 size, vec2 uv[3])
 {
     vec2 e1 = (uv[1] - uv[0]) * size, e2 = (uv[2] - uv[0]) * size;
     float det = e1.x * e2.y - e2.x * e1.y;
@@ -467,7 +686,8 @@ float lt2_still_low_pass(uint triangle, vec3 bary, vec3 n, float centre, vec2 si
     // (the page's texel across the lattice's cells: a cell is 1 / r of the barycentrics)
     if (max(length(du), length(dv)) * r <= 1.5)
         return centre;
-    float sum = 4.0 * centre, weights = 4.0;
+    vec2 sum = 4.0 * centre;
+    float weights = 4.0;
     // (the four pairs: along each axis, weight 2 a tap, and the two diagonals, 1; each pair drawn in toward the pixel as
     // far as it must to stay on the triangle, its span s the most of 1 that keeps both taps there: b +- s step in it)
     const ivec2 pairs[4] = ivec2[4](ivec2(1, 0), ivec2(0, 1), ivec2(1, 1), ivec2(1, -1));
@@ -484,7 +704,7 @@ float lt2_still_low_pass(uint triangle, vec3 bary, vec3 n, float centre, vec2 si
         if (abs(step.x + step.y) > 0.0)
             s = min(s, rest / abs(step.x + step.y));
         step *= max(s, 0.0);
-        float light_a, light_b;
+        vec2 light_a, light_b;
         if (!lt2_still_flat_at(triangle, b + step, n, light_a) || !lt2_still_flat_at(triangle, b - step, n, light_b))
             light_a = light_b = centre;
         float w = float((2 - abs(pairs[k].x)) * (2 - abs(pairs[k].y)));

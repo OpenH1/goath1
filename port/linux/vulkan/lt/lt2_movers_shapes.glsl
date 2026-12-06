@@ -73,15 +73,14 @@
 // player (a cinematic's, the script's), the player's model is drawn where that body stands, and its pixels' rays met
 // it from inside), plus the still objects, which the probes' still light does not shade with the sun)
 #define LT2_LIGHT_MASK_SUN 0x43u
-#define LT2_LIGHT_SUN_REACH 4000.0
 #define LT2_LIGHT_SUN_WIDEST 3.2
 
 // whether the sun's ray from p along d meets nothing of mask: skip (an instance's custom index, 0 none) let through
 // whole; own (0 none) let through nearer than own_least along the ray (its own surface about the start)
-bool lt2_light_sun_clear(vec3 p, vec3 d, uint mask, uint skip, uint own, float own_least)
+bool lt2_light_sun_clear(vec3 p, vec3 d, float reach, uint mask, uint skip, uint own, float own_least)
 {
     rayQueryEXT q;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoOpaqueEXT, mask, p, 0.0, d, LT2_LIGHT_SUN_REACH))
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoOpaqueEXT, mask, p, 0.0, d, reach))
     {
         if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
         {
@@ -116,7 +115,7 @@ float lt2_owner_light_measure(vec3 p, vec3 lift, uint mask, uint skip, uint own,
         float quarter = 0.25 * dot(max(sun.colour.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
         if (!(quarter > 0.0) || sun.extent.x > LT2_LIGHT_SUN_WIDEST)
             continue;
-        if (lt2_light_sun_clear(p + lift, normalize(sun.axis.xyz), mask, skip, own, own_least))
+        if (lt2_light_sun_clear(p + lift, normalize(sun.axis.xyz), lt2_sun_reach(sun), mask, skip, own, own_least))
             light += quarter;
     }
     return light;

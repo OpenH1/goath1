@@ -83,7 +83,6 @@
 // draw. Its shadow falls on the world, but the first-person weapon's rays leave it out: they start at the eye, which
 // is inside its head, so every one of them would meet it from within and the weapon would never see a light)
 #define LT2_MASK_PLAYER 0x08u
-#define LT2_SUN_REACH 4096.0
 // (an instance a ray leaves out: none; the structure's is 0, which no ray leaves out)
 #define LT2_SKIP_NONE 0u
 
@@ -540,14 +539,14 @@ vec3 lt2_receiver_through(Lt2Receiver r, vec3 target, float short_by, uint mask,
     return lt2_receiver_ray(r, ray / length_to, length_to - short_by, mask, skip, target);
 }
 
-// along a sun's direction d, as far as LT2_SUN_REACH
-vec3 lt2_receiver_through_sun(Lt2Receiver r, vec3 d)
+// along a sun's direction d, as far as its reach (lt2_sun_reach)
+vec3 lt2_receiver_through_sun(Lt2Receiver r, vec3 d, float reach)
 {
-    return lt2_receiver_ray(r, d, LT2_SUN_REACH, lt2_receiver_mask(r, LT2_MASK_SUN), uvec3(LT2_SKIP_NONE),
-        lt2_receiver_weapon_start(r) + d * LT2_SUN_REACH);
+    return lt2_receiver_ray(r, d, reach, lt2_receiver_mask(r, LT2_MASK_SUN), uvec3(LT2_SKIP_NONE),
+        lt2_receiver_weapon_start(r) + d * reach);
 }
 #else
-// the light through toward a point (target) or along a direction (sun: d, as far as LT2_SUN_REACH), from the
+// the light through toward a point (target) or along a direction (sun: d, as far as its reach), from the
 // receiver's origin; short ends the segment that far before the target (an emitter's own body)
 vec3 lt2_receiver_through(Lt2Receiver r, vec3 target, float short_by, uint mask, uvec3 skip)
 {
@@ -562,12 +561,12 @@ vec3 lt2_receiver_through(Lt2Receiver r, vec3 target, float short_by, uint mask,
     return through;
 }
 
-vec3 lt2_receiver_through_sun(Lt2Receiver r, vec3 d)
+vec3 lt2_receiver_through_sun(Lt2Receiver r, vec3 d, float reach)
 {
-    vec3 through = lt2_through(lt2_receiver_origin(r, d), d, LT2_SUN_REACH, lt2_receiver_mask(r, LT2_MASK_SUN),
+    vec3 through = lt2_through(lt2_receiver_origin(r, d), d, reach, lt2_receiver_mask(r, LT2_MASK_SUN),
         uvec3(LT2_SKIP_NONE));
     if (r.weapon && any(greaterThan(through, vec3(0.0))) &&
-        !lt2_weapon_clear(r.weapon_start, r.weapon_start + d * LT2_SUN_REACH))
+        !lt2_weapon_clear(r.weapon_start, r.weapon_start + d * reach))
         through = vec3(0.0);
     return through;
 }
@@ -686,10 +685,18 @@ bool lt2_shine_wide_suns_any()
 
 // the suns' direct light at the receiver (each its unblocked irradiance, power x the shaded cosine at its axis, by the
 // share of its disk the rays find clear: lt/e1.frag's sun_real), and their visibility (a), weighed by their light
-vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v, inout vec3 shine)
+// (kinds: LT2_SUNS_NARROW the suns narrower than LT2_SUN_FILL_NARROWEST, LT2_SUNS_WIDE the fills, or both; weight: the
+// suns' power taken, the visibility's weight)
+#define LT2_SUNS_NARROW 1u
+#define LT2_SUNS_WIDE 2u
+#define LT2_SUNS_ALL 3u
+
+vec4 lt2_suns_kinds(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v, inout vec3 shine, uint kinds,
+    out float weight)
 {
     vec3 light = vec3(0.0);
-    float seen_sum = 0.0, weight = 0.0;
+    float seen_sum = 0.0;
+    weight = 0.0;
     int suns = lt2_sun_count();
     LT2_DONT_UNROLL for (int s = 0; s < suns; s++)
     {
@@ -697,7 +704,8 @@ vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
         vec3 f = normalize(sun.axis.xyz);
         float half_cos = cos(0.5 * max(sun.extent.x, 0.0));
         float power = lt2_luminance(sun.colour.rgb);
-        if (!(power > 0.0) || sun.extent.x > LT2_SUN_DOME_DIAMETER)
+        if (!(power > 0.0) || sun.extent.x > LT2_SUN_DOME_DIAMETER ||
+            (kinds & (sun.extent.x < LT2_SUN_FILL_NARROWEST ? LT2_SUNS_NARROW : LT2_SUNS_WIDE)) == 0u)
             continue;
         float half_sin = sqrt(max(1.0 - half_cos * half_cos, 0.0));
         float axis = max(dot(r.shaded, f), 0.0);
@@ -713,7 +721,8 @@ vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
                 float through = max(dot(-shaded, f), 0.0);
                 if (through > 0.0)
                     light += LT2_FOLIAGE_TRANSMISSION * sun.colour.rgb * through *
-                        lt2_through(lt2_offset_ray(r.p, -toward), f, LT2_SUN_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+                        lt2_through(lt2_offset_ray(r.p, -toward), f, lt2_sun_reach(sun), LT2_MASK_SUN,
+                            uvec3(LT2_SKIP_NONE));
                 continue;
             }
         }
@@ -730,7 +739,7 @@ vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
         {
             vec3 d = sharp ? f : lt2_sun_direction(s, lt2_sun_pattern(pixel, k));
             if (dot(r.n, d) > 0.0)
-                seen += lt2_receiver_through_sun(r, d);
+                seen += lt2_receiver_through_sun(r, d, lt2_sun_reach(sun));
         }
         seen /= float(rays);
 #else
@@ -739,7 +748,7 @@ vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
         if (half_cos >= LT2_SUN_SHARP_COS)
         {
             if (dot(r.n, f) > 0.0)
-                seen = lt2_receiver_through_sun(r, f);
+                seen = lt2_receiver_through_sun(r, f, lt2_sun_reach(sun));
         }
         else
         {
@@ -747,7 +756,7 @@ vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
             {
                 vec3 d = lt2_sun_direction(s, lt2_sun_pattern(pixel, k));
                 if (dot(r.n, d) > 0.0)
-                    seen += lt2_receiver_through_sun(r, d);
+                    seen += lt2_receiver_through_sun(r, d, lt2_sun_reach(sun));
             }
             seen /= float(LT2_SUN_FILL_RAYS);
         }
@@ -760,6 +769,41 @@ vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
         seen_sum += power * dot(seen, vec3(1.0 / 3.0));
     }
     return vec4(light, weight > 0.0 ? seen_sum / weight : 1.0);
+}
+
+vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v, inout vec3 shine)
+{
+    float weight;
+    return lt2_suns_kinds(r, pixel, alpha, normal, v, shine, LT2_SUNS_ALL, weight);
+}
+
+// the suns at a pixel under lane C's anchor (its slot 1, lt/lt2_still.glsl's "the anchor" and "the sun apart"): a 0
+// none, every sun as traced at the shaded normal; a 1 the lightmap holds them, their traced light in its ratio (rgb,
+// the lightmap over the bake's light low-passed), at the interpolated normal, never on top of it: their shadows' detail
+// kept, their level, colour and bump response the lightmap's (0 where the pixel is the lightmap alone); a 2 the suns
+// apart: the narrow suns as traced, Classic's sun term times their visibility at the shaded normal, on top of the
+// lightmap's light without them, and the fills, which it holds, in its ratio as a 1's
+vec4 lt2_suns_anchored(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v, inout vec3 shine, vec4 anchor)
+{
+    Lt2Receiver lit = r;
+    lit.shaded = r.n;
+    if (!(anchor.a > 0.0))
+        return lt2_suns_shine(r, pixel, alpha, normal, v, shine);
+    if (!(anchor.a > 1.5))
+    {
+        vec4 held = lt2_suns_shine(lit, pixel, alpha, normal, v, shine);
+        return vec4(max(anchor.rgb, vec3(0.0)) * lt2_luminance(held.rgb), held.a);
+    }
+    float narrow_weight, wide_weight;
+    vec4 narrow = lt2_suns_kinds(r, pixel, alpha, normal, v, shine, LT2_SUNS_NARROW, narrow_weight);
+    // (a 3 and over: the narrow suns at most the anchor's a less 3, what the lightmap shows less its rest)
+    float most = anchor.a - 3.0, narrow_light = lt2_luminance(narrow.rgb);
+    if (anchor.a > 2.5 && narrow_light > most)
+        narrow.rgb *= max(most, 0.0) / narrow_light;
+    vec4 wide = lt2_suns_kinds(lit, pixel, alpha, normal, v, shine, LT2_SUNS_WIDE, wide_weight);
+    float weights = narrow_weight + wide_weight;
+    return vec4(narrow.rgb + max(anchor.rgb, vec3(0.0)) * lt2_luminance(wide.rgb),
+        weights > 0.0 ? (narrow.a * narrow_weight + wide.a * wide_weight) / weights : 1.0);
 }
 
 // the same without a highlight (lt2_direct_sun_full.comp's: the output's resolution has no shine image)
@@ -1024,20 +1068,8 @@ vec4 lt2_direct_base(ivec2 pixel, Lt2Receiver r, float alpha, out vec3 shine, ou
     shine = still_shine = vec3(0.0);
     if (!lt2_suns_full())
     {
-        // (lane C's anchor, at a structure pixel anchored to its lightmap: the suns are in the lightmap, so their
-        // traced light comes in the anchor's ratio, the lightmap (its incident shading in) over the bake's light
-        // low-passed (which holds the suns by their baked visibility), never on top of it: their shadows' detail kept,
-        // their level, colour and bump response the lightmap's; 0 where the pixel is the lightmap alone. Traced at the
-        // interpolated normal, as the low-pass is: the bump's response is the incident shading's, not theirs too.
-        // lt/lt2_still.glsl's "the anchor")
-        // (one call of the suns, its receiver's shaded normal chosen: the walk inlined once)
-        vec4 anchor = lt2_fetch(LT2_IMAGE_OWN_STILL + 1, pixel);
-        Lt2Receiver lit = r;
-        if (anchor.a > 0.0)
-            lit.shaded = r.n;
-        direct = lt2_suns_shine(lit, pixel, alpha, normal, v, shine);
-        if (anchor.a > 0.0)
-            direct.rgb = max(anchor.rgb, vec3(0.0)) * lt2_luminance(direct.rgb);
+        // (lane C's anchor at a structure pixel: lt2_suns_anchored)
+        direct = lt2_suns_anchored(r, pixel, alpha, normal, v, shine, lt2_fetch(LT2_IMAGE_OWN_STILL + 1, pixel));
     }
     if (lt2_still_lamps_at(pixel, lamps, d))
         still_shine = lt2_still_shine(lamps, d, r.n, normal, v, alpha);

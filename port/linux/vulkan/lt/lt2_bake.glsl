@@ -557,8 +557,8 @@ vec4 lt2_bake_suns_seen(vec3 origin, vec3 lift, vec3 face, vec3 n, vec2 cone, in
         vec2 xi = vec2(lt2_bake_random(h), lt2_bake_random(h));
         vec3 d = half_cos >= LT2_BAKE_SUN_SHARP_COS ? normalize(sun.axis.xyz) : lt2_sun_direction(s, xi);
         if (dot(n, normalize(sun.axis.xyz)) > -half_sin && dot(n, d) > 0.0)
-            seen[s] = dot(lt2_bake_visible(origin + (dot(face, d) < 0.0 ? lift : vec3(0.0)), d, LT2_BAKE_REACH, cone),
-                vec3(1.0 / 3.0));
+            seen[s] = dot(lt2_bake_visible(origin + (dot(face, d) < 0.0 ? lift : vec3(0.0)), d, lt2_sun_reach(sun),
+                cone), vec3(1.0 / 3.0));
     }
     return seen;
 }

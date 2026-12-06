@@ -185,10 +185,29 @@ answers to one question. 10: only a ray that leaves below its triangle's
 plane starts on the smoothed origin, lane F's rule (lt/lt2_direct.glsl's
 lt2_receiver_lift); the others from the flat point. 11: the sky's light the
 sky tag's, as the lightmap tool lit the level (its dome and its wide fills,
-lt2_bake_list_suns), not the drawn sky map's */
-#define LT2_BAKE_VERSION 11u
+lt2_bake_list_suns), not the drawn sky map's. 12: the suns' rays end at the
+lightmap tool's reach (lt/lt2_common.glsl's LT2_SUN_TOOL_REACH) */
+#define LT2_BAKE_VERSION 12u
 /* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's) */
 #define LT2_BAKE_TEXEL_BYTES 96u
+/* the words of lt/lt2_bake_alpha.comp's scratch past a lattice of texels
+texels (lt/lt2_still.glsl's lt2_alpha_scratch: its histogram, then alpha,
+alpha_lo, the count, the texels' reach, then the local alpha's hash
+table, three words a slot, its slots twice the texels, a power
+of two, at least 2^16), and the texels' room it takes in the buffer */
+static uint32_t lt2_bake_alpha_words(uint32_t texels)
+{
+	uint32_t slots = 1u << 16;
+
+	while (slots < 2u * texels && slots < (1u << 30))
+		slots <<= 1;
+	return 256u + 10u + 3u * slots;
+}
+
+static uint32_t lt2_bake_alpha_texels(uint32_t texels)
+{
+	return (lt2_bake_alpha_words(texels) + LT2_BAKE_TEXEL_BYTES / 4u - 1u) / (LT2_BAKE_TEXEL_BYTES / 4u);
+}
 #define LT2_BAKE_SUNS 8
 /* (the sky's lights after the suns: 8 words each, lt/lt2_sky_tag.glsl's) */
 #define LT2_BAKE_SKY_AT (4u + LT2_BAKE_SUNS * 16u)
@@ -328,6 +347,9 @@ static struct
 	/* the still light anchored to the BSP's lightmap (HALO_LT2_ANCHOR, 1
 	unless "0"); the lightmap pages named and loaded as last logged */
 	int anchor_on;
+	/* the suns apart never past the lightmap (lt/lt2_still.glsl's "the sun apart"; HALO_LT2_SUN_CAP=0: uncapped,
+	checking) */
+	int sun_cap;
 	/* (the bake begun without its inputs whole, said for this lattice) */
 	int inputs_said;
 	uint32_t anchor_pages, anchor_loaded;
@@ -372,6 +394,9 @@ static struct
 	draw is the next frame's, for the C and the GPU alike */
 	int ready_shown;
 	uint32_t serial_shown;
+	/* the bake (its serial) whose suns are apart: lt/lt2_bake_alpha.comp's alpha made for it (lt2_bake_alpha) */
+	uint32_t alpha_serial;
+	int alpha_made;
 	uint32_t pass, next, list_count, frozen;
 	int end_step, refreeze;
 	float slice;
@@ -468,6 +493,8 @@ static void lt2_bake_settings(void)
 		LT2_BAKE_SLICE_MOST);
 	given = getenv("HALO_LT2_ANCHOR");
 	bake.anchor_on = !(given && *given && atoi(given) == 0);
+	given = getenv("HALO_LT2_SUN_CAP");
+	bake.sun_cap = !(given && *given && atoi(given) == 0);
 	host_logf(HOST_LOG_INFO, "vulkan: lt2 still: anchored to the lightmaps %s (HALO_LT2_ANCHOR)",
 		bake.anchor_on ? "on" : "off");
 	given = getenv("HALO_LT2_BAKE_MS");
@@ -554,7 +581,7 @@ static int lt2_bake_triangle(const float c0[3], const float e1[3], const float e
 /* a sun (its unit direction toward it, its disk's angular diameter, its
 power: the old light pass's sun rows), into the header's next */
 static void lt2_bake_sun(const float forward[3], const float up[3], const float left[3], float diameter,
-	const float power[3])
+	const float power[3], float reach)
 {
 	uint32_t suns = lamp_words[1], at = 4u + suns * 16u, k;
 
@@ -568,6 +595,8 @@ static void lt2_bake_sun(const float forward[3], const float up[3], const float 
 		lt2_bake_put(at + 12u + k, left[k]);
 	}
 	lt2_bake_put(at + 3u, cosf(0.5f * diameter));
+	/* (its rays' reach, for the key: the kernels read lane D's row's) */
+	lt2_bake_put(at + 7u, reach);
 	lamp_words[1] = suns + 1u;
 }
 
@@ -661,7 +690,7 @@ static void lt2_bake_list_suns(void)
 			skies++;
 			continue;
 		}
-		lt2_bake_sun(light->forward, light->up, light->left, light->angular_diameter, light->power);
+		lt2_bake_sun(light->forward, light->up, light->left, light->angular_diameter, light->power, light->range);
 	}
 	for (k = 0; k < skies; k++)
 	{
@@ -821,6 +850,7 @@ static uint64_t lt2_bake_inputs(void)
 		lt2_bake_hash(hash, list[index].forward, sizeof(list[index].forward));
 		lt2_bake_hash(hash, list[index].power, sizeof(list[index].power));
 		lt2_bake_hash(hash, &list[index].angular_diameter, sizeof(float));
+		lt2_bake_hash(hash, &list[index].range, sizeof(float));
 		lt2_bake_hash(hash, &list[index].flags, sizeof(uint32_t));
 	}
 	return hash[0] ^ (hash[1] << 1);
@@ -1771,7 +1801,7 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 		uint32_t room = texels + texels / 4u < bake.texels_most ? texels + texels / 4u : bake.texels_most;
 
 		room = room > texels ? room : texels;
-		bake.texels = xgpu_vulkan_lt2_buffer(room * LT2_BAKE_TEXEL_BYTES);
+		bake.texels = xgpu_vulkan_lt2_buffer((room + lt2_bake_alpha_texels(room)) * LT2_BAKE_TEXEL_BYTES);
 		bake.list = xgpu_vulkan_lt2_buffer(room * (uint32_t)sizeof(uint32_t));
 		bake.room = room;
 		/* (a buffer new: whatever bake was in the old one gone) */
@@ -1933,7 +1963,28 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 	still image shows its means so far, lt/lt2_still.glsl's lt2_still_shown,
 	every texel of them sampled) */
 	row[3] = (uint32_t)(bake.present && (bake.loading == 2 || ((bake.state == LT2_BAKE_STARTING ||
-		bake.state == LT2_BAKE_BAKING) && !bake.list_mode))) | (bake.anchor_on ? 2u : 0u);
+		bake.state == LT2_BAKE_BAKING) && !bake.list_mode))) | (bake.anchor_on ? 2u : 0u) |
+		(bake.anchor_on && bake.alpha_made && bake.alpha_serial == bake.serial ? 4u : 0u) | (bake.sun_cap ? 8u : 0u);
+}
+
+/* the suns apart (lt/lt2_still.glsl's "the sun apart"): once a whole bake is
+there, made or read, Classic's light other than the sun's against the
+bake's, lt/lt2_bake_alpha.comp's alpha and alpha_lo, in the scratch past
+its texels; the still image takes the suns apart from the next frame */
+static void lt2_bake_alpha(struct xgpu_vulkan_lt2_frame *frame)
+{
+	if (!bake.anchor_on || bake.state != LT2_BAKE_WHOLE || bake.list_mode ||
+		(bake.alpha_made && bake.alpha_serial == bake.serial))
+		return;
+	if (lt2_bake_run(frame, "lt2_bake_alpha.comp", 0u, lt2_bake_alpha_words(bake.count), 0u, 0u,
+			LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL)) &&
+		lt2_bake_run(frame, "lt2_bake_alpha.comp", 0u, bake.count, 0u, 3u, LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL)) &&
+		lt2_bake_run(frame, "lt2_bake_alpha.comp", 0u, bake.count, 0u, 1u, LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL)) &&
+		lt2_bake_run(frame, "lt2_bake_alpha.comp", 0u, 1u, 0u, 2u, LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL)))
+	{
+		bake.alpha_serial = bake.serial;
+		bake.alpha_made = 1;
+	}
 }
 
 void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
@@ -1985,6 +2036,8 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
 			lt2_bake_slice(frame);
 		if (bake.state == LT2_BAKE_WHOLE && bake.save_pending)
 			lt2_bake_save(frame);
+		if (!bake.refreeze)
+			lt2_bake_alpha(frame);
 	}
 
 	/* (no still image while the loading screen holds for the bake: no
@@ -2009,6 +2062,7 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
 void xgpu_vulkan_lt2_bake_prepare(void)
 {
 	xgpu_vulkan_lt2_kernel_prepare("lt2_still.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_alpha.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_clear.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_freeze.comp");

@@ -27,7 +27,8 @@
 // one light (xgpu_vulkan_lt2.h's struct xgpu_vulkan_lt2_light; xgpu_vulkan_lt2_lights_grid.h's texels 0 to 3)
 struct Lt2Light
 {
-    vec4 position;   // xyz the emitter's middle; w the range (0 none: no window). A sun: xyz its direction toward it, w 0
+    vec4 position;   // xyz the emitter's middle; w the range (0 none: no window). A sun: xyz its direction toward it, w
+                     // its rays' reach (lt2_sun_reach)
     vec4 colour;     // linear rgb power; w the cone's outer cosine (-1 none; a sun: its disk's half angle's cosine)
     vec4 axis;       // a spot's or panel's axis (forward; a sun's direction); w the shape (LT2_LIGHT_*)
     vec4 extent;     // x the emitter's radius (a sun: its angular diameter, radians), y the gel: 0 none, -1 the
@@ -129,6 +130,13 @@ int lt2_sun_count()
 Lt2Light lt2_sun(int index)
 {
     return lt2_light_record(uint(index));
+}
+
+// how far a sun's rays reach (an occluder farther along them casts no shadow): the sky tag's test distance, the light's
+// own (lt_lights_build.c), as the lightmap tool traced it; LT2_SUN_TOOL_REACH where the light does not say
+float lt2_sun_reach(Lt2Light sun)
+{
+    return sun.position.w > 0.0 ? sun.position.w : LT2_SUN_TOOL_REACH;
 }
 
 // a direction toward a point of the sun's disk for xi in [0, 1)^2 (its angular diameter's cone, sampled evenly over
