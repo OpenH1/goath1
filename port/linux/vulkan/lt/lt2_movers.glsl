@@ -41,6 +41,43 @@ bool lt2_probe_harmonics(vec3 p, vec3 n, out Lt2Harmonics h)
     return lt2_probe_harmonics_as(p, n, false, h);
 }
 
+// the probes' harmonics at p as filled (not held), and the luminance of the lamps' part of their L0 (lt2_probes.glsl's
+// lt2_probes_cascade_lamps), the cascades blended as lt2_probe_harmonics_as blends them (the air's light: lane D's
+// lt2_lights_air.comp)
+bool lt2_probe_harmonics_lamps(vec3 p, vec3 n, out Lt2Harmonics h, out float lamps)
+{
+    h = Lt2Harmonics(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
+    lamps = 0.0;
+    if (!lt2_probes_live())
+        return false;
+    Lt2Harmonics fine, coarse;
+    float fine_weight, coarse_weight, fine_lamps, coarse_lamps;
+    bool has_fine = lt2_probes_cascade_lamps(0, p, n, false, fine, fine_weight, fine_lamps);
+    if (has_fine && fine_weight >= 1.0)
+    {
+        h = fine;
+        lamps = fine_lamps;
+        return true;
+    }
+    bool has_coarse = lt2_probes_cascade_lamps(1, p, n, false, coarse, coarse_weight, coarse_lamps);
+    if (has_fine && has_coarse)
+    {
+        h = lt2_harmonics_mix(coarse, fine, fine_weight);
+        lamps = mix(coarse_lamps, fine_lamps, fine_weight);
+    }
+    else if (has_fine)
+    {
+        h = fine;
+        lamps = fine_lamps;
+    }
+    else if (has_coarse)
+    {
+        h = coarse;
+        lamps = coarse_lamps;
+    }
+    return has_fine || has_coarse;
+}
+
 // the still light at the point p for a receiver of normal n, E / pi, from the probe grid into e; false where the grid
 // has none there (not made yet, or outside it)
 bool lt2_probe_at(vec3 p, vec3 n, out vec3 e)

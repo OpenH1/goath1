@@ -78,6 +78,7 @@ cells past the cap and the longest list.
 #include "xgpu_vulkan_lt2_lights_grid.h"
 #include "xgpu_vulkan_lt_lights.h"
 #include "xgpu_vulkan_lt.h"
+#include "../game/lt_sky_fill.h"
 #include "host.h"
 #include "xgpu.h"
 
@@ -117,6 +118,9 @@ struct lt2_air_own
 	/* x the frame's number (1 on; 0 none: no history), the sun's history's
 	stamp (lt/lt2_lights_air.comp's own.air) */
 	uint32_t air[4];
+	/* the open air's still light past the probes: the sky tag's mean
+	radiance (xgpu_vulkan_lt2_sky_tag_mean; w 0) */
+	float sky[4];
 };
 /* the first sun's visibility's history (lt/lt2_lights_air.comp's
 AIR_SUN_NOW, _BEFORE): this frame's written, the frame before's read, the
@@ -623,6 +627,45 @@ static int lt2d_rects(const struct xgpu_world_ao_pass *pass, uint32_t rects[LT2_
 	return count;
 }
 
+/* the sky's lights as the bake lists them (xgpu_vulkan_lt2_bake.c's
+lt2_bake_sky_light, lt2_bake_list_suns: the dome, the wide fills), their
+radiance by the share of the sphere each fills */
+void xgpu_vulkan_lt2_sky_tag_mean(float mean[3])
+{
+	static float kept[3];
+	const struct xgpu_stream_lt_light *list;
+	float sum[3] = { 0.0f, 0.0f, 0.0f };
+	int window = xgpu_vulkan_lt_lights_window(), listed = 0, index, skies = 0, k;
+
+	list = window >= 0 ? xgpu_vulkan_lt_lights(window, &listed, NULL) : NULL;
+	if (list)
+	{
+		for (index = 0; index < listed && skies < 8; index++)
+		{
+			const struct xgpu_stream_lt_light *light = &list[index];
+			int dome = (light->flags & XGPU_LT_LIGHT_SKY_DOME) != 0;
+			float scale = light->power_scale, luminance, along, share;
+
+			if (light->kind != XGPU_LT_LIGHT_DIRECTIONAL || !(light->flags & XGPU_LT_LIGHT_LIGHTMAP_DIRECT) ||
+				!(light->flags & XGPU_LT_LIGHT_REAL_SKY) || !(dome || light->angular_diameter >= LT_SKY_FILL_NARROWEST))
+				continue;
+			luminance = 0.2126f * light->power[0] + 0.7152f * light->power[1] + 0.0722f * light->power[2];
+			along = light->forward[0] * light->forward[0] + light->forward[1] * light->forward[1] +
+				light->forward[2] * light->forward[2];
+			if (!(scale > 0.0f) || !(luminance > 0.0f) || !isfinite(luminance / scale) || (!dome && !(along > 0.0f)))
+				continue;
+			/* (the dome the whole sphere, the tool's uniform sky; a fill its
+			disk's, (1 - cos h) / 2) */
+			share = dome ? 1.0f : 0.5f * (1.0f - cosf(0.5f * light->angular_diameter));
+			for (k = 0; k < 3; k++)
+				sum[k] += light->power[k] / scale * share;
+			skies++;
+		}
+		memcpy(kept, sum, sizeof(kept));
+	}
+	memcpy(mean, kept, sizeof(kept));
+}
+
 /* the light in the air: its cells read marked (lt/lt2_lights_air_mark.comp)
 and lit (lt/lt2_lights_air.comp), bound for the draws as the light grid;
 none bound where it is not made */
@@ -744,6 +787,7 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 	with; 0 without the history's images) */
 	if (lt2d.air_sun[0] && lt2d.air_sun[1])
 		own.air[0] = lt2d.air_frames;
+	xgpu_vulkan_lt2_sky_tag_mean(own.sky);
 	written[1] = LT2_AIR_SUN_NOW;
 	if (!xgpu_vulkan_lt2_dispatch_indirect(frame, LT2_AIR_KERNEL, LT2_BUFFER_OWN_LIGHTS, 0, &own, sizeof(own), written,
 		2))
