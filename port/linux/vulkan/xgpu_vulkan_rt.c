@@ -4347,6 +4347,19 @@ int xgpu_vulkan_rt_store_object_glows(float (*out)[16], int most, uint64_t hash[
 		const uint32_t *record;
 		uint32_t glow_hash, triangles, corners, attributes, materials, positions, t, glows_at = 0xFFFFFFFFu, words[16];
 
+		if (out && given->kind == XGPU_WORLD_AO_INSTANCE_GLOW)
+		{
+			/* (STG DIAGNOSTIC: each GLOW instance and why it is left out) */
+			int still = rt_glow_still_instance(index, rt_glow_still_objects, still_count);
+			uint32_t h = still ? rt_glow_instance_hash(index) : 0u;
+			int changing = h ? rt_glow_changing(rt.facts[index][0] * 31u + given->mesh + 1u, h) : -1;
+
+			host_logf(HOST_LOG_INFO, "vulkan: stg glow instance %u: object %08x facts %08x, at %.1f %.1f %.1f, still %d, "
+				"hash %08x, changing %d, built %u, skinned %d", index, rt.facts_known ? rt.facts[index][0] : 0u,
+				rt.facts_known ? rt.facts[index][1] : 0u, (double)given->transform[0][3], (double)given->transform[1][3],
+				(double)given->transform[2][3], still, h, changing, rt.built_of[index],
+				given->mesh < XGPU_STREAM_WORLD_AO_MESHES && rt.meshes[given->mesh] ? rt.meshes[given->mesh]->skinned : -1);
+		}
 		if (!rt_glow_still_instance(index, rt_glow_still_objects, still_count) ||
 			!(glow_hash = rt_glow_instance_hash(index)) || rt_glow_changing(rt.facts[index][0] * 31u + given->mesh + 1u, glow_hash))
 			continue;
