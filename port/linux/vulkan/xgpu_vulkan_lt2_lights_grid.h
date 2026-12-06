@@ -92,8 +92,11 @@ lt/lt2_direct_classic.glsl).
 #define LT2_GRID_X 64
 #define LT2_GRID_Y 64
 #define LT2_GRID_Z 32
-#define LT2_CELL_TEXELS 2
-#define LT2_CELL_CAP 24
+#define LT2_CELL_TEXELS 4
+/* a cell's lights, at most: a50's firefight's fullest cell listed 24, the
+last cap, its weakest left out of it (a light gone from a place as another
+came near) */
+#define LT2_CELL_CAP 56
 #define LT2_GRID_WIDTH (LT2_GRID_X * LT2_CELL_TEXELS)
 #define LT2_GRID_ROWS (LT2_GRID_Y * LT2_GRID_Z)
 #define LT2_COOKIE_SIZE 80

@@ -141,9 +141,12 @@ summaries by the GPU, read once it is done) */
 #define LT2_GLOW_KERNEL "lt2_lights_glow.comp"
 #define LT2_GLOW_SLOT (LT2_BUFFER_OWN_LIGHTS + 1)
 #define LT2_GLOW_JOBS 256
-#define LT2_GLOW_SUMMARY (LT2_GLOW_JOBS * XGPU_VULKAN_RT_GLOW_JOB_WORDS)
+/* (the buffer's room for jobs, lt/lt2_lights_glow.comp's GLOW_JOBS: a
+frame's kernel sums at most LT2_GLOW_REFRESH of them) */
+#define LT2_GLOW_BUFFER_JOBS 64
+#define LT2_GLOW_SUMMARY (LT2_GLOW_BUFFER_JOBS * XGPU_VULKAN_RT_GLOW_JOB_WORDS)
 #define LT2_GLOW_SUMMARY_WORDS 12u
-#define LT2_GLOW_BYTES (4u * (LT2_GLOW_SUMMARY + LT2_GLOW_JOBS * LT2_GLOW_SUMMARY_WORDS))
+#define LT2_GLOW_BYTES (4u * (LT2_GLOW_SUMMARY + LT2_GLOW_BUFFER_JOBS * LT2_GLOW_SUMMARY_WORDS))
 #define LT2_GLOW_TURNS 4
 /* a glow's emitted radiance over what it draws (scene-referred over
 display-referred): a self-illuminated surface draws at most white, the

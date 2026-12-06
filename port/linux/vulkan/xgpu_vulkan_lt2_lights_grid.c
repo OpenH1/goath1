@@ -34,8 +34,8 @@ Classified:
 #include <stdlib.h>
 #include <string.h>
 
-_Static_assert(LT2_GRID_X == 64 && LT2_GRID_Y == 64 && LT2_GRID_Z == 32 && LT2_CELL_TEXELS == 2 &&
-	LT2_CELL_CAP == 24, "lt/lt2_lights.glsl's grid");
+_Static_assert(LT2_GRID_X == 64 && LT2_GRID_Y == 64 && LT2_GRID_Z == 32 && LT2_CELL_TEXELS == 4 &&
+	LT2_CELL_CAP == 56, "lt/lt2_lights.glsl's grid");
 _Static_assert(LT2_LIGHTS_MOST <= 256, "a slot a byte");
 _Static_assert(LT2_COOKIE_ROWS * LT2_GRID_WIDTH * 16 >= LT2_COOKIE_SIZE * LT2_COOKIE_SIZE, "the cookie's rows");
 _Static_assert(LT2_COOKIE_SIZE * LT2_COOKIE_SIZE % 16 == 0 && LT2_FALLOFF_TEXEL / LT2_GRID_WIDTH < LT2_COOKIE_ROWS &&
