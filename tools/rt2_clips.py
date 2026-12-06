@@ -294,11 +294,11 @@ MOMENTS = {
          (7, cam(-21.0, -80.0, -81.6, 90, -6)), (8, cam(-9.0, -80.0, -81.6, 90, -6, 10))],
         "",
         "d20's Covenant ship: a lamp-lit hall's polished floor at a low angle, the camera moving slowly sideways"),
-    # (c20's Library, BSP 0: levels\\b30\\shaders\\metal plate floor at z -4.6: the hall past its lamps, from the corridor about (-20, -50))
+    # (c20's Library, BSP 0: levels\\b30\\shaders\\metal plate floor at z -4.6: the hall past its lamps, from the corridor about (-12, -47))
     "c20_floor": (
         "levels\\c20\\c20", 6, 16,
         [(2, "ai_erase_all"), (3, "switch_bsp 0"),
-         (5, cam(-26.0, -50.0, -3.9, 90, -8)), (6, cam(-14.0, -50.0, -3.9, 90, -8, 10))],
+         (5, cam(-16.0, -47.0, -3.9, 90, -8)), (6, cam(-8.0, -47.0, -3.9, 90, -8, 10))],
         "",
         "c20's Library: its polished floor plates at a low angle, the camera moving slowly sideways"),
     # (d40's open water, BSP 8: levels\\d40\\shaders\\d40_water at z -22.5 about (0, 760))
