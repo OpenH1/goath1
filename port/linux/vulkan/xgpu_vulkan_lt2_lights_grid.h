@@ -160,8 +160,9 @@ struct lt2_glow_in
 	uint32_t owner;
 	float power[3], middle[3], weight, area;
 	/* its instance's id in the frame's ray-traced scene (as a ray query
-	names it: xgpu_vulkan_rt.c's built id); LT2_GLOW_UNMET an instance no ray
-	meets (a GLOW instance: it blocks no light); 0xffffffff not known */
+	names it: xgpu_vulkan_rt.c's built id), a GLOW instance's (which no ray
+	meets) its carrier's, the part it rides, whose body holds its light's
+	middle; LT2_GLOW_UNMET a GLOW instance with none; 0xffffffff not known */
 	uint32_t instance;
 	/* its mesh's id, the same from frame to frame (an instance's id is
 	this frame's): its light's identity with its owner */

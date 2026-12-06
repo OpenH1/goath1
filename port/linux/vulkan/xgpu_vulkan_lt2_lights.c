@@ -347,8 +347,11 @@ static void lt2d_glows_place(const float eye[3])
 			scale2 += (t[0][axis] * t[0][axis] + t[1][axis] * t[1][axis] + t[2][axis] * t[2][axis]) / 3.0f;
 		glow = &lt2d.glows[lt2d.glow_count++];
 		glow->owner = kept->key[0];
-		/* (a GLOW instance's: none a ray meets) */
-		glow->instance = job[15] == XGPU_VULKAN_RT_GLOW_ALL ? LT2_GLOW_UNMET : job[14];
+		/* (a GLOW instance's, which no ray meets: its carrier's, the part
+		it rides, whose body holds its light's middle (a needler's crystals'
+		its gun); none, none) */
+		glow->instance = job[15] != XGPU_VULKAN_RT_GLOW_ALL ? job[14] : job[18] != 0xFFFFFFFFu ? job[18] :
+			LT2_GLOW_UNMET;
 		glow->mesh = job[12];
 		for (axis = 0; axis < 3; axis++)
 		{
