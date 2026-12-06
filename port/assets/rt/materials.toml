@@ -73,22 +73,86 @@ body = 1
 bump_scale = 0.3
 reason = "d40's open sea (material water): the sky's reflection by Fresnel over the water's own colour (classic's look, its body); its ripple map, drawn for a cube lookup, turned each facet to another patch of sky: kept at 0.3 of its slope, a sea's swell at this scale"
 
-["levels/b30/shaders/metal plate floor"]
-roughness = 0.25
-reflection_scale = 1
-reason = "the Forerunner polished floor plates (b30, a30, b40, c10, c20): classic's highlight lobe blurred them to 0.49; polished metal shows its surroundings"
+# (polished metal: a conductor's reflectance (F0 past 0.2), tinted by the surface's own colour, the art's specular
+# mask kept (lt/lt2_reflect_pixel.glsl's LT2_REFLECT_CONDUCTOR); traced, unanchored. Floors glossier than walls, so
+# that the floors mirror the halls and the walls only sheen)
 
 ["levels/a50/shaders/covenant plate floor"]
-roughness = 0.22
-reflection_scale = 1
-reason = "the Covenant ship's polished floors (a50, d20): classic's highlight lobe blurred them to 0.49"
+roughness = 0.15
+reflectance = 0.6
+reason = "the Covenant ship's polished floor plates (a50, d20): glossy metal that mirrors the pillars, panels and lights, softly"
 
 ["levels/a50/shaders/covenant cor floor"]
-roughness = 0.22
-reflection_scale = 1
+roughness = 0.15
+reflectance = 0.6
 reason = "the Covenant ship's corridor floors (a50, d20): polished, as covenant plate floor"
 
+["levels/a50/shaders/covenant metal generic"]
+roughness = 0.25
+reflectance = 0.5
+reason = "the Covenant ship's walls (a50, d20): polished metal, a softer sheen than the floors"
+
+["levels/a50/shaders/covenant metal panel"]
+roughness = 0.25
+reflectance = 0.5
+reason = "the Covenant ship's wall panels (a50, d20): as covenant metal generic"
+
+["levels/a50/shaders/covenant metal strips wide"]
+roughness = 0.2
+reflectance = 0.55
+reason = "the Covenant ship's trim strips (a50, d20): polished metal bands"
+
+["levels/a50/shaders/covenant metal strips narrow"]
+roughness = 0.2
+reflectance = 0.55
+reason = "the Covenant ship's narrow trim strips (a50, d20): as the wide ones"
+
+["levels/b30/shaders/metal plate floor"]
+roughness = 0.15
+reflectance = 0.55
+reason = "the Forerunner polished floor plates (b30, a30, b40, c10, c20): glossy metal that mirrors the halls"
+
 ["levels/c20/shaders/metal flat generic-copper"]
-roughness = 0.3
-reflection_scale = 1
-reason = "c20's Library floors and walls: brushed copper-toned metal, glossy rather than blurred to 0.49"
+roughness = 0.2
+reflectance = 0.5
+reason = "c20's Library floors and walls: polished copper-toned metal"
+
+["levels/c20/shaders/metal flat generic-copper a"]
+roughness = 0.2
+reflectance = 0.5
+reason = "c20's Library floors and walls (second set): as metal flat generic-copper"
+
+["levels/c20/shaders/metal panels generator-copper"]
+roughness = 0.25
+reflectance = 0.5
+reason = "c20's Library generator panels: polished copper-toned metal, a sheen"
+
+["levels/b30/shaders/metal flat generic"]
+roughness = 0.22
+reflectance = 0.5
+reason = "the Forerunner flat metal walls and floors (b30, a30, b40, c10): polished metal"
+
+["levels/b30/shaders/metal panels generic"]
+roughness = 0.25
+reflectance = 0.45
+reason = "the Forerunner wall panels (b30, c20): polished metal, a sheen"
+
+["levels/b30/shaders/metal panels generator"]
+roughness = 0.25
+reflectance = 0.45
+reason = "the Forerunner generator panels (b30, b40, c10): polished metal, a sheen"
+
+["levels/b30/shaders/metal strips wide"]
+roughness = 0.22
+reflectance = 0.45
+reason = "the Forerunner trim strips (b30, a30, b40, c10, c20): polished metal bands"
+
+["levels/b30/shaders/metal strips wide a"]
+roughness = 0.22
+reflectance = 0.45
+reason = "the Forerunner trim strips (second set): as metal strips wide"
+
+["levels/b30/shaders/metal strips narrow"]
+roughness = 0.22
+reflectance = 0.45
+reason = "the Forerunner narrow trim strips: as metal strips wide"
