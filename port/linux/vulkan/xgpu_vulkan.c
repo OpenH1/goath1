@@ -1116,9 +1116,12 @@ struct xgpu_vulkan_image
 	/* with discards: a count of what wrote it (passes with it as an
 	attachment, copies, uploads, resolves into it); a multisampled
 	image's last resolve, the number of the image it went into and both
-	images' counts after it (xgpu_vulkan_image_resolve) */
+	images' counts after it (xgpu_vulkan_image_resolve), and whether that
+	resolve was in light (its samples each made the mean, #1227) or kept
+	them as drawn (xgpu_vulkan_image_resolve_kept) */
 	uint32_t writes, resolved_writes, resolved_into_writes;
 	uint64_t resolved_into;
+	uint8_t resolved_in_light;
 	/* with aside passes: the chain of the passes put aside from whose
 	pieces sampled it (its chain_number) */
 	uint64_t aside_read;
@@ -6444,16 +6447,22 @@ static int resolve_in_pass(struct xgpu_vulkan_image *multisampled, struct xgpu_v
 	return 1;
 }
 
-void xgpu_vulkan_image_resolve(struct xgpu_vulkan_image *multisampled, struct xgpu_vulkan_image *image)
+/* (in_light: a colour's samples made the mean of each pixel's light first,
+#1227; 0 keeps them as drawn) */
+static void image_resolve(struct xgpu_vulkan_image *multisampled, struct xgpu_vulkan_image *image, int in_light)
 {
 	VkCommandBuffer commands;
+	int light;
 
 	/* (samples not drawn since they were last resolved into this image,
 	which nothing has written since: the same pixels again, not resolved,
 	as the samples may since have been discarded at a frame's end; the
-	stream resolves a target bound but not drawn into) */
+	stream resolves a target bound but not drawn into. Not after a resolve
+	that kept the samples, where one in light is asked for: its pixels are
+	the codes' mean, where the device has the resolve in light) */
 	if (vk.deferred && multisampled->resolved_into == image->number &&
-		multisampled->resolved_writes == multisampled->writes && multisampled->resolved_into_writes == image->writes)
+		multisampled->resolved_writes == multisampled->writes && multisampled->resolved_into_writes == image->writes &&
+		(multisampled->resolved_in_light || !in_light || (image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)))
 	{
 		vk.statistics.resolves_skipped++;
 		return;
@@ -6461,7 +6470,8 @@ void xgpu_vulkan_image_resolve(struct xgpu_vulkan_image *multisampled, struct xg
 	/* (a colour's samples first each made the mean of the pixel's light,
 	in the pass, so that the resolves below, which average codes, average
 	equal samples, #1227) */
-	if (!(image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && resolve_in_light(multisampled))
+	light = in_light && !(image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && resolve_in_light(multisampled);
+	if (light)
 		vk.statistics.resolves_in_light++;
 	if (vk.deferred)
 	{
@@ -6469,6 +6479,7 @@ void xgpu_vulkan_image_resolve(struct xgpu_vulkan_image *multisampled, struct xg
 		multisampled->resolved_into = image->number;
 		multisampled->resolved_writes = multisampled->writes;
 		multisampled->resolved_into_writes = image->writes;
+		multisampled->resolved_in_light = (uint8_t)(in_light != 0);
 	}
 	if (resolve_in_pass(multisampled, image))
 		return;
@@ -6573,6 +6584,16 @@ void xgpu_vulkan_image_resolve(struct xgpu_vulkan_image *multisampled, struct xg
 			&resolve);
 		image_transfer_done(commands, image, multisampled);
 	}
+}
+
+void xgpu_vulkan_image_resolve(struct xgpu_vulkan_image *multisampled, struct xgpu_vulkan_image *image)
+{
+	image_resolve(multisampled, image, 1);
+}
+
+void xgpu_vulkan_image_resolve_kept(struct xgpu_vulkan_image *multisampled, struct xgpu_vulkan_image *image)
+{
+	image_resolve(multisampled, image, 0);
 }
 
 /* a half float's value (IEEE 754's binary16) */

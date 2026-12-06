@@ -419,6 +419,7 @@ static VkSampler sampler_get(const struct xgpu_stream_sampler *from, uint8_t axe
 { (void)axes; samplers++; return 1 + from->minify; }
 static struct stream_target *target_get(uint32_t number) { (void)number; return NULL; }
 static void target_resolve(struct stream_target *target) { (void)target; }
+static void target_resolve_kept(struct stream_target *target) { (void)target; }
 static struct xgpu_vulkan_image *composite_get(const struct host_render_texture_stage *source)
 { (void)source; return NULL; }
 static struct xgpu_vulkan_image *feedback_copy(uint32_t number, struct stream_target *target)

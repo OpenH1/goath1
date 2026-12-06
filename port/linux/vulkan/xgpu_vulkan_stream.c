@@ -211,9 +211,11 @@ struct stream_target
 {
 	struct xgpu_vulkan_image *image;
 	/* its multisampled attachment (samples > 1), drawn into since it was
-	last resolved into image */
+	last resolved into image, or last resolved with its samples kept
+	(target_resolve_kept: image the mean of their codes, not of their
+	light) */
 	struct xgpu_vulkan_image *multisampled;
-	int samples, unresolved;
+	int samples, unresolved, resolved_kept;
 	uint32_t width, height, layers;
 	int depth, borrowed;
 	/* its colour's XGPU_VULKAN_FORMAT_* (display.hdr's back buffer:
@@ -916,13 +918,30 @@ static struct xgpu_vulkan_image *target_image(uint32_t number)
 	return target ? target->image : NULL;
 }
 
-/* a multisampled target's pixels drawn since, into its texture */
+/* a multisampled target's pixels drawn since, into its texture: a view
+drawn to its end (the frame's, the post passes', a readback), each pixel
+the mean of its samples' light, which its samples are each made
+(xgpu_vulkan_image_resolve) */
 static void target_resolve(struct stream_target *target)
+{
+	if (!target || !target->multisampled || (!target->unresolved && !target->resolved_kept))
+		return;
+	target->unresolved = target->resolved_kept = 0;
+	xgpu_vulkan_image_resolve(target->multisampled, target->image);
+}
+
+/* ... for a view still being drawn into (what a draw or pass reads of it
+before its end: the contact shadows' light, a target sampled), its samples
+kept as they were drawn (xgpu_vulkan_image_resolve_kept): made each the
+pixel's mean there, an edge's samples would hold another surface's light
+when the passes after drew their own surfaces over them (#1882) */
+static void target_resolve_kept(struct stream_target *target)
 {
 	if (!target || !target->unresolved || !target->multisampled)
 		return;
 	target->unresolved = 0;
-	xgpu_vulkan_image_resolve(target->multisampled, target->image);
+	target->resolved_kept = 1;
+	xgpu_vulkan_image_resolve_kept(target->multisampled, target->image);
 }
 
 static struct xgpu_vulkan_image *target_image_make(const struct stream_target *target, int samples);
@@ -1943,7 +1962,7 @@ static struct xgpu_vulkan_image *composite_get(const struct host_render_texture_
 		composite->level_written[level] = source->levels[level].written;
 		if (!target)
 			continue;
-		target_resolve(target);
+		target_resolve_kept(target);
 		{
 			uint32_t layer;
 
@@ -2013,7 +2032,9 @@ static void textures_bind(void)
 
 			if (!target)
 				continue;
-			target_resolve(target);
+			/* (read as the view may still be drawn into: its samples
+			kept, #1882) */
+			target_resolve_kept(target);
 			if (stage->levels)
 			{
 				texture->image = composite_get(source);
@@ -6447,8 +6468,9 @@ static void contact_shadows_light(uint32_t number, struct stream_target *color)
 		rectangle[3] = (int32_t)color->height;
 	if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
 		return;
+	/* (its samples kept: the level's later passes draw over them, #1882) */
 	if (stream.samples && color->multisampled)
-		target_resolve(color);
+		target_resolve_kept(color);
 	xgpu_vulkan_image_copy_rectangle(color->image, 0, contact_shadows.light, rectangle);
 	contact_shadows.light_target = number;
 	/* (the stream's targets again, for the receivers) */
