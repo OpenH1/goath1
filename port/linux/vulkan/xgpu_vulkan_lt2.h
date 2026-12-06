@@ -520,6 +520,10 @@ struct xgpu_vulkan_lt2_light
 };
 enum { LT2_LIGHT_POINT, LT2_LIGHT_SPOT, LT2_LIGHT_PANEL, LT2_LIGHT_SUN };
 int xgpu_vulkan_lt2_lights_still(const struct xgpu_vulkan_lt2_light **lights);
+/* whether the still set is whole: no light of the last list waiting for its
+gel's texture to come into the scene (lane C's bake begins once it is,
+xgpu_vulkan_lt2_bake.c's lt2_bake_inputs_whole) */
+int xgpu_vulkan_lt2_lights_still_whole(void);
 /* changes since the frame before, for lane C's bake_changed: boxes of what a
 light's change reaches (count 0: none) */
 int xgpu_vulkan_lt2_lights_changed(const float (**boxes)[2][3]);

@@ -142,6 +142,9 @@ struct host_render_backend
 	/* the light-transport pass's light list (xgpu_stream.h's LT_LIGHTS:
 	its count, window and lights inside the stream checked); none: not kept */
 	void (*lt_lights)(void *context, const struct xgpu_stream_lt_lights *record);
+	/* whether the level's first tick has run (xgpu_stream.h's
+	LT_LEVEL_STARTED) */
+	void (*lt_level_started)(void *context, int started);
 	/* the light list's inputs (xgpu_stream.h's LT_INPUTS: its bytes inside
 	the stream checked); none in the backends (the replay's light-list unit
 	takes them) */
@@ -341,6 +344,16 @@ written, 0 not (the reason in name), -1 none of its threads free to take it
 typedef int (*host_render_screenshot_later_writer)(struct host_render_later_pixels *pixels, uint32_t width,
 	uint32_t height, const char *directory, char *name, uint32_t name_size);
 void host_render_stream_set_screenshot_later_writer(host_render_screenshot_later_writer writer);
+/* READ_THUMBNAIL's writer (host_screenshot.c's host_screenshot_thumbnail):
+it takes pixels (released, made or not), a frame of source_width by
+source_height still being read back, and on a thread of its own waits for
+them and samples their middle into rgb (width * height * 3 bytes, the
+guest's), samples by samples points a texel, then stores 1 at done (2 where
+they never came); 0 where no thread took it (pixels then released, done
+not written) */
+typedef int (*host_render_thumbnail_writer)(struct host_render_later_pixels *pixels, uint32_t source_width,
+	uint32_t source_height, unsigned char *rgb, uint32_t width, uint32_t height, uint32_t samples, uint32_t *done);
+void host_render_stream_set_thumbnail_writer(host_render_thumbnail_writer writer);
 /* host_screenshot.c's, with SDL: YYYY-MM-DD_HH.MM.SS.png in local time
 (host_screenshot_name: the how manyth of its second, collision, from 0,
 adds _2, _3 and on). The name is answered at once and the file written on
@@ -354,6 +367,8 @@ int host_screenshot_write_halves(uint16_t *halves, uint32_t width, uint32_t heig
 int host_screenshot_write_later(struct host_render_later_pixels *pixels, uint32_t width, uint32_t height,
 	const char *directory, char *name, uint32_t name_size);
 void host_screenshot_finish(void);
+int host_screenshot_thumbnail(struct host_render_later_pixels *pixels, uint32_t source_width, uint32_t source_height,
+	unsigned char *rgb, uint32_t width, uint32_t height, uint32_t samples, uint32_t *done);
 void host_screenshot_name(char *name, uint32_t name_size, int year, int month, int day, int hour, int minute,
 	int second, unsigned collision);
 
@@ -390,6 +405,12 @@ void host_render_stream_close(void);
 void host_render_stream_exiting(void);
 /* Render thread only, also while asynchronous preparation is pending. */
 void host_render_stream_loading_service(void);
+/* the same, called while the render thread waits for no work of its own (a
+map's pipelines being compiled on other threads): the loading picture drawn
+at its own pace, not deferred for the stream's work as the call above
+defers it (up to LOADING_DEFERRED_MOST_NS: a picture each 107 ms through a
+preparation's waits for the compilers, the screen seen as stopped) */
+void host_render_stream_loading_service_waiting(void);
 int host_render_stream_loading_holds(void);
 
 /* runs function(argument) on the render thread, after the records

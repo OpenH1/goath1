@@ -17,9 +17,10 @@ bake sees the world the lightmaps saw and its ratio to its own low-pass
 (lt2_still.comp's anchor) holds no light the lightmap lacks. Their set
 (the placements and those objects, xgpu_vulkan_rt_store_still) is kept
 with the bake (file_set: what the bake shown holds). A
-bake begins at once, with the set as it is; once the set has stayed the
-same a second (the scene's lists filling in as the map loads), what
-differs from the one it holds is baked again in its boxes, and one
+bake begins once its inputs are whole (lt2_bake_inputs_whole: the level's
+first tick run, no still light waiting for its gel), with the set as it
+is; once the set has stayed the same a second (the scene's lists filling
+in as the map loads), what differs from the one it holds is baked again in its boxes, and one
 that comes or goes later (a demoted object's place too) is baked again
 where it stands, as bake_changed's boxes (lt2_bake_against). A placed
 object the bake holds (its signature's lowest bit, xgpu_vulkan_rt.c's) is
@@ -245,6 +246,11 @@ frame for every lane) */
 /* the seconds a bake read from its file waits for the still set to stay
 the same before what differs from its own is baked again, at most */
 #define LT2_BAKE_DIFFER_SECONDS 4.0f
+/* the seconds a new lattice's bake waits for its inputs to be whole
+(lt2_bake_inputs_whole) at most, before it begins without them (said in the
+log): an input that never comes (a gel whose texture never reaches the
+scene) leaves the level a bake all the same */
+#define LT2_BAKE_INPUTS_SECONDS 4.0f
 /* the loading screen's hold (xgpu_vulkan_lt2_bake_hold): the bake's GPU
 time a frame meanwhile, the longest hold, and the longest it may make no
 progress */
@@ -322,6 +328,8 @@ static struct
 	/* the still light anchored to the BSP's lightmap (HALO_LT2_ANCHOR, 1
 	unless "0"); the lightmap pages named and loaded as last logged */
 	int anchor_on;
+	/* (the bake begun without its inputs whole, said for this lattice) */
+	int inputs_said;
 	uint32_t anchor_pages, anchor_loaded;
 	/* the lattice: its making's number, texels, mesh, triangles, the hash
 	of what it is of */
@@ -332,6 +340,12 @@ static struct
 	count, hash, and what they were made from (the emitters' set's number,
 	lane D's still lights' hash, the suns' hash) */
 	uint32_t lamp_used, lamp_count;
+	/* (the lamps' parts as last made, for the log's "begun again": the
+	emitters' triangles and their set's number, the structure's self-lit
+	triangles, lane D's still lights, the list's suns and sky lights; and a
+	hash of each part's words) */
+	uint32_t parts[5], parts_before[5];
+	uint64_t parts_hash[4], parts_hash_before[4];
 	uint64_t lights[2];
 	int lamps_uploaded, lamp_written;
 	uint64_t inputs;
@@ -727,7 +741,11 @@ static void lt2_bake_lamps_make(void)
 {
 	const struct xgpu_vulkan_lt_emitter *emitters;
 	int count = 0, groups = 0, solved = 0, version = 0, index, lit_count;
+	uint32_t marks[3];
+	uint64_t part[2];
 
+	memcpy(bake.parts_before, bake.parts, sizeof(bake.parts));
+	memcpy(bake.parts_hash_before, bake.parts_hash, sizeof(bake.parts_hash));
 	memset(lamp_words, 0, sizeof(uint32_t) * LT2_BAKE_LAMPS_AT);
 	bake.lamp_count = 0;
 	emitters = xgpu_vulkan_lt_emitters(&count, &groups, &solved, &version);
@@ -744,11 +762,31 @@ static void lt2_bake_lamps_make(void)
 		}
 		(void)lt2_bake_triangle(emitter->corners, e1, e2, emitter->radiance);
 	}
+	marks[0] = bake.lamp_count;
 	lit_count = xgpu_vulkan_rt_store_emitters(self_lit, LT2_BAKE_SELF_LIT_MOST);
 	for (index = 0; index < lit_count; index++)
 		(void)lt2_bake_triangle(self_lit[index], self_lit[index] + 4, self_lit[index] + 8, self_lit[index] + 12);
+	marks[1] = bake.lamp_count;
 	lt2_bake_still_lights();
+	marks[2] = bake.lamp_count;
 	lt2_bake_list_suns();
+	bake.parts[0] = marks[0];
+	bake.parts[1] = (uint32_t)version;
+	bake.parts[2] = marks[1] - marks[0];
+	bake.parts[3] = marks[2] - marks[1];
+	bake.parts[4] = lamp_words[1] + lamp_words[3];
+	lt2_bake_hash_start(part);
+	lt2_bake_hash(part, lamp_words + LT2_BAKE_LAMPS_AT, sizeof(uint32_t) * 16u * marks[0]);
+	bake.parts_hash[0] = part[0];
+	lt2_bake_hash_start(part);
+	lt2_bake_hash(part, lamp_words + LT2_BAKE_LAMPS_AT + 16u * marks[0], sizeof(uint32_t) * 16u * (marks[1] - marks[0]));
+	bake.parts_hash[1] = part[0];
+	lt2_bake_hash_start(part);
+	lt2_bake_hash(part, lamp_words + LT2_BAKE_LAMPS_AT + 16u * marks[1], sizeof(uint32_t) * 16u * (marks[2] - marks[1]));
+	bake.parts_hash[2] = part[0];
+	lt2_bake_hash_start(part);
+	lt2_bake_hash(part, lamp_words, sizeof(uint32_t) * LT2_BAKE_LAMPS_AT);
+	bake.parts_hash[3] = part[0];
 	lamp_words[0] = bake.lamp_count;
 	lt2_bake_alias();
 	bake.lamp_used = LT2_BAKE_LAMPS_AT + bake.lamp_count * 18u;
@@ -1654,6 +1692,36 @@ static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 
 /* ---------- the lane's entries */
 
+/* whether every input a whole bake reads is whole, so that it begins once,
+not begun again a frame or two in as the rest come (each restart the bake's
+work thrown away, and its file looked for under a key that is not the
+level's): the light list's, from the level as it starts (its first tick
+run, xgpu_vulkan_lt_level_started: a campaign level's scripts' start places
+and turns on lights, a50's one still light, which its first picture's list
+lacked: 68 lamps, then 69 a frame later, begun again); and lane D's still
+set, none of its still lights waiting for its gel's texture to come into
+the scene (xgpu_vulkan_lt2_lights_still_whole). The one place a bake's
+inputs are waited for: another input that comes a few frames after the
+lattice (the objects' glows' measure) joins here. (Not the lightmap pages
+the still image's anchor reads, which the bake does not: lt2_still.comp
+reads them as it draws.) Waited for at most LT2_BAKE_INPUTS_SECONDS of the
+lattice's frames */
+static int lt2_bake_inputs_whole(void)
+{
+	int whole = xgpu_vulkan_lt_level_started() && xgpu_vulkan_lt2_lights_still_whole();
+
+	if (whole || bake.waited < LT2_BAKE_INPUTS_SECONDS)
+		return whole;
+	if (!bake.inputs_said)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: lt2 bake: its inputs not whole after %.0f s of the lattice's frames (%s): "
+			"begun without them", (double)LT2_BAKE_INPUTS_SECONDS, !xgpu_vulkan_lt_level_started() ?
+			"the level's first tick not run" : "a still light's gel not in the scene");
+		bake.inputs_said = 1;
+	}
+	return 1;
+}
+
 void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 {
 	uint32_t *row = frame->common->lane[LT2_LANE_STILL], texels;
@@ -1730,6 +1798,7 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 		bake.key[0] = bake.key[1] = 0;
 		bake.boxes_count = bake.boxes_all = 0;
 		bake.differ = bake.shown = bake.seed = 0;
+		bake.inputs_said = 0;
 		if (!xgpu_vulkan_rt_store_info(&bake.mesh, &bake.triangles, bake.geometry))
 		{
 			bake.state = LT2_BAKE_NONE;
@@ -1789,7 +1858,14 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 			if (((bake.state == LT2_BAKE_STARTING || bake.state == LT2_BAKE_BAKING) && !bake.list_mode) ||
 				(bake.state == LT2_BAKE_WHOLE && bake.waited < LT2_BAKE_DIFFER_SECONDS))
 			{
-				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the still lights changed: begun again");
+				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the still lights changed: begun again (emitters %u to %u "
+					"triangles, set %u to %u%s; the structure's self-lit %u to %u%s; lane D's %u to %u%s; suns and sky "
+					"lights %u to %u%s)", bake.parts_before[0], bake.parts[0], bake.parts_before[1], bake.parts[1],
+					bake.parts_hash_before[0] != bake.parts_hash[0] ? ", changed" : "", bake.parts_before[2],
+					bake.parts[2], bake.parts_hash_before[1] != bake.parts_hash[1] ? ", changed" : "",
+					bake.parts_before[3], bake.parts[3], bake.parts_hash_before[2] != bake.parts_hash[2] ? ", changed" :
+					"", bake.parts_before[4], bake.parts[4], bake.parts_hash_before[3] != bake.parts_hash[3] ?
+					", changed" : "");
 				bake.state = LT2_BAKE_WAITING;
 			}
 		}
@@ -1821,8 +1897,9 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 	}
 	/* (a new lattice, or other lights: a whole bake begun at once,
 	the lights as they are now, its file read beside it where there is
-	one; the still set compared with the bake's own once it is steady) */
-	if (bake.state == LT2_BAKE_WAITING)
+	one; the still set compared with the bake's own once it is steady),
+	once its inputs are whole (lt2_bake_inputs_whole) */
+	if (bake.state == LT2_BAKE_WAITING && lt2_bake_inputs_whole())
 		lt2_bake_full();
 	/* (the file's texels read: uploaded, unpacked at the draw, the bake
 	under way shown till then) */

@@ -429,6 +429,16 @@ enum
 	(a BSP switched to mid-level: port/linux/game/lt2_bake_hold.c), its
 	reply the same; the renderer counts no hold of it, and draws its lanes */
 	XGPU_STREAM_BAKE_ASK,
+	/* a small picture of a target (xgpu_stream_read_thumbnail), begun and
+	not waited for */
+	XGPU_STREAM_READ_THUMBNAIL,
+	/* the ray-traced lighting on: whether the level's first tick has run,
+	before the frame's light list (xgpu_backend_lt_level_started): value 1
+	it has, 0 not yet. A campaign level's first tick runs its scripts'
+	start, which may place lights and turn them on: a list before it lacks
+	those, and lt2's bake waits for one after it (xgpu_vulkan_lt2_bake.c's
+	lt2_bake_inputs_whole) */
+	XGPU_STREAM_LT_LEVEL_STARTED,
 	XGPU_STREAM_RECORD_TYPES,
 };
 /* (BAKE_HOLD's reply: the bake not settled; and of it, whole (made, or its
@@ -1016,6 +1026,28 @@ struct xgpu_stream_read_target
 	uint32_t pixels, size;
 	/* (guest address of a uint32_t: 1 written, 0 failed) */
 	uint32_t reply;
+};
+
+/* READ_THUMBNAIL: a small picture of a target (a kept checkpoint's:
+port/linux/game/checkpoint_history.c), which the game does not wait for:
+the target's copy is begun after the work before it, and on a thread of
+the host's, once the GPU has made it, its middle cut to the picture's
+shape is sampled, samples by samples points evenly over each of the
+picture's texels, each point as READ_TARGET's tone_map reads it (BGRA8),
+their mean as RGB into pixels (guest memory of width * height * 3 bytes,
+rows from the top); then the uint32_t at done (guest memory) is written,
+1 made, 2 not (no host thread or backend for it: READ_TARGET it then).
+source_width and source_height are the target's size. A 4K display.hdr
+frame read with READ_TARGET (the GPU waited for, its 8.3 million pixels
+tone mapped on the render thread) held the game 55 ms at a checkpoint */
+struct xgpu_stream_read_thumbnail
+{
+	uint32_t header;
+	uint32_t target;
+	uint32_t source_width, source_height;
+	uint32_t width, height, samples;
+	uint32_t pixels, size;
+	uint32_t done;
 };
 
 /* synchronous: the screenshot key's picture. The host reads the target as
@@ -2591,6 +2623,7 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_mark_view, 72);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_mark_owner, 40);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_clear, 36);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_read_target, 28);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_read_thumbnail, 40);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_screenshot, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_sampler, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_texture_stage, 72);

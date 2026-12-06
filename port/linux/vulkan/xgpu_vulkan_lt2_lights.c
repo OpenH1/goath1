@@ -811,6 +811,11 @@ int xgpu_vulkan_lt2_lights_still(const struct xgpu_vulkan_lt2_light **lights)
 	return lt2d.still_count;
 }
 
+int xgpu_vulkan_lt2_lights_still_whole(void)
+{
+	return !lt2d.made || !lt2_lights.still_waiting;
+}
+
 int xgpu_vulkan_lt2_lights_changed(const float (**boxes)[2][3])
 {
 	*boxes = lt2_lights.changed_count ? (const float (*)[2][3])lt2_lights.changed : NULL;
