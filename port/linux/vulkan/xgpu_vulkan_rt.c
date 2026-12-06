@@ -4282,14 +4282,17 @@ static uint32_t rt_glow_instance_hash(uint32_t index)
 }
 
 /* whether a given instance is one whose glow the bake may take: a rigid
-object's (not one lit as a light fixture, OWN_LIGHT) or a GLOW instance,
-built, of an object classed still (stills: the sorted still objects) */
+object's (not one lit as a light fixture, OWN_LIGHT; a placement the scene
+takes for the structure, world_rt.c's lightmapped placements, too: its
+facts name its object) or a GLOW instance, built, of an object classed
+still (stills: the sorted still objects) */
 static int rt_glow_still_instance(uint32_t index, const uint32_t *stills, uint32_t still_count)
 {
 	const struct xgpu_world_ao_instance *given = &rt.given[index];
 	const struct rt_mesh *mesh;
 
-	if (!rt.facts_known || (given->kind != XGPU_WORLD_AO_INSTANCE_OBJECT && given->kind != XGPU_WORLD_AO_INSTANCE_GLOW))
+	if (!rt.facts_known || (given->kind != XGPU_WORLD_AO_INSTANCE_OBJECT && given->kind != XGPU_WORLD_AO_INSTANCE_GLOW &&
+		(given->kind != XGPU_WORLD_AO_INSTANCE_STRUCTURE || given->mesh == rt.store_mesh)))
 		return 0;
 	if (given->mesh >= XGPU_STREAM_WORLD_AO_MESHES || !(mesh = rt.meshes[given->mesh]) || !mesh->indexed ||
 		mesh->skinned || rt.built_of[index] == RT_NOT_BUILT)
@@ -4299,14 +4302,16 @@ static int rt_glow_still_instance(uint32_t index, const uint32_t *stills, uint32
 	return rt.facts[index][0] != 0xFFFFFFFFu && rt_glow_u32_in(stills, still_count, rt.facts[index][0]);
 }
 
-/* the still objects now (classed still, not placed, not demoted), sorted */
+/* the still objects now (classed still, not placed, not demoted; an
+object's instance or a lightmapped placement's), sorted */
 static uint32_t rt_glow_stills(void)
 {
 	uint32_t index, count = 0;
 
 	for (index = 0; rt.facts_known && index < rt.given_count; index++)
 	{
-		if (rt.given[index].kind == XGPU_WORLD_AO_INSTANCE_OBJECT &&
+		if ((rt.given[index].kind == XGPU_WORLD_AO_INSTANCE_OBJECT ||
+				rt.given[index].kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE) &&
 			(rt.facts[index][1] & (XGPU_WORLD_RT_FACT_STILL | XGPU_WORLD_RT_FACT_PLACED)) == XGPU_WORLD_RT_FACT_STILL &&
 			rt_instance_flags(index) == SCENE_INSTANCE_STILL_BIT && rt.facts[index][0] != 0xFFFFFFFFu)
 			rt_glow_still_objects[count++] = rt.facts[index][0];
