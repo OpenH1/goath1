@@ -366,8 +366,9 @@ static struct
     uint8_t sampler_axes[XGPU_STREAM_TEXTURE_STAGES], sampler_valid[XGPU_STREAM_TEXTURE_STAGES];
     VkSampler sampler_made[XGPU_STREAM_TEXTURE_STAGES];
 } stream;
-/* (M3: the composed view's state, which another window's targets end) */
-static struct { int composed, owned; } material;
+/* (M3: the composed view's state, which another window's targets end, and
+its colour's while another's draws come between its own) */
+static struct { int composed, owned; uint32_t away_color; int away, away_composed, away_owned; } material;
 /* (the deferred decals' run, which a set of the same targets keeps open) */
 static struct { int run, drawing, making; struct xgpu_vulkan_image *depth; } decal;
 static struct xgpu_vulkan_image images[4];
@@ -469,6 +470,21 @@ int main(void)
         assert((stream.textures_dirty & 15u) == 8u);
         stages[3].stage.source = _source_texture;
         set(stages);
+        /* (a composed view's own draws around another target's (water's copy
+        of the window): its composed and owned given back on its return) */
+        material.composed = material.owned = 1;
+        targets.color = 13;
+        stream_set_targets(NULL, &targets);
+        assert(!material.composed && !material.owned && material.away);
+        targets.color = 7;
+        stream_set_targets(NULL, &targets);
+        assert(material.composed && material.owned && !material.away);
+        /* (another window's: not given back) */
+        targets.color = 9;
+        stream_set_targets(NULL, &targets);
+        targets.color = 11;
+        stream_set_targets(NULL, &targets);
+        assert(!material.composed && !material.owned);
     }
     /* a frame's end: all of them */
     stream.textures_dirty = TEXTURES_ALL;

@@ -83,6 +83,10 @@ void xgpu_vulkan_lt_drawn_pass(struct xgpu_world_ao_pass *pass, const float draw
 decals' light (decals: RGBA16F, the window's size; xgpu_vulkan_stream.c's
 decal_draw) added to the pass's; decals_alone: drawn again at the pixels a
 decal drew alone (its alpha past 0). FALSE not drawn */
+/* whether the pixels the next compose does not light are the window's clear
+(no sky drawn into it this frame): their fog then the medium's at the far
+clip (lt/compose.frag's fog_undrawn) */
+void xgpu_vulkan_lt_compose_clear(int clear);
 int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const int32_t rectangle[4],
 	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs, struct xgpu_vulkan_image *decals,
 	int decals_alone);
