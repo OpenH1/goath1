@@ -2825,19 +2825,53 @@ double world_rt_source_game_time(void)
 	return global_frame_parameters.game_time_sec;
 }
 
+/* a periodic function's mean over its period (the midpoints of
+WORLD_RT_STILL_SAMPLES equal parts: its table's lookups, the same on every
+machine) */
+#define WORLD_RT_STILL_SAMPLES 32
+static real world_rt_periodic_mean(short function)
+{
+	real sum = 0.0f;
+	long k;
+
+	for (k = 0; k < WORLD_RT_STILL_SAMPLES; k++)
+		sum += periodic_function_evaluate(function, ((real)k + 0.5f) / (real)WORLD_RT_STILL_SAMPLES);
+	return sum / (real)WORLD_RT_STILL_SAMPLES;
+}
+
+/* the self-illumination's colours at their animations' values (the lightmap
+pass's lerp from the off colour to the on), packed as the frame's */
+static void world_rt_illumination_colours(struct world_rt_eval_environment_self_illumination const *illumination,
+	real primary_value, real secondary_value, unsigned int *primary_out, unsigned int *secondary_out)
+{
+	real_rgb_color primary, secondary;
+
+	scale_vector3d((real_vector3d const *)&illumination->primary_off_color, 1.0f - primary_value,
+		(real_vector3d *)&primary);
+	scale_vector3d((real_vector3d const *)&illumination->secondary_off_color, 1.0f - secondary_value,
+		(real_vector3d *)&secondary);
+	point_from_line3d((real_point3d const *)&primary, (real_vector3d const *)&illumination->primary_on_color,
+		primary_value, (real_point3d *)&primary);
+	point_from_line3d((real_point3d const *)&secondary, (real_vector3d const *)&illumination->secondary_on_color,
+		secondary_value, (real_point3d *)&secondary);
+	*primary_out = world_rt_eval_rgb(&primary);
+	*secondary_out = world_rt_eval_rgb(&secondary);
+}
+
 int world_rt_source_material_frame(long shader_index, double game_time, struct world_rt_material_frame *frame)
 {
 	struct shader const *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
 		shader_definition_get(shader_index) : NULL;
 	struct world_rt_eval_environment_self_illumination const *illumination;
 	real time = (real)game_time, primary_value, secondary_value, plasma_value;
-	real_rgb_color primary, secondary;
 	unsigned int index = frame->index;
 
 	memset(frame, 0, sizeof(*frame));
 	frame->index = index;
 	if (!shader || shader->base.type != _world_rt_shader_type_environment)
 		return 0;
+	/* (the still values given, none animating yet: WORLD_RT_FRAME_STILL) */
+	frame->pad[0] = WORLD_RT_FRAME_STILL;
 	/* (the base map's offset, as every environment pass has it) */
 	shader_environment_texture_animation_evaluate(shader, time, &frame->offset[0], &frame->offset[1]);
 	/* (the self-illumination's colours and plasma value, as the lightmap
@@ -2852,17 +2886,18 @@ int world_rt_source_material_frame(long shader_index, double game_time, struct w
 			(time + illumination->secondary_animation_phase) / illumination->secondary_animation_period);
 		plasma_value = periodic_function_evaluate(illumination->plasma_animation_function,
 			(time + illumination->plasma_animation_phase) / illumination->plasma_animation_period);
-		scale_vector3d((real_vector3d const *)&illumination->primary_off_color, 1.0f - primary_value,
-			(real_vector3d *)&primary);
-		scale_vector3d((real_vector3d const *)&illumination->secondary_off_color, 1.0f - secondary_value,
-			(real_vector3d *)&secondary);
-		point_from_line3d((real_point3d const *)&primary, (real_vector3d const *)&illumination->primary_on_color,
-			primary_value, (real_point3d *)&primary);
-		point_from_line3d((real_point3d const *)&secondary, (real_vector3d const *)&illumination->secondary_on_color,
-			secondary_value, (real_point3d *)&secondary);
-		frame->primary = world_rt_eval_rgb(&primary);
-		frame->secondary = world_rt_eval_rgb(&secondary);
+		world_rt_illumination_colours(illumination, primary_value, secondary_value, &frame->primary,
+			&frame->secondary);
 		frame->plasma = (unsigned int)((long)__builtin_rint((double)plasma_value * 255.0)) << 24;
+		/* (and as still: each animation at its mean over its period, the same
+		at every moment, for what the bake measures of a glow, lt/lt2_glow_measure.comp:
+		a glow measured at the moment its lightmap's pages came in gave a bake
+		of that moment's phase, a key that differed from load to load) */
+		world_rt_illumination_colours(illumination, world_rt_periodic_mean(illumination->primary_animation_function),
+			world_rt_periodic_mean(illumination->secondary_animation_function), &frame->pad[0], &frame->pad[1]);
+		frame->pad[0] |= WORLD_RT_FRAME_STILL;
+		frame->pad[1] |= (unsigned int)((long)__builtin_rint(
+			(double)world_rt_periodic_mean(illumination->plasma_animation_function) * 255.0) & 0xff) << 24;
 	}
 	return 1;
 }

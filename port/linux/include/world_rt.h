@@ -261,6 +261,8 @@ struct world_rt_material_eval
 	/* (xgpu_stream.h's: the shader's intensity, its radiosity) */
 	float intensity[3], radiosity_power;
 };
+/* (pad: the still values, xgpu_stream.h's _material_frame's) */
+#define WORLD_RT_FRAME_STILL 0xFF000000u
 struct world_rt_material_frame
 {
 	unsigned int index;
