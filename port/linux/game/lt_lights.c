@@ -2004,6 +2004,8 @@ struct lt_glow
 	and that object's ray-traced owner */
 	float place[3], power[3], radius, range;
 	unsigned int object, owner;
+	/* its tag (the log's) */
+	long definition;
 	/* taken the frame before; this frame's sums: power, the spread's (about
 	the place), a contrail piece's light-weighted middle */
 	int taken, now_any;
@@ -2019,7 +2021,7 @@ static struct
 	int started, sent, strongest_kind;
 	float strongest;
 	/* the one-time effects alive this frame and their places */
-	long alive[LT_GLOW_ALIVE];
+	long alive[LT_GLOW_ALIVE], alive_definition[LT_GLOW_ALIVE];
 	real_point3d alive_place[LT_GLOW_ALIVE];
 	int alive_count;
 	/* the effects with a light of their own in the frame's list */
@@ -2058,6 +2060,7 @@ static struct lt_glow *lt_glow_slot(long handle, unsigned int kind, boolean make
 	free_slot->handle = handle;
 	free_slot->kind = kind;
 	free_slot->object = 0xffffffffu;
+	free_slot->definition = NONE;
 	return free_slot;
 }
 
@@ -2082,6 +2085,7 @@ static struct lt_glow *lt_glow_effect(long effect)
 	glow->place[0] = lt_glows.alive_place[index].x;
 	glow->place[1] = lt_glows.alive_place[index].y;
 	glow->place[2] = lt_glows.alive_place[index].z;
+	glow->definition = lt_glows.alive_definition[index];
 	return glow;
 }
 
@@ -2121,6 +2125,7 @@ static void lt_glows_effects(void)
 		if (lt_glows.alive_count < LT_GLOW_ALIVE)
 		{
 			lt_glows.alive[lt_glows.alive_count] = handle;
+			lt_glows.alive_definition[lt_glows.alive_count] = definition_index;
 			lt_glows.alive_place[lt_glows.alive_count++] = position;
 		}
 	}
@@ -2269,6 +2274,7 @@ static void lt_glows_contrails(void)
 								glow->now_radius = 0.5f * length / (real)pieces;
 								glow->object = object;
 								glow->owner = owner;
+								glow->definition = contrail->definition_index;
 							}
 							along += span;
 						}
@@ -2461,8 +2467,8 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 		{
 			struct lt_glow const *glow = &lt_glows.glows[chosen[index]];
 
-			platform_log("lt lights: glow %08lx/%u at %.2f %.2f %.2f power %.3g radius %.2f reach %.1f",
-				(unsigned long)glow->handle, glow->kind, (double)glow->place[0], (double)glow->place[1],
+			platform_log("lt lights: glow %08lx/%u %s at %.2f %.2f %.2f power %.3g radius %.2f reach %.1f",
+				(unsigned long)glow->handle, glow->kind, glow->definition != NONE ? tag_get_name(glow->definition) : "?", (double)glow->place[0], (double)glow->place[1],
 				(double)glow->place[2], (double)lt_glow_luminance(glow->power), (double)glow->radius,
 				(double)glow->range);
 		}
