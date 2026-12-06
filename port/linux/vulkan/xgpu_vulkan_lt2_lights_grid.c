@@ -1108,6 +1108,29 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 	return taken;
 }
 
+/* the list's lights the game draws no row of (XGPU_LT_LIGHT_SOURCE_EFFECT:
+an effect's or a contrail's glow, lt_lights.c's lt_glows_append, which
+chose and budgeted them): each a changing light as its record has it; the
+count added to out */
+static int lt2_list_only(const struct lt2_lights_input *input, struct lt2_frame_light *out, int room)
+{
+	int index, count = 0;
+
+	for (index = 0; input->list && index < input->listed && count < room; index++)
+	{
+		const struct xgpu_stream_lt_light *r = &input->list[index];
+
+		if ((r->id[1] >> 24) != XGPU_LT_LIGHT_SOURCE_EFFECT || r->kind != XGPU_LT_LIGHT_POINT)
+			continue;
+		lt2_from_record(r, 0, 0.0f, 0u, out[count].t);
+		out[count].identified = 1;
+		memcpy(out[count].id, r->id, sizeof(out[count].id));
+		out[count].slot = -1;
+		count++;
+	}
+	return count;
+}
+
 /* the frame's lights given their slots: the same light's (its id; a light
 without one, the same place, shape and reach) where it had one, else a free
 one */
@@ -1214,6 +1237,7 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 			lights->lamps_strongest = luminance;
 	}
 	count += lights->lamps_taken;
+	count += lt2_list_only(input, frame + count, LT2_LIGHTS_MOST - count);
 	lt2_slots(lights, frame, count, gone, &gone_count);
 	for (index = 0; index < gone_count; index++)
 	{

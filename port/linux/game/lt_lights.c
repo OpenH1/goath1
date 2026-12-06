@@ -1928,6 +1928,551 @@ static void lt_gather_contrail_lamps(struct lt_inputs *in, struct lt_input_lamp 
 	in->lamp_count = (int)count;
 }
 
+/* ---------- the glows of effects and contrails as lights
+
+An effect's glowing particles and a contrail's glowing ribbon light their
+surroundings, as the game draws them, though their tags give them no
+light: 345 of the campaign's 373 glowing effects have no light part (the
+plasma weapons' impacts, the fuel rods' and the Wraith mortar's blasts, a
+needle bursting), and no contrail has one (a Sentinel's beam, a Banshee's
+wingtip trails). Their sprites are gathered as lamps above, of no object,
+and lane D lights by none of them (#1802: all of them made one light at
+their moving middle, which swept the trees' shadows over a30's cliff).
+Here each is one light of its own, a glowing sphere
+(XGPU_LT_LIGHT_GLOWING_EMITTER, lt/lt2_direct_classic.glsl), with its own
+id (XGPU_LT_LIGHT_SOURCE_EFFECT), which lane D takes as a changing light:
+
+- an effect that plays once (effects.c's effects_port_one_time: an impact,
+  an explosion; a looping one an object carries is that object's), whose
+  glowing particles and particle systems' particles are alive and which has
+  no light of its own in the frame's list (its light part's, or an own
+  light of light_sources.c's): one light at the effect's own place
+  (effects_port_next's first location, kept once the effect is gone while
+  its particles live on), never its sprites' moving middle. Its radius the
+  sprites' spread about it (lt_visible_add's, a sphere's second moment);
+  a place on a wall leaves the sphere's half in the wall, and the sphere's
+  light is clipped by each receiver's horizon (Snyder's), so the wall about
+  the hit is lit by the half in front of it;
+- a contrail: its ribbon cut into LT_GLOW_PIECES pieces at most (one each
+  LT_GLOW_PIECE world units), each a sphere at its quads' light-weighted
+  middle as wide as half the piece, on the contrail's object (its rays pass
+  that object, a projectile's as a projectile's light: a Sentinel's beam).
+
+The power, scene-referred as an object's glow's (lane D's
+LT2_GLOW_EMISSION, the campaign's lamps' radiance over what they draw): a
+sprite of drawn radiance L and area A glows both ways, L A / 2 over the
+sphere, so P = EMISSION sum L A / (2 pi) in lt2's units (E / pi = P / d^2),
+as lane D's lt2_lamps sums an object's two-sided lamps. Smoothed in time
+(LT_GLOW_SMOOTH seconds, the game's clock: neither the frame rate nor the
+tick rate matters), so a sprite born or gone doesn't flicker the light and
+a flash too short to see lights nothing much; it fades as its sprites fade,
+and the effect's light goes when nothing is left of it. Its reach where its
+light falls under LT_GLOW_LEAST (lane D's LT2_LAMP_LEAST), an effect's the
+most it has reached, so its place in lane D's grid is made once, not each
+frame it fades.
+
+The budget, apart from the objects' glows': the strongest
+LT_GLOW_EFFECT_LIGHTS effects and LT_GLOW_CONTRAIL_LIGHTS contrail pieces
+at the eye (P over the larger of the distance squared and the radius
+squared), none whose reach can't be in view, one taken the frame before
+kept against a newcomer up to twice as strong (no popping). A contrail
+piece under LT_GLOW_CONTRAIL_LEAST is no light (a bullet's tracer). Each
+light traces its shadows as every changing light does: a hit behind a wall
+does not light its far side.
+
+HALO_LT_GLOWS=0 sends none; HALO_LT_GLOWS_LOG=1 logs each second the
+lights sent and the strongest. Render-only: nothing the game reads. */
+#define LT_GLOWS_KEPT 128
+#define LT_GLOW_EFFECT_LIGHTS 12
+#define LT_GLOW_CONTRAIL_LIGHTS 4
+#define LT_GLOW_PIECES 4
+#define LT_GLOW_PIECE 8.0f
+#define LT_GLOW_EMISSION 48.0f
+#define LT_GLOW_LEAST 1.0e-3f
+#define LT_GLOW_RANGE_MOST 48.0f
+#define LT_GLOW_SMOOTH 0.05f
+#define LT_GLOW_CONTRAIL_LEAST 0.05f
+#define LT_GLOW_ALIVE 512
+
+struct lt_glow
+{
+	/* the effect's or contrail's handle (NONE: a free slot), its kind (0 an
+	effect, 1 + n a contrail's nth piece) */
+	long handle;
+	unsigned int kind;
+	/* its place, power (smoothed), radius and reach; a contrail's object
+	and that object's ray-traced owner */
+	float place[3], power[3], radius, range;
+	unsigned int object, owner;
+	/* taken the frame before; this frame's sums: power, the spread's (about
+	the place), a contrail piece's light-weighted middle */
+	int taken, now_any;
+	float now_power[3];
+	double spread[2], middle[3], weight;
+	real now_radius;
+};
+
+static struct
+{
+	struct lt_glow glows[LT_GLOWS_KEPT];
+	double seconds, said;
+	int started, sent, strongest_kind;
+	float strongest;
+	/* the one-time effects alive this frame and their places */
+	long alive[LT_GLOW_ALIVE];
+	real_point3d alive_place[LT_GLOW_ALIVE];
+	int alive_count;
+	/* the effects with a light of their own in the frame's list */
+	long lit[LT_INPUTS_LIGHTS_MOST];
+	int lit_count;
+} lt_glows;
+
+/* (effects.c) */
+boolean effects_port_one_time(long effect_index);
+long effects_port_next(long effect_index, long *definition_index, long *object_index, boolean *going,
+	real_point3d *position);
+
+static float lt_glow_luminance(float const power[3])
+{
+	return 0.2126f * power[0] + 0.7152f * power[1] + 0.0722f * power[2];
+}
+
+/* the slot of (handle, kind), made where make and there is room: NULL none */
+static struct lt_glow *lt_glow_slot(long handle, unsigned int kind, boolean make)
+{
+	struct lt_glow *free_slot = NULL;
+	int index;
+
+	for (index = 0; index < LT_GLOWS_KEPT; index++)
+	{
+		struct lt_glow *glow = &lt_glows.glows[index];
+
+		if (glow->handle == handle && glow->kind == kind)
+			return glow;
+		if (glow->handle == NONE && !free_slot)
+			free_slot = glow;
+	}
+	if (!make || !free_slot)
+		return NULL;
+	memset(free_slot, 0, sizeof(*free_slot));
+	free_slot->handle = handle;
+	free_slot->kind = kind;
+	free_slot->object = 0xffffffffu;
+	return free_slot;
+}
+
+/* an effect's slot for a sprite of it: its own, else made where the effect
+is one alive this frame that plays once and has no light of its own */
+static struct lt_glow *lt_glow_effect(long effect)
+{
+	struct lt_glow *glow;
+	int index;
+
+	if (effect == NONE)
+		return NULL;
+	for (index = 0; index < lt_glows.lit_count; index++)
+		if (lt_glows.lit[index] == effect)
+			return NULL;
+	if ((glow = lt_glow_slot(effect, 0, FALSE)) != NULL)
+		return glow;
+	for (index = 0; index < lt_glows.alive_count && lt_glows.alive[index] != effect; index++)
+		;
+	if (index == lt_glows.alive_count || !(glow = lt_glow_slot(effect, 0, TRUE)))
+		return NULL;
+	glow->place[0] = lt_glows.alive_place[index].x;
+	glow->place[1] = lt_glows.alive_place[index].y;
+	glow->place[2] = lt_glows.alive_place[index].z;
+	return glow;
+}
+
+/* a sprite of a glow: radiance (linear, as drawn), at point, its area */
+static void lt_glow_add(struct lt_glow *glow, real_point3d const *point, real r, real area, float radiance[3])
+{
+	int k;
+
+	for (k = 0; k < 3; k++)
+		glow->now_power[k] += LT_GLOW_EMISSION * radiance[k] * area / (2.0f * 3.14159265f);
+	glow->now_any = TRUE;
+	lt_visible_add(glow->spread, glow->place, point, r, radiance);
+}
+
+/* the effects' sprites this frame (their glows' sums) */
+static void lt_glows_effects(void)
+{
+	long handle, definition_index, object_index;
+	boolean going;
+	real_point3d position;
+
+	lt_glows.alive_count = 0;
+	for (handle = effects_port_next(NONE, &definition_index, &object_index, &going, &position); handle != NONE;
+		handle = effects_port_next(handle, &definition_index, &object_index, &going, &position))
+	{
+		struct lt_glow *glow;
+
+		if (!effects_port_one_time(handle))
+			continue;
+		/* (an effect on a moving object moves with it) */
+		if ((glow = lt_glow_slot(handle, 0, FALSE)) != NULL)
+		{
+			glow->place[0] = position.x;
+			glow->place[1] = position.y;
+			glow->place[2] = position.z;
+		}
+		if (lt_glows.alive_count < LT_GLOW_ALIVE)
+		{
+			lt_glows.alive[lt_glows.alive_count] = handle;
+			lt_glows.alive_place[lt_glows.alive_count++] = position;
+		}
+	}
+	for (handle = particle_data ? data_next_index(particle_data, NONE) : NONE; handle != NONE;
+		handle = data_next_index(particle_data, handle))
+	{
+		struct lt_glow *glow;
+		float radiance[3];
+		real radius;
+
+		if (!(glow = lt_glow_effect(lt_particle_effect(handle))) ||
+			!lt_particle_light(handle, &position, &radius, radiance))
+			continue;
+		lt_glow_add(glow, &position, radius, 4.0f * radius * radius, radiance);
+	}
+	for (handle = particle_systems && system_particles ? data_next_index(particle_systems, NONE) : NONE; handle != NONE;
+		handle = data_next_index(particle_systems, handle))
+	{
+		struct lt_glow *glow = lt_glow_effect(lt_system_effect(handle));
+		struct particle_system_datum *system;
+		struct particle_system_definition *definition;
+		short type_index;
+
+		if (!glow)
+			continue;
+		system = particle_system_get(handle);
+		definition = particle_system_definition_get(system->definition_index);
+		for (type_index = 0; type_index < definition->types.count && type_index < MAXIMUM_PARTICLE_SYSTEM_TYPES_PER_SYSTEM;
+			type_index++)
+		{
+			struct particle_system_type const *type_definition =
+				TAG_BLOCK_GET_ELEMENT(&definition->types, type_index, struct particle_system_type);
+			struct particle_type const *type = &system->types[type_index];
+			short particle_index = (short)type->first_particle_index;
+
+			if (type->state_index == NONE || TEST_FLAG(type_definition->flags, _particle_system_type_disabled_bit))
+				continue;
+			for (; particle_index != NONE; particle_index = (short)ps_particle_get(particle_index)->next_particle_index)
+			{
+				struct ps_particle_datum const *particle = ps_particle_get(particle_index);
+				struct lt_system_draw draws[2];
+				int draw_count = lt_system_particle_draws(type_definition, type, particle, draws), draw;
+
+				for (draw = 0; draw < draw_count; draw++)
+				{
+					float radiance[3];
+					real half_width, half_height;
+
+					if (lt_system_glow(&draws[draw], radiance, &half_width, &half_height))
+						lt_glow_add(glow, &particle->position, (real)sqrt((double)half_width * half_height),
+							4.0f * half_width * half_height, radiance);
+				}
+			}
+		}
+	}
+}
+
+/* the contrails' ribbons this frame, in pieces (their glows' sums) */
+static void lt_glows_contrails(void)
+{
+	long contrail_index;
+
+	for (contrail_index = contrail_data && contrail_point_data ? data_next_index(contrail_data, NONE) : NONE;
+		contrail_index != NONE; contrail_index = data_next_index(contrail_data, contrail_index))
+	{
+		struct contrail_datum const *contrail = datum_get(contrail_data, contrail_index);
+		struct contrail_definition const *definition = contrail_definition_get(contrail->definition_index);
+		int blend = lt_glowing_blend(lt_contrail_blend(definition)), instance, pieces, pass;
+		real length = 0.0f, along = 0.0f;
+		unsigned int object = 0xffffffffu, owner = 0;
+		float mean[3];
+
+		if (blend < 0 || !lt_sprite_mean(definition->bitmap.index, contrail->sequence_index,
+			(short)(-1 - contrail->frame_index), blend, mean))
+			continue;
+		if (contrail->object_index != NONE && object_try_and_get(contrail->object_index))
+		{
+			object = (unsigned int)contrail->object_index;
+			owner = (unsigned int)world_rt_owner(world_proxies_source_rays_object(contrail->object_index));
+		}
+		/* (pass 0 its length, pass 1 its quads into its pieces) */
+		for (pass = 0, pieces = 1; pass < 2; pass++)
+		{
+			if (pass == 1)
+			{
+				if (!(length > 0.0f))
+					break;
+				pieces = (int)ceilf(length / LT_GLOW_PIECE);
+				pieces = pieces < 1 ? 1 : pieces > LT_GLOW_PIECES ? LT_GLOW_PIECES : pieces;
+			}
+			for (instance = 0; instance < LT_CONTRAIL_INSTANCES; instance++)
+			{
+				long point_index = contrail->first_contrail_point_indices[instance];
+				short points = contrail->contrail_point_counts[instance], number = 0;
+				struct contrail_point_datum const *before = NULL;
+				real_argb_color before_colour;
+				real before_width = 0.0f;
+
+				for (; point_index != NONE; number++)
+				{
+					struct contrail_point_datum const *point = datum_get(contrail_point_data, point_index);
+					real_argb_color colour;
+					real width;
+
+					lt_contrail_point(contrail, definition, point, &colour, &width);
+					if ((number == 0 && !TEST_FLAG(definition->flags, LT_CONTRAIL_FIRST_POINT_UNFADED_BIT)) ||
+						(number == points - 1 && !TEST_FLAG(definition->flags, LT_CONTRAIL_LAST_POINT_UNFADED_BIT)))
+						colour.alpha = 0.0f;
+					if (before)
+					{
+						real_vector3d step;
+						real span;
+
+						vector_from_points3d(&before->position, &point->position, &step);
+						span = magnitude3d(&step);
+						if (pass == 0)
+							length += span;
+						else
+						{
+							float radiance[3];
+							int channel, piece = (int)((along + 0.5f * span) / length * (real)pieces);
+							struct lt_glow *glow;
+							real area = span * (before_width + width);
+							real_point3d middle;
+							double w;
+
+							piece = piece < 0 ? 0 : piece >= pieces ? pieces - 1 : piece;
+							for (channel = 0; channel < 3; channel++)
+								radiance[channel] = 0.5f * (lt_image_linear((&before_colour.rgb.red)[channel]) *
+									lt_image_linear(before_colour.alpha) + lt_image_linear((&colour.rgb.red)[channel]) *
+									lt_image_linear(colour.alpha)) * mean[channel];
+							w = (double)lt_light_luminance(radiance) * area;
+							if (w > 0.0 && (glow = lt_glow_slot(contrail_index, 1u + (unsigned int)piece, TRUE)) != NULL)
+							{
+								middle.x = 0.5f * (before->position.x + point->position.x);
+								middle.y = 0.5f * (before->position.y + point->position.y);
+								middle.z = 0.5f * (before->position.z + point->position.z);
+								for (channel = 0; channel < 3; channel++)
+									glow->now_power[channel] +=
+										LT_GLOW_EMISSION * radiance[channel] * area / (2.0f * 3.14159265f);
+								glow->middle[0] += w * middle.x;
+								glow->middle[1] += w * middle.y;
+								glow->middle[2] += w * middle.z;
+								glow->weight += w;
+								glow->now_any = TRUE;
+								glow->now_radius = 0.5f * length / (real)pieces;
+								glow->object = object;
+								glow->owner = owner;
+							}
+							along += span;
+						}
+					}
+					before = point;
+					before_colour = colour;
+					before_width = width;
+					point_index = point->next_contrail_point_index;
+				}
+			}
+		}
+	}
+}
+
+/* the glows' lights after count records (maximum of room): the count after */
+static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int maximum,
+	struct lt_input_light const *lights, long light_count)
+{
+	static int on = -1, log = -1;
+	double seconds = ((double)game_time_get() + (double)game_time_get_tick_fraction()) / (double)TICKS_PER_SECOND;
+	float dt = 0.0f, a, half_angle;
+	float rank[LT_GLOWS_KEPT];
+	int index, k, taken[2] = { 0, 0 }, chosen[LT_GLOW_EFFECT_LIGHTS + LT_GLOW_CONTRAIL_LIGHTS], chosen_count = 0;
+	unsigned int sky = lt_lights_real_sky() ? XGPU_LT_LIGHT_REAL_SKY : 0u;
+
+	if (on < 0)
+	{
+		on = lt_switch("HALO_LT_GLOWS") != 0;
+		log = lt_switch("HALO_LT_GLOWS_LOG") > 0;
+	}
+	if (!on)
+		return count;
+	/* (a new map, a jump back or far ahead of the clock: none kept) */
+	if (!lt_glows.started || seconds < lt_glows.seconds || seconds - lt_glows.seconds > 1.0)
+	{
+		for (index = 0; index < LT_GLOWS_KEPT; index++)
+			lt_glows.glows[index].handle = NONE;
+		lt_glows.started = TRUE;
+		lt_glows.seconds = lt_glows.said = seconds;
+	}
+	else
+		dt = (float)(seconds - lt_glows.seconds);
+	/* (the sums once a moment of the clock: a second window's frame of the
+	same moment, or a paused game, takes the glows as they are) */
+	if (dt > 0.0f)
+	{
+		lt_glows.seconds = seconds;
+		lt_glows.lit_count = 0;
+		for (index = 0; index < light_count; index++)
+		{
+			long effect = lt_light_effect(((unsigned long long)lights[index].key[1] << 32) | lights[index].key[0]);
+
+			if (effect != NONE)
+				lt_glows.lit[lt_glows.lit_count++] = effect;
+		}
+		for (index = 0; index < LT_GLOWS_KEPT; index++)
+		{
+			struct lt_glow *glow = &lt_glows.glows[index];
+
+			glow->now_any = FALSE;
+			glow->now_power[0] = glow->now_power[1] = glow->now_power[2] = 0.0f;
+			glow->spread[0] = glow->spread[1] = glow->weight = 0.0;
+			glow->middle[0] = glow->middle[1] = glow->middle[2] = 0.0;
+		}
+		lt_glows_effects();
+		lt_glows_contrails();
+		a = 1.0f - expf(-dt / LT_GLOW_SMOOTH);
+		for (index = 0; index < LT_GLOWS_KEPT; index++)
+		{
+			struct lt_glow *glow = &lt_glows.glows[index];
+			real radius = glow->now_radius;
+			float reach;
+
+			if (glow->handle == NONE)
+				continue;
+			if (glow->kind == 0 && glow->spread[0] > 0.0)
+				radius = (real)sqrt(glow->spread[1] / glow->spread[0]);
+			if (glow->kind != 0 && glow->weight > 0.0)
+			{
+				for (k = 0; k < 3; k++)
+					glow->place[k] = (float)(glow->middle[k] / glow->weight);
+			}
+			if (glow->now_any)
+				glow->radius = lt_glow_luminance(glow->power) > 0.0f ? glow->radius + (radius - glow->radius) * a : radius;
+			for (k = 0; k < 3; k++)
+				glow->power[k] += (glow->now_power[k] - glow->power[k]) * a;
+			/* (gone: its light under a hundredth of the least, nothing left) */
+			if (!glow->now_any && lt_glow_luminance(glow->power) < 0.01f * LT_GLOW_LEAST)
+			{
+				glow->handle = NONE;
+				continue;
+			}
+			reach = sqrtf(lt_glow_luminance(glow->power) / LT_GLOW_LEAST);
+			reach = reach > LT_GLOW_RANGE_MOST ? LT_GLOW_RANGE_MOST : reach;
+			glow->range = glow->kind == 0 && glow->range > reach ? glow->range : reach;
+		}
+	}
+	/* (the strongest at the eye, in view: the view's cone, wide enough for
+	any screen's shape) */
+	half_angle = atanf(tanf(0.5f * render.camera.vertical_field_of_view) * 2.6f);
+	for (index = 0; index < LT_GLOWS_KEPT; index++)
+	{
+		struct lt_glow const *glow = &lt_glows.glows[index];
+		float p = glow->handle == NONE ? 0.0f : lt_glow_luminance(glow->power), d2 = 0.0f, d, r2, toward = 0.0f;
+
+		rank[index] = 0.0f;
+		if (!(p > 0.0f) || !(glow->range > 0.0f) || (glow->kind != 0 && p < LT_GLOW_CONTRAIL_LEAST))
+			continue;
+		for (k = 0; k < 3; k++)
+		{
+			float v = glow->place[k] - (&render.camera.position.x)[k];
+
+			d2 += v * v;
+			toward += v * (&render.camera.forward.i)[k];
+		}
+		d = sqrtf(d2);
+		/* (its reach's sphere wholly outside the view's cone) */
+		if (d > glow->range && acosf(fmaxf(-1.0f, fminf(1.0f, toward / d))) - asinf(glow->range / d) > half_angle)
+			continue;
+		r2 = glow->radius * glow->radius;
+		rank[index] = p / (d2 > r2 ? d2 : r2) * (glow->taken ? 2.0f : 1.0f);
+	}
+	for (;;)
+	{
+		int best = -1;
+
+		for (index = 0; index < LT_GLOWS_KEPT; index++)
+		{
+			int group = lt_glows.glows[index].kind != 0;
+
+			if (rank[index] > 0.0f && taken[group] < (group ? LT_GLOW_CONTRAIL_LIGHTS : LT_GLOW_EFFECT_LIGHTS) &&
+				(best < 0 || rank[index] > rank[best]))
+				best = index;
+		}
+		if (best < 0)
+			break;
+		taken[lt_glows.glows[best].kind != 0]++;
+		rank[best] = 0.0f;
+		chosen[chosen_count++] = best;
+	}
+	if (dt > 0.0f)
+	{
+		for (index = 0; index < LT_GLOWS_KEPT; index++)
+			lt_glows.glows[index].taken = FALSE;
+		for (index = 0; index < chosen_count; index++)
+			lt_glows.glows[chosen[index]].taken = TRUE;
+	}
+	for (index = 0; index < chosen_count && count < maximum; index++)
+	{
+		struct lt_glow const *glow = &lt_glows.glows[chosen[index]];
+		struct xgpu_stream_lt_light *out = &records[count++];
+		float p = lt_glow_luminance(glow->power);
+
+		memset(out, 0, sizeof(*out));
+		out->id[0] = (unsigned int)glow->handle;
+		out->id[1] = ((unsigned int)XGPU_LT_LIGHT_SOURCE_EFFECT << 24) | glow->kind;
+		out->kind = XGPU_LT_LIGHT_POINT;
+		out->flags = XGPU_LT_LIGHT_GLOWING_EMITTER | sky | (glow->owner ? XGPU_LT_LIGHT_PROJECTILE : 0u);
+		out->object = glow->object;
+		out->owner = glow->owner;
+		out->gel_slot = out->gel_tag = -1;
+		for (k = 0; k < 3; k++)
+		{
+			out->position[k] = out->emitter[k] = glow->place[k];
+			out->power[k] = glow->power[k];
+		}
+		out->emitter_radius = glow->radius;
+		out->forward[2] = 1.0f;
+		out->up[1] = 1.0f;
+		out->left[0] = -1.0f;
+		out->range = glow->range;
+		out->cone_inner = out->cone_outer = -1.0f;
+		if (p > lt_glows.strongest)
+		{
+			lt_glows.strongest = p;
+			lt_glows.strongest_kind = (int)glow->kind;
+		}
+	}
+	lt_glows.sent += chosen_count;
+	if (log && seconds - lt_glows.said >= 1.0)
+	{
+		int kept = 0;
+
+		for (index = 0; index < LT_GLOWS_KEPT; index++)
+			kept += lt_glows.glows[index].handle != NONE;
+		platform_log("lt lights: glows: %d kept, %d effects and %d contrail pieces sent now, %d this second; the "
+			"strongest %.3g (%s)", kept, taken[0], taken[1], lt_glows.sent, (double)lt_glows.strongest,
+			lt_glows.strongest_kind ? "a contrail's" : "an effect's");
+		for (index = 0; index < chosen_count; index++)
+		{
+			struct lt_glow const *glow = &lt_glows.glows[chosen[index]];
+
+			platform_log("lt lights: glow %08lx/%u at %.2f %.2f %.2f power %.3g radius %.2f reach %.1f",
+				(unsigned long)glow->handle, glow->kind, (double)glow->place[0], (double)glow->place[1],
+				(double)glow->place[2], (double)lt_glow_luminance(glow->power), (double)glow->radius,
+				(double)glow->range);
+		}
+		lt_glows.said = seconds;
+		lt_glows.sent = 0;
+		lt_glows.strongest = 0.0f;
+	}
+	return count;
+}
+
 int lt_lights_object_glows(long object_index)
 {
 	long index;
@@ -2043,9 +2588,10 @@ static void lt_lights_frame_timed(struct halo_dynamic_light const *lights, unsig
 	xgpu_backend_lt_level_started(game_time_get() >= 1);
 	/* (and this frame's share of the level's light sources' triangles, after
 	the lights, and of the BSP's still lights: not in the dump) */
-	xgpu_backend_lt_lights(lt.lights, lt_lights_build_lamps(in, in_lamps, lt.lights, lt_still_append(in, lt.lights,
+	xgpu_backend_lt_lights(lt.lights, lt_lights_build_lamps(in, in_lamps, lt.lights,
+		lt_glows_append(lt.lights, lt_still_append(in, lt.lights,
 		lt_emitters_append(lt.lights, written, XGPU_STREAM_LT_LIGHTS_MAXIMUM), XGPU_STREAM_LT_LIGHTS_MAXIMUM),
-		XGPU_STREAM_LT_LIGHTS_MAXIMUM), window, lt.frame);
+		XGPU_STREAM_LT_LIGHTS_MAXIMUM, in_lights, in->light_count), XGPU_STREAM_LT_LIGHTS_MAXIMUM), window, lt.frame);
 	lt_dump(written, window);
 }
 

@@ -3298,3 +3298,17 @@ long effects_port_next(
 	}
 	return NONE;
 }
+
+/* port: port/linux/game/lt_lights.c (the ray-traced lighting's lights for
+the effects that glow but have no light part): an effect that plays once,
+not a looping one an object carries. It only reads */
+boolean effects_port_one_time(
+	long effect_index)
+{
+	struct effect_datum const *effect;
+
+	if (!effect_data || !effect_data->valid || effect_index == NONE ||
+		!(effect = (struct effect_datum const *)datum_try_and_get(effect_data, effect_index)))
+		return FALSE;
+	return !TEST_FLAG(effect->header.flags, _effect_loop_bit);
+}

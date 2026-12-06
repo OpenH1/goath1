@@ -122,6 +122,12 @@ enum
 	XGPU_LT_LIGHT_SOURCE_EMITTER = 8,   /* an EMITTER's (its high word's low 24 bits the set's generation) */
 	XGPU_LT_LIGHT_SOURCE_FIXTURE = 9,   /* a light fixture's (dynamic_lights.c): low word its object's handle */
 	XGPU_LT_LIGHT_SOURCE_STILL_SET = 10, /* a STILL_SET record's (its high word's low 24 bits the set's generation) */
+	/* an effect's glowing particles or a contrail's ribbon, which have no light
+	of their own, as one glowing sphere (lt_lights.c's lt_glows_append): low
+	word the effect's or contrail's handle; the high word's low 24 bits its
+	kind (0 an effect, 1 + n a contrail's nth piece). A light of the list alone:
+	the game draws no dynamic light for it */
+	XGPU_LT_LIGHT_SOURCE_EFFECT = 11,
 };
 
 /* a gel_slot from here on: the gel's cube map, the ray-traced scene's

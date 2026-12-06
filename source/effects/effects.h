@@ -49,6 +49,10 @@ long effects_port_next(
 	long *object_index,
 	boolean *going,
 	real_point3d *position);
+/* port: whether an effect plays once (an impact, an explosion), not a
+looping one an object carries (port/linux/game/lt_lights.c) */
+boolean effects_port_one_time(
+	long effect_index);
 void effect_delete(
 	long effect_index);
 /* port: discard delayed gameplay producers at a client checkpoint boundary. */

@@ -622,6 +622,52 @@ int main(void)
 		CHECK(lights.still_count == 3 && !still_has(set[0].id) && still_has(set[3].id) && !still_has(list_id_2002));
 	}
 
+	/* an effect's glow (lt_lights.c's lt_glows_append): a list record the game
+	draws no row of, a changing light as its record says, a glowing sphere;
+	its slot kept while its power changes; gone with its record. A record of
+	the game's source with no row is still no light */
+	{
+		struct lt2_lights_input input;
+		struct xgpu_stream_lt_light *glow = record(0, XGPU_LT_LIGHT_POINT, 5, 5, 1, 12), *other;
+		int found = -1, changing;
+
+		glow->id[0] = 0x00120034u;
+		glow->id[1] = (uint32_t)XGPU_LT_LIGHT_SOURCE_EFFECT << 24;
+		glow->flags = XGPU_LT_LIGHT_GLOWING_EMITTER;
+		glow->emitter_radius = 0.75f;
+		glow->power[0] = 2.0f;
+		other = record(1, XGPU_LT_LIGHT_POINT, -5, 5, 1, 12);
+		(void)other;
+		input_make(&input, 0, 0, 40);
+		lt2_lights_frame(&lights, &input);
+		changing = lights.changing;
+		input_make(&input, 2, 0, 41);
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.changing == changing + 1);
+		for (index = 0; index < lights.top; index++)
+			if (lights.slots[index].used && lights.slots[index].id[0] == glow->id[0] &&
+				lights.slots[index].id[1] == glow->id[1])
+				found = index;
+		CHECK(found >= 0);
+		if (found >= 0)
+		{
+			const float (*t)[4] = lights.rows[LT2_LIGHT_ROW_CHANGING + found];
+			uint32_t flags;
+
+			memcpy(&flags, &t[4][3], sizeof(flags));
+			CHECK(t[0][0] == 5.0f && t[0][3] == 12.0f && t[1][0] == 2.0f && t[3][0] == 0.75f);
+			CHECK((flags & LT2_LIGHT_GLOWING) != 0 && t[7][2] == 0.0f);
+			glow->power[0] = 1.0f;
+			input_make(&input, 2, 0, 42);
+			lt2_lights_frame(&lights, &input);
+			CHECK(lights.slots[found].used && lights.slots[found].id[0] == glow->id[0] &&
+				lights.rows[LT2_LIGHT_ROW_CHANGING + found][1][0] == 1.0f);
+		}
+		input_make(&input, 0, 0, 43);
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.changing == changing);
+	}
+
 	if (failures)
 		printf("%d failures\n", failures);
 	else
