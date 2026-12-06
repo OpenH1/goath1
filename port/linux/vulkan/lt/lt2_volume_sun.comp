@@ -107,7 +107,7 @@ vec2 volume_sun_shares(Fog fog, vec3 eye, vec3 ray, int s, float share, float ne
 // the difference at the output pixel (its distance seen along its own ray, from the pre-pass)
 vec3 volume_sun(ivec2 pixel, float seen)
 {
-    if (own.sun.x <= 0 || own.mode.x < 0.5 || lt2_sun_count() < 1)
+    if (own.sun.x <= 0 || own.mode.x <= 0.0 || lt2_sun_count() < 1)
         return vec3(0.0);
     Fog fog = lt2_volume_fog();
     if (!fog_present(fog))
@@ -153,7 +153,8 @@ vec3 volume_sun(ivec2 pixel, float seen)
     vec3 d = normalize(sun.axis.xyz);
     float reach = LT2_SUN_AIR_REACH;
     // (a sun's light is the sky's: by channel over the open air's, as lane V's lt2_volume_light takes it)
-    vec3 relative = 0.25 * power * max(1.0 + 3.0 * own.mode.z * dot(d, unit), 0.0) / open;
+    // (by the share of the fog lit, as the grid's light is: lt/lt2_volume_grid.comp)
+    vec3 relative = min(own.mode.x, 1.0) * 0.25 * power * max(1.0 + 3.0 * own.mode.z * dot(d, unit), 0.0) / open;
     float share = fog_eye_share(fog, eye, own.mode.y);
     vec3 atmospheric = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w);
     // (where in its last halving an edge is put: interleaved gradient noise, Jimenez 2014, the same every frame)

@@ -4077,7 +4077,8 @@ fog constants and the fog pass's colours, fog_pass_take) */
 static void stream_fog(void *context, const struct xgpu_stream_fog *record)
 {
 	(void)context;
-	xgpu_vulkan_lt_fog_record(record->plane, record->atmospheric, record->planar, record->colours);
+	xgpu_vulkan_lt_fog_record(record->plane, record->atmospheric, record->planar, record->colours,
+		record->classic);
 }
 
 /* the game's structure fog pass (rasterizer_xbox_environment_fog.c's

@@ -1031,8 +1031,10 @@ void xgpu_backend_lt_lights(const void *lights, int count, int window, unsigned 
 (xgpu_stream.h's LT_LEVEL_STARTED) */
 void xgpu_backend_lt_level_started(BOOL started);
 /* a window's fog for the light pass's medium (xgpu_stream.h's FOG: its
-plane, atmospheric, planar and colours rows), before the window's draws */
-void xgpu_backend_fog(const float values[5][4]);
+plane, atmospheric, planar and colours rows), before the window's draws,
+and the share of it lit physically on the level (lt_fog_levels.c: 0
+Classic's brightness, 1 lit) */
+void xgpu_backend_fog(const float values[5][4], float lit);
 /* the list's inputs (port/linux/game/lt_lights_inputs.h: bytes of them),
 sent before window's list of frame while the frames are recorded, for the
 replay to build the list again; copied */

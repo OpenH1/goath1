@@ -254,6 +254,10 @@ records of lights (at most maximum in all): the count of all */
 int lt_emitters_live(void);
 int lt_emitters_fitted(void);
 int lt_emitters_append(struct xgpu_stream_lt_light *lights, int count, int maximum);
+/* the share of the loaded level's fog the pass lights physically (lt_fog_levels.c's
+table: 0 its fog at Classic's brightness, 1, every level not listed, lit
+physically), sent with the window's fog (xgpu_stream.h's FOG) */
+float lt_fog_level_lit(void);
 /* the backend told when the pass is turned on or off: each frame, and as a
 map's pipelines are prepared (d3d8_device.c's halo_gpu_prepare), so that
 the light-transport variant of the shaders is the one prepared before the

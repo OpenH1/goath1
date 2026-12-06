@@ -1977,11 +1977,16 @@ pass's medium (port/linux/vulkan/lt/fog.glsl): the planar fog's plane (n,
 d: n . x = d on it); the atmospheric fog's start and opaque distance, its
 maximum density (clamped to [0, 1], 0 none) and the planar fog's maximum
 depth; the planar fog's maximum distance and maximum density (clamped, 0
-none); the atmospheric and planar fogs' colours (the tags', 0 to 1) */
+none); the atmospheric and planar fogs' colours (the tags', 0 to 1).
+classic: the share of the fog the renderer draws at Classic's brightness
+on this level, not lit (port/linux/game/lt_fog_levels.c: 1 - its lit
+share). Added in 31 without raising the version, in a pad word: a stream
+before it sends 0, every level's fog lit, as it was then */
 struct xgpu_stream_fog
 {
 	uint32_t header;
-	uint32_t pad[3];
+	float classic;
+	uint32_t pad[2];
 	float plane[4];
 	float atmospheric[4];
 	float planar[4];

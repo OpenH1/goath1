@@ -14,8 +14,12 @@ which has no fog layers: so the compose shows the surfaces through it
 
 It replaces Halo's fog draw, as the old pass's fog did (the game's fog pass
 is left out where the material pass owns the view: xgpu_vulkan_stream.c's
-fog_pass_take). Unlit (HALO_LT2_VOLUME_LIT=0) it is Halo's fog exactly, the
-comparison. HALO_LT2_VOLUME_G sets the phase function's g (0.25; 0
+fog_pass_take). Unlit it is Halo's fog exactly: the levels whose look is
+their mist (port/linux/game/lt_fog_levels.c's table, sent with the fog
+record) have a share of their fog unlit, at Classic's brightness, the light
+it takes a blend of the air's and Classic's by that share; HALO_LT2_VOLUME_LIT
+(0 to 1: 0 every level unlit, the comparison; 1 every level lit) overrides
+the table. HALO_LT2_VOLUME_G sets the phase function's g (0.25; 0
 isotropic, as the fog tags are). Where the window has no fog, nothing:
 lane D's grid stays bound (its narrow image reads as no fog).
 
@@ -58,7 +62,8 @@ _Static_assert(XGPU_LT_GRID_WIDTH == 160 && XGPU_LT_GRID_HEIGHT == 90 && XGPU_LT
 struct volume_own
 {
 	float plane[4], atmospheric[4], planar[4];
-	/* 1 lit, the atmosphere dominant, g */
+	/* the share of the fog lit (0 Halo's fog, 1 lit physically), the
+	atmosphere dominant, g */
 	float mode[4];
 	/* the fog screen's ramp */
 	float screen[4];
@@ -73,8 +78,12 @@ struct volume_own
 
 static struct
 {
-	int read, lit, sun_on;
+	int read, sun_on;
+	/* HALO_LT2_VOLUME_LIT's share, over the level's (-1 none given) */
+	float lit;
 	float g;
+	/* the share last said in the log (-1 none yet) */
+	float said_lit;
 	struct xgpu_vulkan_image *grid, *edges, *sun;
 	/* the sun's image made this frame */
 	int sun_now;
@@ -91,7 +100,11 @@ static void volume_settings(void)
 	if (!xgpu_vulkan_lt2_settings_fresh(&seen))
 		return;
 	volume.read = 1;
-	volume.lit = !(lit && lit[0] == '0');
+	volume.lit = lit && *lit ? (float)atof(lit) : -1.0f;
+	if (volume.lit > 1.0f)
+		volume.lit = 1.0f;
+	if (!(volume.lit >= 0.0f))
+		volume.lit = -1.0f;
 	volume.sun_on = !(sun && sun[0] == '0');
 	volume.g = g ? (float)atof(g) : VOLUME_G;
 	if (!(volume.g >= 0.0f && volume.g <= 1.0f / 3.0f))
@@ -104,6 +117,7 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 	float fog[4][4];
 	uint32_t groups[3];
 	int written[2] = { VOLUME_GRID, VOLUME_EDGES }, fogged;
+	float lit;
 
 	volume.sun_now = 0;
 	volume_settings();
@@ -134,11 +148,13 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 		memcpy(own.atmospheric, fog[1], sizeof(own.atmospheric));
 		memcpy(own.planar, fog[2], sizeof(own.planar));
 	}
-	own.mode[0] = volume.lit ? 1.0f : 0.0f;
+	/* (the level's share, as the game sent it with the fog, or the setting's) */
+	lit = volume.lit >= 0.0f ? volume.lit : fog[3][1];
+	own.mode[0] = lit;
 	own.mode[1] = fog[3][0];
 	own.mode[2] = volume.g;
 	memcpy(own.corners, frame->pass->corners, sizeof(own.corners));
-	own.sun[0] = volume.lit && volume.sun_on ? (int32_t)xgpu_vulkan_lt2_lights_air_stamp() : 0;
+	own.sun[0] = lit > 0.0f && volume.sun_on ? (int32_t)xgpu_vulkan_lt2_lights_air_stamp() : 0;
 	xgpu_vulkan_lt2_sky_tag_mean(own.sky);
 	groups[0] = (XGPU_LT_GRID_WIDTH + 7) / 8;
 	groups[1] = (XGPU_LT_GRID_HEIGHT + 1 + 7) / 8;
@@ -166,10 +182,11 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 		}
 	}
 	xgpu_vulkan_lt_grid_set(volume.grid);
-	if (!volume.said)
-		host_logf(HOST_LOG_INFO, "vulkan: lt2: the lit air drawn (the light grid's fog layers, g %.2f%s)", volume.g,
-			volume.lit ? "" : ", unlit");
+	if (!volume.said || lit != volume.said_lit)
+		host_logf(HOST_LOG_INFO, "vulkan: lt2: the lit air drawn (the light grid's fog layers, g %.2f, the fog %.2f "
+			"lit%s)", volume.g, lit, volume.lit >= 0.0f ? ", HALO_LT2_VOLUME_LIT" : lit < 1.0f ? ", the level's" : "");
 	volume.said = 1;
+	volume.said_lit = lit;
 	return 1;
 }
 
