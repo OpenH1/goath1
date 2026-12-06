@@ -159,6 +159,7 @@ meanwhile; a full bake when there are too many.
 
 /* (xgpu_vulkan_rt.c's rt_store_* section: lane C's) */
 uint32_t xgpu_vulkan_rt_store_lattice(uint32_t most, uint64_t *made);
+int xgpu_vulkan_rt_store_dump(const char *path, const uint32_t *lamps, uint32_t lamp_count_words);
 int xgpu_vulkan_rt_store_info(uint32_t *mesh, uint32_t *triangles, uint64_t hash[2]);
 int xgpu_vulkan_rt_store_emitters(float (*out)[16], int most);
 int xgpu_vulkan_rt_store_glows(float (*out)[16], int most);
@@ -386,6 +387,14 @@ static struct
 	more wanted: lt2_bake_near makes them before the bake's next pass) */
 	uint32_t near_room;
 	uint64_t near_wanted, near_made;
+	/* the bake audit (HALO_LT2_AUDIT, a folder; none unset): the halves'
+	first word in the texels' buffer (past the alpha's scratch), a whole
+	bake's summary to write, the dumps written, and when the lattice was
+	made and its whole bake begun (seconds) */
+	char audit_dir[512];
+	uint32_t audit_at;
+	int audit_pending, audit_count;
+	double audit_lattice, audit_begun;
 	/* (the lamps' parts as last made, for the log's "begun again": the
 	emitters' triangles and their set's number, the structure's self-lit
 	triangles, lane D's still lights, the list's suns and sky lights; and a
@@ -530,6 +539,12 @@ static void lt2_bake_settings(void)
 		return;
 	bake.read = 1;
 	bake.texels_most = lt2_bake_setting("HALO_LT2_BAKE_TEXELS", LT2_BAKE_TEXELS, 1u << 16, 1u << 22);
+	given = getenv("HALO_LT2_AUDIT");
+	if (given && *given)
+	{
+		snprintf(bake.audit_dir, sizeof(bake.audit_dir), "%s", given);
+		host_logf(HOST_LOG_WARN, "vulkan: lt2 bake: audited into %s (HALO_LT2_AUDIT)", bake.audit_dir);
+	}
 	bake.samples = lt2_bake_setting("HALO_LT2_BAKE_SAMPLES", LT2_BAKE_SAMPLES, 16u, 1u << 16);
 	bake.slice_least = LT2_BAKE_SLICE_LEAST;
 	bake.slice_most = LT2_BAKE_SLICE_MOST;
@@ -1568,6 +1583,15 @@ static void lt2_bake_empty(struct xgpu_vulkan_lt2_frame *frame)
 	}
 	else
 		xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_STILL, 0u, bake.count * LT2_BAKE_TEXEL_BYTES, 0u);
+	/* (the audit's halves emptied for a whole bake) */
+	if (bake.audit_at && !bake.list_mode)
+	{
+		struct timespec now;
+
+		xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_STILL, bake.audit_at * 4u, bake.count * 16u, 0u);
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		bake.audit_begun = (double)now.tv_sec + (double)now.tv_nsec * 1.0e-9;
+	}
 	bake.seed = 0;
 	bake.state = LT2_BAKE_BAKING;
 }
@@ -1696,6 +1720,71 @@ static int lt2_bake_writer_free(void)
 /* the whole bake packed and read back without waiting for the GPU, then
 written to its file on a thread of its own (or, where no readback can be
 had, read back waiting for the GPU and written now) */
+/* the bake audit (HALO_LT2_AUDIT, tools/lt2_audit.py): a whole bake's
+summary written into the folder, beside the structure's mesh and the
+lamps (xgpu_vulkan_rt_store_dump) and its numbers: bsp-<n>.audit, its
+"LT2AUD01", texels and triangles, then each texel's two words' quads of
+lt/lt2_bake_audit.comp; bsp-<n>-<triangles>.bin; bsp-<n>.json. The game
+is the same with it unset; set, the bake keeps its halves and the frame
+the summary is made in waits for it (a debug run's) */
+static void lt2_bake_audit_dump(struct xgpu_vulkan_lt2_frame *frame)
+{
+	struct xgpu_vulkan_image *pack;
+	uint32_t *words = NULL, header[4], height = lt2_bake_pack_height(bake.count);
+	char path[700];
+	struct timespec now;
+	double seconds;
+	FILE *file;
+
+	bake.audit_pending = 0;
+	pack = xgpu_vulkan_lt2_image(NULL, XGPU_VULKAN_FORMAT_RGBA32_UINT, LT2_BAKE_PACK_WIDTH, height);
+	if (!pack)
+		return;
+	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_STILL, pack);
+	if (lt2_bake_run(frame, "lt2_bake_audit.comp", 0u, bake.count, bake.audit_at, LT2_BAKE_PACK_WIDTH,
+		LT2_IMAGE_OWN_STILL) && xgpu_vulkan_read_words(pack, 0, &words) > 0 && words)
+	{
+		snprintf(path, sizeof(path), "%s/bsp-%d.audit", bake.audit_dir, bake.audit_count);
+		file = fopen(path, "wb");
+		if (file)
+		{
+			memcpy(header, "LT2AUD01", 8);
+			header[2] = bake.count;
+			header[3] = bake.triangles;
+			fwrite(header, 4, 4, file);
+			fwrite(words, 32, bake.count, file);
+			fclose(file);
+		}
+		snprintf(path, sizeof(path), "%s/bsp-%d", bake.audit_dir, bake.audit_count);
+		(void)xgpu_vulkan_rt_store_dump(path, lamp_words, bake.lamp_used);
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		seconds = (double)now.tv_sec + (double)now.tv_nsec * 1.0e-9;
+		snprintf(path, sizeof(path), "%s/bsp-%d.json", bake.audit_dir, bake.audit_count);
+		file = fopen(path, "w");
+		if (file)
+		{
+			fprintf(file, "{\"mesh\": %u, \"triangles\": %u, \"texels\": %u, \"samples\": %u, \"geometry\": "
+				"\"%016llx\", \"lamps\": %u, \"emitters\": %u, \"self_lit\": %u, \"still_lights\": %u, "
+				"\"suns_and_sky\": %u, \"glows\": %d, \"ms_per_million\": %.4f, \"gpu_seconds\": %.3f, "
+				"\"seconds_lattice_to_whole\": %.2f, \"seconds_bake\": %.2f, \"texels_buffer_bytes\": %llu, "
+				"\"lamps_buffer_bytes\": %llu, \"lattice_room\": %u, \"near_room\": %u}\n", bake.mesh,
+				bake.triangles, bake.count, bake.samples, (unsigned long long)bake.geometry[0], bake.lamp_count,
+				bake.parts[0], bake.parts[2], bake.parts[3], bake.parts[4], bake.glow_count, bake.ms_per_million,
+				bake.ms_per_million * (double)bake.count * (double)bake.samples * 1.0e-9, seconds - bake.audit_lattice,
+				seconds - bake.audit_begun, (unsigned long long)(bake.room + lt2_bake_alpha_texels(bake.room)) *
+				LT2_BAKE_TEXEL_BYTES + (unsigned long long)bake.room * 16u, (unsigned long long)(LT2_BAKE_LAMP_WORDS +
+				bake.near_room * LT2_BAKE_NEAR) * 4u, bake.room, bake.near_room);
+			fclose(file);
+		}
+		host_logf(HOST_LOG_WARN, "vulkan: lt2 bake: audit %d written (%u texels, %u triangles)", bake.audit_count,
+			bake.count, bake.triangles);
+		bake.audit_count++;
+	}
+	free(words);
+	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_STILL, NULL);
+	xgpu_vulkan_lt2_image_free(pack);
+}
+
 static void lt2_bake_save(struct xgpu_vulkan_lt2_frame *frame)
 {
 	struct xgpu_vulkan_image *pack;
@@ -1962,6 +2051,7 @@ static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 				bake.state = LT2_BAKE_WHOLE;
 				bake.serial++;
 				bake.save_pending = !bake.list_mode;
+				bake.audit_pending = bake.audit_at && !bake.list_mode;
 				bake.ready = 1;
 				bake.list_mode = 0;
 				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: whole (%u texels, %u samples each, %u lamps; %.3f ms of "
@@ -1980,7 +2070,8 @@ static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 			}
 		}
 		n = work - bake.next < budget ? work - bake.next : budget;
-		if (!lt2_bake_run(frame, "lt2_bake.comp", bake.next, n, bake.list_mode ? LT2_BAKE_FROM_LIST : 0u, 0u,
+		if (!lt2_bake_run(frame, "lt2_bake.comp", bake.next, n, bake.list_mode ? LT2_BAKE_FROM_LIST : 0u,
+			bake.list_mode ? 0u : bake.audit_at,
 			LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL)))
 			break;
 		budget -= n;
@@ -2084,7 +2175,10 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 		uint32_t room = texels + texels / 4u < bake.texels_most ? texels + texels / 4u : bake.texels_most;
 
 		room = room > texels ? room : texels;
-		bake.texels = xgpu_vulkan_lt2_buffer((room + lt2_bake_alpha_texels(room)) * LT2_BAKE_TEXEL_BYTES);
+		/* (the audit's halves past the alpha's scratch, four words a texel) */
+		bake.audit_at = bake.audit_dir[0] ? (room + lt2_bake_alpha_texels(room)) * (LT2_BAKE_TEXEL_BYTES / 4u) : 0u;
+		bake.texels = xgpu_vulkan_lt2_buffer((room + lt2_bake_alpha_texels(room)) * LT2_BAKE_TEXEL_BYTES +
+			(bake.audit_at ? room * 16u : 0u));
 		bake.list = xgpu_vulkan_lt2_buffer(room * (uint32_t)sizeof(uint32_t));
 		bake.room = room;
 		/* (a buffer new: whatever bake was in the old one gone) */
@@ -2117,6 +2211,12 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 		{
 			bake.state = LT2_BAKE_NONE;
 			return;
+		}
+		{
+			struct timespec now;
+
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			bake.audit_lattice = (double)now.tv_sec + (double)now.tv_nsec * 1.0e-9;
 		}
 		bake.near_wanted++;
 	}
@@ -2381,6 +2481,8 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
 			lt2_bake_slice(frame);
 		if (bake.state == LT2_BAKE_WHOLE && bake.save_pending)
 			lt2_bake_save(frame);
+		if (bake.state == LT2_BAKE_WHOLE && bake.audit_pending)
+			lt2_bake_audit_dump(frame);
 		/* (the glows measured, at the draw: lt2_bake_glows) */
 		lt2_bake_glows(frame);
 		if (!bake.refreeze)
@@ -2423,6 +2525,8 @@ void xgpu_vulkan_lt2_bake_prepare(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_pack.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_unpack.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_near.comp");
+	if (getenv("HALO_LT2_AUDIT") && *getenv("HALO_LT2_AUDIT"))
+		xgpu_vulkan_lt2_kernel_prepare("lt2_bake_audit.comp");
 }
 
 /* (not yet in the contract's header: lane G's) one more each time a bake is

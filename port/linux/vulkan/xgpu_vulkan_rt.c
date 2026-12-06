@@ -95,6 +95,7 @@ Render thread alone, as the core.
 
 #include <math.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -2505,6 +2506,67 @@ void xgpu_vulkan_rt_store_lightmaps(uint32_t *pages, uint32_t *loaded);
 uint32_t xgpu_vulkan_rt_store_lattice(uint32_t most, uint64_t *made)
 {
 	return rt_store_make(most, made);
+}
+
+/* the bake audit's (xgpu_vulkan_lt2_bake.c's lt2_bake_audit_dump,
+HALO_LT2_AUDIT): the store's mesh as lt2's bake sees it, and the bake's
+lamps, written to path-<triangles>.bin: "LT2DUMP1", the triangles' count, then each
+triangle's corners (9 floats), packed vertex normals (3 words), lattice
+word, lightmap texel side and longest side; then the lamps' word count and
+words */
+int xgpu_vulkan_rt_store_dump(const char *path, const uint32_t *lamps, uint32_t lamp_count_words);
+int xgpu_vulkan_rt_store_dump(const char *path, const uint32_t *lamps, uint32_t lamp_count_words)
+{
+	const uint32_t *record, *header;
+	uint32_t id = rt.store_mesh, count, t, corners, attributes, positions, table;
+	float *longest, *texel;
+	int by_lightmap = 0;
+	FILE *file;
+	char named[512];
+
+	if (!rt.ready || !id || !rt.hit_words)
+		return 0;
+	record = rt.hit_words + RT_HIT_MESH + id * 4u;
+	header = rt.hit_words + RT_STORE_HEADER;
+	count = rt.meshes[id]->count;
+	corners = record[0];
+	attributes = record[1];
+	positions = record[2] + (count + 1u) / 2u;
+	table = header[0];
+	longest = malloc(sizeof(float) * count);
+	texel = malloc(sizeof(float) * count);
+	snprintf(named, sizeof(named), "%s-%u.bin", path, rt.meshes[id]->count);
+	file = fopen(named, "wb");
+	if (!longest || !texel || !file || !rt_store_sides(id, longest, texel, &by_lightmap))
+	{
+		free(longest);
+		free(texel);
+		if (file)
+			fclose(file);
+		return 0;
+	}
+	fwrite("LT2DUMP1", 1, 8, file);
+	fwrite(&count, 4, 1, file);
+	for (t = 0; t < count; t++)
+	{
+		uint32_t c;
+
+		for (c = 0; c < 3; c++)
+			fwrite(rt.hit_words + positions + 3u * rt.hit_words[corners + t * 3u + c], 4, 3, file);
+		for (c = 0; c < 3; c++)
+			fwrite(rt.hit_words + attributes + 6u * rt.hit_words[corners + t * 3u + c] + 2u, 4, 1, file);
+		fwrite(rt.hit_words + table + t, 4, 1, file);
+		fwrite(&texel[t], 4, 1, file);
+		fwrite(&longest[t], 4, 1, file);
+	}
+	fwrite(&lamp_count_words, 4, 1, file);
+	fwrite(lamps, 4, lamp_count_words, file);
+	fclose(file);
+	free(longest);
+	free(texel);
+	host_logf(HOST_LOG_WARN, "vulkan: lt2 bake: audit: the store's %u triangles and %u lamp words written to %s", count,
+		lamp_count_words, named);
+	return 1;
 }
 
 /* the lightmap pages the engine named (their sizes sent: a slot a page)
