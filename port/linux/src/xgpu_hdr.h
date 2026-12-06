@@ -1105,8 +1105,9 @@ struct xgpu_hdr_draw
 	/* a structure's lightmap pass lit by the enhanced dynamic lights */
 	int dynamic_lights;
 	int mode;
-	/* the display shows SDR (xgpu_backend_display_hdr: none): the lens
-	flares over the view clip at paper white (XGPU_HDR_FLARE) */
+	/* the display shows SDR (xgpu_backend_display_hdr: none): what goes
+	past paper white for an HDR display's sake alone clips there instead,
+	as the 8-bit frame clipped it (xgpu_hdr_classify) */
 	int sdr_output;
 	/* display.hdr_highlight_boost's level (0 none: XGPU_HDR_BOOST_MOST at
 	most) */

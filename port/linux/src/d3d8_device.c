@@ -583,8 +583,8 @@ static struct
 	/* the draws' target is the HDR back buffer (bind_targets) */
 	BOOL target;
 	/* the display shows HDR (xgpu_backend_display_hdr, read between
-	frames): the lens flares over the view clip at paper white where it
-	does not (xgpu_hdr.h's XGPU_HDR_FLARE) */
+	frames): where it does not, what goes past paper white for an HDR
+	display's sake alone clips there (xgpu_hdr_classify) */
 	BOOL display;
 	/* the display's state, last logged; its peak and SDR white, last
 	logged, and the frames since (a change logged once it has held a
