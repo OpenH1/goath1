@@ -6,11 +6,11 @@
 // triangles by colour and cell; each of lane D's still lights its own). The still image (lt/lt2_still.comp) shows the
 // rest of the light (the bounce, the fills, the unseen cards) at each texel's own ratio, the lightmap's light over the
 // bake's whole (the rest and the lamps' P), and the lamps' P on top: page x rest / (rest + P) + P, over the page by
-// P (1 - page / (rest + P)), which parts both ways. A group's power is the one at which its part of that sums to 0
-// over the texels its light reaches with no narrow sun (the lightmap's whole light there the rest's and the lamps',
-// lt/lt2_still.glsl's "the sun apart"): Classic's mean there, its lamps' shape the trace's. Found in rounds, each
-// group's power times the sum of its light D_g by page / (rest + P) over the sum of D_g (Richardson-Lucy's fixed
-// point), till no power moves (xgpu_vulkan_lt2_bake.c's lt2_bake_power). A group with too few texels keeps the bake's
+// P (1 - page / (rest + P)), which parts both ways. A group's power is the one at which that, in stops, is 0 on the
+// mean over the texels its light reaches with no narrow sun (the lightmap's whole light there the rest's and the
+// lamps', lt/lt2_still.glsl's "the sun apart"), each by the group's share of its lamps' light: Classic's level there,
+// its lamps' shape the trace's. Found in rounds, each group's power by 2 to the mean's negative, till no power moves
+// (xgpu_vulkan_lt2_bake.c's lt2_bake_power). A group with too few texels keeps the bake's
 // power (lt_light_colour.h's rule: power x colour / pi). An unseen lamp (an invisible light card, lt_emitters.c's
 // lt_emitters_unseen) is fitted to nothing: its light stays in the rest; a glow's (the Remaster's) is its own. Then
 // each texel's powers: its seen lamps' light by their groups' powers, and its unseen lamps' as baked, each over its
@@ -18,8 +18,8 @@
 // The shares are drawn by the bake's own lamp sampler (lt2_bake_lamps_which: RIS by power, one shadow ray), each
 // sample's light over the texel's baked lamps' light: unbiased for the share, so a few samples a texel sum, over the
 // thousands a group's light reaches, to its share there.
-// The scratch past alpha's (lt/lt2_still.glsl's LT2_POWER_*): each group's three sums (D_g page / (rest + P), D_g, its
-// share) as 64-bit fixed point (low and high words, the carry added by hand: no 64-bit or float
+// The scratch past alpha's (lt/lt2_still.glsl's LT2_POWER_*): each group's three sums (share x (the error in stops +
+// LT2_POWER_STOPS), share, share) as 64-bit fixed point (low and high words, the carry added by hand: no 64-bit or float
 // atomics on every GPU), then each group's power.
 // own.work: x the first texel, y the texels, z 0, w the step: 4 the powers 1, then each round 0 the sums cleared, 1
 // the texels' sums, 2 the groups' powers (bit 4: a copy for the log in the list's slot), till they hold
@@ -49,6 +49,8 @@ layout(local_size_x = 64) in;
 // a power's bounds, 10 stops each way of the bake's (lt_light_colour.h's rule): a lamp the lightmap holds none of
 // (the tool's light cut there) at the least, never 0, which a round could not move again
 #define LT2_POWER_LEAST_POWER (1.0 / 1024.0)
+// a texel's error's bound in the mean (stops each way)
+#define LT2_POWER_STOPS 10.0
 #define LT2_POWER_MOST_POWER 1024.0
 // the bake's lamps over its bounce at a texel the fit takes (the lamps light it more)
 #define LT2_POWER_LAMPS_OVER 1.0
@@ -123,10 +125,10 @@ void main()
     {
         if (k >= LT2_POWER_GROUPS)
             return;
-        // (the step: the power times the group's light over the rest's ratio's share of it, summed; 1 where the
-        // group's texels are too few to tell)
-        float shares = lt2_power_sum(base + k * 6u + 4u), lit = lt2_power_sum(base + k * 6u + 2u);
-        float p = shares >= LT2_POWER_LEAST && lit > 0.0 ? lt2_power_of(k) * lt2_power_sum(base + k * 6u) / lit : 1.0;
+        // (the step: the power by 2 to the mean error's negative; 1 where the group's texels are too few to tell)
+        float shares = lt2_power_sum(base + k * 6u + 4u);
+        float p = shares >= LT2_POWER_LEAST ?
+            lt2_power_of(k) * exp2(-(lt2_power_sum(base + k * 6u) / shares - LT2_POWER_STOPS)) : 1.0;
         p = !isinf(p) && !isnan(p) ? clamp(p, LT2_POWER_LEAST_POWER, LT2_POWER_MOST_POWER) : 1.0;
         lt2_buffers[LT2_BUFFER_OWN_STILL].words[base + LT2_POWER_GROUPS * 6u + k] = floatBitsToUint(p);
         // (w bit 4: a copy for the log, each group's power and share (0 a group not fitted), in the list's slot)
@@ -227,19 +229,21 @@ void main()
         float whole = rest + powered;
         if (!(whole > LT2_ANCHOR_FLOOR))
             return;
-        // (the still image: the rest at the texel's own ratio, the lamps' light P added: page x rest / (rest + P) + P,
-        // over the lightmap's page by P (1 - page / (rest + P)). Each group's power so that its part of that sums to 0
-        // over its texels: sum D_g page / (rest + P) = sum D_g, its light D_g at the powers so far; the step
-        // multiplies its power by their ratio (a fixed point, Richardson-Lucy's), till it holds)
+        // (the still image: the rest at the texel's own ratio, the lamps' light P added: page x rest / (rest + P) + P;
+        // in stops over the lightmap's, log2 of rest / (rest + P) + P / page. Each group's power so that that is 0 on
+        // the mean over its texels, each by the group's share of its lamps' light there (its light's size not: a
+        // texel beside a lamp, its light many times the lightmap's, would hold its power down and the floor it lights
+        // dark, a10's cryo bay 1.5 stops); the round's step its power by 2 to the mean's negative)
+        float stops = clamp(log2(rest / whole + powered / page), -LT2_POWER_STOPS, LT2_POWER_STOPS);
         for (int m = 0; m < samples; m++)
         {
             if (!(light[m] > 0.0) || lt2_power_unseen(lamp[m]) || lt2_power_glow(lamp[m]))
                 continue;
             uint group = lt2_power_group(lamp[m]);
-            float d = min(baked * light[m] / all_lit, LT2_POWER_SHARE_MOST * baked) * lt2_power_of(group);
-            lt2_power_add(base + group * 6u, d * page / whole);
-            lt2_power_add(base + group * 6u + 2u, d);
-            lt2_power_add(base + group * 6u + 4u, light[m] / all_lit);
+            float share = light[m] / all_lit;
+            lt2_power_add(base + group * 6u, share * (stops + LT2_POWER_STOPS));
+            lt2_power_add(base + group * 6u + 2u, share);
+            lt2_power_add(base + group * 6u + 4u, share);
         }
         return;
     }
