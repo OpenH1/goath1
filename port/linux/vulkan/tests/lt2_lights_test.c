@@ -477,6 +477,20 @@ int main(void)
 		CHECK(found >= 0 && lights.slots[found].used && lights.slots[found].id[0] == 4u &&
 			fabsf(lights.rows[LT2_LIGHT_ROW_CHANGING + found][0][0] - 3.0f) < 1.0e-5f &&
 			fabsf(lights.rows[LT2_LIGHT_ROW_CHANGING + found][1][0] - 0.5f) < 1.0e-6f);
+		/* (its glowing instances, not its owner, are what its rays pass and
+		it leaves unlit: a held weapon's owner is its holder's, whose body
+		must take its light and cast its shadow) */
+		glows[0].instance = 7u;
+		lt2_lights_frame(&lights, &input);
+		if (found >= 0)
+		{
+			const float (*t)[4] = lights.rows[LT2_LIGHT_ROW_CHANGING + found];
+			uint32_t flags;
+
+			memcpy(&flags, &t[4][3], sizeof(flags));
+			CHECK((flags & LT2_LIGHT_INSTANCES) && !(flags & LT2_LIGHT_PROJECTILE));
+			CHECK(t[5][3] == 7.0f && t[6][3] == 7.0f);
+		}
 	}
 
 	/* a fixture's light the lightmap holds (its id's source FIXTURE), not

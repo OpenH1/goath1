@@ -130,8 +130,12 @@ enum
 	LT2_LIGHT_SKY = 128,         /* a sun of a level lit live */
 	LT2_LIGHT_GLOWING = 512,     /* its emitter glows whole: a sphere of its radius (texel 3's x), the list's
 	                                XGPU_LT_LIGHT_GLOWING_EMITTER (lt/lt2_direct_classic.glsl) */
-	LT2_LIGHT_LIGHTMAP = 256     /* the lightmap holds its light (a fixture's the tool baked, lit live; a glow
+	LT2_LIGHT_LIGHTMAP = 256,    /* the lightmap holds its light (a fixture's the tool baked, lit live; a glow
 	                                standing where the lightmap lights): none where the still light is anchored */
+	LT2_LIGHT_INSTANCES = 1024   /* an object's glow: texel 5's and 6's w its glowing instances' first and last
+	                                ids (the ray-traced scene's), which its shadow rays pass and it leaves unlit,
+	                                not its owner's (a held weapon's owner is its holder's, who is lit by it and
+	                                shadows it) */
 };
 
 /* an object's self-illuminated triangle this frame (the light list's
@@ -153,6 +157,9 @@ struct lt2_glow_in
 {
 	uint32_t owner;
 	float power[3], middle[3], weight, area;
+	/* its instance's id in the frame's ray-traced scene (as a ray query
+	names it: xgpu_vulkan_rt.c's built id); 0xffffffff not known */
+	uint32_t instance;
 };
 /* the objects' glows taken as changing lights a frame, at most (the
 strongest at the view), and the least light (E / pi) a glow's reach goes

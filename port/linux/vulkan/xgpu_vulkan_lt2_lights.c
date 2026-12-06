@@ -347,6 +347,7 @@ static void lt2d_glows_place(const float eye[3])
 			scale2 += (t[0][axis] * t[0][axis] + t[1][axis] * t[1][axis] + t[2][axis] * t[2][axis]) / 3.0f;
 		glow = &lt2d.glows[lt2d.glow_count++];
 		glow->owner = kept->key[0];
+		glow->instance = job[14];
 		for (axis = 0; axis < 3; axis++)
 		{
 			glow->power[axis] = kept->power[axis] * scale2;

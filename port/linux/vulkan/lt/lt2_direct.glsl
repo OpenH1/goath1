@@ -301,12 +301,19 @@ bool lt2_candidate_taken(rayQueryEXT q, vec3 d, float wide, out vec3 through)
 // unseen; any one ends it, so another may lie before it) is it walked again with every triangle a candidate
 // (gl_RayFlagsNoOpaqueEXT), the left-out instances' passed over (lt/e1.frag's visible_through). The first surface
 // taken ends a walk
-vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip)
+// whether a ray passes a candidate: its owner among skip (custom indices, 0 none), or its instance id within instances
+// (first, last: an object's glow's own glowing instances, lt2_lights.glsl's LT2_LIGHT_FLAG_INSTANCES; (1, 0) none)
+bool lt2_passed(uint custom, uint instance, uvec3 skip, uvec2 instances)
+{
+    return (custom != 0u && any(equal(uvec3(custom), skip))) || (instance >= instances.x && instance <= instances.y);
+}
+
+vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip, uvec2 instances)
 {
     vec3 through = vec3(1.0);
     if (!(t_max > 0.0))
         return through;
-    bool skips = any(notEqual(skip, uvec3(0u)));
+    bool skips = any(notEqual(skip, uvec3(0u))) || instances.x <= instances.y;
     float wide = lt2_pixel_wide(origin);
     rayQueryEXT q;
     for (uint walk = 0u; walk < 2u; walk++)
@@ -315,8 +322,8 @@ vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip)
         LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT |
             (walk == 1u ? gl_RayFlagsNoOpaqueEXT : 0u), mask, origin, 0.0, d, t_max))
         {
-            uint candidate = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
-            if (candidate != 0u && any(equal(uvec3(candidate), skip)))
+            if (lt2_passed(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)),
+                uint(rayQueryGetIntersectionInstanceIdEXT(q, false)), skip, instances))
                 continue;
             vec3 let_through;
             if (lt2_candidate_taken(q, d, wide, let_through))
@@ -326,11 +333,16 @@ vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip)
         }
         if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
             return through;
-        uint hit = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
-        if (walk == 1u || !skips || hit == 0u || !any(equal(uvec3(hit), skip)))
+        if (walk == 1u || !skips || !lt2_passed(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)),
+            uint(rayQueryGetIntersectionInstanceIdEXT(q, true)), skip, instances))
             return vec3(0.0);
     }
     return vec3(0.0);
+}
+
+vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip)
+{
+    return lt2_through(origin, d, t_max, mask, skip, uvec2(1u, 0u));
 }
 
 // whether the first-person weapon and hands leave the segment from their point start toward end clear (their own
@@ -359,6 +371,8 @@ struct Lt2Receiver
 {
     vec3 p, n, shaded;
     uint owner;
+    // the scene's instance its triangle is of (the vis's: its id as a ray query names it); 0xffffffff not known
+    uint instance;
     // the first-person weapon's pixel: its rays toward a light start at the eye (the world shadows it where it
     // shadows the eye; a wall the gun clips into does not darken it), and the weapon and hands shadow it from its own
     // point (lt/e1.frag's from_eye, weapon_here)
@@ -444,6 +458,7 @@ uint lt2_receiver_mask(Lt2Receiver r, uint mask)
 bool lt2_receiver(ivec2 pixel, out Lt2Receiver r)
 {
     bool present = lt2_surface(pixel, r.p, r.n, r.shaded, r.owner);
+    r.instance = present ? lt2_vis_read(pixel).instance : 0xffffffffu;
     r.card = (lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel).y & LT2_INPUT_CARDS) != 0u;
     lt2_receiver_origins(r);
     return present;
@@ -459,6 +474,7 @@ bool lt2_receiver_full(ivec2 pixel, ivec4 corners, out Lt2Receiver r)
     if (dot(r.shaded, r.shaded) < 0.5 || dot(r.shaded, r.n) < 0.0)
         r.shaded = r.n;
     r.owner = words.w;
+    r.instance = 0xffffffffu;
     r.card = (words.y & LT2_INPUT_CARDS) != 0u;
     vec2 low = vec2(corners.xy), size = vec2(corners.zw) - low;
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
@@ -479,12 +495,12 @@ bool lt2_receiver_full(ivec2 pixel, ivec4 corners, out Lt2Receiver r)
 // its candidates' alpha test once a call, not once a walk (each copy the texel's footprint and its sampling: the
 // registers a kernel is given are its largest region's, and AMD's occupancy falls with them). The same rays, the same
 // results as the functions it stands for
-vec3 lt2_receiver_ray(Lt2Receiver r, vec3 d, float t_max, uint mask, uvec3 skip, vec3 weapon_end)
+vec3 lt2_receiver_ray(Lt2Receiver r, vec3 d, float t_max, uint mask, uvec3 skip, uvec2 instances, vec3 weapon_end)
 {
     vec3 through = vec3(1.0);
     if (!(t_max > 0.0))
         return through;
-    bool skips = any(notEqual(skip, uvec3(0u)));
+    bool skips = any(notEqual(skip, uvec3(0u))) || instances.x <= instances.y;
     rayQueryEXT q;
     // (walk 0 the opaque walk, 1 every triangle a candidate (a left-out instance's opaque surface ended walk 0), 2 the
     // weapon's own)
@@ -507,8 +523,8 @@ vec3 lt2_receiver_ray(Lt2Receiver r, vec3 d, float t_max, uint mask, uvec3 skip,
         LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT |
             (walk == 1u ? gl_RayFlagsNoOpaqueEXT : 0u), own ? LT2_MASK_FIRST_PERSON : mask, origin, 0.0, along, reach))
         {
-            uint candidate = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
-            if (!own && candidate != 0u && any(equal(uvec3(candidate), skip)))
+            if (!own && lt2_passed(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)),
+                uint(rayQueryGetIntersectionInstanceIdEXT(q, false)), skip, instances))
                 continue;
             vec3 let_through;
             if (lt2_candidate_taken(q, along, wide, let_through))
@@ -527,8 +543,8 @@ vec3 lt2_receiver_ray(Lt2Receiver r, vec3 d, float t_max, uint mask, uvec3 skip,
             walk = 2u;
             continue;
         }
-        uint hit = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
-        if (walk == 1u || !skips || hit == 0u || !any(equal(uvec3(hit), skip)))
+        if (walk == 1u || !skips || !lt2_passed(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)),
+            uint(rayQueryGetIntersectionInstanceIdEXT(q, true)), skip, instances))
             return vec3(0.0);
         walk = 1u;
     }
@@ -537,32 +553,32 @@ vec3 lt2_receiver_ray(Lt2Receiver r, vec3 d, float t_max, uint mask, uvec3 skip,
 
 // the light through toward a point (target), from the receiver's origin; short ends the segment that far before the
 // target (an emitter's own body)
-vec3 lt2_receiver_through(Lt2Receiver r, vec3 target, float short_by, uint mask, uvec3 skip)
+vec3 lt2_receiver_through(Lt2Receiver r, vec3 target, float short_by, uint mask, uvec3 skip, uvec2 instances)
 {
     vec3 ray = target - lt2_receiver_origin_toward(r, target);
     float length_to = length(ray);
     if (!(length_to > short_by))
         return vec3(1.0);
-    return lt2_receiver_ray(r, ray / length_to, length_to - short_by, mask, skip, target);
+    return lt2_receiver_ray(r, ray / length_to, length_to - short_by, mask, skip, instances, target);
 }
 
 // along a sun's direction d, as far as its reach (lt2_sun_reach)
 vec3 lt2_receiver_through_sun(Lt2Receiver r, vec3 d, float reach)
 {
-    return lt2_receiver_ray(r, d, reach, lt2_receiver_mask(r, LT2_MASK_SUN), uvec3(LT2_SKIP_NONE),
+    return lt2_receiver_ray(r, d, reach, lt2_receiver_mask(r, LT2_MASK_SUN), uvec3(LT2_SKIP_NONE), uvec2(1u, 0u),
         lt2_receiver_weapon_start(r) + d * reach);
 }
 #else
 // the light through toward a point (target) or along a direction (sun: d, as far as its reach), from the
 // receiver's origin; short ends the segment that far before the target (an emitter's own body)
-vec3 lt2_receiver_through(Lt2Receiver r, vec3 target, float short_by, uint mask, uvec3 skip)
+vec3 lt2_receiver_through(Lt2Receiver r, vec3 target, float short_by, uint mask, uvec3 skip, uvec2 instances)
 {
     vec3 origin = lt2_receiver_origin_toward(r, target), ray = target - origin;
     float length_to = length(ray);
     if (!(length_to > short_by))
         return vec3(1.0);
     vec3 d = ray / length_to;
-    vec3 through = lt2_through(origin, d, length_to - short_by, mask, skip);
+    vec3 through = lt2_through(origin, d, length_to - short_by, mask, skip, instances);
     if (r.weapon && any(greaterThan(through, vec3(0.0))) && !lt2_weapon_clear(r.weapon_start, target))
         through = vec3(0.0);
     return through;
@@ -873,7 +889,10 @@ vec3 lt2_light_at(Lt2Light light, Lt2LightMore more, Lt2Receiver r, out vec3 to,
 {
     to = lt2_light_point(light, more, lt2_light_centre(light, more, r.weapon), r.p, vec2(0.5));
     short_by = max(light.extent.x, 0.0);
-    if (int(light.axis.w + 0.5) == LT2_LIGHT_SUN || (more.unlit != 0u && more.unlit == r.owner))
+    // (an object's glow leaves its own glowing instances unlit: their light is their emission, and its middle is
+    // inside them)
+    if (int(light.axis.w + 0.5) == LT2_LIGHT_SUN || (more.unlit != 0u && more.unlit == r.owner) ||
+        (r.instance >= more.instances.x && r.instance <= more.instances.y))
         return vec3(0.0);
     return lt2_light_unshadowed(light, more, to, r.p, r.n, r.shaded);
 }
@@ -899,7 +918,7 @@ bool lt2_light_misses(Lt2Light light, Lt2Receiver r)
 vec3 lt2_light_shadow(Lt2LightMore more, Lt2Receiver r, vec3 to, float short_by)
 {
     return lt2_receiver_through(r, to, short_by, lt2_receiver_mask(r, LT2_MASK_SHADOW),
-        uvec3(more.owner, more.carrier, r.owner != 0u && !r.weapon ? r.owner : LT2_SKIP_NONE));
+        uvec3(more.owner, more.carrier, r.owner != 0u && !r.weapon ? r.owner : LT2_SKIP_NONE), more.instances);
 }
 
 // ---------- the changing lights' highlight (LT2_IMAGE_SHINE: classic's dynamic-light specular pass,

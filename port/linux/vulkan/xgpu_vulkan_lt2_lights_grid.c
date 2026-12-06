@@ -934,6 +934,10 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 	{
 		uint32_t owner;
 		float power[3], middle[3], weight, area;
+		/* its glows' instances, first and last (first past last: none);
+		whether every part of it named its instance */
+		uint32_t first, last;
+		int instanced;
 	} groups[64];
 	float rank[64];
 	int count = 0, index, k, taken = 0, chosen[LT2_LAMP_LIGHTS];
@@ -964,6 +968,8 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 				continue;
 			memset(&groups[group], 0, sizeof(groups[group]));
 			groups[group].owner = glow->owner;
+			groups[group].first = 0xffffffffu;
+			groups[group].instanced = 1;
 			count++;
 		}
 		for (k = 0; k < 3; k++)
@@ -973,6 +979,13 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 		}
 		groups[group].weight += glow->weight;
 		groups[group].area += glow->area;
+		if (glow->instance == 0xffffffffu)
+			groups[group].instanced = 0;
+		else
+		{
+			groups[group].first = glow->instance < groups[group].first ? glow->instance : groups[group].first;
+			groups[group].last = glow->instance > groups[group].last ? glow->instance : groups[group].last;
+		}
 	}
 	for (index = 0; input->lamps && index < input->lamp_count; index++)
 	{
@@ -1002,6 +1015,8 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 				continue;
 			memset(&groups[group], 0, sizeof(groups[group]));
 			groups[group].owner = lamp->owner;
+			groups[group].first = 0xffffffffu;
+			groups[group].instanced = 1;
 			count++;
 		}
 		for (k = 0; k < 3; k++)
@@ -1011,6 +1026,8 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 		}
 		groups[group].weight += glow * area;
 		groups[group].area += area;
+		/* (a lamp names no instance: its owner's left out, as before) */
+		groups[group].instanced = 0;
 	}
 	/* (the strongest at the eye) */
 	for (index = 0; index < count; index++)
@@ -1062,9 +1079,23 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 		lt2_set(light->t[1], p[0], p[1], p[2], -1.0f);
 		lt2_set(light->t[2], 0.0f, 0.0f, 1.0f, (float)LT2_SHAPE_POINT);
 		lt2_set(light->t[3], sqrtf(groups[chosen[index]].area / 3.14159265f), 0.0f, 0.0f, -1.0f);
-		lt2_set(light->t[4], 1.0f, 0.0f, 0.0f, lt2_bits_float(LT2_LIGHT_PROJECTILE));
-		lt2_set(light->t[5], 0.0f, 1.0f, 0.0f, owner);
-		lt2_set(light->t[6], m[0], m[1], m[2], owner);
+		/* (its glowing instances its rays pass and it leaves unlit, where
+		every part named its own: not its owner's whole, a held weapon's
+		being its holder's, whose body then neither took its light nor cast
+		its shadow (a grunt's needler lit the ground evenly about it); else
+		its owner's, as a projectile's) */
+		if (groups[chosen[index]].instanced && groups[chosen[index]].first <= groups[chosen[index]].last)
+		{
+			lt2_set(light->t[4], 1.0f, 0.0f, 0.0f, lt2_bits_float(LT2_LIGHT_INSTANCES));
+			lt2_set(light->t[5], 0.0f, 1.0f, 0.0f, (float)groups[chosen[index]].first);
+			lt2_set(light->t[6], m[0], m[1], m[2], (float)groups[chosen[index]].last);
+		}
+		else
+		{
+			lt2_set(light->t[4], 1.0f, 0.0f, 0.0f, lt2_bits_float(LT2_LIGHT_PROJECTILE));
+			lt2_set(light->t[5], 0.0f, 1.0f, 0.0f, owner);
+			lt2_set(light->t[6], m[0], m[1], m[2], owner);
+		}
 		lt2_set(light->t[7], 0.0f, (float)((groups[chosen[index]].owner * 0x9e3779b9u) & 0xFFFFFu), 0.0f, 0.0f);
 		light->id[0] = groups[chosen[index]].owner;
 		light->id[1] = 0x4c414d50u;
