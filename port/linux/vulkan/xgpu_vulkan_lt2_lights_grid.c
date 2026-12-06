@@ -872,6 +872,42 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 	return count;
 }
 
+/* whether a sphere (middle, radius) reaches into the view's pyramid: on the
+inner side of each of its four side planes (each through the eye and two
+of its corners, middle +- right +- down) and of the eye's plane, by less
+than its radius */
+static int lt2_sphere_in_view(const struct lt2_lights_input *input, const float middle[3], float radius)
+{
+	const float *m = input->view[0], *r = input->view[1], *d = input->view[2];
+	float w[3], corners[4][3];
+	int side, k;
+
+	for (k = 0; k < 3; k++)
+	{
+		w[k] = middle[k] - input->camera[k];
+		corners[0][k] = m[k] + r[k] + d[k];
+		corners[1][k] = m[k] - r[k] + d[k];
+		corners[2][k] = m[k] - r[k] - d[k];
+		corners[3][k] = m[k] + r[k] - d[k];
+	}
+	if (w[0] * m[0] + w[1] * m[1] + w[2] * m[2] < -radius * sqrtf(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]))
+		return 0;
+	for (side = 0; side < 4; side++)
+	{
+		const float *a = corners[side], *b = corners[(side + 1) & 3];
+		float n[3] = { a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+		float length = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]), facing;
+
+		if (!(length > 0.0f))
+			continue;
+		/* (its inner side the view's middle's) */
+		facing = n[0] * m[0] + n[1] * m[1] + n[2] * m[2] < 0.0f ? -1.0f : 1.0f;
+		if (facing * (n[0] * w[0] + n[1] * w[1] + n[2] * w[2]) / length < -radius)
+			return 0;
+	}
+	return 1;
+}
+
 /* the objects' glows as changing lights (the needler's crystals, plasma, a
 glowing weapon dropped): each object's self-illuminated triangles one point
 light at their light's middle, its disk of their whole area, its owner the
@@ -880,7 +916,7 @@ light is inside it, as a projectile's is). Its power from the triangles'
 own: a triangle of radiance L and area A sends L A cos into its hemisphere,
 L A / 4 over the whole sphere (L A / 2 glowing both ways), so in lt2's units
 (E / pi = P / d^2) P = sum L A k / pi, k a quarter or a half. Its reach where
-its light falls under the display's least step (LT2_LAMP_LEAST). The
+its light falls under LT2_LAMP_LEAST, its range window's end. The
 strongest LT2_LAMP_LIGHTS at the eye (P over the larger of its distance's
 square and its disk's) taken; the count added to out. A lamp on no object
 (owner 0: a glowing particle's sprite, a particle system's, a contrail's,
@@ -891,7 +927,8 @@ waterfall spray and the fight's plasma, some 800 to 2000 square units), in
 the air where nothing glows, its middle drifting as particles came and
 went, the trees' shadows it cast sweeping over the cliffs until the
 particles settled */
-static int lt2_lamps(const struct lt2_lights_input *input, struct lt2_frame_light *out, int room)
+static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *input, struct lt2_frame_light *out,
+	int room)
 {
 	struct
 	{
@@ -902,7 +939,10 @@ static int lt2_lamps(const struct lt2_lights_input *input, struct lt2_frame_ligh
 	int count = 0, index, k, taken = 0, chosen[LT2_LAMP_LIGHTS];
 
 	if (room <= 0)
+	{
+		lights->lamp_owner_count = 0;
 		return 0;
+	}
 	for (index = 0; input->glows && index < input->glow_count; index++)
 	{
 		const struct lt2_glow_in *glow = &input->glows[index];
@@ -984,6 +1024,16 @@ static int lt2_lamps(const struct lt2_lights_input *input, struct lt2_frame_ligh
 			d2 += (groups[index].middle[k] - input->camera[k]) * (groups[index].middle[k] - input->camera[k]);
 		}
 		rank[index] = p / (d2 > r2 ? d2 : r2);
+		/* (none whose light no pixel of the view can show: its reach's
+		sphere wholly outside the view's pyramid. A near glow behind the
+		eye, or beside a scope's narrow view, took a place from the glows
+		the view looks at) */
+		if (input->view_on && !lt2_sphere_in_view(input, groups[index].middle, sqrtf(p / LT2_LAMP_LEAST)))
+			rank[index] = 0.0f;
+		for (k = 0; k < lights->lamp_owner_count && lights->lamp_owners[k] != groups[index].owner; k++)
+			;
+		if (k < lights->lamp_owner_count)
+			rank[index] *= 2.0f;
 	}
 	for (taken = 0; taken < LT2_LAMP_LIGHTS && taken < room; taken++)
 	{
@@ -993,7 +1043,7 @@ static int lt2_lamps(const struct lt2_lights_input *input, struct lt2_frame_ligh
 		{
 			for (k = 0; k < taken && chosen[k] != index; k++)
 				;
-			if (k == taken && (best < 0 || rank[index] > rank[best]))
+			if (k == taken && rank[index] > 0.0f && (best < 0 || rank[index] > rank[best]))
 				best = index;
 		}
 		if (best < 0)
@@ -1020,7 +1070,9 @@ static int lt2_lamps(const struct lt2_lights_input *input, struct lt2_frame_ligh
 		light->id[1] = 0x4c414d50u;
 		light->identified = 1;
 		light->slot = -1;
+		lights->lamp_owners[index] = groups[chosen[index]].owner;
 	}
+	lights->lamp_owner_count = taken;
 	return taken;
 }
 
@@ -1119,7 +1171,7 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 
 	/* (the changing lights, in their slots) */
 	count = lt2_changing(lights, input, frame);
-	lights->lamps_taken = lt2_lamps(input, frame + count, LT2_LIGHTS_MOST - count);
+	lights->lamps_taken = lt2_lamps(lights, input, frame + count, LT2_LIGHTS_MOST - count);
 	lights->lamps_strongest = 0.0f;
 	for (index = 0; index < lights->lamps_taken; index++)
 	{

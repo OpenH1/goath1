@@ -156,10 +156,15 @@ struct lt2_glow_in
 };
 /* the objects' glows taken as changing lights a frame, at most (the
 strongest at the view), and the least light (E / pi) a glow's reach goes
-to: the display's least step in linear light, (1 / 255)^2.2, past which its
-light is not seen */
-#define LT2_LAMP_LIGHTS 16
-#define LT2_LAMP_LEAST 5.0773e-6f
+to, its range window's end: 1e-3, (11 / 255)^2.2 on a white surface lit
+by it alone, and its window already near 0 there; on a surface the level
+lights too, under the display's step. Its light seen to
+the least step on black, (1 / 255)^2.2 (5.1e-6), took a needler's reach
+out to 150 to 190 world units once its light was scene-referred
+(xgpu_vulkan_lt2_lights.c's LT2_GLOW_EMISSION): every cell of a50's valley
+listed 16 glows, 900 past the cells' cap, for light no one sees */
+#define LT2_LAMP_LIGHTS 8
+#define LT2_LAMP_LEAST 1.0e-3f
 
 /* a frame's inputs: the window's light list (its records, xgpu_vulkan_lt_lights;
 its change bits, xgpu_vulkan_lt_light_changes: SCENE_LIGHT_*, NULL none; the
@@ -183,6 +188,12 @@ struct lt2_lights_input
 	NULL none) */
 	const float *falloff;
 	float camera[3];
+	/* the view's pyramid from the eye (camera): its middle's, right's and
+	down's vectors, a ray at the screen's (x, y) in -1 to 1 along middle +
+	x right + y down (lt/camera.glsl's camera_ray), and whether given (the
+	objects' glows no pixel can show are left out: lt2_lamps) */
+	float view[3][3];
+	int view_on;
 	int cut, emitters_new;
 	/* the BSP's still lights, every one whatever is in view
 	(xgpu_vulkan_lt_still_set: count of them, NULL while the set is not
@@ -263,6 +274,12 @@ struct lt2_lights
 	luminance (E / pi units) */
 	int lamps_taken;
 	float lamps_strongest;
+	/* the owners whose glows were taken the frame before: one keeps its
+	place against a newcomer up to twice as strong at the eye, so that two
+	near equals do not trade the last place frame by frame (a light
+	switched on and off) */
+	uint32_t lamp_owners[LT2_LAMP_LIGHTS];
+	int lamp_owner_count;
 	/* the whole grid uploaded (the image made again) */
 	int all_dirty;
 };
