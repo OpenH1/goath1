@@ -569,7 +569,12 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 			if ((light->flags & XGPU_LT_LIGHT_FLASHLIGHT) && !(light->flags & XGPU_LT_LIGHT_MODELS_ONLY) &&
 				flashlights < LT_FLASHLIGHT_SLOTS)
 			{
-				out->gel_slot = flashlights++;
+				/* (its gel cube itself where the scene has it, its texels whole,
+				projected per pixel as the game does: the table's cookie, 80
+				texels square and warped, lost the gel's rings) */
+				out->gel_slot = light->gel_texture_slot ? (int)(XGPU_LT_GEL_TEXTURE + light->gel_texture_slot) :
+					flashlights;
+				flashlights++;
 				if (light->object != NONE && light->has_lamp)
 					lt_copy3(out->emitter, light->lamp[0], light->lamp[1], light->lamp[2]);
 			}
