@@ -635,13 +635,14 @@ static char const *goat_state_reason(char const *term, unsigned long length, boo
 
 /* a term of another row's value's reason, a dimmed row's (label: that row's;
 word: the value the term names, as that row shows it; not: the term had a
-"!"): "Only with VSYNC ON.", "Not with COLOR FILTER OFF." (true and false,
-where the row shows no word for them: ON and OFF) */
+"!"), and the way to change it: "Only with VSYNC ON: change VSYNC to use
+this.", "Not with COLOR FILTER OFF: change COLOR FILTER to use this." (true
+and false, where the row shows no word for them: ON and OFF) */
 static void goat_value_reason(char const *label, char const *word, boolean not, char *text, unsigned long size)
 {
 	char const *shown = !strcmp(word, "true") ? "ON" : !strcmp(word, "false") ? "OFF" : word;
 
-	snprintf(text, size, "%s %s %s.", not ? "Not with" : "Only with", label, shown);
+	snprintf(text, size, "%s %s %s: change %s to use this.", not ? "Not with" : "Only with", label, shown, label);
 }
 
 /* a failing term of another row's value's reason (term: "key=value", its
@@ -673,7 +674,9 @@ static boolean goat_value_term_reason(struct halo_menu_model_screen const *page,
 			break;
 		}
 	}
-	goat_value_reason(row->label, word, not, text, size);
+	/* (that row as GOAT Settings names it: DISPLAY MODE, not its page's
+	WINDOW) */
+	goat_value_reason(goat_label(page, row), word, not, text, size);
 	return TRUE;
 }
 
@@ -717,8 +720,9 @@ static void goat_dimmed_reason(struct goat_row const *listed, char *text, unsign
 	}
 }
 
-/* a dimmed row's help: its reason first (a long help is cut short at the
-panel's foot, and the reason is what the player needs) */
+/* a dimmed row's help: its reason first, on a line of its own (a long
+help is cut short at the panel's foot, and the reason is what the player
+needs) */
 static void goat_help_reason_first(struct goat_row const *listed, char *value, unsigned long size)
 {
 	char reason[160], rest[1024];
@@ -729,7 +733,7 @@ static void goat_help_reason_first(struct goat_row const *listed, char *value, u
 	if (!reason[0])
 		return;
 	snprintf(rest, sizeof(rest), "%s", value);
-	snprintf(value, size, "%s%s%s", reason, rest[0] ? " " : "", rest);
+	snprintf(value, size, "%s%s%s", reason, rest[0] ? "|" : "", rest);
 }
 
 /* a choice row's setting (NULL: none, or not a choice), and its value's
@@ -2890,6 +2894,23 @@ int pc_menu_goat_value(char const *name, char *value, unsigned long size)
 		goat_help_more(listed, FALSE, value, size);
 		goat_notice_help_first(value, size);
 		goat_help_lit(value, size);
+	}
+	/* (what the plate's pin mark is: the chosen row's pin, and the key and
+	the click that pin it or unpin it; none for a row with no pin) */
+	else if (!strcmp(name, "goat.pin_note"))
+	{
+		char id[GOAT_PIN_LENGTH];
+
+		if (goat_pin_id(listed, id, sizeof(id)))
+		{
+			char const *key = halo_keyboard_prompts() ? "/" : "R3";
+
+			goat_pins_read();
+			if (goat_pins_has(id))
+				snprintf(value, size, "Pinned: on PINNED, the first tab. %s or a click on the pin mark unpins it.", key);
+			else
+				snprintf(value, size, "Pin mark: %s or a click on it pins this to PINNED, the first tab.", key);
+		}
 	}
 	/* (the chosen row's default, on the panel's line under its title) */
 	else if (!strcmp(name, "goat.default"))

@@ -146,15 +146,18 @@ gap from the rows, its width, its least height and its colour (ARGB) */
 #define TALL_ROWS_CUT_OVER 2
 #define TALL_ROWS_FADE 8.0f
 #define TALL_THUMB_GAP 3.0f
-#define TALL_THUMB_WIDTH 2.0f
-#define TALL_THUMB_LEAST 16.0f
-#define TALL_THUMB_COLOR 0xAA2299FFUL
+#define TALL_THUMB_WIDTH 4.0f
+#define TALL_THUMB_LEAST 24.0f
+#define TALL_THUMB_COLOR 0xEE3AA8FFUL
+/* (its track, the window's height under it, so that a tab's rows past its
+foot read at a glance: the thumb's width, dim) */
+#define TALL_TRACK_COLOR 0x442299FFUL
 /* (the thumb's grip: past its drawn width, this much more to its right that
 a press takes it in; its width while the pointer is on it or its grip, or
 it is held, so that it reads as one to take, grown and shrunk over
 TALL_THUMB_GROW_MS) */
 #define TALL_THUMB_GRIP 6.0f
-#define TALL_THUMB_WIDE 5.0f
+#define TALL_THUMB_WIDE 7.0f
 #define TALL_THUMB_GROW_MS 90.0f
 /* (the middle button's autoscroll: no run within TALL_AUTO_DEAD of its
 anchor, then TALL_AUTO_RATE units a second for each unit past it, up to
@@ -598,6 +601,10 @@ struct screen_search
 	/* the list its parts are in */
 	struct widget_instance *list;
 	short field_width_base, field_grow;
+	/* (a band's: the key a key-only button of the bar's that runs "search
+	next" is, its picture before its word, NULL for none) */
+	struct widget_instance *key;
+	char const *key_name;
 };
 
 struct screen_line
@@ -1350,8 +1357,8 @@ static void tall_build_tabs(struct screen_tall *tall, struct widget_instance *sc
 words, the field in the column's place, its X at the column's right), or
 the screen's own at the top's right (a touchscreen's: its bar, its field,
 its X beside them) */
-static void tall_build_search(struct screen_tall *tall, struct menu_screen_block const *block,
-	struct screen_column *column)
+static void tall_build_search(struct screen_tall *tall, struct menu_screen const *file,
+	struct menu_screen_block const *block, struct screen_column *column)
 {
 	struct screen_search *search;
 	short index;
@@ -1403,6 +1410,26 @@ static void tall_build_search(struct screen_tall *tall, struct menu_screen_block
 		search->field_grow = 0;
 		/* (its word a click's way in too, as its glass) */
 		tall_target(tall, search->title, _target_search_icon, index, NULL);
+		/* (the key that types into it, a button of the bar's running
+		"search next": its picture before its word, the active input's,
+		tall_search_key_frame) */
+		{
+			long other;
+
+			for (other = 0; file && other < file->block_count && !search->key_name; other++)
+			{
+				struct menu_screen_block const *button = &file->blocks[other];
+
+				if (button->kind == MENU_SCREEN_BUTTON && button->action && button->key &&
+					!strcmp(button->action, "search next") && menu_screen_when(button->when))
+				{
+					search->key_name = button->key;
+					search->key = tall_add(tall, search->list, tall_tag("header_detail_left"),
+						(short)(right - 16 - TALL_SEARCH_GAP - TALL_BAND_SEARCH_WORD), y, 106, 0, 0, 0);
+					tall_text_set(search->key, tall_key_picture(button->key));
+				}
+			}
+		}
 		if (search->list)
 			search->list->focused_child = search->icon;
 	}
@@ -1722,7 +1749,7 @@ static void tall_build_table(struct screen_tall *tall, struct menu_screen const 
 				if (file->blocks[child].kind == MENU_SCREEN_SEARCH && file->blocks[child].parent ==
 					column->block - file->blocks)
 				{
-					tall_build_search(tall, &file->blocks[child], column);
+					tall_build_search(tall, file, &file->blocks[child], column);
 				}
 			}
 		}
@@ -2823,7 +2850,7 @@ static boolean tall_build(struct screen_open *open, struct menu_screen const *sc
 				tall_build_tabs(tall, widget, screen, index);
 			break;
 		case MENU_SCREEN_SEARCH:
-			tall_build_search(tall, block, NULL);
+			tall_build_search(tall, screen, block, NULL);
 			break;
 		case MENU_SCREEN_TABLE:
 			table_index = index;
@@ -3465,6 +3492,30 @@ static void tall_search_clear(struct screen_tall *tall, short index)
 	}
 }
 
+/* a band's search's key's picture: left of its word, the cap's or the
+picture's advance before it (the keyboard's key, else the controller's
+picture: tall_prompt_end's), while its word is shown */
+static void tall_search_key_frame(struct screen_tall *tall, struct screen_search const *search, boolean shown)
+{
+	struct screen_box *box = tall_box_of(tall, search->key), *title = tall_box_of(tall, search->title);
+	unsigned short words[MENU_SCREEN_MAXIMUM_TEXT];
+	short word, advance;
+
+	if (!search->key || !box || !title)
+		return;
+	search->key->visible = shown && search->title && search->title->parameters.text_box.text;
+	if (!search->key->visible)
+		return;
+	for (word = 0; search->title->parameters.text_box.text[word] && word < (short)NUMBEROF(words) - 1; word++)
+		words[word] = (unsigned short)search->title->parameters.text_box.text[word];
+	words[word] = 0;
+	word = pc_menu_text_width(search->title, words);
+	advance = (short)(tall_prompt_end(search->key_name, "", !halo_keyboard_prompts()) - tall_small_width(" "));
+	box->x = (short)(title->x + tall_width(tall, search->title) - word - advance);
+	box->at_x = (short)(box->x + (title->at_x - title->x));
+	search->key->horizontal_offset = box->at_x;
+}
+
 static void tall_searches_frame(struct screen_tall *tall)
 {
 	long index;
@@ -3502,6 +3553,7 @@ static void tall_searches_frame(struct screen_tall *tall)
 				search->list->focused_child == search->icon);
 		visible_set_safe(search->field, shown);
 		visible_set_safe(search->clear, shown);
+		tall_search_key_frame(tall, search, usable && !shown);
 		if (!search->field || !shown)
 			continue;
 		pc_menu_text_field_show(search->field, words, editing);
@@ -4350,6 +4402,8 @@ static void tall_thumb_draw(struct screen_tall *tall, struct widget_instance con
 	if (!box || !tall_thumb_place(tall, &x, &top, &height, &track))
 		return;
 	base = (real)(offset.y + body->vertical_offset - box->at_y + tall->rows_y);
+	menu_shape_caret((real)(offset.x + body->horizontal_offset - box->at_x) + x, base, base + track, TALL_THUMB_WIDTH,
+		TALL_TRACK_COLOR);
 	menu_shape_caret((real)(offset.x + body->horizontal_offset - box->at_x) + x, base + top, base + top + height,
 		TALL_THUMB_WIDTH + (TALL_THUMB_WIDE - TALL_THUMB_WIDTH) * tall->thumb_wide, TALL_THUMB_COLOR);
 }

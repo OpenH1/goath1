@@ -54,12 +54,13 @@ band's link shows it); the values' column as wide as CE's, its arrows from its l
 	<panel style="plate" fill="plasma" scale="0.875">
 		<heading text="{goat.title}" lines="2"/>
 		<text text="{goat.default}" lines="1"/>
-		<text text="{goat.help}" lines="12" touch-lines="5"/>
+		<text text="{goat.help}" lines="10" touch-lines="5"/>
+		<text text="{goat.pin_note}" lines="2" if="goat.can_pin" when="computer"/>
 	</panel>
 	<buttons style="frame">
 		<button key="x" label="RESET" if="goat.edited" do="goat reset" key-only="true"/>
 		<button key="r3" label="PIN" if="goat.can_pin" do="goat pin" key-only="true"/>
-		<button key="lt" label="SEARCH" side="right" do="search next" when="computer"/>
+		<button key="lt" label="SEARCH" side="right" do="search next" key-only="true"/>
 		<button key="rt" label="RESTART NOW" side="right" if="goat.can_restart" do="goat restart" when="computer"/>
 		<button key="y" label="APPLY" side="right" if="goat.changed" do="goat apply"/>
 		<button key="y" label="APPLY" side="right" do="goat apply" key-only="true"/>
