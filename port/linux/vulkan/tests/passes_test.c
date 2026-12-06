@@ -89,6 +89,7 @@ void xgpu_vulkan_kernel_frame(uint64_t frame, struct xgpu_vulkan_kernel_mark *ma
 	(void)frame; (void)marks; (void)count; (void)tick_milliseconds; (void)mask;
 }
 uint16_t xgpu_vulkan_kernel_label(const char *text) { (void)text; return 0; }
+const char *xgpu_vulkan_kernel_label_text(uint16_t label) { (void)label; return ""; }
 void xgpu_vulkan_kernel_measured(double milliseconds) { (void)milliseconds; }
 void xgpu_vulkan_lt2_kernels_stop(void) {}
 void xgpu_vulkan_lt2_lights_forget(void) {}
