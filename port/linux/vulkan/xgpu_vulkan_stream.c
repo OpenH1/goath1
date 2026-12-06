@@ -910,6 +910,116 @@ static void target_resolve(struct stream_target *target)
 }
 
 static struct xgpu_vulkan_image *target_image_make(const struct stream_target *target, int samples);
+static void targets_bind(void);
+
+/* A depth target's depth copied into another of its size and format, as a
+draw (#1847): one triangle into the copy's depth attachment
+(tools/vulkan_post_shaders.py's DEPTH_COPY), its depth test ALWAYS and its
+depth written, the stencil neither tested nor written, each texel the depth
+it samples. Not a vkCmdCopyImage of the depth aspect alone: that is valid
+Vulkan, but it reads and writes depth and stencil images around their
+depth path, and a driver that keeps a depth target's depth and stencil
+compressed together in tiles must keep both whole through it. On an RX 6600
+with AMD's Windows driver the copies read wrong in tile-shaped blocks: the
+contact shadows marched through surfaces that were not there (#1847), and
+the soft effects that read the copy (#1247's explosions) came out in
+blocks. A draw reads the target as any depth texture is read and writes
+the copy as any depth attachment is written. Its cost is the copy's: the
+depth read and written once (1080p: 8 MB each way). Its pipeline is made as
+the map is prepared (depth_copy_prepare); a layered target's (the VR
+mode's), or one before its pipeline is made, is copied as before. */
+static struct
+{
+	VkShaderModule vertex, pixel;
+	VkSampler sampler;
+	int failed;
+} depth_copy;
+
+static int depth_copy_pipeline(struct xgpu_vulkan_pipeline_description *pipeline)
+{
+	if (depth_copy.failed)
+		return 0;
+	if (!depth_copy.vertex)
+		depth_copy.vertex = xgpu_vulkan_shader(xgpu_vulkan_post_vertex.words, xgpu_vulkan_post_vertex.count);
+	if (!depth_copy.pixel)
+		depth_copy.pixel = xgpu_vulkan_shader(xgpu_vulkan_post_depth_copy.words, xgpu_vulkan_post_depth_copy.count);
+	if (!depth_copy.sampler)
+	{
+		struct xgpu_vulkan_sampler_description sampler;
+
+		memset(&sampler, 0, sizeof(sampler));
+		sampler.minify = sampler.magnify = XGPU_VULKAN_FILTER_POINT;
+		sampler.mip = XGPU_VULKAN_MIP_NONE;
+		sampler.address[0] = sampler.address[1] = sampler.address[2] = XGPU_VULKAN_ADDRESS_CLAMP;
+		sampler.anisotropy = 1;
+		depth_copy.sampler = xgpu_vulkan_sampler(&sampler);
+	}
+	if (!depth_copy.vertex || !depth_copy.pixel || !depth_copy.sampler)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: the depth's copy cannot be drawn: copied");
+		depth_copy.failed = 1;
+		return 0;
+	}
+	memset(pipeline, 0, sizeof(*pipeline));
+	pipeline->vertex_shader = depth_copy.vertex;
+	pipeline->pixel_shader = depth_copy.pixel;
+	pipeline->primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
+	pipeline->depth_test = 1;
+	pipeline->depth_function = XGPU_COMPARE_ALWAYS;
+	pipeline->depth_write = 1;
+	pipeline->color_format = XGPU_VULKAN_FORMAT_NONE;
+	pipeline->depth_format = XGPU_VULKAN_FORMAT_D24S8;
+	pipeline->samples = 1;
+	return 1;
+}
+
+/* (a map's preparation) */
+static void depth_copy_prepare(void)
+{
+	struct xgpu_vulkan_pipeline_description pipeline;
+
+	if (depth_copy_pipeline(&pipeline))
+		(void)xgpu_vulkan_pipeline_prepare(&pipeline);
+}
+
+/* from's depth into into's (single-sampled, one layer, of one size and
+format: xgpu_vulkan_image_copy_depth's conditions), drawn where it can be,
+else copied; 0 where it is neither */
+static int depth_copy_make(struct xgpu_vulkan_image *from, struct xgpu_vulkan_image *into)
+{
+	const struct xgpu_vulkan_image_description *source = xgpu_vulkan_image_description(from);
+	const struct xgpu_vulkan_image_description *destination = xgpu_vulkan_image_description(into);
+	struct xgpu_vulkan_pipeline_description pipeline;
+	struct xgpu_vulkan_dynamic_state dynamic;
+	struct xgpu_vulkan_draw draw;
+
+	memset(&draw, 0, sizeof(draw));
+	if (source->format == destination->format && source->format == XGPU_VULKAN_FORMAT_D24S8 &&
+		source->width == destination->width && source->height == destination->height && source->samples <= 1 &&
+		destination->samples <= 1 && source->depth_or_layers <= 1 && destination->depth_or_layers <= 1 &&
+		depth_copy_pipeline(&pipeline))
+		draw.pipeline = stream.prepared ? xgpu_vulkan_pipeline_ready(&pipeline) : xgpu_vulkan_pipeline(&pipeline);
+	if (!draw.pipeline)
+		return xgpu_vulkan_image_copy_depth(from, into);
+	memset(&dynamic, 0, sizeof(dynamic));
+	dynamic.viewport[2] = dynamic.scissor[2] = (int32_t)destination->width;
+	dynamic.viewport[3] = dynamic.scissor[3] = (int32_t)destination->height;
+	dynamic.depth_range[1] = 1.0f;
+	draw.dynamic = &dynamic;
+	draw.textures[0].image = from;
+	draw.textures[0].kind = XGPU_VULKAN_IMAGE_2D;
+	draw.textures[0].sampler = depth_copy.sampler;
+	draw.topology = XGPU_VULKAN_TOPOLOGY_TRIANGLES;
+	draw.count = 3;
+	draw.writes_depth = 1;
+	/* (HALO_VULKAN_DRAW_TIMES: its own kind) */
+	draw.kind[0] = 0xfb;
+	xgpu_vulkan_set_target_views(NULL, into, 0, 1);
+	xgpu_vulkan_draw(&draw);
+	/* (the stream's targets again, for what follows) */
+	targets_bind();
+	return 1;
+}
 
 /* The depth a draw samples of the single-sampled depth target it is drawn
 against (the soft effects', the glows', the ray-traced and contact
@@ -946,7 +1056,7 @@ static struct xgpu_vulkan_image *target_depth_sampled(struct stream_target *targ
 		return target->depth_copy;
 	if (target->depth_copied_from != target->image || target->depth_copied != target->depth_writes)
 	{
-		if (!xgpu_vulkan_image_copy_depth(target->image, target->depth_copy))
+		if (!depth_copy_make(target->image, target->depth_copy))
 			return NULL;
 		target->depth_copied_from = target->image;
 		target->depth_copied = target->depth_writes;
@@ -1371,6 +1481,7 @@ static void stream_set_targets(void *context, const struct xgpu_stream_set_targe
 		prepass_prepare();
 		rt_shadows_prepare();
 		contact_shadows_prepare();
+		depth_copy_prepare();
 		/* (the ray-traced lighting's: its kernels compiled as the map loads,
 		never at its first lit frame) */
 		stream_lt_prepare();
@@ -7643,8 +7754,8 @@ static uint32_t prepass_prime_begin(int *cleared, float *value)
 		return 0;
 	window = xgpu_vulkan_image_description(depth->image);
 	mine = xgpu_vulkan_image_description(prepass.depth);
-	/* (xgpu_vulkan_image_copy_depth's conditions, which the copy back at
-	the END needs too) */
+	/* (depth_copy_make's conditions, which the copy back at the END needs
+	too) */
 	if (depth->depth_cleared == depth->image && depth->depth_cleared_writes == depth->depth_writes &&
 		window->format == mine->format && window->width == mine->width && window->height == mine->height &&
 		window->samples <= 1 && mine->samples <= 1 && window->depth_or_layers == mine->depth_or_layers)
@@ -7652,7 +7763,7 @@ static uint32_t prepass_prime_begin(int *cleared, float *value)
 		*cleared = 1;
 		*value = depth->depth_cleared_value;
 	}
-	else if (!xgpu_vulkan_image_copy_depth(depth->image, prepass.depth))
+	else if (!depth_copy_make(depth->image, prepass.depth))
 		return 0;
 	/* (said as it changes) */
 	if (said != *cleared)
@@ -7669,7 +7780,7 @@ static void prepass_prime_end(uint32_t replay)
 	struct stream_target *depth = target_get(prepass.primed_depth);
 
 	if (replay && depth && depth->image && depth == target_get(stream.depth) &&
-		xgpu_vulkan_image_copy_depth(prepass.depth, depth->image))
+		depth_copy_make(prepass.depth, depth->image))
 	{
 		depth->written++;
 		depth->depth_writes++;
