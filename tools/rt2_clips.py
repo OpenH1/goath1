@@ -277,6 +277,15 @@ MOMENTS = {
          (49, cam(269.48, -577.3, 23.87, 240, -9)), (50, cam(269.48, -577.3, 23.87, 270, -9, 10))],
         "",
         "b40's BSP 8 (cells x1.12): a lamp-lit room, live from its emitter file; a slow pan"),
+    # (b40's frozen pools, BSP 0 (levels\\b40\\shaders\\b40_cliff_ice at about (136, -62.6, -1) and (137, -38, -1)): the
+    # script's camera a unit over the ice, looking along it at a low angle, moved slowly sideways past it (lt2's
+    # reflections: the ice's Fresnel, its motion and stability)
+    "b40_ice": (
+        "levels\\b40\\b40", 50, 60,
+        [(46, "ai_erase_all"), (47, "switch_bsp 0"),
+         (49, cam(133.0, -74.0, 0.0, 90, -6)), (50, cam(141.0, -74.0, 0.0, 90, -6, 10))],
+        "",
+        "b40's frozen pools at a low angle, the camera moving slowly sideways past them"),
     "c10_bsp1": (
         "levels\\c10\\c10", 50, 60,
         [(46, "ai_erase_all"), (47, "switch_bsp 1"),

@@ -35,3 +35,23 @@
 # The build embeds this file (tools/lt2_materials.py writes
 # port/linux/vulkan/xgpu_vulkan_lt2_materials_table.inc from it); a run
 # reads another in its place with HALO_LT2_MATERIALS=<file>.
+
+# ---------- Reflections (lane H): surfaces whose reflection is the real material's
+# (reflectance: F0, the share reflected head-on, Schlick's Fresnel toward 1 at grazing angles; the reflection is then
+# traced, unanchored, in the place of classic's cube map. roughness: GGX, perceptual, in the place of classic's
+# highlight exponent, which blurred every shiny surface to 0.35-0.49)
+
+["levels/b40/shaders/b40_cliff_ice"]
+roughness = 0.08
+reflectance = 0.018
+reason = "b40's frozen pools: smooth clear ice (n 1.31), faint head-on, a clear mirror at grazing angles"
+
+["levels/b40/shaders/b40_cliff_iceb"]
+roughness = 0.08
+reflectance = 0.018
+reason = "b40's frozen pools (second set): smooth clear ice, as b40_cliff_ice"
+
+["levels/b40/shaders/b40_cliff_icefall"]
+roughness = 0.2
+reflectance = 0.018
+reason = "b40's frozen falls: ice with a rippled, run-off surface, glossy rather than a mirror"

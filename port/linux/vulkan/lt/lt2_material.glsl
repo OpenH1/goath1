@@ -9,13 +9,15 @@
 //   reflection scale   the reflection's strength (in the place of lane H's measured scale)
 //   highlight scale    the lights' and suns' highlights times it (derived: 1)
 //   emission scale     the material's emission times it (derived: 1)
+//   reflectance        the surface's reflectance head-on (F0): lane H's reflection then the traced light by Schlick's
+//                      Fresnel from it, in the place of classic's albedo and the anchor (derived: none, -1)
 // Lane I owns it; the others include it read-only, after lt2_common.glsl. Read only in lt2's frames' dispatches (the
 // buffer is lane I's, put in its slot by lane I's begin entry; an empty slot reads as none set: every value derived).
 
 #ifndef LT2_MATERIAL_GLSL
 #define LT2_MATERIAL_GLSL
 
-// eight words a material: 0 a bit for each value set, 1 to 4 the values (floats)
+// eight words a material: 0 a bit for each value set, 1 to 5 the values (floats)
 #define LT2_MATERIALS_BUFFER (LT2_BUFFER_OWN_EFFECTS + 2)
 #define LT2_MATERIALS_MOST 4096u
 #define LT2_MATERIALS_WORDS 8u
@@ -23,6 +25,7 @@
 #define LT2_MATERIAL_REFLECTION_SCALE 1u
 #define LT2_MATERIAL_HIGHLIGHT_SCALE 2u
 #define LT2_MATERIAL_EMISSION_SCALE 3u
+#define LT2_MATERIAL_REFLECTANCE 4u
 
 // the material's value of field (LT2_MATERIAL_*) where the table sets it, else derived
 float lt2_material_value(uint material, uint field, float derived)
@@ -53,6 +56,12 @@ float lt2_material_highlight_scale(uint material)
 float lt2_material_emission_scale(uint material)
 {
     return lt2_material_value(material, LT2_MATERIAL_EMISSION_SCALE, 1.0);
+}
+
+// the material's reflectance head-on (F0) where the table sets it, else -1 (none: classic's albedo and the anchor)
+float lt2_material_reflectance(uint material)
+{
+    return lt2_material_value(material, LT2_MATERIAL_REFLECTANCE, -1.0);
 }
 
 #endif

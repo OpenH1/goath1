@@ -20,6 +20,8 @@ struct Lt2ReflectPixel
     Lt2Vis seen;
     float width;
     ivec2 light_pixel;
+    // (its own pixel, in the specular albedo's image at its resolution: the lighting's, or the output's where full)
+    ivec2 pixel;
 };
 
 // ---------- an object's reflection scale against its own surroundings
@@ -272,6 +274,30 @@ bool lt2_reflect_anchored(uint material, Lt2Vis seen, ivec2 light_pixel, vec3 p,
     return true;
 }
 
+// the narrow suns' shine at the pixel, per unit of the specular pass's albedo (below)
+float lt2_reflect_shine(Lt2ReflectPixel r, vec3 normal, vec3 n, vec3 v, float alpha, uint flags)
+{
+    float shine = 0.0;
+    if ((flags & LT2_REFLECT_SHINE) != 0u)
+    {
+        float visible = clamp(lt2_fetch(LT2_IMAGE_DIRECT, r.light_pixel).a, 0.0, 1.0);
+        int suns = visible > 0.0 ? min(lt2_sun_count(), LT2_SUNS_MOST) : 0;
+        for (int k = 0; k < suns; k++)
+        {
+            Lt2Light sun = lt2_sun(k);
+            vec3 s = normalize(sun.position.xyz);
+            float cosine = max(dot(normal, s), 0.0), diameter = 2.0 * sun.extent.x;
+            if (cosine <= 0.0 || dot(n, s) <= 0.0 || diameter >= LT2_SUN_SHINE_WIDEST)
+                continue;
+            shine += lt2_luminance(sun.colour.rgb) *
+                (cosine * visible * lt2_ggx_lobe(normal, v, s, min(alpha + 0.5 * diameter, 1.0)));
+        }
+        if (isnan(shine) || isinf(shine))
+            shine = 0.0;
+    }
+    return shine;
+}
+
 // the pixel's reflected radiance (what the compose multiplies by the specular albedo); scale its material's
 // reflection scale (lt2_reflect_scale.glsl); shine the narrow suns' highlight, per unit of the specular pass's albedo
 vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
@@ -323,6 +349,25 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
             LT2_REFLECT_SCALE_STRUCTURE;
         derived = seen.kind == LT2_VIS_KIND_NONE ? lt2_reflect_scale_default() : lt2_reflect_scale(material);
     }
+    // (a material the table gives a reflectance (F0: ice, water, glass, polished stone): the traced light as it is, by
+    // Schlick's Fresnel at the view, in the place of classic's albedo, which the compose multiplies by and so is
+    // divided out here (its tint's hue kept), and of the anchor. Classic's view term was the art's (ice's head-on
+    // brighter than its grazing), the anchor the cube map's brightness: neither the material's. Physical: a clear
+    // surface faint head-on and strong at grazing angles)
+    float reflectance = material < LT2_SCALE_MATERIALS ? lt2_material_reflectance(material) : -1.0;
+    if (reflectance >= 0.0)
+    {
+        vec3 albedo = lt2_fetch(lt2_reflect_full ? LT2_IMAGE_FULL_SPECULAR_ALBEDO : LT2_IMAGE_SPECULAR_ALBEDO,
+            r.pixel).rgb;
+        float c = 1.0 - clamp(dot(normal, v), 0.0, 1.0), c2 = c * c;
+        float fresnel = reflectance + (1.0 - reflectance) * (c2 * c2 * c);
+        float divided = fresnel / max(lt2_luminance(albedo), 1.0e-3);
+        lt2_reflect_scale_kind = LT2_REFLECT_SCALE_TABLE;
+        scale = divided;
+        vec3 radiance = traced * divided;
+        shine = lt2_reflect_shine(r, normal, n, v, alpha, flags);
+        return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : max(radiance, vec3(0.0));
+    }
     scale = material < LT2_SCALE_MATERIALS ? lt2_material_reflection_scale(material, derived) : derived;
     if (scale != derived)
         lt2_reflect_scale_kind = LT2_REFLECT_SCALE_TABLE;
@@ -343,24 +388,7 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
     // apart from the reflected light, as radiance per unit of the specular pass's albedo, its luminance here (the
     // reflect image's alpha past 1) and the suns' hue put back by lt2_final (lt2_reflect_sun_hue), which the compose
     // multiplies by that albedo (lt/compose.frag). None where the compose finds no specular pass)
-    shine = 0.0;
-    if ((flags & LT2_REFLECT_SHINE) != 0u)
-    {
-        float visible = clamp(lt2_fetch(LT2_IMAGE_DIRECT, r.light_pixel).a, 0.0, 1.0);
-        int suns = visible > 0.0 ? min(lt2_sun_count(), LT2_SUNS_MOST) : 0;
-        for (int k = 0; k < suns; k++)
-        {
-            Lt2Light sun = lt2_sun(k);
-            vec3 s = normalize(sun.position.xyz);
-            float cosine = max(dot(normal, s), 0.0), diameter = 2.0 * sun.extent.x;
-            if (cosine <= 0.0 || dot(n, s) <= 0.0 || diameter >= LT2_SUN_SHINE_WIDEST)
-                continue;
-            shine += lt2_luminance(sun.colour.rgb) *
-                (cosine * visible * lt2_ggx_lobe(normal, v, s, min(alpha + 0.5 * diameter, 1.0)));
-        }
-        if (isnan(shine) || isinf(shine))
-            shine = 0.0;
-    }
+    shine = lt2_reflect_shine(r, normal, n, v, alpha, flags);
     return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : max(radiance, vec3(0.0));
 }
 
@@ -396,6 +424,7 @@ bool lt2_reflect_full_surface(ivec2 pixel, ivec4 corners, ivec2 size, out Lt2Ref
     vec2 at = (vec2(pixel) + 0.5 - vec2(corners.xy)) / vec2(corners.zw - corners.xy) *
         vec2(pass.corners.zw - pass.corners.xy) + vec2(pass.corners.xy);
     r.light_pixel = clamp(ivec2(floor(at)), pass.rectangle.xy, pass.rectangle.zw - 1);
+    r.pixel = pixel;
     r.seen = lt2_vis_read(r.light_pixel);
     return (words.y & LT2_INPUT_PRESENT) != 0u && all(greaterThanEqual(pixel, corners.xy)) &&
         all(lessThan(pixel, corners.zw));
