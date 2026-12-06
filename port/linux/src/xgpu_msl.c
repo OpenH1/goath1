@@ -1743,6 +1743,7 @@ static void hdr_output(struct xgpu_text *text, unsigned short hdr)
 	xgpu_hdr_expand) */
 	if (XGPU_HDR_GLOW(hdr))
 		xgpu_text_append(text,
+			"\t\tv.rgb = min(v.rgb, max(d.rgb, float3(1.0)));\n"
 			"\t\tfloat3 added = max(v.rgb - d.rgb, float3(0.0));\n"
 			"\t\tfloat added_most = max(added.r, max(added.g, added.b)), most = max(v.r, max(v.g, v.b));\n"
 			"\t\tif (added_most > 0.0)\n");
