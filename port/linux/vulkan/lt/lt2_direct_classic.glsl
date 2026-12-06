@@ -121,6 +121,8 @@ float lt2_sphere_cosine(float c, float s2)
 
 #define LT2_SPHERE_GRID 4
 #define LT2_SPHERE_FIRST 4
+// (sin of the angular radius under which a sphere's shadow is one ray's)
+#define LT2_SPHERE_SMALL 0.2
 
 // the k-th point of the grid, (0, 1)^2: the first LT2_SPHERE_FIRST one in each row and column, then the rest
 vec2 lt2_sphere_cell(int k)
@@ -150,6 +152,11 @@ vec3 lt2_light_seen(Lt2Light l, Lt2LightMore m, Lt2Receiver r, vec3 to, float sh
     float x0 = s > 1.0e-4 ? clamp(-h / (radius * s), -1.0, 1.0) : (h > 0.0 ? -1.0 : 1.0);
     if (x0 >= 1.0)
         return lt2_light_shadow(m, r, to, short_by);
+    // (a small sphere, its angular radius's sine under LT2_SPHERE_SMALL: its penumbra under 0.4 of the distance from
+    // what stands between to the receiver, its shadow one ray's to the middle of its part above the horizon; an
+    // impact's glow, a bolt's, seen from past five of its radii)
+    if (radius < LT2_SPHERE_SMALL * d)
+        return lt2_light_shadow(m, r, middle + radius * (0.5 * (x0 + 1.0)) * a, short_by);
     vec3 sum = vec3(0.0), first = vec3(0.0);
     float weight = 0.0;
     bool alike = true;

@@ -2000,9 +2000,9 @@ as lane D's lt2_lamps sums an object's two-sided lamps. Smoothed in time
 tick rate matters), so a sprite born or gone doesn't flicker the light and
 a flash too short to see lights nothing much; it fades as its sprites fade,
 and the effect's light goes when nothing is left of it. Its reach where its
-light falls under LT_GLOW_LEAST (lane D's LT2_LAMP_LEAST), an effect's the
-most it has reached, so its place in lane D's grid is made once, not each
-frame it fades.
+light falls under LT_GLOW_LEAST (lane D's LT2_LAMP_LEAST), from the light it
+has now (a quarter octave up: lane D's cells made again as it crosses one,
+not each frame); none past its own sphere, no light.
 
 No budget: every glow that lights is sent, and lane D's grid samples them
 as it does every light (none is left out by a count; the table holds
@@ -2410,9 +2410,12 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 				glow->handle = NONE;
 				continue;
 			}
+			/* (its reach the light it has now: a fading light reaches less, as
+			far as its light is LT_GLOW_LEAST; up to a quarter octave, so its
+			cells in lane D's grid are made again only as it crosses one) */
 			reach = sqrtf(lt_glow_luminance(glow->power) / LT_GLOW_LEAST);
-			reach = reach > LT_GLOW_RANGE_MOST ? LT_GLOW_RANGE_MOST : reach;
-			glow->range = glow->kind == 0 && glow->range > reach ? glow->range : reach;
+			reach = reach > 0.0f ? exp2f(ceilf(4.0f * log2f(reach)) / 4.0f) : 0.0f;
+			glow->range = reach > LT_GLOW_RANGE_MOST ? LT_GLOW_RANGE_MOST : reach;
 		}
 	}
 	/* (every one that lights: lane D's grid samples them as it does every
@@ -2423,7 +2426,7 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 		struct lt_glow const *glow = &lt_glows.glows[index];
 		float p = glow->handle == NONE ? 0.0f : lt_glow_luminance(glow->power);
 
-		if (!(p > 0.0f) || !(glow->range > 0.0f) ||
+		if (!(p > 0.0f) || !(glow->range > glow->radius) ||
 			(glow->kind != 0 && glow->projectile && !(p > LT_GLOW_BEAM_LEAST * 2.0f * glow->radius)))
 			continue;
 		taken[glow->kind != 0]++;
