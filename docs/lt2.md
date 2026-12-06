@@ -17,7 +17,7 @@ internal, DLSS Super Resolution), p90, on b30, a10 and a50.
 | 1 | B vis | `LT2_IMAGE_VIS`, RGBA32_UINT | each pixel's triangle, found once; nothing after it traces the eye's ray |
 | 2 | D lights | `LT2_IMAGE_LIGHTS` (lane D's layout) | the suns, the changing lights, each BSP cluster's list of the changing lights that reach it |
 | 3 | C still | `LT2_IMAGE_STILL`, RGBA16F | the bake's light at the structure's pixels: the still lights' direct light with still shadows, every bounce |
-| 4 | F direct | `LT2_IMAGE_DIRECT`, RGBA16F; its own slot 42 | the suns' (one shadow ray each) direct light; the changing lights' (a short list, one ray each) apart, in Halo's gamma, which the frame lane adds there as classic's dynamic lights pass does |
+| 4 | F direct | `LT2_IMAGE_DIRECT`, RGBA16F; its own slot 42 | the suns' (one shadow ray each, none to a sun the bake found the still world hides wholly about the pixel: lane C's suns seen) direct light; the changing lights' (a short list, one ray each) apart, in Halo's gamma, which the frame lane adds there as classic's dynamic lights pass does |
 | 5 | G movers | `LT2_IMAGE_MOVERS`, RGBA16F | the objects' still light from a probe grid; the objects' shadows on the still light, traced against the objects that can move (their triangles) where the AO's proxies say one is near |
 | 6 | H reflect | `LT2_IMAGE_REFLECT`, RGBA16F | one reflection ray where a pixel shines, a compacted list, the hit lit from the bake |
 | 7 | frame | `LT2_IMAGE_FINAL`, RGBA32F, 2 x width | the old pass's light image |

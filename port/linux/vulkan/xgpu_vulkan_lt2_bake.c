@@ -199,10 +199,12 @@ texel's footprint (lt/lt2_bake.glsl's lt2_bake_candidate): the Covenant's
 grates let their circuits' light through. 16: the still lights every one of
 the BSP's from its load, whatever is in view (lt_lights.c's still survey), so
 a key is the BSP's lights, not a view's. 17: every self-illuminated
-triangle's glow (LT2_BAKE_GLOWS_MOST), not the first 8192 */
-#define LT2_BAKE_VERSION 17u
-/* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's) */
-#define LT2_BAKE_TEXEL_BYTES 96u
+triangle's glow (LT2_BAKE_GLOWS_MOST), not the first 8192. 18: each texel's
+suns seen (lt/lt2_still.glsl's word 24, in the file the moment's word's high
+half), which lane F's suns' rays leave out where none was */
+#define LT2_BAKE_VERSION 18u
+/* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's: 25 words) */
+#define LT2_BAKE_TEXEL_BYTES 100u
 /* the words of lt/lt2_bake_alpha.comp's scratch past a lattice of texels
 texels (lt/lt2_still.glsl's lt2_alpha_scratch: its histogram, then alpha,
 alpha_lo, the count, the texels' reach, then the local alpha's hash
