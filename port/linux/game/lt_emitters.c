@@ -139,7 +139,10 @@ static int lt_emitters_room(void)
 	lt_emitters.triangles = malloc(sizeof(*lt_emitters.triangles) * LT_EMITTERS_TRIANGLES_MAXIMUM);
 	lt_emitters.group_of = malloc(sizeof(*lt_emitters.group_of) * LT_EMITTERS_TRIANGLES_MAXIMUM);
 	lt_emitters.radiance = malloc(sizeof(*lt_emitters.radiance) * LT_EMITTERS_GROUPS_MAXIMUM);
-	lt_emitters.unseen = calloc(LT_EMITTERS_GROUPS_MAXIMUM, 1);
+	/* (malloc's, not calloc's: free here is the game's debug_memory one, cseries.h) */
+	lt_emitters.unseen = malloc(LT_EMITTERS_GROUPS_MAXIMUM);
+	if (lt_emitters.unseen)
+		memset(lt_emitters.unseen, 0, LT_EMITTERS_GROUPS_MAXIMUM);
 	return lt_emitters.triangles && lt_emitters.group_of && lt_emitters.radiance && lt_emitters.unseen;
 }
 
@@ -361,7 +364,9 @@ static void lt_emitters_tags(short bsp_index)
 	mesh.triangle_materials = malloc(sizeof(*mesh.triangle_materials) * (size_t)mesh.triangle_count);
 	mesh.materials = malloc(sizeof(*mesh.materials) * (size_t)mesh.material_count);
 	radiance = malloc(sizeof(*radiance) * (size_t)mesh.material_count);
-	unseen = calloc((size_t)mesh.material_count, 1);
+	unseen = malloc((size_t)mesh.material_count);
+	if (unseen)
+		memset(unseen, 0, (size_t)mesh.material_count);
 	if (!mesh.vertices || !mesh.triangles || !mesh.triangle_materials || !mesh.materials || !radiance || !unseen ||
 		world_rt_source_structure_mesh_all(bsp_index, &mesh) <= 0)
 	{
