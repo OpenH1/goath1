@@ -461,10 +461,12 @@ bool lt2_still_anchor_on()
 // plus 1 (0 an empty slot), found by linear probing: 12 MB)
 #define LT2_ALPHA_CELL 1.0
 #define LT2_ALPHA_FIXED 1024.0
-// (the table's slots: twice the lattice's texels (a texel fills one cell at the most), a power of two, at least
-// 2^LT2_ALPHA_SLOTS_LEAST_LOG2 (xgpu_vulkan_lt2_bake.c's lt2_bake_alpha_words the same): half full at the most, a walk
-// ends at an empty slot within a few probes, and LT2_ALPHA_PROBES bounds it whatever the fill. A fixed table a big
-// lattice fills makes every insert, and every lookup of a cell not there, walk all its probes)
+// (the table's slots: twice the lattice's texels, a power of two, at least 2^LT2_ALPHA_SLOTS_LEAST_LOG2
+// (xgpu_vulkan_lt2_bake.c's lt2_bake_alpha_words the same). A texel fills one cell of each level at the most and a
+// coarse cell holds a fine one at the least; a fine cell holds a few of the lattice's texels (a50's BSP 0: 2.1 million
+// texels, cells of 1 unit), so the table stays about half full at the most, a walk ends at an empty slot within a few
+// probes, and LT2_ALPHA_PROBES bounds it whatever the fill. A fixed table a big lattice fills makes every insert, and
+// every lookup of a cell not there, walk all its probes)
 #define LT2_ALPHA_SLOTS_LEAST_LOG2 16u
 #define LT2_ALPHA_PROBES 16u
 // (the grid's reach, the BSP's own: its texels' least and most world unit on each axis (lt/lt2_bake_alpha.comp's mode
@@ -542,12 +544,41 @@ ivec3 lt2_alpha_cell_of(Lt2AlphaGrid g, vec3 p)
     return ivec3(floor((p - g.origin) / g.cell));
 }
 
-// a cell's key, its index in the grid and a facing (0: outside the grid)
-uint lt2_alpha_key(Lt2AlphaGrid g, ivec3 cell, uint facing)
+// (the local alpha's two levels: the grid's own cells, and coarse ones LT2_ALPHA_COARSE of them a side, keyed past
+// the fine ones in the same table; a texel adds to its cell in both (lt/lt2_bake_alpha.comp). The coarse level is
+// what a fine cell with few texels, or none, about a point falls back on, smoothly: lt2_alpha_at)
+#define LT2_ALPHA_COARSE 4
+// (a cell's confidence, its texels' count over that plus LT2_ALPHA_HALF: half at LT2_ALPHA_HALF texels; and the
+// weight of each level's prior, the coarse estimate under the fine cells and the BSP's alpha under the coarse ones,
+// against a cell's trilinear weight (1 at its centre))
+#define LT2_ALPHA_HALF 4.0
+#define LT2_ALPHA_FINE_PRIOR 0.5
+#define LT2_ALPHA_COARSE_PRIOR 0.25
+
+// a level's grid: the fine one's cells LT2_ALPHA_COARSE times as large, from the same origin
+Lt2AlphaGrid lt2_alpha_level(Lt2AlphaGrid g, int level)
 {
-    if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(uvec3(cell), g.size)))
+    if (level != 0)
+    {
+        g.cell *= float(LT2_ALPHA_COARSE);
+        g.size = (g.size + uvec3(LT2_ALPHA_COARSE - 1)) / uint(LT2_ALPHA_COARSE);
+    }
+    return g;
+}
+
+// a cell's key at a level (fine: its index in the grid and a facing; coarse: the same in the coarse grid, past every
+// fine key), 0 outside the grid or past what a key holds
+uint lt2_alpha_key(Lt2AlphaGrid g, int level, ivec3 cell, uint facing)
+{
+    Lt2AlphaGrid l = lt2_alpha_level(g, level);
+    if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(uvec3(cell), l.size)))
         return 0u;
-    return ((uint(cell.z) * g.size.y + uint(cell.y)) * g.size.x + uint(cell.x)) * 6u + facing + 1u;
+    float past = level != 0 ? float(g.size.x) * float(g.size.y) * float(g.size.z) * 6.0 : 0.0;
+    float index = ((float(cell.z) * float(l.size.y) + float(cell.y)) * float(l.size.x) + float(cell.x)) * 6.0;
+    if (past + index + 7.0 > 4294967295.0)
+        return 0u;
+    return (level != 0 ? g.size.x * g.size.y * g.size.z * 6u : 0u) +
+        ((uint(cell.z) * l.size.y + uint(cell.y)) * l.size.x + uint(cell.x)) * 6u + facing + 1u;
 }
 
 uint lt2_alpha_hash(uint key)
@@ -556,10 +587,10 @@ uint lt2_alpha_hash(uint key)
 }
 
 // a cell's log2 alpha and its count (0 none) in the grid past the bake's texels (lt/lt2_bake_alpha.comp's)
-float lt2_alpha_cell(Lt2AlphaGrid g, ivec3 cell, uint facing, out uint count)
+float lt2_alpha_cell(Lt2AlphaGrid g, int level, ivec3 cell, uint facing, out uint count)
 {
     count = 0u;
-    uint key = lt2_alpha_key(g, cell, facing);
+    uint key = lt2_alpha_key(g, level, cell, facing);
     if (key == 0u)
         return 0.0;
     uint grid = table.words[LT2_BAKE_HEADER + 3u] * LT2_BAKE_TEXEL_WORDS + LT2_ALPHA_GRID_AT;
@@ -580,45 +611,42 @@ float lt2_alpha_cell(Lt2AlphaGrid g, ivec3 cell, uint facing, out uint count)
     return 0.0;
 }
 
-// the local alpha at a point of a surface of normal n: the cells of its facing about it (the eight about its cell's
-// corner nearest it, by their trilinear weights, the ones with texels), else the 27 about its own cell, else fallback
-// (the BSP's)
-float lt2_alpha_at(vec3 p, vec3 n, float fallback)
+// a level's log2 alpha at a point of a facing over prior (log2): the eight cells about its cell's corner nearest it,
+// each by its trilinear weight times its confidence, over the prior by its weight. Every cell's weight falls to 0 at
+// the edge of the eight it is among, so the estimate is continuous wherever the cells are: the eight's mean
+// renormalized over those with texels, then the 27 about the point's cell, then the BSP's alpha, each where the one
+// before had none, switched at the cells' edges, and a moonlit cliff whose cells held only the few texels the
+// structure shades from the moon took one cell's ratio a block at a time, hard edged (a50's cliff, the pale squares)
+float lt2_alpha_level_at(Lt2AlphaGrid g, int level, vec3 p, uint facing, float prior, float prior_weight)
 {
-    uint facing = lt2_alpha_facing(n);
-    Lt2AlphaGrid grid = lt2_alpha_grid();
-    vec3 g = (p - grid.origin) / grid.cell - 0.5;
-    ivec3 base = ivec3(floor(g));
-    vec3 f = g - vec3(base);
-    float sum = 0.0, weights = 0.0;
+    Lt2AlphaGrid l = lt2_alpha_level(g, level);
+    vec3 at = (p - l.origin) / l.cell - 0.5;
+    ivec3 base = ivec3(floor(at));
+    vec3 f = at - vec3(base);
+    float sum = prior_weight * prior, weights = prior_weight;
     for (int k = 0; k < 8; k++)
     {
         ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
         uint count;
-        float l = lt2_alpha_cell(grid, base + o, facing, count);
+        float c = lt2_alpha_cell(g, level, base + o, facing, count);
         vec3 w3 = mix(1.0 - f, f, vec3(o));
-        float w = w3.x * w3.y * w3.z;
-        if (count > 0u && w > 0.0)
-        {
-            sum += w * l;
-            weights += w;
-        }
+        float w = w3.x * w3.y * w3.z * float(count) / (float(count) + LT2_ALPHA_HALF);
+        sum += w * c;
+        weights += w;
     }
-    if (!(weights > 0.0))
-    {
-        ivec3 own_cell = lt2_alpha_cell_of(grid, p);
-        for (int k = 0; k < 27; k++)
-        {
-            uint count;
-            float l = lt2_alpha_cell(grid, own_cell + ivec3(k % 3, (k / 3) % 3, k / 9) - 1, facing, count);
-            if (count > 0u)
-            {
-                sum += float(count) * l;
-                weights += float(count);
-            }
-        }
-    }
-    return weights > 0.0 ? exp2(sum / weights) : fallback;
+    return sum / weights;
+}
+
+// the local alpha at a point of a surface of normal n: the fine cells of its facing about it over the coarse ones',
+// over the BSP's (fallback) (lt2_alpha_level_at)
+float lt2_alpha_at(vec3 p, vec3 n, float fallback)
+{
+    uint facing = lt2_alpha_facing(n);
+    Lt2AlphaGrid grid = lt2_alpha_grid();
+    if (grid.size.x == 0u)
+        return fallback;
+    float coarse = lt2_alpha_level_at(grid, 1, p, facing, log2(fallback), LT2_ALPHA_COARSE_PRIOR);
+    return exp2(lt2_alpha_level_at(grid, 0, p, facing, coarse, LT2_ALPHA_FINE_PRIOR));
 }
 
 // whether the suns are apart (lane row w bit 2, the bake's alpha made for the bake shown: xgpu_vulkan_lt2_bake.c), and

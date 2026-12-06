@@ -769,7 +769,7 @@ class Kernels:
     def compile(self):
         """the changed kernels compiled (in parallel): their names; a GLSL error raises CalledProcessError"""
         wanted = {}
-        for _, source, defines in vulkan_lt_shaders.KERNELS:
+        for _, source, defines in vulkan_lt_shaders.KERNELS + vulkan_lt_shaders.LT2_KERNELS:
             name = vulkan_lt_shaders.kernel_name(source, defines)
             key = self.key(source, defines)
             if self.keys.get(name) != key:
@@ -806,7 +806,7 @@ def edited_kernels(args):
     changed = kernels.compile()
     kept.write_text(json.dumps(kernels.keys))
     names = sorted(f"{vulkan_lt_shaders.kernel_name(source, defines)}.spv"
-                   for _, source, defines in vulkan_lt_shaders.KERNELS)
+                   for _, source, defines in vulkan_lt_shaders.KERNELS + vulkan_lt_shaders.LT2_KERNELS)
     digest = hashlib.sha256()
     for name in names:
         digest.update(name.encode() + b"\0" + (local / name).read_bytes())
