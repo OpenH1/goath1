@@ -267,7 +267,11 @@ vec4 lt2_candidate_texel(rayQueryEXT q, vec3 d, float wide, uint at)
 #endif
 
 // a candidate taken (it blocks: opaque, or alpha-tested and its alpha passes), or not, and then the light it lets
-// through (a transparent one's tint, linear; 1 an alpha-tested one's cut-out)
+// through (a transparent one's tint, linear; 1 an alpha-tested one's cut-out). Every walk here is a light's
+// visibility, so an alpha-tested map is read at its finest level where the ray meets it, not at the pixel's footprint
+// there: a ray has no footprint, and a map's coarse levels may have lost its holes (lt/lt2_bake.glsl's
+// lt2_bake_candidate: the Covenant's alpha grate, solid from its 8x8 level down). A transparent one's tint at the
+// footprint: a mean
 bool lt2_candidate_taken(rayQueryEXT q, vec3 d, float wide, out vec3 through)
 {
     through = vec3(1.0);
@@ -275,7 +279,8 @@ bool lt2_candidate_taken(rayQueryEXT q, vec3 d, float wide, out vec3 through)
         return true;
     uint at = lt2_candidate_material(q);
     bool transparent = (table.words[at + 2u] & LT2_MATERIAL_TRANSPARENT) != 0u;
-    vec4 texel = !transparent || table.words[at + 4u] != 0u ? lt2_candidate_texel(q, d, wide, at) : vec4(1.0);
+    vec4 texel = !transparent ? lt2_candidate_texel(q, d, 0.0, at) :
+        table.words[at + 4u] != 0u ? lt2_candidate_texel(q, d, wide, at) : vec4(1.0);
     if (!transparent)
         return texel.a > uintBitsToFloat(table.words[at + 3u]);
     uint word = table.words[at + 15u];

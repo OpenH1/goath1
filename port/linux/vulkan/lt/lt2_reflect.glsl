@@ -301,7 +301,10 @@ vec4 lt2_candidate_texel(rayQueryEXT q, vec3 d, vec2 cone, uint at)
 }
 
 // whether a candidate is taken (an opaque one, an alpha-tested one its alpha map passes; never a transparent one),
-// and where not, the light it lets through (tint false: not read)
+// and where not, the light it lets through (tint false: not read). The reflection's own ray (tint) is a picture: an
+// alpha-tested map read at its cone's footprint, as the raster draws it at that size. The walks without tint are a
+// light's visibility (lt2_clear, lt2_clear_skipping): read at the map's finest level where the ray meets it, as
+// lt/lt2_bake.glsl's lt2_bake_candidate says why
 bool lt2_candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, bool tint, out vec3 through)
 {
     through = vec3(1.0);
@@ -311,7 +314,8 @@ bool lt2_candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, bool tint, out vec3 t
     bool transparent = (table.words[at + 2u] & LT2_MATERIAL_TRANSPARENT) != 0u;
     if (transparent && !tint)
         return false;
-    vec4 texel = !transparent || table.words[at + 4u] != 0u ? lt2_candidate_texel(q, d, cone, at) : vec4(1.0);
+    vec4 texel = !transparent || table.words[at + 4u] != 0u ? lt2_candidate_texel(q, d, tint ? cone : vec2(0.0), at) :
+        vec4(1.0);
     if (!transparent)
         return texel.a > uintBitsToFloat(table.words[at + 3u]);
     uint word = table.words[at + 15u];
