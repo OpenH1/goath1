@@ -1957,6 +1957,8 @@ id (XGPU_LT_LIGHT_SOURCE_EFFECT), which lane D takes as a changing light:
   LT_GLOW_PIECE world units), each a sphere at its quads' light-weighted
   middle as wide as half the piece, on the contrail's object (its rays pass
   that object, a projectile's as a projectile's light: a Sentinel's beam).
+  None on a projectile that glows itself: its glow is its light (a needle's
+  crystal, lane D's object glows), and its trail no second one.
 
 The power, scene-referred as an object's glow's (lane D's
 LT2_GLOW_EMISSION, the campaign's lamps' radiance over what they draw): a
@@ -1975,8 +1977,11 @@ The budget, apart from the objects' glows': the strongest
 LT_GLOW_EFFECT_LIGHTS effects and LT_GLOW_CONTRAIL_LIGHTS contrail pieces
 at the eye (P over the larger of the distance squared and the radius
 squared), none whose reach can't be in view, one taken the frame before
-kept against a newcomer up to twice as strong (no popping). A contrail
-piece under LT_GLOW_CONTRAIL_LEAST is no light (a bullet's tracer). Each
+kept against a newcomer up to twice as strong (no popping). A
+projectile's trail whose light a world unit is under LT_GLOW_BEAM_LEAST is
+no light (a bullet's tracer: a streak too thin and brief to light
+anything); a vehicle's (a Banshee's wingtips) or a device's (c20's index
+platform) is. Each
 light traces its shadows as every changing light does: a hit behind a wall
 does not light its far side.
 
@@ -1991,7 +1996,11 @@ lights sent and the strongest. Render-only: nothing the game reads. */
 #define LT_GLOW_LEAST 1.0e-3f
 #define LT_GLOW_RANGE_MOST 48.0f
 #define LT_GLOW_SMOOTH 0.05f
-#define LT_GLOW_CONTRAIL_LEAST 0.05f
+/* a projectile's trail's least light a world unit of it (scene-referred
+power over its length): a tracer's is about 0.04 (b30's assault rifle,
+measured), a Sentinel's beam's, from its tag, about 2.5 times that (twice
+as wide, white not yellow) */
+#define LT_GLOW_BEAM_LEAST 0.08f
 #define LT_GLOW_ALIVE 512
 
 struct lt_glow
@@ -2004,6 +2013,8 @@ struct lt_glow
 	and that object's ray-traced owner */
 	float place[3], power[3], radius, range;
 	unsigned int object, owner;
+	/* a contrail's on a projectile */
+	int projectile;
 	/* its tag (the log's) */
 	long definition;
 	/* taken the frame before; this frame's sums: power, the spread's (about
@@ -2196,6 +2207,7 @@ static void lt_glows_contrails(void)
 		int blend = lt_glowing_blend(lt_contrail_blend(definition)), instance, pieces, pass;
 		real length = 0.0f, along = 0.0f;
 		unsigned int object = 0xffffffffu, owner = 0;
+		int projectile = FALSE;
 		float mean[3];
 
 		if (blend < 0 || !lt_sprite_mean(definition->bitmap.index, contrail->sequence_index,
@@ -2203,6 +2215,12 @@ static void lt_glows_contrails(void)
 			continue;
 		if (contrail->object_index != NONE && object_try_and_get(contrail->object_index))
 		{
+			/* (a projectile that glows itself is lit by its own glow, lane D's
+			object glows: a needle's trail is its crystal's light) */
+			if (object_get(contrail->object_index)->object.type == _object_type_projectile &&
+				world_rt_object_glows(contrail->object_index))
+				continue;
+			projectile = object_get(contrail->object_index)->object.type == _object_type_projectile;
 			object = (unsigned int)contrail->object_index;
 			owner = (unsigned int)world_rt_owner(world_proxies_source_rays_object(contrail->object_index));
 		}
@@ -2274,6 +2292,7 @@ static void lt_glows_contrails(void)
 								glow->now_radius = 0.5f * length / (real)pieces;
 								glow->object = object;
 								glow->owner = owner;
+								glow->projectile = projectile;
 								glow->definition = contrail->definition_index;
 							}
 							along += span;
@@ -2381,7 +2400,8 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 		float p = glow->handle == NONE ? 0.0f : lt_glow_luminance(glow->power), d2 = 0.0f, d, r2, toward = 0.0f;
 
 		rank[index] = 0.0f;
-		if (!(p > 0.0f) || !(glow->range > 0.0f) || (glow->kind != 0 && p < LT_GLOW_CONTRAIL_LEAST))
+		if (!(p > 0.0f) || !(glow->range > 0.0f) ||
+			(glow->kind != 0 && glow->projectile && !(p > LT_GLOW_BEAM_LEAST * 2.0f * glow->radius)))
 			continue;
 		for (k = 0; k < 3; k++)
 		{
