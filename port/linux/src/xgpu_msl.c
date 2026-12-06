@@ -1764,6 +1764,13 @@ static void hdr_output(struct xgpu_text *text, unsigned short hdr)
 			"\t\tfloat limit = max(max(d.r, max(d.g, d.b)), %.6f), brightest = max(v.r, max(v.g, v.b));\n"
 			"\t\tif (brightest > limit)\n"
 			"\t\t\tv.rgb *= limit / brightest;\n", hdr_ceiling(ceiling));
+	/* (a lens flare's: each channel's, what they have past it spilled into
+	the others: xgpu_hdr_flare) */
+	else if (XGPU_HDR_IS_FLARE(hdr))
+		xgpu_text_append(text,
+			"\t\tfloat3 limit = max(d.rgb, float3(%.6f)), past = max(v.rgb - limit, float3(0.0));\n"
+			"\t\tv.rgb = min(v.rgb + (past.r + past.g + past.b) * %.6f, limit);\n", hdr_ceiling(ceiling),
+			XGPU_HDR_FLARE_SPILL);
 	else if (ceiling)
 		xgpu_text_append(text, "\t\tv.rgb = min(v.rgb, max(d.rgb, float3(%.6f)));\n", hdr_ceiling(ceiling));
 	if (hdr & XGPU_HDR_ALPHA_LIMIT)

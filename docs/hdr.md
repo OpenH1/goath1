@@ -22,10 +22,10 @@ highlights it cannot show.
   them to its 8-bit frame, and clip as its did, against the display's
   white: on an SDR display at paper white, the 8-bit frame's clip exactly;
   on an HDR display at the lights' ceiling, 3 times paper white (or the
-  display's peak, the less), gained by the highlight boost. A flare over a
-  bright surface has the original's white-hot core (b40's floor
-  spotlights): its channels meet at the ceiling, past paper white on an HDR
-  display.
+  display's peak, the less), gained by the highlight boost, what a channel
+  has past the ceiling spilled into the others. A flare over a bright
+  surface has the original's white-hot core (b40's floor spotlights): its
+  channels meet at the ceiling, past paper white on an HDR display.
 - **Punchy**: the whole scene lifted, its bright parts more, each colour
   keeping its hue, and the highlights pushed further toward the peak.
 - **Glows**: the first-person weapon's numbers (the assault rifle's
@@ -157,7 +157,7 @@ The front end tags each draw into the HDR back buffer
 | --- | --- | --- |
 | Opaque, alpha blends, multiplies, min, max | the structure, models, fog, smoke, text | none: they cannot leave [0, 1] |
 | Additive light in the 3D view | effects, particles, contrails, plasma shaders, light volumes, the sun and its glow, the game's dynamic lights (diffuse and specular passes), the port's glows, a sky's additive layers | none: their light keeps going past white |
-| Lens flares, over the tone mapped view | a light fixture's, a muzzle flash's, a plasma bolt's, the sun's flare | SDR display: ceiling at paper white, the 8-bit frame's clip. HDR display: `XGPU_HDR_FLARE`, gained by the boost, each channel clipped at the lights' ceiling |
+| Lens flares, over the tone mapped view | a light fixture's, a muzzle flash's, a plasma bolt's, the sun's flare | SDR display: ceiling at paper white, the 8-bit frame's clip. HDR display: `XGPU_HDR_FLARE`, gained by the boost, each channel clipped at the lights' ceiling, the excess spilled into the others |
 | A surface's look | double multiply decals and transparents; in Faithful the structure's specular lightmaps, reflections and mirrors, water's and glass's reflections; the fog screens | ceiling at paper white |
 | Over the tone mapped view | the HUD's bitmaps and meters, screen flashes, screen effects that add light, menus | ceiling at paper white |
 | The screen effects' passes | a scope's warp and mask, night vision: the view copied through the effect's target and back | unclamped: the view's light past white kept |
@@ -260,11 +260,16 @@ white (`XGPU_HDR_FLARE`, `xgpu_hdr_flare`), and the flare's colour is
 first gained by `display.hdr_highlight_boost`'s level as an emitter's is:
 the flares go past paper white as far as the lights do, and the encoding's
 limit at the peak clips them there on a display of less headroom. Each
-channel is clipped alone, not its hue kept as a glow's is: where a flare's
-sum passes the ceiling its channels meet there, so the original's white-hot
-cores (b40's floor spotlights: the fixture's flare over its lit floor) are
-white, at the ceiling's brightness, where a flare added before the tone map
-was compressed with the view's other light and kept its hue (pale cyan). The flares test no depth (their occlusion
+channel is clipped, not its hue kept as a glow's is, and what the channels
+have past the ceiling is spilled into each, half of it
+(`XGPU_HDR_FLARE_SPILL`), up to the ceiling: the 8-bit frame's white is so
+near a lit surface that a cyan flare's red reaches it too, the HDR ceiling
+is not, and clipped alone b40's core would be a bright cyan (red 1.6 times
+paper white's light, green and blue 3 times); spilled it whitens as it
+passes the ceiling, and is white there (3 times paper white: 460 nits at
+154 nits' paper white), where a flare added before the tone map was
+compressed with the view's other light and kept its hue (pale cyan). Under
+the ceiling nothing spills: the flare's colour as the Xbox added it. The flares test no depth (their occlusion
 tests, in the view, say how much of each is seen), so with an upscaler they
 are drawn at the display's resolution, unjittered, outside its history. The
 sun's glow (depth tested, and it blurs the view) and a first-person
@@ -442,8 +447,11 @@ the stream's ring carries it, written by the host). A backend declares
   glow in the view as before, the HUD at paper white), and the rule: on an
   SDR display the 8-bit frame's sum clipped at white; on an HDR one never
   dimmer than the pixel was, never past max(it, the ceiling), past paper
-  white where the sum is, white where every channel's sum passes the
-  ceiling, the boost brighter and still under it.
+  white where the sum is, the sum itself under the ceiling, white where
+  every channel's sum passes it, the boost brighter and still under it;
+  b40's core (a cyan flare over its lit floor, boost 3) white at paper
+  white in SDR and at the ceiling in HDR, where clipped alone it would be
+  cyan.
 - `tools/test_hdr.py`: the UI's white (its default paper white's, exactly;
   its ceiling the display's peak; the view shown as it was under it; the
   HUD's glows its ratio above it); the display's readout and log line;

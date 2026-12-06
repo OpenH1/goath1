@@ -6248,6 +6248,17 @@ static unsigned int hdr_output(struct module *m, unsigned short hdr, unsigned in
 		rgb = fscale(m, 3, rgb, op3(m, OP_SELECT, m->t_float, compare(m, OP_F_ORD_GREATER_THAN, brightest, limit),
 			fdiv(m, 1, limit, fmax_scalar(m, 1, brightest, 1.0e-6f)), constant_float(m, 1.0f)));
 	}
+	/* (a lens flare's: each channel's, what they have past it spilled into
+	the others: xgpu_hdr_flare) */
+	else if (XGPU_HDR_IS_FLARE(hdr))
+	{
+		unsigned int limit = fmax_scalar(m, 3, had, ceiling_value);
+		unsigned int past = fmax_scalar(m, 3, fsub(m, 3, rgb, limit), 0.0f);
+		unsigned int spill = fmul(m, 1, fadd(m, 1, fadd(m, 1, extract(m, past, 0), extract(m, past, 1)),
+			extract(m, past, 2)), constant_float(m, XGPU_HDR_FLARE_SPILL));
+
+		rgb = ext2(m, GLSL_F_MIN, m->t_v3, fadd(m, 3, rgb, splat(m, 3, spill)), limit);
+	}
 	else if (ceiling)
 		rgb = ext2(m, GLSL_F_MIN, m->t_v3, rgb, fmax_scalar(m, 3, had, ceiling_value));
 	alpha = extract(m, v, 3);

@@ -1013,16 +1013,16 @@ static void draws_test(NSString *dir)
 			if (XGPU_HDR_IS_FLARE(tag))
 			{
 				/* (a lens flare: the reference's sum, each channel clipped at
-				max(what the pixel had, the lights' ceiling); past white where
-				it adds past it, white where every channel reaches the
-				ceiling) */
+				max(what the pixel had, the lights' ceiling), what passes it
+				spilled into the others; past white where it adds past it) */
 				float flared[3], had_rgb[3], source[4];
 
 				for (channel = 0; channel < 4; channel++)
 					source[channel] = colors[pixel * 4 + channel];
 				for (channel = 0; channel < 3; channel++)
 					had_rgb[channel] = had[pixel * 4 + channel];
-				xgpu_hdr_flare(flared, had_rgb, source, XGPU_HDR_FLARE_BOOST(tag), XGPU_HDR_CEILING_LIGHT_VALUE);
+				xgpu_hdr_flare(flared, had_rgb, source, XGPU_HDR_FLARE_BOOST(tag), XGPU_HDR_CEILING_LIGHT_VALUE,
+					XGPU_HDR_FLARE_SPILL);
 				for (channel = 0; channel < 3; channel++)
 				{
 					float v = vulkan[pixel * 4 + channel];

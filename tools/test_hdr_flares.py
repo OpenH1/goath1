@@ -121,7 +121,7 @@ int main(void)
 		source[2] = 1.0f;
 		source[3] = (float)(i % 4 + 1) * 0.25f;
 		/* SDR: the 8-bit frame's sum, where the pixel was under white */
-		xgpu_hdr_flare(sdr, had, source, 0, XGPU_HDR_CEILING_PAPER_WHITE_VALUE);
+		xgpu_hdr_flare(sdr, had, source, 0, XGPU_HDR_CEILING_PAPER_WHITE_VALUE, 0.0f);
 		for (channel = 0; channel < 3; channel++)
 		{
 			if (had[channel] <= 1.0f && fabsf(sdr[channel] - byte_sum(had[channel], source[channel], source[3])) >
@@ -133,9 +133,19 @@ int main(void)
 				FAIL("SDR: past white: %.4f over %.4f", (double)sdr[channel], (double)had[channel]);
 		}
 		/* HDR: never under what it had, never past max(had, the ceiling);
-		past paper white where the sum is; white (every channel at the
-		ceiling) where every channel's sum passes it */
-		xgpu_hdr_flare(hdr, had, source, 0, XGPU_HDR_CEILING_LIGHT_VALUE);
+		past paper white where the sum is; the sum itself where no channel
+		passes the ceiling (no spill); white (every channel at the ceiling)
+		where every channel's sum passes it */
+		xgpu_hdr_flare(hdr, had, source, 0, XGPU_HDR_CEILING_LIGHT_VALUE, XGPU_HDR_FLARE_SPILL);
+		{
+			int under = 1;
+
+			for (channel = 0; channel < 3; channel++)
+				under &= had[channel] + source[channel] * source[3] <= fmaxf(had[channel], XGPU_HDR_CEILING_LIGHT_VALUE);
+			for (channel = 0; channel < 3; channel++)
+				if (under && fabsf(hdr[channel] - (had[channel] + source[channel] * source[3])) > 1.0e-6f)
+					FAIL("HDR: %.4f, not the sum under the ceiling", (double)hdr[channel]);
+		}
 		for (channel = 0; channel < 3; channel++)
 		{
 			float sum = had[channel] + source[channel] * source[3];
@@ -147,8 +157,6 @@ int main(void)
 			if (sum > 1.0f && had[channel] < 1.0f && !(hdr[channel] > 1.0f))
 				FAIL("HDR: a sum of %.4f held at paper white: %.4f", (double)sum, (double)hdr[channel]);
 			past += sum > 1.0f && hdr[channel] > 1.0f;
-			if (fabsf(hdr[channel] - fminf(sum, fmaxf(had[channel], XGPU_HDR_CEILING_LIGHT_VALUE))) > 1.0e-6f)
-				FAIL("HDR: %.4f, not the sum clipped", (double)hdr[channel]);
 			all_white &= sum >= XGPU_HDR_CEILING_LIGHT_VALUE && had[channel] <= XGPU_HDR_CEILING_LIGHT_VALUE;
 		}
 		if (all_white)
@@ -159,11 +167,33 @@ int main(void)
 					(double)hdr[2]);
 		}
 		/* the boost: brighter, never past the ceiling, its level 0 the same */
-		xgpu_hdr_flare(boosted, had, source, XGPU_HDR_BOOST_MOST, XGPU_HDR_CEILING_LIGHT_VALUE);
+		xgpu_hdr_flare(boosted, had, source, XGPU_HDR_BOOST_MOST, XGPU_HDR_CEILING_LIGHT_VALUE, XGPU_HDR_FLARE_SPILL);
 		for (channel = 0; channel < 3; channel++)
 			if (boosted[channel] < hdr[channel] - 1.0e-6f ||
 				boosted[channel] > fmaxf(had[channel], XGPU_HDR_CEILING_LIGHT_VALUE) + 1.0e-6f)
 				FAIL("HDR boosted: %.4f against %.4f unboosted", (double)boosted[channel], (double)hdr[channel]);
+	}
+	/* the spill: b40's floor spotlight, a cyan flare (0.4, 0.85, 1) over its
+	lit floor (0.6, 0.9, 0.95), at the player's boost (3): clipped alone, its
+	red stays short of the ceiling, a bright cyan core; spilled, white at the
+	ceiling, as the 8-bit frame's core is white at paper white */
+	{
+		static const float floor_rgb[3] = { 0.6f, 0.9f, 0.95f }, flare[4] = { 0.4f, 0.85f, 1.0f, 1.0f };
+		float alone[3], spilled[3], sdr[3];
+
+		xgpu_hdr_flare(alone, floor_rgb, flare, 3, XGPU_HDR_CEILING_LIGHT_VALUE, 0.0f);
+		xgpu_hdr_flare(spilled, floor_rgb, flare, 3, XGPU_HDR_CEILING_LIGHT_VALUE, XGPU_HDR_FLARE_SPILL);
+		xgpu_hdr_flare(sdr, floor_rgb, flare, 0, XGPU_HDR_CEILING_PAPER_WHITE_VALUE, 0.0f);
+		printf("b40's core: SDR %.3f %.3f %.3f; HDR clipped alone %.3f %.3f %.3f, spilled %.3f %.3f %.3f\n",
+			(double)sdr[0], (double)sdr[1], (double)sdr[2], (double)alone[0], (double)alone[1], (double)alone[2],
+			(double)spilled[0], (double)spilled[1], (double)spilled[2]);
+		if (sdr[0] != 1.0f || sdr[1] != 1.0f || sdr[2] != 1.0f)
+			FAIL("b40's core in SDR not white");
+		if (!(alone[0] < XGPU_HDR_CEILING_LIGHT_VALUE - 0.1f))
+			FAIL("b40's core clipped alone already white: the spill's case is not tested");
+		if (spilled[0] != XGPU_HDR_CEILING_LIGHT_VALUE || spilled[1] != XGPU_HDR_CEILING_LIGHT_VALUE ||
+			spilled[2] != XGPU_HDR_CEILING_LIGHT_VALUE)
+			FAIL("b40's core in HDR not white at the ceiling");
 	}
 	if (past < 100 || white < 10)
 		FAIL("the grid: %d channels past paper white, %d white cores", past, white);
@@ -189,5 +219,6 @@ def test_flares_clip_at_the_display_white(tmp_path):
                     f"-I{tmp_path / 'src'}", "-o", str(binary), str(source), str(tmp_path / "src/xgpu_hdr.c"), "-lm"],
                    check=True)
     result = subprocess.run([str(binary)], capture_output=True, text=True)
+    print(result.stdout)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "white cores" in result.stdout
