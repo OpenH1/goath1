@@ -27,6 +27,12 @@
 //   5  what the bake's own rays read at their hits: a round's frozen whole light at the texel's interpolated normal
 //      (lamps, suns, gather; w 1 where held then, 0 none: lt/lt2_bake_freeze.comp), or, in the bake's last step, its
 //      gather's mean (the smoothing's input)
+// and a word (24): the suns seen, a bit each of lane D's first LT2_BAKE_SUNS_SEEN suns (lt2_sun's order), set where any
+// of the texel's samples found its ray toward a point of that sun's disk open past the level's own structure (the
+// BSP's opaque triangles alone: lt/lt2_bake.glsl's lt2_bake_suns_seen_bits): bits 0 to 7
+// the bake under way's samples', bits 8 to 15 those of the last whole bake (lt/lt2_bake_freeze.comp's last step, or a
+// file's), bit 16 set where bits 8 to 15 hold one (none while the texel is baked again: its samples cleared). With the
+// bits of the texels about a point, lane F leaves out the rays of a sun none of them saw (lt2_still_suns_unseen)
 // A texel's light is its sums over their counts (one read from the disk cache has counts of 1). A texel whose samples
 // met a back face more than half the time is inside the sealed structure: never read.
 //
@@ -44,7 +50,12 @@
 
 #define LT2_BAKE_HEADER 0u
 #define LT2_BAKE_SUNS_HELD 4
-#define LT2_BAKE_TEXEL_WORDS 24u
+#define LT2_BAKE_TEXEL_WORDS 25u
+// the suns seen's word in a texel, and the suns it has a bit for
+#define LT2_BAKE_SUNS_SEEN_WORD 24u
+#define LT2_BAKE_SUNS_SEEN 8
+#define LT2_BAKE_SUNS_SEEN_WHOLE_SHIFT 8u
+#define LT2_BAKE_SUNS_SEEN_WHOLE 0x10000u
 #define LT2_BAKE_MOST_R 1023u
 
 vec4 lt2_bake_quad(uint t, uint q)
@@ -339,6 +350,36 @@ bool lt2_still_sun_at(uint mesh, uint triangle, vec3 bary, int sun, out float vi
         return false;
     visibility = clamp(still.seen[sun], 0.0, 1.0);
     return true;
+}
+
+// the suns of lane D's first LT2_BAKE_SUNS_SEEN that the level's own structure hides wholly at barycentrics bary of
+// the structure's triangle (mesh: the vis's mesh record), a bit each: no sample of the last whole bake of the three
+// texels about the point (lt2_bake_corners), whose hats cover the lattice's sub-triangle it is in and reach past it,
+// found a ray toward any point of that sun's disk open past the BSP's opaque triangles. So a point where some of the
+// sun shows, a shadow's edge among them, has a corner that saw it. 0 where the bake cannot say: not whole, not the
+// structure, a corner being baked again. A pixel there needs no ray to such a sun: its rays would all end on the BSP,
+// which nothing at run time moves or takes away (lane F's suns' rays meet it and more)
+uint lt2_still_suns_unseen(uint mesh, uint triangle, vec3 bary)
+{
+    if (!lt2_still_ready(mesh))
+        return 0u;
+    uint table_at = table.words[LT2_BAKE_HEADER];
+    if (table_at == 0u || triangle >= table.words[LT2_BAKE_HEADER + 2u])
+        return 0u;
+    uint at[3];
+    vec3 w;
+    if (!lt2_bake_corners(table.words[table_at + triangle], bary.yz, at, w))
+        return 0u;
+    uint seen = 0u;
+    for (int k = 0; k < 3; k++)
+    {
+        uint word = lt2_buffers[LT2_BUFFER_OWN_STILL].words[at[k] * LT2_BAKE_TEXEL_WORDS + LT2_BAKE_SUNS_SEEN_WORD];
+        if ((word & LT2_BAKE_SUNS_SEEN_WHOLE) == 0u)
+            return 0u;
+        seen |= word >> LT2_BAKE_SUNS_SEEN_WHOLE_SHIFT;
+    }
+    int suns = min(lt2_sun_count(), LT2_BAKE_SUNS_SEEN);
+    return ~seen & ((1u << uint(suns)) - 1u);
 }
 
 // ---------- the anchor: the still light held to the BSP's own lightmaps (docs/lt2.md, lane C)
