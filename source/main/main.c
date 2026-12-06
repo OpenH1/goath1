@@ -2464,6 +2464,12 @@ static void main_skip_private(
 
 		game_time_set_speed(1.0f);
 		main_skipping = TRUE;
+		/* port: none of the skip's ticks while the loading screen holds for
+		the lighting's bake, whose clock is stopped (port/linux/game/lt2_bake_hold.c):
+		debug.skip_cinematics's skip of a cinematic that cannot be skipped
+		would play the level's first seconds under the screen */
+		if (lt2_bake_hold_seconds(1.0f / TICKS_PER_SECOND) <= 0.0f)
+			main_globals.skip_ticks = 0;
 		while (main_globals.skip_ticks-- > 0)
 			game_time_update(1.0f / TICKS_PER_SECOND);
 		main_skipping = FALSE;

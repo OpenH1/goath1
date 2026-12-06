@@ -23,7 +23,8 @@ from its file then, the loading screen stays up until the bake is whole:
   which may place lights or switch its BSP, run first) (lt2_bake_hold_seconds: no tick, no script, no AI;
   the players' controls read no time): the first tick after the hold is the
   one that came next, so a demo and the determinism gates play the same
-  ticks as a run whose bake was read from its file;
+  ticks as a run whose bake was read from its file (nor a cinematic's skipped
+  ticks, main.c's main_skip_private: debug.skip_cinematics, game_skip_ticks);
 - in a network game the clock runs as before: this machine's bake never
   holds the host or the other players. The level plays on while this
   player's screen holds, as for a slow map load: their player is in the
