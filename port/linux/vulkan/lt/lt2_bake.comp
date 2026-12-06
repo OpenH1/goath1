@@ -222,7 +222,9 @@ void main()
     // the still lamps (their candidates half from the triangle's near lamps) and the suns' visibility
     vec3 toward;
     vec3 lamps = lt2_bake_lamps_near(triangle, p, origin, n, flat_n, cone, h, toward);
-    vec4 seen = lt2_bake_suns_seen(origin, lifted - p, flat_n, n, cone, h);
+    uint seen_bits;
+    vec4 seen = lt2_bake_suns_seen_bits(origin, lifted - p, flat_n, n, cone, h,
+        pcg4d(uvec4(t, floatBitsToUint(number), 0x53554e53u, 11u)).x, seen_bits);
 
     // the gather: a cosine ray and a ray drawn from the sky's fills, the balance heuristic between them
     vec3 gathered = vec3(0.0), moment = vec3(0.0);
@@ -262,6 +264,8 @@ void main()
         lamps = toward = vec3(0.0);
     if (any(isnan(seen)) || any(isinf(seen)))
         seen = vec4(0.0);
+    // (the suns seen: a bit set by any sample of the texel's)
+    lt2_buffers[LT2_BUFFER_OWN_STILL].words[t * LT2_BAKE_TEXEL_WORDS + LT2_BAKE_SUNS_SEEN_WORD] |= seen_bits;
     if (any(isnan(gathered)) || any(isinf(gathered)) || any(isnan(moment)) || any(isinf(moment)))
         gathered = moment = vec3(0.0);
     lt2_bake_put(t, 0u, q0 + vec4(lamps, 1.0));
