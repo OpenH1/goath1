@@ -10,15 +10,16 @@ material's values from classic's (lane F's and H's roughness from the
 specular exponent, lane H's reflection scale from the cube map's
 brightness). The table (port/assets/rt/materials.toml, embedded as
 xgpu_vulkan_lt2_materials_table.inc by tools/lt2_materials.py;
-HALO_LT2_MATERIALS=<file> reads another in its place) sets any of five
+HALO_LT2_MATERIALS=<file> reads another in its place) sets any of seven
 values for a shader, by its tag path: roughness, reflection_scale,
-highlight_scale, emission_scale, reflectance (and reason, a string saying why). The
+highlight_scale, emission_scale, reflectance, body, bump_scale (and
+reason, a string saying why). The
 game names each material as it is made
 (xgpu_stream.h's LT_MATERIAL_NAMES: its evaluation's index and its shader's
 tag path), and each named material's entry, where there is one, goes into a
 buffer of eight words a material (lt/lt2_material.glsl's
 LT2_MATERIALS_BUFFER, lane I's third buffer slot): word 0 a bit for each
-value set (LT2_MATERIAL_*), words 1 to 5 the values. A material with none
+value set (LT2_MATERIAL_*), words 1 to 7 the values. A material with none
 reads as none: each lane's derived value (an empty slot reads as zeros).
 
 The names also make the lanes' logs readable (xgpu_vulkan_lt2_material_name;
@@ -41,11 +42,12 @@ aside.
 /* (lt2_material.glsl's) */
 #define MATERIALS_BUFFER (LT2_BUFFER_OWN_EFFECTS + 2)
 #define MATERIALS_WORDS 8u
-#define MATERIALS_FIELDS 5
+#define MATERIALS_FIELDS 7
 #define MATERIALS_MOST XGPU_WORLD_RT_MATERIALS
 
 static const char *const materials_fields[MATERIALS_FIELDS] = {
-	"roughness", "reflection_scale", "highlight_scale", "emission_scale", "reflectance",
+	"roughness", "reflection_scale", "highlight_scale", "emission_scale", "reflectance", "body",
+	"bump_scale",
 };
 
 struct materials_entry
@@ -153,10 +155,10 @@ static int materials_parse(const char *text, const char *source)
 			read = strtod(value, &end);
 			end = materials_trim(end);
 			if (field == MATERIALS_FIELDS || end == value || (*end && *end != '#') || read < 0.0 ||
-				((field == 0 || field == 4) && read > 1.0))
+				(field != 1 && field != 2 && field != 3 && read > 1.0))
 			{
-				host_logf(HOST_LOG_WARN, "vulkan: lt2 materials: %s:%d: %s = %s left out (the fields: roughness and "
-					"reflectance 0 to 1, reflection_scale, highlight_scale, emission_scale 0 or more)", source, number, key, value);
+				host_logf(HOST_LOG_WARN, "vulkan: lt2 materials: %s:%d: %s = %s left out (the fields: roughness, "
+					"reflectance, body, bump_scale 0 to 1, reflection_scale, highlight_scale, emission_scale 0 or more)", source, number, key, value);
 				continue;
 			}
 			entry->set |= 1u << field;

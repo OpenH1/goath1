@@ -305,6 +305,14 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
     vec3 v;
     vec3 normal = lt2_reflect_normal(r, v), n = r.n;
     float alpha = max(sqrt(lt2_reflect_alpha2(r, normal)), 1.0e-3);
+    Lt2Vis seen = lt2_reflect_vis(r);
+    uint material = lt2_reflect_material(r.guide, seen);
+    // (a material the table gives a bump scale (water: ripple maps drawn for a cube map's lookup, whose every facet
+    // turned the traced ray to another patch of sky, a sea read as gravel): its shaded normal's turn from the
+    // geometric one by that share, for the reflection alone)
+    float bump = material < LT2_SCALE_MATERIALS ? lt2_material_bump_scale(material) : 1.0;
+    if (bump < 1.0)
+        normal = normalize(mix(n, normal, bump));
 
     // (one ray, the mirror direction about the shaded normal, at every roughness: no sample of the lobe, so nothing
     // that moves from frame to frame nor a fixed pattern of the lobe's strata for DLSS SR to keep. The lobe is in
@@ -327,8 +335,6 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
     // passes', not the cube map's)
     // (the material table's in its place where it sets one: lane I's lt2_material.glsl)
     // (a model's material its draw's, the first-person weapon's too: lt2_reflect_material)
-    Lt2Vis seen = lt2_reflect_vis(r);
-    uint material = lt2_reflect_material(r.guide, seen);
     uint bits = material < LT2_SCALE_MATERIALS ? table.words[LT2_EVAL_WORDS(material) + 1u] : 0u;
     bool object = r.owner != 0u;
     vec3 traced = lt2_reflect_ray(r.p + n * lt2_ray_lift(wide), l, mask, cone, flags, met);
@@ -366,6 +372,18 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
         lt2_reflect_scale_kind = LT2_REFLECT_SCALE_TABLE;
         scale = lt2_luminance(divided);
         vec3 radiance = traced * divided;
+        // (a material the table gives a body (water): what shows under the surface's reflection, the (1 - F) share,
+        // is classic's own look there, its cube map's picture through its combiners, which is how Halo's art gave its
+        // water its colour; the traced reflection the F share)
+        float body = lt2_material_body(material);
+        vec3 classic;
+        if (body > 0.0 && lt2_scale_classic_at(material, l, normal,
+            normalize(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz)), classic))
+        {
+            if ((bits & 15u) == LT2_EVAL_CLASS_ENVIRONMENT)
+                classic *= lt2_reflect_lightmap_mask(LT2_EVAL_WORDS(material), seen);
+            radiance += body * (1.0 - fresnel) * classic;
+        }
         shine = lt2_reflect_shine(r, normal, n, v, alpha, flags);
         return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : max(radiance, vec3(0.0));
     }

@@ -69,7 +69,9 @@ reason = "b40's control room glass panels (second set), as b40_ctrlmirror"
 ["levels/d40/shaders/d40_water"]
 roughness = 0.05
 reflectance = 0.02
-reason = "d40's open water (material water): calm water's reflection, faint head-on, strong at grazing angles"
+body = 1
+bump_scale = 0.3
+reason = "d40's open sea (material water): the sky's reflection by Fresnel over the water's own colour (classic's look, its body); its ripple map, drawn for a cube lookup, turned each facet to another patch of sky at 0.3 of its slope a sea's long swell"
 
 ["levels/b30/shaders/metal plate floor"]
 roughness = 0.25
