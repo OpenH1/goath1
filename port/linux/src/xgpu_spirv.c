@@ -11133,37 +11133,37 @@ the atmospheric ramp (z - start) / (opaque - start) (rasterizer_xbox.c's
 window fog constants), and the combiners read it so: a model's final
 combiner is (1 - fog.a) r0 + fog.a fog.rgb (rasterizer_xbox_models.c), the
 water's reflection is faded by 1 - fog.a and its base map's multiply by
-fog.a + (1 - fog.a) t0 (rasterizer_xbox_water.c). Here: the medium's
-transmittance T from the eye to the fragment and its in-scattered light S
-there, the light grid's fog layout read trilinear at the fragment's place
-and view distance (lt_grid_light's cells). The draw blends in Halo's gamma
-as it always has (~/dev/rt2-material-pass.md R5), so the register keeps the
-classic form, lerp(colour, fog.rgb, fog.a): its factor is the medium's
-coverage 1 - T, its colour the medium's own toward the eye, S / (1 - T), in
-that gamma (so T colour + S). Where the draw's classic fog colour is a
-blend's neutral (black: an additive draw's; white: a multiplying draw's),
-the fog only fades it to that neutral by T, as classic does, the medium's
-light added once by what is behind. Where the grid is not made yet (its 1x1
-stand-in: not live), the classic register. As GLSL:
+fog.a + (1 - fog.a) t0 (rasterizer_xbox_water.c). Here the classic
+register lit by the air: its coverage Halo's, its colour times the light in
+the fog over the open air's there (lane V's, the light grid's fog layout,
+read trilinear at the fragment's place and view distance: lt_grid_light's
+cells), in linear light, the draw blending in Halo's gamma as it always has
+(~/dev/rt2-material-pass.md R5). In the open air the light is the open
+air's and the register Halo's exactly. Not the medium's own colour, its
+in-scattered light over its coverage read from the cells: past a surface a
+column's points are under it, where the planar fog's share is deeper, so a
+transparent on the ground (c10's swamp water) took the colour of the cells
+past it by how far into their slice it lay, in bands. Where the draw's
+classic fog colour is a blend's neutral (black: an additive draw's; white: a
+multiplying draw's) it is kept, the fog fading the draw to it as classic
+does. Where the grid is not made yet (its 1x1 stand-in: not live), the
+classic register. As GLSL:
 
-g = grid_fog(); T = g.a; neutral = all(fog_color <= 0) || all(fog_color >= 1);
-fog = live ? vec4(neutral ? fog_color : pow(max(g.rgb, 0) / max(1 - T, 1e-6), 1 / 2.2), 1 - T) : classic */
+g = grid_fog(); neutral = all(fog_color <= 0) || all(fog_color >= 1);
+fog = live && !neutral ? vec4(pow(pow(fog_color, 2.2) * max(g.rgb, 0), 1 / 2.2), classic.a) : classic */
 static unsigned int lt_fog_register(struct module *m, struct pixel_state *state, unsigned int classic)
 {
-	unsigned int live, fog, transmittance, coverage, colour, medium, black, white, neutral;
+	unsigned int live, fog, colour, medium, black, white, neutral;
 
 	(void)lt_grid_light(m, state, 0, &live, &fog);
-	transmittance = saturate(m, 1, extract(m, fog, 3));
-	coverage = fsub(m, 1, constant_float(m, 1.0f), transmittance);
-	colour = xyz(m, uniform(m, U_FOG_COLOR, -1));
-	medium = ext2(m, GLSL_POW, m->t_v3, fdiv(m, 3, fmax_scalar(m, 3, xyz(m, fog), 0.0f),
-		splat(m, 3, fmax_scalar(m, 1, coverage, 1.0e-6f))),
-		constant_splat(m, 3, 1.0f / 2.2f));
+	colour = xyz(m, classic);
+	medium = ext2(m, GLSL_POW, m->t_v3, fmul(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, colour, 0.0f),
+		constant_splat(m, 3, 2.2f)), fmax_scalar(m, 3, xyz(m, fog), 0.0f)), constant_splat(m, 3, 1.0f / 2.2f));
 	black = op1(m, OP_ALL, m->t_bool, op2(m, OP_F_ORD_LESS_THAN_EQUAL, m->t_bv3, colour, constant_splat(m, 3, 0.0f)));
 	white = op1(m, OP_ALL, m->t_bool, op2(m, OP_F_ORD_GREATER_THAN_EQUAL, m->t_bv3, colour,
 		constant_splat(m, 3, 1.0f)));
 	neutral = op2(m, OP_LOGICAL_OR, m->t_bool, black, white);
-	return select_n(m, 4, live, vec4_of(m, select_n(m, 3, neutral, colour, medium), coverage), classic);
+	return select_n(m, 4, live, vec4_of(m, select_n(m, 3, neutral, colour, medium), extract(m, classic, 3)), classic);
 }
 
 /* HALO_LT_GRID_VIEW: what a draw the grid lights reads of it (lt_grid_view) */

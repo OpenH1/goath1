@@ -32,9 +32,10 @@
 //   albedo: it tops 1 on several maps (b30's blue 1.5, b40 2.1, blood gulch 2.0), as the air is also lit by the
 //   visible sky (a blue sky makes blue haze), which the tag's lights leave out; so nothing is clamped. Where the
 //   level is not lit live (no e0_sky) e0_sky is 1, the old reading.
-// - the blend is Halo's, in its framebuffer's gamma: the point's colour by T, the medium's own colour (its light S
-//   over its coverage 1 - T, taken to that gamma) by 1 - T (lt/compose.frag's fogged, the transparents' fog register:
-//   xgpu_spirv.c's lt_fog_register). Under one light that is exactly Halo's picture where one fog covers the point.
+// - the blend is Halo's, in its framebuffer's gamma: the point's colour by T, the medium's own colour (each fog's
+//   colour by its share of the point's coverage, times the light in the fog over the open air's, taken to that gamma)
+//   by 1 - T (lt/compose.frag's fogged; the transparents' fog register, Halo's own lit so: xgpu_spirv.c's
+//   lt_fog_register). In the open air's light that is exactly Halo's picture.
 // - not modelled, as Halo's medium is camera-relative: the medium's own shadow toward the lights, and light scattered
 //   more than once within it (the light it scatters is the scene's light: the suns', the lamps', the bounce's).
 
