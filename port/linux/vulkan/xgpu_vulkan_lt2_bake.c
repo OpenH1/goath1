@@ -1442,6 +1442,76 @@ static uint32_t lt2_bake_set_now(struct lt2_bake_file_still *set)
 	return (uint32_t)count;
 }
 
+/* (the room within which a member of the scene's still set is the one of
+the bake's whose box is that far apart at most: LT2_BAKE_SAME_BOX) */
+#define LT2_BAKE_SAME_BOX (1.0f / 32.0f)
+
+static int lt2_bake_still_order(const void *a, const void *b)
+{
+	uint64_t x = ((const struct lt2_bake_file_still *)a)->signature,
+		y = ((const struct lt2_bake_file_still *)b)->signature;
+
+	return x < y ? -1 : x > y;
+}
+
+/* the members of the scene's still set (sorted by signature) that are the
+bake's own (file_set's) a float's width apart taken by its signatures: a
+member the bake's set lacks, and one of the bake's the scene lacks, of the
+same kind (a placed object's held or not, the signature's lowest bit) whose
+boxes are the same to LT2_BAKE_SAME_BOX, well under a lightmap texel. A
+signature hashes the transform's bits, and they are not the same from one
+load to the next: b40's BSP 3's three stacked placed objects were held a
+float's width apart at each load (their boxes the same to a thousandth), so
+the set read from the file differed from the scene's by them (three come,
+three held) at every load, a third of the BSP's texels baked again, and the
+file's set grew by three held at each. The count taken */
+static int lt2_bake_set_as_file(struct lt2_bake_file_still *now, uint32_t count)
+{
+	static uint32_t lone_now[LT2_BAKE_STILL_MOST], lone_file[LT2_BAKE_STILL_MOST];
+	uint32_t a = 0, b = 0, nows = 0, files = 0, i, j;
+	int taken = 0;
+
+	if (file_set_made != bake.made)
+		return 0;
+	while (a < file_set_count || b < count)
+	{
+		if (b == count || (a < file_set_count && file_set[a].signature < now[b].signature))
+			lone_file[files++] = a++;
+		else if (a == file_set_count || now[b].signature < file_set[a].signature)
+			lone_now[nows++] = b++;
+		else
+		{
+			a++;
+			b++;
+		}
+	}
+	for (i = 0; i < nows; i++)
+	{
+		struct lt2_bake_file_still *one = &now[lone_now[i]];
+
+		for (j = 0; j < files; j++)
+		{
+			const struct lt2_bake_file_still *theirs = lone_file[j] < file_set_count ? &file_set[lone_file[j]] : NULL;
+			int corner, axis, near = theirs && !((theirs->signature ^ one->signature) & 1ull);
+
+			for (corner = 0; near && corner < 2; corner++)
+				for (axis = 0; axis < 3; axis++)
+					near = near && fabsf(theirs->box[corner][axis] - one->box[corner][axis]) <= LT2_BAKE_SAME_BOX;
+			if (!near)
+				continue;
+			one->signature = theirs->signature;
+			memcpy(one->box, theirs->box, sizeof(one->box));
+			/* (each of the bake's taken once) */
+			lone_file[j] = file_set_count;
+			taken++;
+			break;
+		}
+	}
+	if (taken)
+		qsort(now, count, sizeof(now[0]), lt2_bake_still_order);
+	return taken;
+}
+
 /* the scene's still set into set, with the placed objects the bake holds of
 the same lattice that are not there now (lt2_bake_against's, kept across a
 whole bake made again: a placed object is judged once a lattice, its going
@@ -1454,6 +1524,7 @@ static uint32_t lt2_bake_set_held(struct lt2_bake_file_still *set)
 
 	if (file_set_made != bake.made)
 		file_set_count = 0;
+	(void)lt2_bake_set_as_file(now, count);
 	while ((a < file_set_count || b < count) && made < LT2_BAKE_STILL_MOST)
 	{
 		if (b == count || (a < file_set_count && file_set[a].signature < now[b].signature))
@@ -1486,7 +1557,8 @@ static int lt2_bake_against(int *held, int *came)
 	static struct lt2_bake_file_still now[LT2_BAKE_STILL_MOST], kept[LT2_BAKE_STILL_MOST];
 	static float boxes[LT2_BAKE_BOXES + 1][2][3];
 	uint32_t count = lt2_bake_set_now(now), a = 0, b = 0, made = 0;
-	int found = 0, keeping = 0, coming = 0;
+	int found = 0, keeping = 0, coming = 0, taken = lt2_bake_set_as_file(now, count);
+	static int taken_said;
 
 	while (a < file_set_count || b < count)
 	{
@@ -1522,6 +1594,12 @@ static int lt2_bake_against(int *held, int *came)
 		if (found <= LT2_BAKE_BOXES)
 			memcpy(boxes[found], one->box, sizeof(one->box));
 		found++;
+	}
+	if (taken && taken_said < 8)
+	{
+		taken_said++;
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: %d of the still set the bake's own, their boxes within %g of its",
+			taken, (double)LT2_BAKE_SAME_BOX);
 	}
 	memcpy(file_set, kept, sizeof(kept[0]) * made);
 	file_set_count = made;
@@ -1653,6 +1731,33 @@ static void lt2_bake_full(void)
 	lt2_bake_start(0);
 }
 
+/* a whole bake made again for what changed since the bake shown
+(lt2_bake_boxes): its key the lights it bakes, and its file read where
+that key is not the bake shown's (lights first seen in play: d20's BSP 3's
+that a script takes away). Under the bake shown's own key the file is
+that bake, or one whose still set differs from the scene's, which is what
+asked for this bake: read again, it was shown in place of it and differed
+again, a whole bake asked for and the file read at each frame (b40's BSP
+3 at its second load, its set 3 placed objects apart, the boxes over a
+third of its texels: 500 times a run, the bake in flux). It is made, and
+written under that key with its own set (baked_set), which the next load
+reads and agrees with */
+static void lt2_bake_again(void)
+{
+	uint64_t shown[2];
+
+	memcpy(shown, bake.key, sizeof(shown));
+	lt2_bake_key();
+	if (memcmp(shown, bake.key, sizeof(shown)))
+	{
+		lt2_bake_full();
+		return;
+	}
+	lt2_bake_read_stop();
+	bake.boxes_count = bake.boxes_all = 0;
+	lt2_bake_start(0);
+}
+
 /* a list bake of the boxes kept (or a whole one); its list written (in
 _begin: before any of the frame's dispatches names the buffer) */
 static void lt2_bake_boxes(void)
@@ -1671,7 +1776,7 @@ static void lt2_bake_boxes(void)
 	if (bake.boxes_all)
 	{
 		bake.boxes_all = bake.boxes_count = 0;
-		lt2_bake_full();
+		lt2_bake_again();
 		return;
 	}
 	list = malloc(sizeof(uint32_t) * bake.count);
@@ -1683,7 +1788,7 @@ static void lt2_bake_boxes(void)
 	if (found > bake.count / 3u)
 	{
 		free(list);
-		lt2_bake_full();
+		lt2_bake_again();
 		return;
 	}
 	if (found)
