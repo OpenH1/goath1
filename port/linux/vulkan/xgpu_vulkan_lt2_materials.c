@@ -319,3 +319,11 @@ float xgpu_vulkan_lt2_material_emission_scale(uint32_t material)
 	memcpy(&value, &words[1 + 3], sizeof(value));
 	return value >= 0.0f ? value : 1.0f;
 }
+
+/* whether a material's entry sets its emission_scale (an authored choice:
+the bake's additive surfaces with no lamp emit only so, xgpu_vulkan_lt2_
+bake.c's lt2_bake_glows_decide) */
+int xgpu_vulkan_lt2_material_emission_set(uint32_t material)
+{
+	return material < MATERIALS_MOST && (materials.words[material * MATERIALS_WORDS] & (1u << 3)) != 0u;
+}

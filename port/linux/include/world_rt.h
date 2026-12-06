@@ -60,6 +60,10 @@ enum
 	tree's emitters alone (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_GLOW: no ray
 	meets them), lit by the frame's glows (halo_world_rt_glows) */
 	WORLD_RT_GLOW = 32,
+	/* (a GLOW instance's pad) the structure's own additive surfaces (its
+	glows), still: lt2's bake lights them, not the objects' glow lights
+	(xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_STILL_GLOW) */
+	WORLD_RT_INSTANCE_STILL_GLOW = 1 << 30,
 	/* the most glows a frame (xgpu_stream.h's XGPU_WORLD_RT_GLOWS) */
 	WORLD_RT_GLOWS = 1024,
 	/* the first-person models' owners (the skinned structures' keys: not
@@ -411,6 +415,10 @@ long world_rt_source_structure_mesh(short bsp_index, struct world_rt_source_mesh
 /* the same with every transparent surface after (their materials and
 triangles last: lt_emitters.c's glowing surfaces) */
 long world_rt_source_structure_mesh_all(short bsp_index, struct world_rt_source_mesh *mesh);
+/* the same's transparent surfaces the scene leaves out alone (those that
+let all light through: the additive ones, b40's energy column; world_rt.c's
+structure glows) */
+long world_rt_source_structure_glows(short bsp_index, struct world_rt_source_mesh *mesh);
 /* the detail a definition's model is drawn at (an object's, at its size on
 the screen; object_index -1 a view model's, the first-person weapon's or
 hands'), as render_model chooses it (models.c, display.model_detail's
@@ -550,6 +558,10 @@ maps; FALSE where it is not a glow the light tree runs (a cube or
 screen-space first map, one scaled by distance, a numeric display) */
 int world_rt_source_glow(long shader, struct world_rt_source_shading const *shading, struct world_rt_glow *glow,
 	struct world_rt_source_map maps[4]);
+/* the same as the structure draws it, still: no object's shading, at game
+time 0 (its maps' animations and functions at their start), so it is the
+same every frame and the bake's light of it is too */
+int world_rt_source_glow_still(long shader, struct world_rt_glow *glow, struct world_rt_source_map maps[4]);
 /* the frame's glows (as xgpu_stream.h's WORLD_AO_MESH _GLOWS), sent before
 its instances as they change */
 void halo_world_rt_glows(struct world_rt_glow const *glows, unsigned long count);
