@@ -12,7 +12,8 @@
 // eye in front of it, S (the light grid's fog layout, the old light pass's indirect_grid, read at the pixel's place and view
 // distance as the transparents read the grid; with lt2, plus lane V's first sun along the lighting texels' own rays
 // where the grid's cells are too coarse for its shadow's edge, lt/lt2_volume_sun.comp, upsampled with the light):
-//   linear' = T linear + S
+//   g' = T g(linear) + (1 - T) g(S / (1 - T)),  g(x) = x^(1 / 2.2)
+// (Halo's fog pass's blend, in its framebuffer's gamma, the medium's colour its light over its coverage: fogged)
 // written as the window's colour in Halo's gamma (its framebuffer's 1 / 2.2: what the passes it replaces wrote, the
 // structure's lightmap, diffuse texture, dynamic lights, specular lightmap, reflection mask and reflection passes and
 // a model's one pass, which the backend then draws without colour: xgpu_vulkan_stream.c's compose; and the
@@ -23,7 +24,7 @@
 // and seen through Halo's fog screen where the eye is inside the planar fog (lt/fog.glsl's fog_screen_ramp: its
 // layers' noise N at the pixel, fog_screen_noise, as its draws had it the frame before; its depth ramp R at the
 // pixel's view distance; its in-scattered light S_R, the grid's fourth quarter's g, b, a, by N), in front of the fog:
-//   linear'' = (1 - N R) linear' + N S_R
+//   g'' = (1 - N R) g' + N R g(S_R / R)
 // With lt2 (sizes.y 1) the light is read at the lighting's resolution, each half at the pixel's own surface
 // (lt/lt2_light_read.glsl's lt2_light_both, the upsample at one pixel): there is no light image at the output's.
 // The level's decals (deferred: xgpu_vulkan_stream.c's decal_draw) are drawn into the material pass's targets by their
@@ -140,19 +141,33 @@ float fog_screen_noise(vec2 screen, vec2 size)
     return 1.0 - pow(through, max(pass.fog_screen_count.y, 1.0));
 }
 
-// the pixel's light seen through the fog (air: lt2's sun in the fog at the pixel, lt2_light_both's)
+// the medium's own colour toward the eye in Halo's gamma, from the light it scatters, S, and its coverage, 1 - T: S over
+// the coverage (its light by the share each fog's colour has of it, lt/fog.glsl's fog_step_scatter), as the
+// transparents' fog register takes it (xgpu_spirv.c's lt_fog_register)
+vec3 fog_medium(vec3 scattered, float coverage)
+{
+    return pow(max(scattered, vec3(0.0)) / max(coverage, 1.0e-6), vec3(1.0 / 2.2));
+}
+
+// the pixel seen through the fog, in Halo's gamma (linear: its light; air: lt2's sun in the fog at the pixel,
+// lt2_light_both's). Blended as Halo's fog pass blends, in its framebuffer's gamma: the point's colour by T, the
+// medium's own colour (fog_medium) by its coverage 1 - T, as the transparents are. Blended in linear light instead,
+// a fog of coverage f over a dark surface showed f^(1 / 2.2) of its colour where Halo shows f (a tenth's coverage 35%,
+// a quarter's 53%): every fog thicker and more opaque than Halo's, most where what is behind it is dark (c10's night
+// swamp, interiors), its colour reaching full a slice of view distance nearer
 vec3 fogged(ivec2 pixel, uvec4 words, vec3 linear, vec3 air)
 {
+    vec3 seen = pow(max(linear, vec3(0.0)), vec3(1.0 / 2.2));
     // (no grid this frame, the stand-in: the indirect light off, which draws no grid)
     if (textureSize(lt_grid, 0).x < 3 * GRID_WIDTH)
-        return linear;
+        return seen;
     int last = GRID_HEIGHT * GRID_DEPTH;
     Fog fog = Fog(texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL, last), 0), texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 1,
         last), 0), texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 2, last), 0));
     vec4 screen_ramp = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 4, last), 0);
     bool screened = screen_ramp.z > 0.0 && pass.fog_screen_count.x > 0.5;
     if (!fog_present(fog) && !screened)
-        return linear;
+        return seen;
     vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
     float t = (words.w & 0xFFFFu) == RECEIVER_FIRST_PERSON && pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
@@ -161,16 +176,21 @@ vec3 fogged(ivec2 pixel, uvec4 words, vec3 linear, vec3 air)
         uintBitsToFloat(words.z);
     float z;
     camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, p - eye, 1.0, z);
-    vec3 scattered = fog_cells(z, 2).rgb;
-    // (lt2, sizes.y 1: lane V's first sun along the lighting texels' own rays about the pixel where the grid's cells
-    // do not agree on it, the difference from their blend: lt/lt2_volume_sun.comp, lt2_light_both's air)
-    if (pass.sizes.y == 1 && fog_present(fog) && (lt2_read_parameters().flags & LT2_READ_AIR) != 0u)
-        scattered = max(scattered + air, vec3(0.0));
-    vec3 seen = fog_present(fog) ? fog_transmittance(fog, eye, p, z) * linear + scattered : linear;
+    if (fog_present(fog))
+    {
+        vec3 scattered = fog_cells(z, 2).rgb;
+        // (lt2, sizes.y 1: lane V's first sun along the lighting texels' own rays about the pixel where the grid's
+        // cells do not agree on it, the difference from their blend: lt/lt2_volume_sun.comp, lt2_light_both's air)
+        if (pass.sizes.y == 1 && (lt2_read_parameters().flags & LT2_READ_AIR) != 0u)
+            scattered = max(scattered + air, vec3(0.0));
+        float transmittance = fog_transmittance(fog, eye, p, z);
+        seen = transmittance * seen + (1.0 - transmittance) * fog_medium(scattered, 1.0 - transmittance);
+    }
     if (!screened)
         return seen;
-    float noise = fog_screen_noise(screen, size);
-    return (1.0 - noise * fog_screen_ramp(screen_ramp, z)) * seen + noise * fog_cells(z, 3).gba;
+    // (the fog screen over it, as Halo draws it over the fogged picture: its coverage N R, its light N S_R)
+    float noise = fog_screen_noise(screen, size), ramp = fog_screen_ramp(screen_ramp, z);
+    return (1.0 - noise * ramp) * seen + noise * ramp * fog_medium(fog_cells(z, 3).gba, ramp);
 }
 
 // a term's light in Halo's gamma (its framebuffer's, x^(1 / 2.2); signed: a model's emission may be): classic adds its
@@ -256,5 +276,5 @@ void main()
     else if (textureSize(light, 0).x >= 2 * half_width)
         linear += max(texelFetch(light, pixel + ivec2(half_width, 0), 0).rgb, vec3(0.0)) *
             texelFetch(specular_albedo, pixel, 0).rgb;
-    result = vec4(pow(max(fogged(pixel, words, linear, air), vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
+    result = vec4(max(fogged(pixel, words, linear, air), vec3(0.0)), 1.0);
 }
