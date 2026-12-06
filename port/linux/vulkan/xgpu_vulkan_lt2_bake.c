@@ -188,8 +188,9 @@ plane starts on the smoothed origin, lane F's rule (lt/lt2_direct.glsl's
 lt2_receiver_lift); the others from the flat point. 11: the sky's light the
 sky tag's, as the lightmap tool lit the level (its dome and its wide fills,
 lt2_bake_list_suns), not the drawn sky map's. 12: the suns' rays end at the
-lightmap tool's reach (lt/lt2_common.glsl's LT2_SUN_TOOL_REACH) */
-#define LT2_BAKE_VERSION 12u
+lightmap tool's reach (lt/lt2_common.glsl's LT2_SUN_TOOL_REACH). 13: an
+enclosed lamp lit from its fixture's opening (lt2_bake_apertures) */
+#define LT2_BAKE_VERSION 13u
 /* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's) */
 #define LT2_BAKE_TEXEL_BYTES 96u
 /* the words of lt/lt2_bake_alpha.comp's scratch past a lattice of texels
@@ -256,6 +257,18 @@ triangles, lane D's still lights */
 /* the structure's self-illuminated triangles measured for the glows
 (lt2_bake_glows: the lamps among them and the glows), and the glows lit */
 #define LT2_BAKE_GLOWS_MOST 8192
+/* the fixtures' openings (lt2_bake_apertures, lt/lt2_bake_aperture.comp):
+the cosine rays a lamp triangle traces, the share of a group's that must
+meet the world within the kernel's LT2_APERTURE_NEAR (its fixture) for the
+group to be enclosed, the share that must meet an alpha-tested or
+transparent surface first there (its opening), the opening's triangles at
+most, and how far an opening's lamp sits off its surface toward the room
+(lt_emitters.c's LT_EMITTERS_LIFT) */
+#define LT2_BAKE_APERTURE_RAYS 32u
+#define LT2_BAKE_APERTURE_ENCLOSED 0.5f
+#define LT2_BAKE_APERTURE_OPENING 0.05f
+#define LT2_BAKE_APERTURES_MOST 8192
+#define LT2_BAKE_APERTURE_LIFT 0.01f
 #define LT2_BAKE_LAMPS_MOST (XGPU_VULKAN_LT_EMITTERS_MAXIMUM + LT2_BAKE_SELF_LIT_MOST + LT2_BAKE_STILL_LIGHTS_MOST + \
 	LT2_BAKE_GLOWS_MOST)
 #define LT2_BAKE_LAMP_WORDS (LT2_BAKE_LAMPS_AT + LT2_BAKE_LAMPS_MOST * 18u)
@@ -454,6 +467,14 @@ static struct
 	struct xgpu_vulkan_buffer *glow_buffer;
 	uint64_t glow_serial;
 	float glow_ratio;
+	/* the lamps' fixtures' openings (lt2_bake_apertures; HALO_LT2_APERTURES,
+	on unless 0): the lattice and the emitters' set they were measured for,
+	the measure's buffer and submission, the lamps it took, whether measured */
+	int apertures_on;
+	uint64_t aperture_made;
+	int aperture_version, aperture_lamps, apertures_measured;
+	struct xgpu_vulkan_buffer *aperture_buffer;
+	uint64_t aperture_serial;
 	uint32_t pass, next, list_count, frozen;
 	int end_step, refreeze;
 	float slice;
@@ -487,6 +508,13 @@ measure: its drawn emission (rgb, linear), area, and what it shows (rgb,
 its lightmap's light in) */
 static float glow_list[LT2_BAKE_GLOWS_MOST][16];
 static float glow_drawn[LT2_BAKE_GLOWS_MOST][8];
+/* the fixtures' openings (lt2_bake_apertures): each lamp group whose light
+leaves by an opening (its emitters' group, lt_emitters.c's, as the power
+fit numbers it), and the openings' triangles lit in its place: corners, two
+edges, radiance, the group's word (lt2_bake_lamps_make's) */
+static unsigned char aperture_enclosed[LT2_BAKE_POWER_GROUPS / 4u];
+static float aperture_list[LT2_BAKE_APERTURES_MOST][13];
+static int aperture_count;
 /* the still set a whole bake began with (what its file keeps), and the one
 a file read was baked with */
 static struct lt2_bake_file_still baked_set[LT2_BAKE_STILL_MOST], file_set[LT2_BAKE_STILL_MOST],
@@ -567,6 +595,10 @@ static void lt2_bake_settings(void)
 	bake.lamps_apart = !(given && *given && atoi(given) == 0);
 	host_logf(HOST_LOG_INFO, "vulkan: lt2 still: the lamps' direct light apart from the anchor, each lamp's power "
 		"anchored once, %s (HALO_LT2_LAMPS_APART)", bake.lamps_apart ? "on" : "off");
+	given = getenv("HALO_LT2_APERTURES");
+	bake.apertures_on = !(given && *given && atoi(given) == 0);
+	host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: an enclosed lamp lit from its fixture's opening %s "
+		"(HALO_LT2_APERTURES)", bake.apertures_on ? "on" : "off");
 	given = getenv("HALO_LT2_POWER_DUMP");
 	bake.power_dump_on = given && sscanf(given, "%f,%f,%f,%f,%f,%f,%511s", &bake.power_dump_box[0],
 		&bake.power_dump_box[1], &bake.power_dump_box[2], &bake.power_dump_box[3], &bake.power_dump_box[4],
@@ -1032,6 +1064,285 @@ static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 	bake.inputs = 0;
 }
 
+/* ---------- the fixtures' openings
+
+A lamp of the level's emitters that sits inside its fixture (a10's halogens:
+bright strips 2 cm behind an alpha-tested grate, in a steel box open at its
+seams) sends most of its light into the fixture itself. Traced from the
+bulb, what leaks out at the box's seams drew hard wedges up the wall, the
+grate's slats hard shadows on the floor, and the grate stayed dark; what a
+player reads as the lamp is the fixture's glowing opening. So a group whose
+cosine rays mostly meet the world within the kernel's LT2_APERTURE_NEAR
+(LT2_BAKE_APERTURE_ENCLOSED) and that meets alpha-tested or transparent
+surfaces first there (LT2_BAKE_APERTURE_OPENING: the grate, a lens) is lit
+from those surfaces instead: each opening triangle its rays met, facing
+the way they went through it, lifted off it toward the room, at one
+radiance for the group (the bulb's power that reached the opening or got
+past it, over the opening's area); its bulbs give no light of their own.
+The power fit (lt/lt2_bake_power.comp) sets its power to Classic's level
+as any lamp's. Measured once a lattice and emitters' set, on the GPU
+(lt/lt2_bake_aperture.comp), read back; the lamps then made again. */
+
+static int lt2_bake_aperture_order(const void *a, const void *b)
+{
+	const uint32_t *x = a, *y = b;
+	int k;
+
+	for (k = 0; k < 3; k++)
+		if (x[k] != y[k])
+			return x[k] < y[k] ? -1 : 1;
+	return 0;
+}
+
+static void lt2_bake_apertures_read(const struct xgpu_vulkan_lt_emitter *emitters, int count, const uint32_t *read)
+{
+	static uint32_t rays[LT2_BAKE_POWER_GROUPS / 4u], near[LT2_BAKE_POWER_GROUPS / 4u],
+		opening[LT2_BAKE_POWER_GROUPS / 4u];
+	static float flux[LT2_BAKE_POWER_GROUPS / 4u][3], bulb_area[LT2_BAKE_POWER_GROUPS / 4u],
+		open_area[LT2_BAKE_POWER_GROUPS / 4u];
+	static uint32_t (*keys)[4];
+	const uint32_t counts_at = 4u + (uint32_t)count * 9u, records_at = 4u + (uint32_t)count * 13u;
+	uint32_t records = read[2] < read[3] ? read[2] : read[3], r, unique = 0;
+	int k, groups = 0, enclosed = 0, start;
+	float flux_all = 0.0f, flux_enclosed = 0.0f;
+
+	memset(rays, 0, sizeof(rays));
+	memset(near, 0, sizeof(near));
+	memset(opening, 0, sizeof(opening));
+	memset(flux, 0, sizeof(flux));
+	memset(bulb_area, 0, sizeof(bulb_area));
+	memset(open_area, 0, sizeof(open_area));
+	memset(aperture_enclosed, 0, sizeof(aperture_enclosed));
+	aperture_count = 0;
+	for (k = 0; k < count; k++)
+	{
+		uint32_t g = (uint32_t)(emitters[k].group < 0 ? 0 : emitters[k].group) % (LT2_BAKE_POWER_GROUPS / 4u);
+		const float *c = emitters[k].corners;
+		float e1[3], e2[3], cross[3], area;
+		int m;
+
+		for (m = 0; m < 3; m++)
+		{
+			e1[m] = c[3 + m] - c[m];
+			e2[m] = c[6 + m] - c[m];
+		}
+		cross[0] = e1[1] * e2[2] - e1[2] * e2[1];
+		cross[1] = e1[2] * e2[0] - e1[0] * e2[2];
+		cross[2] = e1[0] * e2[1] - e1[1] * e2[0];
+		area = 0.5f * sqrtf(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]);
+		if (!rays[g])
+			groups++;
+		rays[g] += LT2_BAKE_APERTURE_RAYS;
+		near[g] += read[counts_at + (uint32_t)k * 4u];
+		opening[g] += read[counts_at + (uint32_t)k * 4u + 1u];
+		bulb_area[g] += area;
+		for (m = 0; m < 3; m++)
+			flux[g][m] += 3.14159265f * emitters[k].radiance[m] * area;
+		flux_all += 3.14159265f * lt2_bake_luminance(emitters[k].radiance) * area;
+	}
+	for (k = 0; k < (int)(LT2_BAKE_POWER_GROUPS / 4u); k++)
+		aperture_enclosed[k] = rays[k] && (float)near[k] >= LT2_BAKE_APERTURE_ENCLOSED * (float)rays[k] &&
+			(float)opening[k] >= LT2_BAKE_APERTURE_OPENING * (float)rays[k];
+	/* (the records of enclosed groups, each opening triangle of a group once:
+	group, mesh, triangle; then the rays that went out through its wound
+	side, and the first record of it) */
+	keys = records ? malloc(sizeof(*keys) * records) : NULL;
+	for (r = 0; keys && r < records; r++)
+	{
+		const uint32_t *record = read + records_at + r * 13u;
+		uint32_t lamp = record[0], g;
+
+		if (lamp >= (uint32_t)count)
+			continue;
+		g = (uint32_t)(emitters[lamp].group < 0 ? 0 : emitters[lamp].group) % (LT2_BAKE_POWER_GROUPS / 4u);
+		if (!aperture_enclosed[g])
+			continue;
+		keys[unique][0] = g | (emitters[lamp].unseen ? LT2_BAKE_LAMP_UNSEEN : 0u);
+		keys[unique][1] = record[1];
+		keys[unique][2] = record[2];
+		keys[unique][3] = r;
+		unique++;
+	}
+	if (keys)
+		qsort(keys, unique, sizeof(*keys), lt2_bake_aperture_order);
+	for (start = 0; keys && start < (int)unique && aperture_count < LT2_BAKE_APERTURES_MOST;)
+	{
+		const uint32_t *first = read + records_at + keys[start][3] * 13u;
+		uint32_t g = keys[start][0] & (LT2_BAKE_POWER_GROUPS / 4u - 1u);
+		int end = start, front = 0, m;
+		float c[9], e1[3], e2[3], cross[3], length, *out = aperture_list[aperture_count];
+
+		while (end < (int)unique && !lt2_bake_aperture_order(keys[end], keys[start]))
+		{
+			front += read[records_at + keys[end][3] * 13u + 3u] ? 1 : -1;
+			end++;
+		}
+		memcpy(c, first + 4, sizeof(c));
+		/* (wound to glow the way the rays went through it, the majority's) */
+		if (front < 0)
+		{
+			for (m = 0; m < 3; m++)
+			{
+				float swap = c[3 + m];
+
+				c[3 + m] = c[6 + m];
+				c[6 + m] = swap;
+			}
+		}
+		for (m = 0; m < 3; m++)
+		{
+			e1[m] = c[3 + m] - c[m];
+			e2[m] = c[6 + m] - c[m];
+		}
+		cross[0] = e1[1] * e2[2] - e1[2] * e2[1];
+		cross[1] = e1[2] * e2[0] - e1[0] * e2[2];
+		cross[2] = e1[0] * e2[1] - e1[1] * e2[0];
+		length = sqrtf(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]);
+		if (length > 1.0e-10f && isfinite(length))
+		{
+			for (m = 0; m < 3; m++)
+			{
+				out[m] = c[m] + cross[m] / length * LT2_BAKE_APERTURE_LIFT;
+				out[3 + m] = e1[m];
+				out[6 + m] = e2[m];
+			}
+			memcpy(&out[12], &keys[start][0], sizeof(uint32_t));
+			open_area[g] += 0.5f * length;
+			aperture_count++;
+		}
+		start = end;
+	}
+	free(keys);
+	/* (each opening's radiance: its group's flux that met the opening or got
+	past the fixture, over the opening's area, Lambertian) */
+	for (k = 0; k < aperture_count; k++)
+	{
+		uint32_t word, g;
+		float out_share;
+		int m;
+
+		memcpy(&word, &aperture_list[k][12], sizeof(word));
+		g = word & (LT2_BAKE_POWER_GROUPS / 4u - 1u);
+		out_share = (float)(opening[g] + rays[g] - near[g]) / (float)rays[g];
+		for (m = 0; m < 3; m++)
+			aperture_list[k][9 + m] = open_area[g] > 0.0f ? flux[g][m] * out_share / (3.14159265f * open_area[g]) : 0.0f;
+	}
+	for (k = 0; k < (int)(LT2_BAKE_POWER_GROUPS / 4u); k++)
+	{
+		if (!aperture_enclosed[k])
+			continue;
+		/* (a group whose opening had no triangle to light keeps its bulbs) */
+		if (!(open_area[k] > 0.0f))
+		{
+			aperture_enclosed[k] = 0;
+			continue;
+		}
+		enclosed++;
+		flux_enclosed += lt2_bake_luminance(flux[k]);
+	}
+	host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the fixtures' openings: %d of %d lamp groups enclosed (%.1f%% of the "
+		"lamps' power), lit from %d opening triangles in place of their bulbs (%u records of %u)", enclosed, groups,
+		flux_all > 0.0f ? 100.0 * flux_enclosed / flux_all : 0.0, aperture_count, records, read[2]);
+	for (k = 0; k < (int)(LT2_BAKE_POWER_GROUPS / 4u); k++)
+	{
+		int m, triangles = 0;
+		float middle[3] = { 0.0f, 0.0f, 0.0f };
+
+		if (!rays[k] || (float)near[k] < 0.25f * (float)rays[k])
+			continue;
+		for (m = 0; m < aperture_count; m++)
+		{
+			uint32_t word;
+
+			memcpy(&word, &aperture_list[m][12], sizeof(word));
+			if ((word & (LT2_BAKE_POWER_GROUPS / 4u - 1u)) == (uint32_t)k)
+			{
+				triangles++;
+				middle[0] += aperture_list[m][0];
+				middle[1] += aperture_list[m][1];
+				middle[2] += aperture_list[m][2];
+			}
+		}
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: lamp group %d: %u rays, %.0f%% met the world within reach, %.0f%% "
+			"an opening first; bulbs %.4f wu^2, power %.3g; %s%d opening triangles, %.4f wu^2, about %.2f %.2f %.2f", k,
+			rays[k], 100.0 * near[k] / rays[k], 100.0 * opening[k] / rays[k], (double)bulb_area[k],
+			(double)lt2_bake_luminance(flux[k]), aperture_enclosed[k] ? "enclosed: " : "kept: ", triangles,
+			(double)open_area[k], triangles ? (double)(middle[0] / triangles) : 0.0,
+			triangles ? (double)(middle[1] / triangles) : 0.0, triangles ? (double)(middle[2] / triangles) : 0.0);
+	}
+}
+
+static void lt2_bake_apertures(struct xgpu_vulkan_lt2_frame *frame)
+{
+	const struct xgpu_vulkan_lt_emitter *emitters;
+	const uint32_t *read;
+	uint32_t *words;
+	int count = 0, groups = 0, solved = 0, version = 0, index;
+
+	if (!bake.made || bake.state == LT2_BAKE_NONE)
+		return;
+	emitters = xgpu_vulkan_lt_emitters(&count, &groups, &solved, &version);
+	if (count > XGPU_VULKAN_LT_EMITTERS_MAXIMUM)
+		count = XGPU_VULKAN_LT_EMITTERS_MAXIMUM;
+	if (bake.aperture_made != bake.made || bake.aperture_version != version || bake.aperture_lamps != count)
+	{
+		int had = aperture_count > 0;
+
+		bake.aperture_made = bake.made;
+		bake.aperture_version = version;
+		bake.aperture_lamps = count;
+		bake.aperture_serial = 0;
+		bake.apertures_measured = 0;
+		memset(aperture_enclosed, 0, sizeof(aperture_enclosed));
+		aperture_count = 0;
+		if (had)
+			bake.inputs = 0;
+		/* (off, or no emitters: nothing to measure; their set not come yet,
+		waited for as the glows are) */
+		if (!bake.apertures_on || !emitters || !count)
+		{
+			if (!bake.apertures_on || bake.waited >= LT2_BAKE_DIFFER_SECONDS)
+				bake.apertures_measured = 1;
+			else
+				bake.aperture_made = 0;
+			return;
+		}
+		if (!bake.aperture_buffer)
+			bake.aperture_buffer = xgpu_vulkan_buffer_create((4u + XGPU_VULKAN_LT_EMITTERS_MAXIMUM * 13u +
+				XGPU_VULKAN_LT_EMITTERS_MAXIMUM * LT2_BAKE_APERTURE_RAYS * 13u) * (uint32_t)sizeof(uint32_t));
+		words = bake.aperture_buffer ? (uint32_t *)xgpu_vulkan_buffer_contents(bake.aperture_buffer) : NULL;
+		if (!words)
+		{
+			bake.apertures_measured = 1;
+			return;
+		}
+		words[0] = (uint32_t)count;
+		words[1] = LT2_BAKE_APERTURE_RAYS;
+		words[2] = 0u;
+		words[3] = (uint32_t)count * LT2_BAKE_APERTURE_RAYS;
+		for (index = 0; index < count; index++)
+			memcpy(&words[4 + index * 9], emitters[index].corners, sizeof(float) * 9u);
+		memset(&words[4 + count * 9], 0, sizeof(uint32_t) * 4u * (size_t)count);
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.aperture_buffer);
+		if (lt2_bake_run(frame, "lt2_bake_aperture.comp", 0u, (uint32_t)count * LT2_BAKE_APERTURE_RAYS, 0u,
+			LT2_BAKE_APERTURE_RAYS, LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL + 2)))
+			bake.aperture_serial = xgpu_vulkan_serial();
+		else
+			bake.aperture_made = 0;
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.list);
+		return;
+	}
+	if (bake.apertures_measured || !bake.aperture_serial || bake.aperture_serial > xgpu_vulkan_completed())
+		return;
+	read = (const uint32_t *)xgpu_vulkan_buffer_contents(bake.aperture_buffer);
+	if (!read || !emitters)
+		return;
+	lt2_bake_apertures_read(emitters, count, read);
+	bake.apertures_measured = 1;
+	/* (the lamps made again with them, at the next look) */
+	bake.inputs = 0;
+}
+
 /* a structure's self-illuminated triangle's lamp group: its colour and its
 LT_EMITTERS_CELL-sized cell (lt_emitters.c's groups' rule), hashed into
 the self-lit's share of the groups */
@@ -1074,6 +1385,10 @@ static void lt2_bake_lamps_make(void)
 		float e1[3], e2[3];
 		int k;
 
+		/* (an enclosed group's bulbs: its fixture's opening lit instead, below) */
+		if (bake.apertures_measured && aperture_enclosed[(uint32_t)(emitter->group < 0 ? 0 : emitter->group) %
+			(LT2_BAKE_POWER_GROUPS / 4u)])
+			continue;
 		for (k = 0; k < 3; k++)
 		{
 			e1[k] = emitter->corners[3 + k] - emitter->corners[k];
@@ -1083,6 +1398,11 @@ static void lt2_bake_lamps_make(void)
 			group_of[bake.lamp_count - 1u] = (uint32_t)(emitter->group < 0 ? 0 : emitter->group) %
 				(LT2_BAKE_POWER_GROUPS / 4u) | (emitter->unseen ? LT2_BAKE_LAMP_UNSEEN : 0u);
 	}
+	/* (the fixtures' openings, lt2_bake_apertures: in their groups) */
+	for (index = 0; bake.apertures_measured && index < aperture_count; index++)
+		if (lt2_bake_triangle(aperture_list[index], aperture_list[index] + 3, aperture_list[index] + 6,
+			aperture_list[index] + 9))
+			memcpy(&group_of[bake.lamp_count - 1u], &aperture_list[index][12], sizeof(uint32_t));
 	marks[0] = bake.lamp_count;
 	lit_count = xgpu_vulkan_rt_store_emitters(self_lit, LT2_BAKE_SELF_LIT_MOST);
 	for (index = 0; index < lit_count; index++)
@@ -1177,7 +1497,8 @@ static uint64_t lt2_bake_inputs(void)
 
 /* the bake's own kernels */
 static const char *const lt2_bake_kernels[] = { "lt2_bake.comp", "lt2_bake_clear.comp", "lt2_bake_freeze.comp",
-	"lt2_bake_smooth.comp", "lt2_bake_stitch.comp", "lt2_bake_pack.comp", "lt2_bake_unpack.comp" };
+	"lt2_bake_smooth.comp", "lt2_bake_stitch.comp", "lt2_bake_pack.comp", "lt2_bake_unpack.comp",
+	"lt2_bake_aperture.comp" };
 
 /* the bake's kernels' code into the key: each one's SPIR-V as built in, or
 the kernels' folder's file of it where one is there (HALO_LT_SHADER_DIR's,
@@ -2141,6 +2462,7 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 		bake.count = texels;
 		bake.state = LT2_BAKE_WAITING;
 		bake.glows_measured = 0;
+		bake.apertures_measured = 0;
 		bake.ready = 0;
 		bake.waited = bake.steady = 0.0f;
 		bake.inputs = 0;
@@ -2252,7 +2574,8 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 	begun again for them a few frames in, or one read from its file that is
 	not theirs; at most LT2_BAKE_DIFFER_SECONDS) */
 	if (bake.state == LT2_BAKE_WAITING && lt2_bake_inputs_whole() &&
-		(bake.glows_measured || bake.waited >= LT2_BAKE_DIFFER_SECONDS))
+		(bake.glows_measured || bake.waited >= LT2_BAKE_DIFFER_SECONDS) &&
+		(bake.apertures_measured || bake.waited >= LT2_BAKE_DIFFER_SECONDS))
 		lt2_bake_full();
 	/* (the file's texels read: uploaded, unpacked at the draw, the bake
 	under way shown till then) */
@@ -2581,8 +2904,10 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
 			lt2_bake_slice(frame);
 		if (bake.state == LT2_BAKE_WHOLE && bake.save_pending)
 			lt2_bake_save(frame);
-		/* (the glows measured, at the draw: lt2_bake_glows) */
+		/* (the glows and the fixtures' openings measured, at the draw:
+		lt2_bake_glows, lt2_bake_apertures) */
 		lt2_bake_glows(frame);
+		lt2_bake_apertures(frame);
 		if (!bake.refreeze)
 		{
 			lt2_bake_power(frame);
@@ -2615,6 +2940,7 @@ void xgpu_vulkan_lt2_bake_prepare(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_alpha.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_power.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_glow_measure.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_aperture.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_clear.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_freeze.comp");

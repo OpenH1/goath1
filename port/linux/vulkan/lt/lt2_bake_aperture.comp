@@ -1,0 +1,137 @@
+// LT2_BAKE_APERTURE.COMP
+//
+// lt2, lane C: where the level's lamps' light leaves their fixtures (xgpu_vulkan_lt2_bake.c's lt2_bake_apertures). A
+// lamp of the level's emitters (a triangle of a shader with radiosity power: lt_emitters.c) that sits inside its
+// fixture (a10's halogens: strips 2 cm behind an alpha-tested grate in a steel box) sends most of its light into the
+// fixture's own walls: what a player sees light the room is the fixture's opening, the grate, not the bulb behind it.
+// Each lamp's cosine rays from points of its triangle, out to LT2_APERTURE_NEAR: how many meet the world that near
+// (the fixture's walls and grate), how many leave, and the alpha-tested or transparent surfaces they meet first there
+// (the grate's triangles, whichever of its slats or, where the micromaps leave it to the shader, holes they meet), each
+// with its corners and the side the ray reached it from. The CPU groups them by lamp group and makes the grate the
+// group's lamp where the group is enclosed.
+// The buffer (the list's slot, LT2_BAKE_LIST_BUFFER, host memory for this one dispatch): word 0 the lamps' count, 1
+// the rays a lamp, 2 the records written (atomic), 3 the records' room; then each lamp's corners (9 words, wound so
+// their cross is the side it glows toward); then each lamp's counts (4 words: rays that met the world within
+// LT2_APERTURE_NEAR, rays whose first surface there is alpha-tested or transparent, 0, 0); then the records (13 words:
+// the lamp, the surface's mesh and triangle, 1 where the ray met its corners' wound side from behind (it goes out
+// through their front) else 0, its corners in the world).
+// own.work: y the rays (lamps x rays a lamp), w the rays a lamp.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 work;
+#include "lt2_common.glsl"
+#include "lt2_still.glsl"
+#include "lt2_bake.glsl"
+
+layout(local_size_x = 64) in;
+
+#define APERTURE lt2_buffers[LT2_BAKE_LIST_BUFFER].words
+// how near the world is a fixture's own (world units: a10's halogens' grates are 0.02 wu in front of them, their
+// boxes' walls nearer; a room's walls are wu away)
+#define LT2_APERTURE_NEAR 0.1
+#define LT2_APERTURE_RECORD 13u
+
+// a hit's triangle's corners in the world (lt2_bake_candidate_texel's reading of the hit table)
+void lt2_aperture_corners(uint mesh, uint primitive, mat4x3 to_world, out vec3 position[3])
+{
+    uint record = mesh << 2;
+    uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
+    uint positions = table.words[record + 2u] + ((attributes - table.words[record]) / 3u + 1u) / 2u;
+    for (int corner = 0; corner < 3; corner++)
+    {
+        uint index = table.words[corners + uint(corner)], where = positions + index * 3u;
+        position[corner] = to_world * vec4(uintBitsToFloat(table.words[where]), uintBitsToFloat(table.words[where + 1u]),
+            uintBitsToFloat(table.words[where + 2u]), 1.0);
+    }
+}
+
+void main()
+{
+    uint ray = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * LT2_BAKE_ROW;
+    uint count = APERTURE[0], per = max(own.work.w, 1u);
+    if (ray >= own.work.y || ray / per >= count)
+        return;
+    uint lamp = ray / per;
+    uint lamp_at = 4u + lamp * 9u;
+    vec3 c[3];
+    for (int k = 0; k < 3; k++)
+        c[k] = vec3(uintBitsToFloat(APERTURE[lamp_at + uint(k) * 3u]), uintBitsToFloat(APERTURE[lamp_at + uint(k) * 3u + 1u]),
+            uintBitsToFloat(APERTURE[lamp_at + uint(k) * 3u + 2u]));
+    vec3 n = cross(c[1] - c[0], c[2] - c[0]);
+    if (!(dot(n, n) > 0.0))
+        return;
+    n = normalize(n);
+    // (a point of the triangle, uniform; a cosine direction about its glowing side)
+    uint h = ray * 0x9E3779B9u + 0x41504552u;
+    vec2 u = vec2(lt2_bake_random(h), lt2_bake_random(h));
+    if (u.x + u.y > 1.0)
+        u = 1.0 - u;
+    vec3 p = c[0] + u.x * (c[1] - c[0]) + u.y * (c[2] - c[0]);
+    vec3 d = lt2_bake_cosine(n, vec2(lt2_bake_random(h), lt2_bake_random(h)));
+    vec3 origin = p + n * lt2_bake_lift(p);
+    vec2 cone = vec2(0.0, 0.0);
+    // (the walk: the nearest surface taken, as the bake's rays take it (alpha-tested, transparent passed); and the
+    // nearest alpha-tested or transparent surface met, taken or not: a grate's slat, or a hole the micromaps left to
+    // the shader)
+    float open_t = LT2_APERTURE_NEAR + 1.0;
+    uint open_mesh = 0u, open_primitive = 0u;
+    mat4x3 open_world = mat4x3(1.0);
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, LT2_BAKE_MASK_TRACED, origin, 0.0, d, LT2_APERTURE_NEAR))
+    {
+        vec3 unused;
+        float t = rayQueryGetIntersectionTEXT(q, false);
+        if (t < open_t && rayQueryGetIntersectionGeometryIndexEXT(q, false) == 1)
+        {
+            open_t = t;
+            open_mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) &
+                (HIT_MESHES - 1u);
+            open_primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) +
+                table.words[(open_mesh << 2) + 3u];
+            open_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
+        }
+        if (lt2_bake_candidate(q, d, cone, unused))
+            rayQueryConfirmIntersectionEXT(q);
+    }
+    bool near = rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+    if (near && rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1)
+    {
+        // (a slat the micromaps took as solid: committed with no candidate)
+        float t = rayQueryGetIntersectionTEXT(q, true);
+        if (t <= open_t)
+        {
+            open_t = t;
+            open_mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) &
+                (HIT_MESHES - 1u);
+            open_primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) +
+                table.words[(open_mesh << 2) + 3u];
+            open_world = rayQueryGetIntersectionObjectToWorldEXT(q, true);
+        }
+    }
+    // (an opaque surface nearer than it: the fixture's wall, no way out there)
+    if (near && rayQueryGetIntersectionGeometryIndexEXT(q, true) != 1 && rayQueryGetIntersectionTEXT(q, true) < open_t)
+        open_t = LT2_APERTURE_NEAR + 1.0;
+    uint counts_at = 4u + count * 9u + lamp * 4u;
+    if (near)
+        atomicAdd(APERTURE[counts_at], 1u);
+    if (!(open_t <= LT2_APERTURE_NEAR))
+        return;
+    atomicAdd(APERTURE[counts_at + 1u], 1u);
+    uint slot = atomicAdd(APERTURE[2], 1u);
+    if (slot >= APERTURE[3])
+        return;
+    vec3 position[3];
+    lt2_aperture_corners(open_mesh, open_primitive, open_world, position);
+    vec3 face = cross(position[1] - position[0], position[2] - position[0]);
+    uint at = 4u + count * 13u + slot * LT2_APERTURE_RECORD;
+    APERTURE[at] = lamp;
+    APERTURE[at + 1u] = open_mesh;
+    APERTURE[at + 2u] = open_primitive;
+    APERTURE[at + 3u] = dot(face, d) > 0.0 ? 1u : 0u;
+    for (int k = 0; k < 3; k++)
+    {
+        APERTURE[at + 4u + uint(k) * 3u] = floatBitsToUint(position[k].x);
+        APERTURE[at + 5u + uint(k) * 3u] = floatBitsToUint(position[k].y);
+        APERTURE[at + 6u + uint(k) * 3u] = floatBitsToUint(position[k].z);
+    }
+}

@@ -59,11 +59,10 @@ layout(local_size_x = 64) in;
 // the error moves with the power, share x (the error + LT2_POWER_STOPS)^2), then each group's power after them all
 #define LT2_POWER_WORDS 8u
 // a group kept in the anchor (option 2 of #1785: its light the rest's, as #1843 has it): the spread of its texels'
-// error about their mean, at its fitted power, past this (stops, share-weighted RMS). A lamp whose traced light parts
-// from the lightmap's shape by more (a10's cryo bay: its halogens lighting their whole mounting wall white, its
-// fluorescents' floor a stop darker than its walls) is drawn wrong at any one power; one under it keeps its traced
-// shape, its pools and shadows
-#define LT2_POWER_ANCHORED 1.0
+// error about their mean, at its fitted power, past this (stops, share-weighted RMS). Off: a10's halogens, whose
+// traced light parted most from the lightmap's shape, are lit from their fixtures' openings instead
+// (xgpu_vulkan_lt2_bake.c's lt2_bake_apertures); the spread is still measured
+#define LT2_POWER_ANCHORED 1.0e30
 // the bake's lamps over its bounce at a texel the fit takes (the lamps light it more)
 #define LT2_POWER_LAMPS_OVER 1.0
 
