@@ -152,6 +152,7 @@ vec3 volume_sun(ivec2 pixel, float seen)
     open = max(open, vec3(1.0e-6));
     vec3 d = normalize(sun.axis.xyz);
     float reach = LT2_SUN_AIR_REACH;
+    // (a sun's light is the sky's: by channel over the open air's, as lane V's lt2_volume_light takes it)
     vec3 relative = 0.25 * power * max(1.0 + 3.0 * own.mode.z * dot(d, unit), 0.0) / open;
     float share = fog_eye_share(fog, eye, own.mode.y);
     vec3 atmospheric = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w);

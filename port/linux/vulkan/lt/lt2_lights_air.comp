@@ -23,7 +23,8 @@
 // the probes' linear harmonics read at the six axes). A cell's middle behind the surface drawn at its pixel is moved
 // onto it, in front: what is drawn there is in front of that surface, never in it.
 //
-// The image: RGBA32F, 2 WIDTH x (HEIGHT DEPTH + 1): a cell's (e0, 1) at x, (e1, 1) at x + WIDTH (the old grid's fog
+// The image: RGBA32F, 2 WIDTH x (HEIGHT DEPTH + 1): a cell's (e0, 1) at x, (e1, the luminance of e0's lamps' part:
+// lane V's) at x + WIDTH (the old grid's fog
 // quarters left out: a transparent's fog register finds a medium of no fog, as the compose finds none in a grid this
 // narrow; lane V lays them out with its own); a cell no one reads (0, 0): not live, the draws' classic light; the last
 // row the view (the marking kernel's).
@@ -244,16 +245,24 @@ void main()
     // fills, as the lightmap tool lit the level, and the drawn sky's mean is another light altogether (b40's night sky
     // all but black, where its dome lights the canyon: the far air in the moon's shadow black past the probes' box, the
     // air in it lit, the canyon's far fog dark against Classic's)
+    // (lamps: the luminance of the lamps' part of e0, the lamps' share of the probes' light (lane G's
+    // lt2_probe_harmonics_lamps) and the changing lights'; the sky's and the suns' are the rest. Lane V keeps Halo's
+    // fog colour in the lamps' light and the light's own hue in the sky's and the suns': lt/lt2_volume.glsl)
+    float lamps = 0.0;
     {
         Lt2Harmonics h;
+        float probe_lamps;
         vec3 still = max(own.sky.rgb, vec3(0.0));
-        if (lt2_probe_harmonics(p, -unit, h))
+        if (lt2_probe_harmonics_lamps(p, -unit, h, probe_lamps))
         {
             vec3 px = lt2_harmonics_light(h, vec3(1.0, 0.0, 0.0)), nx = lt2_harmonics_light(h, vec3(-1.0, 0.0, 0.0));
             vec3 py = lt2_harmonics_light(h, vec3(0.0, 1.0, 0.0)), ny = lt2_harmonics_light(h, vec3(0.0, -1.0, 0.0));
             vec3 pz = lt2_harmonics_light(h, vec3(0.0, 0.0, 1.0)), nz = lt2_harmonics_light(h, vec3(0.0, 0.0, -1.0));
             float w = lt2_probes_inside(1, p, -unit);
-            still = mix(still, max((px + nx + py + ny + pz + nz) / 6.0, vec3(0.0)), w);
+            vec3 probed = max((px + nx + py + ny + pz + nz) / 6.0, vec3(0.0));
+            float l0 = lt2_luminance(max(h.l0, vec3(0.0)));
+            still = mix(still, probed, w);
+            lamps += w * lt2_luminance(probed) * (l0 > 0.0 ? clamp(probe_lamps / l0, 0.0, 1.0) : 0.0);
             e1 += w * 0.5 * vec3(lt2_luminance(px - nx), lt2_luminance(py - ny), lt2_luminance(pz - nz));
         }
         e0 += still;
@@ -270,8 +279,10 @@ void main()
         if (!(d2 > 1.0e-8))
             continue;
         vec3 d = to * inversesqrt(d2);
-        air_add(e0, e1, lt2_light_unshadowed(l, m, l.position.xyz, p, d, d), d);
+        vec3 power = lt2_light_unshadowed(l, m, l.position.xyz, p, d, d);
+        air_add(e0, e1, power, d);
+        lamps += 0.25 * lt2_luminance(max(power, vec3(0.0)));
     }
     imageStore(lt2_float_out[AIR_IMAGE], texel, vec4(max(e0, vec3(0.0)), 1.0));
-    imageStore(lt2_float_out[AIR_IMAGE], texel + ivec2(AIR_WIDTH, 0), vec4(e1, 1.0));
+    imageStore(lt2_float_out[AIR_IMAGE], texel + ivec2(AIR_WIDTH, 0), vec4(e1, max(lamps, 0.0)));
 }

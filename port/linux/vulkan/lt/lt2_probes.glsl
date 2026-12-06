@@ -14,9 +14,10 @@
 // Ray-Traced Irradiance Fields", JCGT 2019, with six directions in place of their octahedral map). Its texels in the
 // atlas (LT2_IMAGE_PROBES, RGBA16F): 0 (L0 rgb, validity), 1 to 3 (L1 x, y, z rgb, and in their alphas the floor's
 // gain's r, g, b: lt2_probes_fill.comp's lt2_probes_floor, 1 none), 4 to 6 (x, y, z: the mean
-// and mean square toward + then -), 7 its rays' record (the bake's mean light at its hits, their mean albedo, the
-// sky's mean radiance, the share the bake lit plus 64 times the share not a number). A slot's stamp (the state
-// buffer) names the cell and generation it holds; a slot read for another cell is none.
+// and mean square toward + then -), 7 its rays' record (the bake's mean light at its hits, the lamps' share of its
+// light (lt2_probes_fill.comp's lt2_probes_lamp_share: the air's light reads it), the sky's mean radiance, the share
+// the bake lit plus 64 times the share not a number). A slot's stamp (the state buffer) names the cell and generation
+// it holds; a slot read for another cell is none.
 
 #ifndef LT2_PROBES_GLSL
 #define LT2_PROBES_GLSL
@@ -155,10 +156,13 @@ float lt2_probes_inside(int cascade, vec3 p, vec3 n)
 // weight: the cascades' blend (1 well inside the box, falling to 0 over its last cells); false where p is outside
 // the box or no probe about it counts. held: each probe's harmonics times its floor's gain (an object's light, held to
 // the lightmap under it as the game's object lighting is), else as filled (the air's, the reflections')
-bool lt2_probes_cascade_as(int cascade, vec3 p, vec3 n, bool held, out Lt2Harmonics h, out float weight)
+// (lamps: the luminance of the lamps' part of h's L0, each probe's by its share, texel 7's g)
+bool lt2_probes_cascade_lamps(int cascade, vec3 p, vec3 n, bool held, out Lt2Harmonics h, out float weight,
+    out float lamps)
 {
     h = Lt2Harmonics(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
     weight = 0.0;
+    lamps = 0.0;
     float s = lt2_probes_spacing(cascade);
     if (!(s > 0.0))
         return false;
@@ -173,7 +177,7 @@ bool lt2_probes_cascade_as(int cascade, vec3 p, vec3 n, bool held, out Lt2Harmon
     weight = lt2_probes_inside(cascade, p, n);
     uint generation = lt2_probes_generation();
     Lt2Harmonics sum = h;
-    float total = 0.0;
+    float total = 0.0, lamp_sum = 0.0;
     for (int corner = 0; corner < 8; corner++)
     {
         ivec3 step = ivec3(corner & 1, (corner >> 1) & 1, corner >> 2);
@@ -221,6 +225,8 @@ bool lt2_probes_cascade_as(int cascade, vec3 p, vec3 n, bool held, out Lt2Harmon
         vec3 gain = held && tx.a > 0.0 && ty.a > 0.0 && tz.a > 0.0 ? vec3(tx.a, ty.a, tz.a) : vec3(1.0);
         vec3 lx = tx.rgb * gain, ly = ty.rgb * gain, lz = tz.rgb * gain;
         sum.l0 += w * t0.rgb * gain;
+        lamp_sum += w * dot(t0.rgb * gain, vec3(0.2126, 0.7152, 0.0722)) *
+            clamp(lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(cascade, slot, 7)).g, 0.0, 1.0);
         sum.lx += w * lx;
         sum.ly += w * ly;
         sum.lz += w * lz;
@@ -232,7 +238,14 @@ bool lt2_probes_cascade_as(int cascade, vec3 p, vec3 n, bool held, out Lt2Harmon
         return false;
     }
     h = Lt2Harmonics(sum.l0 / total, sum.lx / total, sum.ly / total, sum.lz / total);
+    lamps = lamp_sum / total;
     return true;
+}
+
+bool lt2_probes_cascade_as(int cascade, vec3 p, vec3 n, bool held, out Lt2Harmonics h, out float weight)
+{
+    float lamps;
+    return lt2_probes_cascade_lamps(cascade, p, n, held, h, weight, lamps);
 }
 
 bool lt2_probes_cascade(int cascade, vec3 p, vec3 n, out Lt2Harmonics h, out float weight)
@@ -269,7 +282,8 @@ vec3 lt2_probes_debug(vec3 p, vec3 n)
 }
 
 // (HALO_LT2_MOVERS_DEBUG=2: the nearest probe's record of its rays (texel 7), each 1 past 0.05: r the bake's mean light
-// at its hits (E / pi), g their mean albedo, b the sky's mean radiance where they left; =3: its zeroth band, x 4)
+// at its hits (E / pi), g the lamps' share of its light, b the sky's mean radiance where they left; =3: its zeroth
+// band, x 4)
 vec3 lt2_probes_debug_probe(vec3 p, int mode)
 {
     if (!lt2_probes_live())

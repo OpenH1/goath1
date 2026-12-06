@@ -11,7 +11,7 @@
 // in the sky's light (the tags' colours track their maps' light). The lit air keeps that medium and that colour, its
 // transmittance exactly Halo's, and only modulates each step's in-scattered light by the light at its place over the
 // open air's:
-//   S = sum over steps of (A ds_a + P ds_p) x L(x) / L_open
+//   S = sum over steps of (A ds_a + P ds_p) x (L_sky(x) / L_open + lum(L_lamps(x)) / lum(L_open))
 // (ds the change of each fog's share, lt/fog.glsl's fog_shares, along the step; A, P the fogs' colours). L(x) is the
 // light in the air at the cell, lane D's (lt/lt2_lights_air.comp: the suns through their shadows, deterministic rays
 // from points spread through the cell; the still light from lane G's probes; the changing lights near it), as E(n) = e0 + e1 . n: e0 the light's
@@ -27,6 +27,11 @@
 // the canyon's far fog in the moon's shadow dark). Averaged over where one looks the phase is isotropic, so open,
 // unshadowed air shows exactly Halo's colour; air in a shadow keeps the still light's share (the haze under a canopy,
 // in a doorway's shadow, darker), the air the sun reaches through a gap the shaft; a lamp lights the haze about it.
+// L(x) in two parts: the sky's and the suns' (the suns through their shadows, the probes' light less its lamps' share,
+// the sky tag's past them), by channel over L_open, which is theirs: air lit by them takes their hue against the open
+// air's (b40's canyon in the moon's shadow, lit by the sky tag's blue dome, blue); and the lamps' (the probes' lamps'
+// share, lane G's, the changing lights; lane D's e1's a), by its luminance alone: air lit by lamps keeps Halo's fog
+// colour. By channel, the lamps' light over the sky's gave c10's lamp-lit facility's blue fog the lamps' green.
 // Where the frame has no light (no sun and a black sky), or lane D's air is off, L / L_open is 1: Halo's fog as drawn.
 //
 // The grid, the old one's: XGPU_LT_GRID_WIDTH x HEIGHT columns over the window, DEPTH slices of view distance
