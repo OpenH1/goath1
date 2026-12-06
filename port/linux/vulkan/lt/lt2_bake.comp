@@ -264,6 +264,17 @@ void main()
         seen = vec4(0.0);
     if (any(isnan(gathered)) || any(isinf(gathered)) || any(isnan(moment)) || any(isinf(moment)))
         gathered = moment = vec3(0.0);
+    // (the bake audit, HALO_LT2_AUDIT: own.work.w the halves' first word in lt2's own buffer, 0 none; each sample's
+    // lamps' and gather's luminance added to its texel's odd or even half by its number, lt/lt2_bake_audit.comp's)
+    if (own.work.w != 0u)
+    {
+        uint at = own.work.w + 4u * t + (uint(number) & 1u);
+        lt2_buffers[LT2_BUFFER_OWN_STILL].words[at] = floatBitsToUint(uintBitsToFloat(
+            lt2_buffers[LT2_BUFFER_OWN_STILL].words[at]) + lt2_luminance(lamps));
+        if (!back)
+            lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + 2u] = floatBitsToUint(uintBitsToFloat(
+                lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + 2u]) + lt2_luminance(gathered));
+    }
     lt2_bake_put(t, 0u, q0 + vec4(lamps, 1.0));
     lt2_bake_put(t, 1u, lt2_bake_quad(t, 1u) + vec4(toward, back ? 1.0 : 0.0));
     lt2_bake_put(t, 2u, lt2_bake_quad(t, 2u) + seen);
