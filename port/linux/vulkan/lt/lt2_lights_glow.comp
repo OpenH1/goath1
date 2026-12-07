@@ -11,7 +11,8 @@
 // once the GPU is done (a frame or two later).
 //
 // The buffer (LT2_BUFFER_OWN_LIGHTS + 1, the CPU's: host memory, in turn): from word 0, the jobs (GLOW_JOB_WORDS each:
-// xgpu_vulkan_rt.c's XGPU_VULKAN_RT_GLOW_JOB_WORDS); from GLOW_SUMMARY, each job's summary (GLOW_SUMMARY_WORDS): its
+// xgpu_vulkan_rt.c's XGPU_VULKAN_RT_GLOW_JOB_WORDS), own.jobs.x of them; from own.jobs.y (the room for jobs the
+// buffer has, times GLOW_JOB_WORDS: as many jobs as the frame asks), each job's summary (GLOW_SUMMARY_WORDS): its
 // power rgb (sum of L A k / pi, k 1/4 a one-sided triangle's, 1/2 a two-sided or additive one's: E / pi units, as a
 // point light's power), its glowing area, the light-weighted sum of its triangles' middles (xyz) and the weight (sum of
 // luminance(L) A), and its glowing triangles' count.
@@ -27,8 +28,7 @@ layout(local_size_x = 64) in;
 
 #define GLOW_WORDS lt2_buffers[LT2_BUFFER_OWN_LIGHTS + 1].words
 #define GLOW_JOB_WORDS 20u
-#define GLOW_JOBS 64u
-#define GLOW_SUMMARY (GLOW_JOBS * GLOW_JOB_WORDS)
+#define GLOW_SUMMARY own.jobs.y
 #define GLOW_SUMMARY_WORDS 12u
 #define GLOW_ALL 0xFFFFFFFFu
 #define GLOW_SAMPLES 4u
@@ -233,7 +233,7 @@ void main()
     uint job = gl_WorkGroupID.x, thread = gl_LocalInvocationID.x;
     vec3 power = vec3(0.0), middle = vec3(0.0);
     float area = 0.0, weight = 0.0, glowing = 0.0;
-    if (job < min(own.jobs.x, GLOW_JOBS))
+    if (job < own.jobs.x)
     {
         uint at = job * GLOW_JOB_WORDS;
         mat4x3 to_world;
@@ -337,7 +337,7 @@ void main()
                 sums[thread][k] += sums[thread + half_][k];
         barrier();
     }
-    if (thread == 0u && job < min(own.jobs.x, GLOW_JOBS))
+    if (thread == 0u && job < own.jobs.x)
     {
         uint out_at = GLOW_SUMMARY + job * GLOW_SUMMARY_WORDS;
         for (int k = 0; k < 3; k++)

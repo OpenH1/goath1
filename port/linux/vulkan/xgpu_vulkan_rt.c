@@ -1898,6 +1898,38 @@ slots as in play, RT_TEXTURES_FOUND a frame) */
 static int rt_settling;
 static unsigned char rt_settle_alpha[RT_TEXTURE_SLOTS];
 
+/* a slot's image found now (its views, the stand-in where it has none) */
+static void rt_texture_find(uint32_t slot)
+{
+	const struct xgpu_stream_texture_stage *stage = &rt.textures[slot];
+	struct xgpu_vulkan_image *image = NULL;
+	VkImageView view;
+
+	/* (as a draw's stage: an Xbox texture with its palette, a P8 bump
+	map's vector palette, not its indices as grey) */
+	if (stage->source == XGPU_STREAM_SOURCE_TEXTURE || stage->source == XGPU_STREAM_SOURCE_IMAGE)
+		image = xgpu_vulkan_textures_get(stage);
+	/* (a cube map, a light's gel, in the gels' array: xgpu_vulkan_rt_gels) */
+	view = image && xgpu_vulkan_image_description(image)->type == XGPU_VULKAN_IMAGE_CUBE ?
+		xgpu_vulkan_image_view(image) : VK_NULL_HANDLE;
+	if (view != rt.cube_views[slot])
+	{
+		rt.cube_views[slot] = view;
+		rt.hit_version++;
+	}
+	/* (a 2D one alone: the array is of 2D images) */
+	view = image && xgpu_vulkan_image_description(image)->type == XGPU_VULKAN_IMAGE_2D ?
+		xgpu_vulkan_image_view(image) : VK_NULL_HANDLE;
+	if (!view)
+		view = xgpu_vulkan_image_view(rt.stand_in);
+	if (view != rt.texture_views[slot])
+	{
+		rt_texture_changed(slot);
+		rt.texture_views[slot] = view;
+		rt.hit_version++;
+	}
+}
+
 static void rt_textures_find(void)
 {
 	uint32_t slot, found = 0;
@@ -1910,11 +1942,7 @@ static void rt_textures_find(void)
 		return;
 	for (slot = 1; slot < RT_TEXTURE_SLOTS; slot++)
 	{
-		const struct xgpu_stream_texture_stage *stage = &rt.textures[slot];
-		struct xgpu_vulkan_image *image = NULL;
-		VkImageView view;
-
-		if (stage->source == XGPU_STREAM_SOURCE_NONE)
+		if (rt.textures[slot].source == XGPU_STREAM_SOURCE_NONE)
 			continue;
 		/* (under the loading screen every alpha map: rt_settle) */
 		if (!rt.texture_views[slot] && !(rt_settling && rt_settle_alpha[slot]))
@@ -1923,29 +1951,31 @@ static void rt_textures_find(void)
 				continue;
 			found++;
 		}
-		/* (as a draw's stage: an Xbox texture with its palette, a P8 bump
-		map's vector palette, not its indices as grey) */
-		if (stage->source == XGPU_STREAM_SOURCE_TEXTURE || stage->source == XGPU_STREAM_SOURCE_IMAGE)
-			image = xgpu_vulkan_textures_get(stage);
-		/* (a cube map, a light's gel, in the gels' array: xgpu_vulkan_rt_gels) */
-		view = image && xgpu_vulkan_image_description(image)->type == XGPU_VULKAN_IMAGE_CUBE ?
-			xgpu_vulkan_image_view(image) : VK_NULL_HANDLE;
-		if (view != rt.cube_views[slot])
-		{
-			rt.cube_views[slot] = view;
-			rt.hit_version++;
-		}
-		/* (a 2D one alone: the array is of 2D images) */
-		view = image && xgpu_vulkan_image_description(image)->type == XGPU_VULKAN_IMAGE_2D ?
-			xgpu_vulkan_image_view(image) : VK_NULL_HANDLE;
-		if (!view)
-			view = xgpu_vulkan_image_view(rt.stand_in);
-		if (view != rt.texture_views[slot])
-		{
-			rt_texture_changed(slot);
-			rt.texture_views[slot] = view;
-			rt.hit_version++;
-		}
+		rt_texture_find(slot);
+	}
+}
+
+/* (lt2's objects' glows: xgpu_vulkan_lt2_lights.c) the glows' maps from the
+hit table's word at, count records (as xgpu_vulkan_rt_store_glow_maps_found
+reads them), each slot given and not looked for yet found now: a glow new
+to the frame is summed the frame it comes, not once rt_textures_find's
+RT_TEXTURES_FOUND a frame (a load's spreading over frames, for the scene's
+other slots) reaches its maps */
+void xgpu_vulkan_rt_textures_find_glows(uint32_t at, uint32_t count)
+{
+	uint32_t index, k;
+
+	if (!rt.ready || !rt.hit_words || !rt.hit_layout || !rt_stand_in_make())
+		return;
+	for (index = 0; index < count; index++)
+	{
+		struct xgpu_world_rt_glow glow;
+
+		memcpy(&glow, rt.hit_words + at + index * XGPU_WORLD_RT_GLOW_WORDS, sizeof(glow));
+		for (k = 0; k < glow.map_count && k < 4u; k++)
+			if (glow.slots[k] && glow.slots[k] < RT_TEXTURE_SLOTS &&
+				rt.textures[glow.slots[k]].source != XGPU_STREAM_SOURCE_NONE && !rt.texture_views[glow.slots[k]])
+				rt_texture_find(glow.slots[k]);
 	}
 }
 

@@ -15,7 +15,8 @@
 //         vec3 q = lt2_light_point(l, m, lt2_light_centre(l, m, first_person), p, xi);
 //         vec3 e = lt2_light_unshadowed(l, m, q, p, n, shaded);   // then one shadow ray from p to q
 //     }
-// The list is strongest first (at the cell), at most LT2_CELL_CAP. A light's light is E / pi at p as the old pass has
+// The list is strongest first (at the cell), every light that reaches the cell (no cap: as long as the lights are
+// many). A light's light is E / pi at p as the old pass has
 // it (lt/di.glsl's di_light for a point of its disk: its units, falloff, cone, gel): power x profile x
 // max(dot(shaded, l), 0) x the range window x the gel, zero where the geometric normal faces away. A sun's: power x
 // max(dot(shaded, axis), 0) x the share of its disk seen (lt2_sun_direction samples the disk as the old pass's
@@ -72,13 +73,14 @@ struct Lt2LightMore
 // owner, is lit by it and shadows it, a vehicle's legs about its glowing ring shadow it. Its rays end at its middle)
 #define LT2_LIGHT_FLAG_INSTANCES 1024u
 
-// (xgpu_vulkan_lt2_lights_grid.h's)
-#define LT2_LIGHT_ROW_CHANGING 8u
-#define LT2_LIGHT_ROW_STILL 264u
+// (xgpu_vulkan_lt2_lights_grid.h's: the still lights' rows after the suns', the changing lights' after them, as many
+// as there are; a cell's entry one texel; the cells' lists in lane D's third buffer, a word a light)
+#define LT2_LIGHT_ROW_STILL 8u
+#define LT2_LIGHT_ROW_CHANGING 520u
 #define LT2_CELL 4.0
-#define LT2_CELL_CAP 56u
-#define LT2_GRID_WIDTH 256
+#define LT2_GRID_WIDTH 64
 #define LT2_COOKIE_ROW 2048
+#define LT2_LISTS_BUFFER (LT2_BUFFER_OWN_LIGHTS + 2)
 #define LT2_COOKIE_SIZE 80
 
 // (the hit set's gel cubes, xgpu_vulkan_rt_gels' entries: lt/e1.frag's gels)
@@ -178,21 +180,17 @@ uvec2 lt2_lights_at(vec3 p)
     ivec3 c = clamp(ivec3(floor(p / LT2_CELL)), ivec3(-1023, -1023, -511), ivec3(1022, 1022, 510));
     uint key = uint(c.x + 1024) | uint(c.y + 1024) << 11 | uint(c.z + 512) << 22;
     ivec3 m = c & ivec3(63, 63, 31);
-    ivec2 texel = ivec2(m.x * 4, m.z * 64 + m.y);
-    uvec4 head = texelFetch(lt2_uint[LT2_IMAGE_OWN_LIGHTS], texel, 0);
+    uvec4 head = texelFetch(lt2_uint[LT2_IMAGE_OWN_LIGHTS], ivec2(m.x, m.z * 64 + m.y), 0);
     if (head.x != key)
         return uvec2(0u);
-    // (the list's bytes from the entry's ninth)
-    return uvec2(uint(texel.y * LT2_GRID_WIDTH + texel.x) * 16u + 8u, min(head.y, LT2_CELL_CAP));
+    // (the list's first word in the lists' buffer, its count)
+    return uvec2(head.z, head.y);
 }
 
 // the list's index-th light's row in the lights' image (an index of lt2_lights_at's range)
 uint lt2_light_row(uint index)
 {
-    int t = int(index >> 4);
-    uvec4 words = texelFetch(lt2_uint[LT2_IMAGE_OWN_LIGHTS], ivec2(t & (LT2_GRID_WIDTH - 1), t / LT2_GRID_WIDTH), 0);
-    uint word = words[(index >> 2) & 3u];
-    return LT2_LIGHT_ROW_CHANGING + ((word >> ((index & 3u) * 8u)) & 255u);
+    return LT2_LIGHT_ROW_CHANGING + lt2_buffers[LT2_LISTS_BUFFER].words[index];
 }
 
 // the list's index-th light (an index of lt2_lights_at's range)
