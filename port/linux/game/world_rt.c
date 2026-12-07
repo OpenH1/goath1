@@ -1445,8 +1445,8 @@ static unsigned long world_rt_fragment_mesh(struct world_rt_source_vertex const 
 	mesh.triangle_materials[0] = 0;
 	mesh.materials[0] = *material;
 	mesh.materials[0].flags |= WORLD_RT_MATERIAL_TWO_SIDED;
-	mesh.materials[0].maps[WORLD_RT_MAP_LIGHTMAP].bitmap = NONE;
-	mesh.materials[0].maps[WORLD_RT_MAP_LIGHTMAP].index = NONE;
+	mesh.materials[0].maps[WORLD_RT_MAP_LIGHTMAP].bitmap = -1;
+	mesh.materials[0].maps[WORLD_RT_MAP_LIGHTMAP].index = -1;
 	/* (glass: past the opaque ones, a candidate every ray passes tinted) */
 	mesh.opaque_count = (material->flags & WORLD_RT_MATERIAL_TRANSPARENT) ? 0 : 1;
 	size = world_rt_blob(&mesh);
@@ -1729,7 +1729,7 @@ int world_rt_particle_traced(long definition_index, long object_index)
 {
 	short bsp_index = world_rt.bsp_index;
 
-	return object_index == NONE && lt_lights_pass_on() && bsp_index >= 0 && bsp_index < WORLD_RT_BSPS &&
+	return object_index == -1 && lt_lights_pass_on() && bsp_index >= 0 && bsp_index < WORLD_RT_BSPS &&
 		world_rt.structure == world_rt.bsps[bsp_index].render && world_rt.bsps[bsp_index].pane_count > 0 &&
 		world_rt_source_shard_particle(definition_index);
 }
