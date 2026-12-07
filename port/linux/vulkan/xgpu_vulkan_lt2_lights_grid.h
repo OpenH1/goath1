@@ -223,7 +223,7 @@ struct lt2_lights_input
 	left out (HALO_LT2_EFFECT_GLOWS=0: checking) */
 	int effect_glows_off;
 	/* (checking: HALO_LT2_LIGHTS_COPIES) each changing light made this many
-	lights at its place (a hair apart), each with its share of its power:
+	lights at its place (a hair apart), each with its share of its light:
 	the same light in all, from many more lights than a frame has (0 or 1:
 	none) */
 	int copies;

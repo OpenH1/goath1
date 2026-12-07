@@ -1485,15 +1485,20 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 	}
 	count += lights->lamps_taken;
 	count += lt2_list_only(input, frame + count);
-	/* (checking: each light as copies lights, its power shared) */
+	/* (checking: each light as copies lights, its light shared: a light
+	drawn in the game's gamma (texel 7's z, its classic scale) as the game
+	shares a light among its markers, dynamic_lights_share's, its power by
+	copies^2.2, the copies' colours adding to its own; another's power by
+	copies) */
 	if (input->copies > 1)
 	{
 		int copy, made = count, axis2;
+		float linear = 1.0f / (float)input->copies, gamma = powf((float)input->copies, -2.2f);
 
 		for (index = 0; index < made; index++)
 		{
 			for (axis2 = 0; axis2 < 3; axis2++)
-				frame[index].t[1][axis2] /= (float)input->copies;
+				frame[index].t[1][axis2] *= frame[index].t[7][2] > 0.0f ? gamma : linear;
 			for (copy = 1; copy < input->copies; copy++)
 			{
 				struct lt2_frame_light *light = &frame[count++];

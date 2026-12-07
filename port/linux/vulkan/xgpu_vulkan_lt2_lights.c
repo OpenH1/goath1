@@ -88,8 +88,9 @@ and the peaks since the map's start (lights, the longest list, the lists'
 words, the glowing instances); with the glows on, how many were read and
 taken and the strongest's power and reach. HALO_LT2_LIGHTS_COPIES=N
 (checking): each changing light made N lights at its place, each with its
-N-th of its power: the same picture from N times the lights (none may be
-lost: the stress check of no caps).
+share of its light (in the game's gamma where it is drawn so, as the game
+shares a light among its markers): the same picture from N times the
+lights (none may be lost: the stress check of no caps).
 */
 
 #include "xgpu_vulkan_lt2.h"
