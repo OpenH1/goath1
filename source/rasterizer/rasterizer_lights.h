@@ -30,6 +30,8 @@ struct rasterizer_lights
 
 void rasterizer_lights_begin_for_new_frame(
 	void);
+/* port: the window's room for lights (rasterizer_lights.c: HALO_LIGHTS_WINDOW) */
+long rasterizer_lights_port_window(void);
 long rasterizer_light_submit(
 	struct rasterizer_light_submit_parameters const *parameters);
 void rasterizer_lens_flare_submit(

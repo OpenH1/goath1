@@ -130,8 +130,7 @@ static struct
 	unsigned char *baked;
 	struct halo_dynamic_light *lights;
 	/* a light past the window's room: as the game would have drawn it
-	(dynamic_lights_beyond), from MAXIMUM_LIGHTS_PER_WINDOW, beyond_count
-	of them */
+	(dynamic_lights_beyond), from the window's room, beyond_count of them */
 	struct rasterizer_light_submit_parameters *drawn;
 	long beyond_count;
 	unsigned long frame;
@@ -1086,16 +1085,16 @@ long dynamic_lights_bounce(struct halo_dynamic_light *lights, long count);
 /* a light the window had no room for (rasterizer_light_submit's NONE, its
 MAXIMUM_LIGHTS_PER_WINDOW drawn), as the game would have drawn it: with the
 ray-traced lighting's pass on, kept past the window for its list, its index
-there (from MAXIMUM_LIGHTS_PER_WINDOW: dynamic_lights_note and the rest
+there (from the window's room, rasterizer_lights_port_window's: dynamic_lights_note and the rest
 take it as a rasterizer light's), else NONE. Classic's window is left as
 it is: its lights, masks and set are the first 128 alone */
 long dynamic_lights_beyond(
 	struct rasterizer_light_submit_parameters const *parameters)
 {
-	long index = MAXIMUM_LIGHTS_PER_WINDOW + dynamic_lights.beyond_count;
+	long index = rasterizer_lights_port_window() + dynamic_lights.beyond_count;
 
 	/* (a light the window refused for its numbers, not its room: none) */
-	if (!lt_lights_pass_on() || rasterizer_lights.light_count < MAXIMUM_LIGHTS_PER_WINDOW ||
+	if (!lt_lights_pass_on() || rasterizer_lights.light_count < rasterizer_lights_port_window() ||
 		!valid_real(parameters->radius) || !valid_real(parameters->position.x) ||
 		!valid_real(parameters->position.y) || !valid_real(parameters->position.z) ||
 		!valid_real(parameters->forward.i) || !valid_real(parameters->forward.j) ||
@@ -1126,7 +1125,8 @@ struct rasterizer_light_submit_parameters const *dynamic_lights_drawn_parameters
 {
 	if (index >= 0 && index < MIN(rasterizer_lights.light_count, MAXIMUM_LIGHTS_PER_WINDOW))
 		return &rasterizer_lights.lights[index];
-	if (index >= MAXIMUM_LIGHTS_PER_WINDOW && index < MAXIMUM_LIGHTS_PER_WINDOW + dynamic_lights.beyond_count)
+	if (index >= rasterizer_lights_port_window() &&
+		index < rasterizer_lights_port_window() + dynamic_lights.beyond_count)
 		return &dynamic_lights.drawn[index];
 	return NULL;
 }
@@ -1142,7 +1142,7 @@ void dynamic_lights_submit(
 	long count = MIN(rasterizer_lights.light_count, MAXIMUM_LIGHTS_PER_WINDOW);
 	/* (the game's lights: the window's and those past it, which follow it,
 	the window being full where there are any) */
-	long game_count = count + (count == MAXIMUM_LIGHTS_PER_WINDOW ? dynamic_lights.beyond_count : 0);
+	long game_count = count + (count == rasterizer_lights_port_window() ? dynamic_lights.beyond_count : 0);
 	long total, classic;
 	real_vector3d right;
 	float camera[3], right_axis[3], up_axis[3];
