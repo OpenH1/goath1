@@ -23,9 +23,10 @@
 #                     self-illuminated shader with no radiosity power lights
 #                     at its drawn radiance times its BSP's lamp ratio,
 #                     xgpu_vulkan_lt2_bake.c's lt2_bake_glows; 0 none)
-#   glow_light        0 or more: an object's glow's light over what it
-#                     draws (lane D's and the bake's still objects'; 1 when
-#                     left out: a lamp's is 48), emission_scale on top
+#   glow_light        0 or more: a glow's light over what it draws (an
+#                     object's, lane D's and the bake's still objects', and
+#                     a self-lit structure surface's; 1 when left out: a
+#                     lamp's is 48), emission_scale on top
 #   reason            a string: why the entry is there (read past)
 #
 # For example:
@@ -44,10 +45,12 @@
 # source on, the rest left dark with their reason.
 
 ["levels/b40/shaders/b40_shaftenergy"]
+glow_light = 48
 emission_scale = 1.0
 reason = "b40/c40 BSP 3's energy shaft is a light source, drawn bright; the level gave it no power"
 
 ["levels/b40/shaders/b40_tubeenergy"]
+glow_light = 48
 emission_scale = 2.0
 reason = "b40/c40's energy columns: two thin additive shells draw a small share of the light such a column throws; more washed b40's Covenant room"
 
@@ -85,20 +88,129 @@ reason = "d20's coolant sheen: a see-through effect, not a light"
 
 
 ["levels/c10/shaders/c10light 25paleblue"]
+glow_light = 48
 emission_scale = 0.3
 reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
 
 ["levels/c10/shaders/c10light 50paleblue"]
+glow_light = 48
 emission_scale = 0.3
 reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
 
 ["levels/c10/shaders/c10light 100paleblue"]
+glow_light = 48
 emission_scale = 0.3
 reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
 
 ["levels/c10/shaders/c10light 150paleblue"]
+glow_light = 48
 emission_scale = 0.3
 reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
+
+# ---------- the structure's light fixtures (glow_light: lt2_bake_glows_decide).
+# A self-lit structure surface gives off what it draws, x1, as an object's
+# glow does: panels, screens, signs, hot metal. One that is a lamp (a light
+# fixture, clipped white or near it on screen) lights at the lamps' x48.
+
+["levels/a10/shaders/flourescent"]
+glow_light = 48
+reason = "a10's fluorescent tubes: light sources, at the lamps' x48"
+
+["levels/a30/shaders/a30light bright overhead"]
+glow_light = 48
+reason = "a30's light fixtures and indicators: light sources, at the lamps' x48"
+
+["levels/a30/shaders/a30light bright white"]
+glow_light = 48
+reason = "a30's light fixtures and indicators: light sources, at the lamps' x48"
+
+["levels/a30/shaders/a30light dim blue"]
+glow_light = 48
+reason = "a30's light fixtures and indicators: light sources, at the lamps' x48"
+
+["levels/a30/shaders/a30light dim white"]
+glow_light = 48
+reason = "a30's light fixtures and indicators: light sources, at the lamps' x48"
+
+["levels/a30/shaders/a30lightbrighter"]
+glow_light = 48
+reason = "a30's light fixtures and indicators: light sources, at the lamps' x48"
+
+["levels/a30/shaders/light large bright"]
+glow_light = 48
+reason = "a30's light fixtures and indicators: light sources, at the lamps' x48"
+
+["levels/a30/shaders/light large thin dim"]
+glow_light = 48
+reason = "a30's light fixtures and indicators: light sources, at the lamps' x48"
+
+["levels/b30/shaders/light bright overhead"]
+glow_light = 48
+reason = "b30's light fixtures: light sources, at the lamps' x48"
+
+["levels/b30/shaders/light bright white"]
+glow_light = 48
+reason = "b30's light fixtures: light sources, at the lamps' x48"
+
+["levels/b30/shaders/light dim blue"]
+glow_light = 48
+reason = "b30's light fixtures: light sources, at the lamps' x48"
+
+["levels/b30/shaders/light dim white"]
+glow_light = 48
+reason = "b30's light fixtures: light sources, at the lamps' x48"
+
+["levels/b30/shaders/light pin bright"]
+glow_light = 48
+reason = "b30's light fixtures: light sources, at the lamps' x48"
+
+["levels/b40/shaders/b40_light_25green"]
+glow_light = 48
+reason = "b40's light fixtures: light sources, at the lamps' x48"
+
+["levels/b40/shaders/b40_light_25orange"]
+glow_light = 48
+reason = "b40's light fixtures: light sources, at the lamps' x48"
+
+["levels/b40/shaders/b40_light_50orange_flare"]
+glow_light = 48
+reason = "b40's light fixtures: light sources, at the lamps' x48"
+
+["levels/b40/shaders/b40_light_yellow"]
+glow_light = 48
+reason = "b40's light fixtures: light sources, at the lamps' x48"
+
+["levels/c10/shaders/c10light 100blue"]
+glow_light = 48
+reason = "c10's Covenant light fixtures: light sources, at the lamps' x48"
+
+["levels/c10/shaders/c10light bright overhead"]
+glow_light = 48
+reason = "c10's Covenant light fixtures: light sources, at the lamps' x48"
+
+["levels/c10/shaders/c10light bright white"]
+glow_light = 48
+reason = "c10's Covenant light fixtures: light sources, at the lamps' x48"
+
+["levels/c10/shaders/c10light dim white"]
+glow_light = 48
+reason = "c10's Covenant light fixtures: light sources, at the lamps' x48"
+
+["levels/c10/shaders/c10light pin bright"]
+glow_light = 48
+reason = "c10's Covenant light fixtures: light sources, at the lamps' x48"
+
+["levels/test/chillout/shaders/chillout pin light"]
+glow_light = 48
+reason = "Chillout's light fixtures: light sources, at the lamps' x48"
+
+["levels/test/chillout/shaders/chillout yellow light"]
+glow_light = 48
+reason = "Chillout's light fixtures: light sources, at the lamps' x48"
+
+["levels/b30/devices/interior tech objects/holo control/shaders/holo control"]
+glow_light = 48
+reason = "b30's hologram displays are their dark room's light: at x1 they lit nothing past their own face"
 
 # ---------- the objects' glows' light (glow_light: lane D's moving glows and
 # the bake's still objects'; xgpu_vulkan_lt2_materials.c's
