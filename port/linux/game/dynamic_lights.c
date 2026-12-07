@@ -127,7 +127,7 @@ static struct
 	long *objects;
 	/* a glow standing in for what the lightmap lights (light_sources.c's
 	baked: no shadow) */
-	unsigned char *baked;
+	boolean *baked;
 	struct halo_dynamic_light *lights;
 	/* a light past the window's room: as the game would have drawn it
 	(dynamic_lights_beyond), from the window's room, beyond_count of them */
