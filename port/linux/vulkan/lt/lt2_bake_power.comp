@@ -8,8 +8,12 @@
 // ratio it would only take the lightmap's texel's level. Every other lamp's light stays in the rest, at each texel's own ratio, as before. The share is drawn
 // by the bake's own lamp sampler (lt2_bake_lamps_near_which: RIS half by power, half from the texel's triangle's near
 // lamps, one shadow ray), each sample's light over the
-// texel's samples' light, and kept in layer 4's w as two halves (lt/lt2_still.glsl): x the glows' share, y the
-// others'. With the Remaster's terms off the bake holds no glow, so x is 0.
+// texel's samples' light, and kept in layer 4's w as two halves (lt/lt2_still.glsl): x the glows' share, y the share
+// of it the lightmap holds (each glow's light by its mark: the lamp it took the place of lit the lightmap, so the
+// anchor's ratio counts that much of the glows' light as the lightmap's, not the rest's: b40's Covenant room, its
+// strips' and column's lamps left out of the rest, had their light in the lightmap spread over the rest by the
+// ratio, its shadows lifted to a flat teal, and the glows' light on top). With the Remaster's terms off the bake
+// holds no glow, so both are 0.
 // own.work: x the first texel, y the texels, z 0, w 3.
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -23,12 +27,13 @@ layout(local_size_x = 64) in;
 // the lamp samples a texel takes for its share
 #define LT2_POWER_SAMPLES 16
 
-// a glow lamp (its words' word 11's bit: xgpu_vulkan_lt2_bake.c's LT2_BAKE_LAMP_GLOW)
-#define LT2_POWER_GLOW 0x40000000u
-
-bool lt2_power_glow(uint lamp)
+// a glow lamp's mark (its words' word 11, xgpu_vulkan_lt2_bake.c's lt2_bake_lamps_make: 0 not a glow, else a float, 1
+// plus the share of its light the lightmap holds, the lamp's it took the place of)
+float lt2_power_glow(uint lamp)
 {
-    return (lt2_bake_word(LT2_BAKE_LAMPS_AT + lamp * 16u + 11u) & LT2_POWER_GLOW) != 0u;
+    uint word = lt2_bake_word(LT2_BAKE_LAMPS_AT + lamp * 16u + 11u);
+    float mark = uintBitsToFloat(word);
+    return word != 0u && mark >= 1.0 && mark <= 2.0 ? mark : 0.0;
 }
 
 void main()
@@ -68,7 +73,7 @@ void main()
     float wide = max(max(distance(corner[0], corner[1]), distance(corner[1], corner[2])),
         distance(corner[2], corner[0])) / float(r);
     vec3 origin = p + flat_n * lt2_bake_lift(p);
-    float lit = 0.0, glows = 0.0;
+    float lit = 0.0, glows = 0.0, held = 0.0;
     for (int m = 0; m < LT2_POWER_SAMPLES; m++)
     {
         vec3 toward;
@@ -77,10 +82,13 @@ void main()
             which));
         if (which == LT2_BAKE_NO_LAMP || !(c > 0.0) || isinf(c))
             continue;
+        float mark = lt2_power_glow(which);
         lit += c;
-        glows += lt2_power_glow(which) ? c : 0.0;
+        glows += mark > 0.0 ? c : 0.0;
+        held += mark > 0.0 ? c * (mark - 1.0) : 0.0;
     }
-    // (the halves: the glows' share and the others', each over all; none of its samples lit: none apart)
-    vec2 share = lit > 0.0 ? vec2(glows, lit - glows) / lit : vec2(0.0, 1.0);
+    // (the halves: the glows' share, and the share of the lamps' light the lightmap holds of theirs (the lamps they
+    // took the place of: their light by its ratio), each over all; none of its samples lit: none apart)
+    vec2 share = lit > 0.0 ? vec2(glows, held) / lit : vec2(0.0);
     lt2_buffers[LT2_BUFFER_OWN_STILL].words[t * LT2_BAKE_TEXEL_WORDS + 19u] = packHalf2x16(share);
 }

@@ -128,13 +128,16 @@ struct Lt2Still
     vec3 moment;
     // the lamps apart's share of the lamps' light (lt/lt2_bake_power.comp's first half: 0 none)
     float shown;
+    // the share of the lamps' light the lightmap holds of the lamps apart's (the lamps they took the place of, by
+    // their marks: lt/lt2_bake_power.comp's second half), which the anchor's ratio counts as the lightmap's
+    float held;
 };
 
 bool lt2_bake_read(uint triangle, vec2 bary, bool bounce, out Lt2Still s)
 {
     s.lamps = s.direction = s.gather = s.moment = vec3(0.0);
     s.seen = vec4(0.0);
-    s.shown = 0.0;
+    s.shown = s.held = 0.0;
     uint table_at = table.words[LT2_BAKE_HEADER];
     if (table_at == 0u || triangle >= table.words[LT2_BAKE_HEADER + 2u])
         return false;
@@ -142,7 +145,7 @@ bool lt2_bake_read(uint triangle, vec2 bary, bool bounce, out Lt2Still s)
     vec3 w;
     if (!lt2_bake_corners(table.words[table_at + triangle], bary, at, w))
         return false;
-    float weights = 0.0, gathered = 0.0, apart = 0.0;
+    float weights = 0.0, gathered = 0.0, apart = 0.0, held = 0.0;
     for (int k = 0; k < 3; k++)
     {
         if (!(w[k] > 0.0) || !lt2_bake_held(at[k]))
@@ -156,8 +159,10 @@ bool lt2_bake_read(uint triangle, vec2 bary, bool bounce, out Lt2Still s)
         s.direction += w[k] * q1.xyz / q0.w;
         s.seen += w[k] * lt2_bake_quad(at[k], 2u) / q0.w;
         // (the lamps apart's share at the texel, layer 4's w's bits: none yet 0)
-        float share = unpackHalf2x16(lt2_buffers[LT2_BUFFER_OWN_STILL].words[at[k] * LT2_BAKE_TEXEL_WORDS + 19u]).x;
-        apart += w[k] * (share >= 0.0 && share <= 1.0 ? share : 0.0);
+        vec2 share = unpackHalf2x16(lt2_buffers[LT2_BUFFER_OWN_STILL].words[at[k] * LT2_BAKE_TEXEL_WORDS + 19u]);
+        bool good = share.x >= 0.0 && share.x <= 1.0 && share.y >= 0.0 && share.y <= share.x;
+        apart += w[k] * (good ? share.x : 0.0);
+        held += w[k] * (good ? share.y : 0.0);
         weights += w[k];
         if (bounce && frozen.w > 0.0)
         {
@@ -177,6 +182,7 @@ bool lt2_bake_read(uint triangle, vec2 bary, bool bounce, out Lt2Still s)
     s.direction /= weights;
     s.seen /= weights;
     s.shown = apart / weights;
+    s.held = held / weights;
     if (gathered > 0.0)
     {
         s.gather /= gathered;
@@ -759,7 +765,8 @@ float lt2_still_incident(uint mesh, uint triangle, vec3 bary, vec3 shaded)
 
 // the bake's still light at a point of a triangle for a receiver of normal n, its luminance, E / pi, in three parts: x
 // its lamps', every bounce and the fills' direct light, y the narrow suns' direct light, by their baked visibility, z
-// the seen lamps' alone (in x too: lt2_still_shaded's lamps by the seen ones' share): the anchor's low-pass's measure;
+// the lamps apart's alone less the share the lightmap holds of them (in x too: lt2_still_shaded's lamps by the apart
+// ones' share less the held, lt2_bake_read's): the anchor's low-pass's measure;
 // false none
 bool lt2_still_flat_at(uint triangle, vec2 bary, vec3 n, out vec3 light)
 {
@@ -770,7 +777,7 @@ bool lt2_still_flat_at(uint triangle, vec2 bary, vec3 n, out vec3 light)
         return false;
     light = vec3(dot(e + lt2_still_sun_part(s.seen, n, n, false), vec3(0.2126, 0.7152, 0.0722)),
         dot(lt2_still_sun_part(s.seen, n, n, true), vec3(0.2126, 0.7152, 0.0722)),
-        s.shown * dot(lamps, vec3(0.2126, 0.7152, 0.0722)));
+        (s.shown - s.held) * dot(lamps, vec3(0.2126, 0.7152, 0.0722)));
     return !any(isnan(light)) && !any(isinf(light));
 }
 

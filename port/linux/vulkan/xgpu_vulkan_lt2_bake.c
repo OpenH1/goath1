@@ -227,11 +227,11 @@ static uint32_t lt2_bake_alpha_texels(uint32_t texels)
 }
 /* the texels a frame of lt/lt2_bake_power.comp's pass over the texels takes */
 #define LT2_BAKE_POWER_SLICE (1u << 17)
-/* (a lamp's word 11's bit: a glow, a self-lit structure surface lit at
-what it draws, scene-referred (lt2_bake_glows), more than any light the
-lightmap tool gave it; apart from the anchor, lt/lt2_still.glsl's "the
-lamps apart") */
-#define LT2_BAKE_LAMP_GLOW 0x40000000u
+/* (a glow's lamp, a self-lit structure surface lit at what it draws,
+scene-referred (lt2_bake_glows), more than any light the lightmap tool gave
+it, is apart from the anchor (lt/lt2_still.glsl's "the lamps apart"): its
+word 11 a float, 1 plus the share of its light the lightmap holds, its
+lamp's that it took the place of; 0 not a glow) */
 /* a glow's light: what it draws (linear) times this, scene-referred, so a
 glow is as bright a light in every BSP, whatever lamps it has. Chosen by
 eye on b40's BSP 3 and 8 (2026-12-06: 48, the median of the campaign BSPs'
@@ -536,6 +536,10 @@ LT2_BAKE_GLOW_EMISSION x its emission_scale), whether it is lit (it
 outshines its lamp's), and the file lamps a glow outshines */
 static float glow_light[LT2_BAKE_GLOWS_MOST][3];
 static unsigned char glow_lit[LT2_BAKE_GLOWS_MOST];
+/* each lit glow's lamp it takes the place of, its light over the glow's (luminance; 0 none): the lightmap holds that
+lamp's light, so the anchor's ratio counts the glow's light so scaled as the lightmap's (lt/lt2_bake_power.comp) */
+static float glow_replaced[LT2_BAKE_GLOWS_MOST];
+static float lamp_replaced[LT2_BAKE_GLOWS_MOST * 2];
 static unsigned char emitter_outshone[XGPU_VULKAN_LT_EMITTERS_MAXIMUM];
 /* the still set a whole bake began with (what its file keeps), and the one
 a file read was baked with */
@@ -1288,6 +1292,7 @@ static void lt2_bake_glows_decide(const struct xgpu_vulkan_lt_emitter *emitters,
 				glow_light[index][k] = colour[k] * (light / lamp);
 		}
 		glow_lit[index] = 1;
+		glow_replaced[index] = lamp > 0.0f ? lamp / light : 0.0f;
 		lit++;
 		power += (double)light * g[7];
 		if (index < bake.glow_senv && g[15] > 0.0f)
@@ -1456,10 +1461,12 @@ static void lt2_bake_lamps_make(void)
 	Remaster's terms off, so that its bake holds no light of theirs, their
 	bounce neither) */
 	glows_from = bake.lamp_count;
+	memset(lamp_replaced, 0, sizeof(lamp_replaced));
 	for (index = 0; bake.remaster && bake.glows_measured && index < bake.glow_count; index++)
 		if (glow_lit[index])
 		{
-			(void)lt2_bake_triangle(glow_list[index], glow_list[index] + 4, glow_list[index] + 8, glow_light[index]);
+			if (lt2_bake_triangle(glow_list[index], glow_list[index] + 4, glow_list[index] + 8, glow_light[index]))
+				lamp_replaced[bake.lamp_count - 1u - glows_from] = glow_replaced[index];
 			lt2_bake_glow_fixture(glow_list[index], glow_light[index]);
 		}
 	marks[1] = bake.lamp_count;
@@ -1488,8 +1495,13 @@ static void lt2_bake_lamps_make(void)
 	bake.lamp_used = LT2_BAKE_LAMPS_AT + bake.lamp_count * 18u;
 	lt2_bake_hash_start(bake.lights);
 	lt2_bake_hash(bake.lights, lamp_words, sizeof(uint32_t) * bake.lamp_used);
+	/* (word 11 1 plus the share of its light the lightmap holds: a fixture's none) */
 	for (lamp = glows_from; lamp < marks[1]; lamp++)
-		lamp_words[LT2_BAKE_LAMPS_AT + lamp * 16u + 11u] = LT2_BAKE_LAMP_GLOW;
+	{
+		float mark = 1.0f + lamp_replaced[lamp - glows_from];
+
+		memcpy(&lamp_words[LT2_BAKE_LAMPS_AT + lamp * 16u + 11u], &mark, sizeof(mark));
+	}
 	bake.lamps_uploaded = 0;
 }
 
