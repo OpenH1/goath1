@@ -253,6 +253,7 @@ back onto what it is mounted on, and from how far off it, world units */
 #define LT2_BAKE_SKY_MOST 8u
 #define LT2_BAKE_LAMPS_AT (LT2_BAKE_SKY_AT + LT2_BAKE_SKY_MOST * 8u)
 #define LT2_BAKE_LAMP_TRIANGLE 0u
+#define LT2_BAKE_LAMP_FIXTURE 1u
 #define LT2_BAKE_LAMP_STILL 3u
 #define LT2_BAKE_ROW_GROUPS 16384u
 #define LT2_BAKE_FROM_LIST 1u
@@ -1306,7 +1307,7 @@ static void lt2_bake_glows_decide(const struct xgpu_vulkan_lt_emitter *emitters,
 		/* (the lit glows' shaders that give the most light: each one's light x
 		area and its colour, the light's shares in red, green and blue) */
 		static uint32_t shader[LT2_BAKE_GLOWS_MOST];
-		static double sum[LT2_BAKE_GLOWS_MOST][3];
+		static double sum[LT2_BAKE_GLOWS_MOST][7];
 		int shaders = 0, best, shown;
 
 		for (index = 0; index < bake.glow_count; index++)
@@ -1321,17 +1322,23 @@ static void lt2_bake_glows_decide(const struct xgpu_vulkan_lt_emitter *emitters,
 			if (k == shaders)
 			{
 				shader[shaders] = material;
-				sum[shaders][0] = sum[shaders][1] = sum[shaders][2] = 0.0;
+				memset(sum[shaders], 0, sizeof(sum[shaders]));
 				shaders++;
 			}
 			for (best = 0; best < 3; best++)
+			{
 				sum[k][best] += (double)glow_light[index][best] * glow_list[index][7];
+				/* (its place: its triangles' middles weighted by their area) */
+				sum[k][3 + best] += (double)(glow_list[index][best] + (glow_list[index][4 + best] +
+					glow_list[index][8 + best]) / 3.0f) * glow_list[index][7];
+			}
+			sum[k][6] += glow_list[index][7];
 		}
 		for (shown = 0; shown < 8 && shown < shaders; shown++)
 		{
 			double most = -1.0, total;
 			uint32_t keep_shader;
-			double keep[3];
+			double keep[7];
 
 			best = shown;
 			for (k = shown; k < shaders; k++)
@@ -1347,9 +1354,12 @@ static void lt2_bake_glows_decide(const struct xgpu_vulkan_lt_emitter *emitters,
 			shader[best] = keep_shader;
 			memcpy(sum[best], keep, sizeof(keep));
 			total = sum[shown][0] + sum[shown][1] + sum[shown][2];
-			host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: lit %s: luminance x area %.4g, colour %.2f %.2f %.2f",
-				xgpu_vulkan_lt2_material_name(shader[shown]), most, total > 0.0 ? sum[shown][0] / total : 0.0,
-				total > 0.0 ? sum[shown][1] / total : 0.0, total > 0.0 ? sum[shown][2] / total : 0.0);
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: lit %s: luminance x area %.4g, colour %.2f %.2f %.2f, "
+				"area %.3g about %.1f %.1f %.1f", xgpu_vulkan_lt2_material_name(shader[shown]), most,
+				total > 0.0 ? sum[shown][0] / total : 0.0, total > 0.0 ? sum[shown][1] / total : 0.0,
+				total > 0.0 ? sum[shown][2] / total : 0.0, sum[shown][6], sum[shown][6] > 0.0 ? sum[shown][3] /
+				sum[shown][6] : 0.0, sum[shown][6] > 0.0 ? sum[shown][4] / sum[shown][6] : 0.0, sum[shown][6] > 0.0 ?
+				sum[shown][5] / sum[shown][6] : 0.0);
 		}
 	}
 }
@@ -1379,8 +1389,9 @@ static void lt2_bake_glow_fixture(const float g[16], const float light[3])
 		c0[k] = g[k] + n[k] / length * bake.glow_lift;
 		back[k] = light[k] * bake.glow_back;
 	}
-	/* (its edges swapped: lit toward its mount) */
-	(void)lt2_bake_triangle(c0, g + 8, g + 4, back);
+	/* (its edges swapped: lit toward its mount; about the glow alone, lt/lt2_bake.glsl's LT2_BAKE_LAMP_FIXTURE) */
+	if (lt2_bake_triangle(c0, g + 8, g + 4, back))
+		lamp_words[LT2_BAKE_LAMPS_AT + (bake.lamp_count - 1u) * 16u + 3u] = LT2_BAKE_LAMP_FIXTURE;
 }
 
 /* the lamps' words made again from what they come from, their hash; then
