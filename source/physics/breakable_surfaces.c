@@ -26,6 +26,7 @@ BREAKABLE_SURFACES.C
 #include "sound/game_sound.h"
 #include "structures/structure_bsp_definitions.h"
 #include "tag_files/tag_groups.h"
+#include "tag_files/tag_files.h"
 #include "network_coop.h" /* port: port/linux/game/network_coop.c */
 
 #include <stdlib.h>
@@ -357,6 +358,47 @@ boolean breakable_surface_port_command(
 
 	while (*expression == ' ' || *expression == '\t' || *expression == '(')
 		expression++;
+	/* port: breakable_surface_list: the loaded bsp's breakable surfaces
+	logged, each its middle, its radius and the shaders of its materials
+	(their surfaces' count): which glass a level has, and where */
+	if (!strncmp(expression, "breakable_surface_list", 22) &&
+		(!expression[22] || expression[22] == ' ' || expression[22] == ')'))
+	{
+		short bsp_surface;
+
+		structure_bsp = global_structure_bsp_get();
+		if (!structure_bsp)
+			return TRUE;
+		platform_log("breakable_surface_list: bsp %d, %ld breakable surfaces", (int)global_structure_bsp_index_get(),
+			structure_bsp->breakable_surfaces.count);
+		for (bsp_surface = 0; bsp_surface < structure_bsp->breakable_surfaces.count; bsp_surface++)
+		{
+			struct structure_breakable_surface const *surface = TAG_BLOCK_GET_ELEMENT(&structure_bsp->breakable_surfaces,
+				bsp_surface, struct structure_breakable_surface);
+			long lightmap_index, material_index;
+
+			platform_log("breakable_surface_list: bsp %d surface %d at %.2f %.2f %.2f radius %.2f",
+				(int)global_structure_bsp_index_get(), (int)bsp_surface, surface->centroid.x, surface->centroid.y,
+				surface->centroid.z, surface->bounding_radius);
+			for (lightmap_index = 0; lightmap_index < structure_bsp->lightmaps.count; lightmap_index++)
+			{
+				struct structure_lightmap const *lightmap = TAG_BLOCK_GET_ELEMENT(&structure_bsp->lightmaps,
+					lightmap_index, struct structure_lightmap);
+
+				for (material_index = 0; material_index < lightmap->materials.count; material_index++)
+				{
+					struct structure_material const *material = TAG_BLOCK_GET_ELEMENT(&lightmap->materials,
+						material_index, struct structure_material);
+
+					if (material->breakable_surface_index == bsp_surface)
+						platform_log("breakable_surface_list:   material %s, %ld surfaces",
+							material->shader.index != NONE ? tag_get_name(material->shader.index) : "(none)",
+							material->surface_count);
+				}
+			}
+		}
+		return TRUE;
+	}
 	if (strncmp(expression, word, sizeof(word) - 1) ||
 		(expression[sizeof(word) - 1] && expression[sizeof(word) - 1] != ' ' && expression[sizeof(word) - 1] != ')'))
 		return FALSE;
