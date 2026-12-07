@@ -103,7 +103,8 @@ reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant
 # A soldier's energy shield and armor lights are no lamp: they light at what
 # they draw (1/48 of x48). At x48 each Jackal's shield lit 15 world units
 # about it and a50's night 1.8 times Classic's, teal and purple. Weapons,
-# vehicles and devices (a needler's crystals, the Shade) keep x48.
+# vehicles and devices (a needler's crystals) keep x48; a Shade's ring
+# lights at what it draws too (its shots are the effect glows').
 
 ["characters/jackal/shaders/jackal shield"]
 emission_scale = 0.0208
@@ -120,6 +121,10 @@ reason = "an Elite's armor lights are no lamp: they light at what they draw, as 
 ["characters/grunt/shaders/grunt inset lights"]
 emission_scale = 0.0208
 reason = "a Grunt's armor lights are no lamp: they light at what they draw, as a Jackal's shield"
+
+["vehicles/c gun turret/shaders/beam tendril"]
+emission_scale = 0.0208
+reason = "a Shade's ring is a coil's glow, not a lamp: at x48 an empty Shade's ring, hidden under its pod, lit a50's whole clearing teal over the moon; its shots still light"
 
 # ---------- Reflections (lane H): surfaces whose reflection is the real material's
 # (reflectance: F0, the share reflected head-on, Schlick's Fresnel toward 1 at grazing angles; the reflection is then
