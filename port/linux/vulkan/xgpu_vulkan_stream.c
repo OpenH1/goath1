@@ -4699,6 +4699,30 @@ mirror rays traced into the light its reflection reads, by lt2
 began). A map prepared: its layer's variant made with the rest. Where the
 rays cannot be traced, the light cleared: never another draw's rays, never
 a cube map in the rays' place */
+/* the window's colour's storage copy (traced.screen: its format and size),
+made again where it is another; NULL where this device has none */
+static struct xgpu_vulkan_image *traced_screen(const struct xgpu_vulkan_image_description *size)
+{
+	if (!traced.screen || xgpu_vulkan_image_description(traced.screen)->width != size->width ||
+		xgpu_vulkan_image_description(traced.screen)->height != size->height ||
+		xgpu_vulkan_image_description(traced.screen)->format != size->format)
+	{
+		struct xgpu_vulkan_image_description description;
+
+		xgpu_vulkan_image_destroy(traced.screen);
+		memset(&description, 0, sizeof(description));
+		description.type = XGPU_VULKAN_IMAGE_2D;
+		description.format = size->format;
+		description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COPIED | XGPU_VULKAN_USAGE_COMPUTE;
+		description.width = size->width;
+		description.height = size->height;
+		description.depth_or_layers = 1;
+		description.levels = 1;
+		traced.screen = xgpu_vulkan_image_create(&description);
+	}
+	return traced.screen && xgpu_vulkan_image_storage(traced.screen) ? traced.screen : NULL;
+}
+
 static void glass_trace(const struct draw_input *input)
 {
 	struct stream_target *depth;
@@ -4790,9 +4814,22 @@ static void glass_trace(const struct draw_input *input)
 			if (glass_layer_draw(input))
 			{
 				uint32_t kind = XGPU_RT_REFLECTION_OF(stream.definition->key.pixel.texture_modes);
+				struct xgpu_vulkan_image *screen = kind == XGPU_RT_REFLECTION_GLASS && size->samples <= 1 &&
+					size->depth_or_layers <= 1 ? traced_screen(size) : NULL;
 
-				light = kind == XGPU_RT_REFLECTION_WATER ? xgpu_vulkan_lt2_reflect_water(glass.layer, rectangle) :
-					xgpu_vulkan_lt2_reflect_glass(glass.layer, rectangle, kind != XGPU_RT_REFLECTION_MIRROR);
+				/* (glass's own (shader_transparent_glass): its reflection by
+				glass's Fresnel added to the window here, the draw's own then
+				none: xgpu_vulkan_lt2_reflect_glass_own) */
+				if (screen)
+				{
+					xgpu_vulkan_image_copy_rectangle(color, 0, screen, rectangle);
+					light = xgpu_vulkan_lt2_reflect_glass_own(glass.layer, rectangle, screen);
+					if (light)
+						xgpu_vulkan_image_copy_rectangle(screen, 0, color, rectangle);
+				}
+				else
+					light = kind == XGPU_RT_REFLECTION_WATER ? xgpu_vulkan_lt2_reflect_water(glass.layer, rectangle) :
+						xgpu_vulkan_lt2_reflect_glass(glass.layer, rectangle, kind != XGPU_RT_REFLECTION_MIRROR);
 			}
 			/* (the kernel took and cleared what the draw wrote: the layer
 			clean for the next, in this submission) */
@@ -4831,24 +4868,7 @@ static void traced_glass(void)
 	size = xgpu_vulkan_image_description(color);
 	if (size->samples > 1 || size->depth_or_layers > 1)
 		return;
-	if (!traced.screen || xgpu_vulkan_image_description(traced.screen)->width != size->width ||
-		xgpu_vulkan_image_description(traced.screen)->height != size->height ||
-		xgpu_vulkan_image_description(traced.screen)->format != size->format)
-	{
-		struct xgpu_vulkan_image_description description;
-
-		xgpu_vulkan_image_destroy(traced.screen);
-		memset(&description, 0, sizeof(description));
-		description.type = XGPU_VULKAN_IMAGE_2D;
-		description.format = size->format;
-		description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COPIED | XGPU_VULKAN_USAGE_COMPUTE;
-		description.width = size->width;
-		description.height = size->height;
-		description.depth_or_layers = 1;
-		description.levels = 1;
-		traced.screen = xgpu_vulkan_image_create(&description);
-	}
-	if (!traced.screen || !xgpu_vulkan_image_storage(traced.screen))
+	if (!traced_screen(size))
 	{
 		if (!traced.said)
 			host_logf(HOST_LOG_WARN, "vulkan: lt2: traced glass not drawn: the window's colour (format %u) has no "

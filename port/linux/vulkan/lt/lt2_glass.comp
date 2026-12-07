@@ -9,8 +9,7 @@
 // through times its material's tint (its transmission and tint map, linear: lt2_candidate_taken's, the light the
 // shadows and reflections pass through it too) and adds its own mirror ray's light (lt2_reflect_ray, lit from the bake as
 // the forward glass's reflection is: lt2_reflect_glass.comp) times glass's Fresnel at the view (a pane's two faces,
-// never under the glass shader's reflection art: its perpendicular and parallel brightness, xgpu_stream.h's
-// XGPU_WORLD_RT_MATERIAL_REFLECTION_*, Halo's reflection pass's lerp by the view's cosine squared); what it reflects
+// not the glass shader's reflection art); what it reflects
 // does not pass it. A breakable pane's flying shard is Halo's sprite of it (world_rt.c's shards): its clear texels
 // no glass. The window's colour is Halo's, in its gamma (2.2): taken linear, tinted,
 // added to and put back, as the game's own multiply and add do. A pixel with no glass is not written. Deterministic: one
@@ -31,10 +30,6 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define LT2_GLASS_LAYERS 4
 // (glass's reflectance head-on, one face: ((1.5 - 1) / (1.5 + 1))^2)
 #define LT2_GLASS_F0 0.04
-// (the reflection's bytes: xgpu_stream.h's XGPU_WORLD_RT_MATERIAL_REFLECTION_*_SHIFT, _SCALE)
-#define LT2_GLASS_PERPENDICULAR_SHIFT 16
-#define LT2_GLASS_PARALLEL_SHIFT 24
-#define LT2_GLASS_REFLECTION_SCALE 128.0
 
 void main()
 {
@@ -104,17 +99,13 @@ void main()
             n = tbn[2];
         if (dot(n, d) > 0.0)
             n = -n;
-        // (Halo's reflection art at the view: its lerp from the parallel to the perpendicular by the cosine squared,
-        // linear)
-        uint flags = table.words[HIT_MATERIALS + (material << 4) + 2u];
-        float perpendicular = float((flags >> LT2_GLASS_PERPENDICULAR_SHIFT) & 0xFFu) / LT2_GLASS_REFLECTION_SCALE;
-        float parallel = float((flags >> LT2_GLASS_PARALLEL_SHIFT) & 0xFFu) / LT2_GLASS_REFLECTION_SCALE;
-        float f = clamp(-dot(n, d), 0.0, 1.0);
-        float art = pow(clamp(mix(parallel, perpendicular, f * f), 0.0, 1.0), 2.2);
         // (glass's own Fresnel, a pane's two faces: Schlick's from glass's 4% head-on (index 1.5) to all at grazing,
-        // twice over less what passes both, 2F / (1 + F); never under the art's)
+        // twice over less what passes both, 2F / (1 + F). Not the glass shader's reflection art (its perpendicular and
+        // parallel brightness), which scaled a cube map standing for the world about the pane: taken as a floor, it
+        // put a milky sheet of the room's reflection over a bright view through the glass)
+        float f = clamp(-dot(n, d), 0.0, 1.0);
         float schlick = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * pow(1.0 - f, 5.0);
-        float strength = max(art, 2.0 * schlick / (1.0 + schlick));
+        float strength = 2.0 * schlick / (1.0 + schlick);
         {
             vec3 p = eye + d * c.t;
             float wide = angle * c.t;
