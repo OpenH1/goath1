@@ -2725,6 +2725,49 @@ int xgpu_vulkan_rt_store_glows(float (*out)[16], int most)
 	return rt_store_self_lit(out, most, 1);
 }
 
+/* whether a model material's evaluated maps are found (lt/lt2_bake_object_glow.comp's jobs, as
+xgpu_vulkan_rt_store_glow_maps_found for the glows' draws): each slot its evaluation names given and its image
+looked for, else the measure reads none of it */
+int xgpu_vulkan_rt_store_material_maps_found(uint32_t material)
+{
+	uint32_t map, slot;
+
+	if (!rt.ready || material >= XGPU_WORLD_RT_MATERIALS)
+		return 0;
+	for (map = 0; map < XGPU_WORLD_RT_EVAL_MAPS; map++)
+	{
+		slot = rt.eval_slots[material][map];
+		if (slot && slot < RT_TEXTURE_SLOTS &&
+			(rt.textures[slot].source == XGPU_STREAM_SOURCE_NONE || !rt.texture_views[slot]))
+			return 0;
+	}
+	return 1;
+}
+
+/* whether the glows' maps are found (lane C's measures: lt/lt2_bake_glow_draw.comp's jobs): count records from
+the hit table's word at, each of its map_count slots given and its image looked for (rt_textures_find's view, the
+stand-in where it has none). A slot not yet looked for (RT_TEXTURES_FOUND a frame) holds no view, and a measure
+then reads no texel of it: a50's field generators' shields measured clamped white for their mask and offset maps
+not yet found, where the draw is purple. A measure waits for them, as for the lightmap's pages */
+int xgpu_vulkan_rt_store_glow_maps_found(uint32_t at, uint32_t count)
+{
+	uint32_t index, k;
+
+	if (!rt.ready || !rt.hit_words)
+		return 0;
+	for (index = 0; index < count; index++)
+	{
+		struct xgpu_world_rt_glow glow;
+
+		memcpy(&glow, rt.hit_words + at + index * XGPU_WORLD_RT_GLOW_WORDS, sizeof(glow));
+		for (k = 0; k < glow.map_count && k < 4u; k++)
+			if (glow.slots[k] && glow.slots[k] < RT_TEXTURE_SLOTS &&
+				(rt.textures[glow.slots[k]].source == XGPU_STREAM_SOURCE_NONE || !rt.texture_views[glow.slots[k]]))
+				return 0;
+	}
+	return 1;
+}
+
 static int rt_store_self_lit(float (*out)[16], int most, int glows)
 {
 	const uint32_t *record;
@@ -4167,6 +4210,302 @@ uint32_t xgpu_vulkan_rt_emitters(uint32_t *at, uint32_t *count)
 	*count = written;
 	return rt.emitters_generation;
 }
+/* ---------- the still objects' glows (lt2's bake's lamps, lane C)
+
+An object classed still (XGPU_WORLD_RT_FACT_STILL, not demoted: it never
+moves) whose glow does not change gives its glow's light once, in the bake
+(xgpu_vulkan_lt2_bake.c's lt2_bake_object_glows), with every bounce and the
+still world's shadows, at no cost a frame; lane D's glows (8 a frame,
+xgpu_vulkan_rt_glowing) are for the rest. Its glowing triangles: a rigid
+instance's model materials that glow on it (rt_emitter_glows) and its GLOW
+instances' additive parts (their glows' materials); a GLOW instance is its
+object's, still where that object's own instance is. A glow that changes
+(its self-illumination colour, or its glow's draw but its maps' place and
+frame: a blinker, a fading screen) is seen to change and is lane D's from
+then on, for the map. One that leaves the still set (moved, destroyed, a
+glow that changes) leaves the list, and the bake bakes again where its
+light reached (the bake's boxes) */
+#define RT_GLOW_OBJECTS 8192u
+static struct
+{
+	uint32_t object, hash;
+	uint8_t changing;
+} rt_glow_seen[RT_GLOW_OBJECTS];
+static uint32_t rt_glows_baked[RT_GLOW_OBJECTS], rt_glows_baked_count;
+static uint32_t rt_glow_still_objects[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM];
+
+static int rt_emitter_glows(uint32_t given, uint32_t material);
+
+static int rt_glow_u32_order(const void *a, const void *b)
+{
+	uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+static int rt_glow_u32_in(const uint32_t *sorted, uint32_t count, uint32_t value)
+{
+	uint32_t low = 0, high = count;
+
+	while (low < high)
+	{
+		uint32_t middle = (low + high) / 2u;
+
+		if (sorted[middle] < value)
+			low = middle + 1u;
+		else
+			high = middle;
+	}
+	return low < count && sorted[low] == value;
+}
+
+/* (an object's part's glow's hash now (key: its object and mesh), against
+the one first seen: changing once it differs, for the map; 1 changing) */
+static int rt_glow_changing(uint32_t object, uint32_t hash)
+{
+	uint32_t slot = (object * 2654435761u) & (RT_GLOW_OBJECTS - 1u), k;
+
+	for (k = 0; k < RT_GLOW_OBJECTS; k++, slot = (slot + 1u) & (RT_GLOW_OBJECTS - 1u))
+	{
+		if (!rt_glow_seen[slot].object)
+		{
+			rt_glow_seen[slot].object = object;
+			rt_glow_seen[slot].hash = hash;
+			return 0;
+		}
+		if (rt_glow_seen[slot].object == object)
+		{
+			rt_glow_seen[slot].changing |= rt_glow_seen[slot].hash != hash;
+			return rt_glow_seen[slot].changing;
+		}
+	}
+	return 1;
+}
+
+static uint32_t rt_glow_hash(uint32_t hash, const uint32_t *words, uint32_t count)
+{
+	uint32_t k;
+
+	for (k = 0; k < count; k++)
+		hash = (hash ^ words[k]) * 16777619u;
+	return hash;
+}
+
+/* a given instance's glow's hash (its glowing materials' colours, or its
+glows' draw but their maps' slots and place); 0 where it glows not */
+static uint32_t rt_glow_instance_hash(uint32_t index)
+{
+	const struct xgpu_world_ao_instance *given = &rt.given[index];
+	uint32_t hash = 2166136261u, k, glowing = 0;
+
+	if (given->kind == XGPU_WORLD_AO_INSTANCE_GLOW)
+	{
+		for (k = 0; k < rt.glow_count[index]; k++)
+		{
+			const uint32_t *glow = rt.hit_words + RT_HIT_GLOWS + rt.glow_copy * RT_GLOW_COPY +
+				((uint32_t)rt.glow_first[index] + k) * XGPU_WORLD_RT_GLOW_WORDS;
+
+			hash = rt_glow_hash(hash, glow + 1, 55u);
+			glowing = 1;
+		}
+		return glowing ? hash | 1u : 0u;
+	}
+	if (!rt.colours || rt.colour_count < rt.given_count * 2u)
+		return 0;
+	for (k = 0; k < rt.colours[2u * index + 1u]; k++)
+	{
+		uint32_t word = rt.given_count * 2u + 3u * (rt.colours[2u * index] + k);
+
+		if (word + 2u >= rt.colour_count || !rt_emitter_glows(index, rt.colours[word]))
+			continue;
+		hash = rt_glow_hash(hash, rt.colours + word, 3u);
+		glowing = 1;
+	}
+	return glowing ? hash | 1u : 0u;
+}
+
+/* whether a given instance is one whose glow the bake may take: a rigid
+object's (not one lit as a light fixture, OWN_LIGHT; a placement the scene
+takes for the structure, world_rt.c's lightmapped placements, too: its
+facts name its object) or a GLOW instance, built, of an object classed
+still (stills: the sorted still objects) */
+static int rt_glow_still_instance(uint32_t index, const uint32_t *stills, uint32_t still_count)
+{
+	const struct xgpu_world_ao_instance *given = &rt.given[index];
+	const struct rt_mesh *mesh;
+
+	if (!rt.facts_known || (given->kind != XGPU_WORLD_AO_INSTANCE_OBJECT && given->kind != XGPU_WORLD_AO_INSTANCE_GLOW &&
+		(given->kind != XGPU_WORLD_AO_INSTANCE_STRUCTURE || given->mesh == rt.store_mesh)))
+		return 0;
+	if (given->mesh >= XGPU_STREAM_WORLD_AO_MESHES || !(mesh = rt.meshes[given->mesh]) || !mesh->indexed ||
+		mesh->skinned || rt.built_of[index] == RT_NOT_BUILT)
+		return 0;
+	if (given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT && (given->pad & XGPU_WORLD_AO_INSTANCE_OWN_LIGHT))
+		return 0;
+	return rt.facts[index][0] != 0xFFFFFFFFu && rt_glow_u32_in(stills, still_count, rt.facts[index][0]);
+}
+
+/* the still objects now (classed still, not placed, not demoted; an
+object's instance or a lightmapped placement's), sorted */
+static uint32_t rt_glow_stills(void)
+{
+	uint32_t index, count = 0;
+
+	for (index = 0; rt.facts_known && index < rt.given_count; index++)
+	{
+		if ((rt.given[index].kind == XGPU_WORLD_AO_INSTANCE_OBJECT ||
+				rt.given[index].kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE) &&
+			(rt.facts[index][1] & (XGPU_WORLD_RT_FACT_STILL | XGPU_WORLD_RT_FACT_PLACED)) == XGPU_WORLD_RT_FACT_STILL &&
+			rt_instance_flags(index) == SCENE_INSTANCE_STILL_BIT && rt.facts[index][0] != 0xFFFFFFFFu)
+			rt_glow_still_objects[count++] = rt.facts[index][0];
+	}
+	qsort(rt_glow_still_objects, count, sizeof(uint32_t), rt_glow_u32_order);
+	return count;
+}
+
+/* the still objects' glowing triangles now, as lt2's bake takes them: each
+16 words, its first corner in the world (0-2), its mesh (3), its edges
+(4-6, 8-10: wound toward its vertex normals) and area (7), its triangle
+(11), its instance's built id this frame (12), its GLOW instance's glows'
+first word in the hit table (13; 0xFFFFFFFF a model material's), its
+material | its glows' count << 16 | two-sided << 31 (14) and its object's
+handle (15). At most most written; the count of them all (out NULL:
+counted alone). hash: the list's (its objects, meshes and places: what it
+would be now) */
+int xgpu_vulkan_rt_store_object_glows(float (*out)[16], int most, uint64_t hash[2]);
+
+int xgpu_vulkan_rt_store_object_glows(float (*out)[16], int most, uint64_t hash[2])
+{
+	uint32_t still_count, index;
+	int found = 0;
+
+	hash[0] = 0xcbf29ce484222325ull;
+	hash[1] = 0x84222325cbf29ce4ull;
+	if (!rt.ready || !rt.hit_words)
+		return 0;
+	still_count = rt_glow_stills();
+	for (index = 0; index < rt.given_count; index++)
+	{
+		const struct xgpu_world_ao_instance *given = &rt.given[index];
+		const uint32_t *record;
+		uint32_t glow_hash, triangles, corners, attributes, materials, positions, t, glows_at = 0xFFFFFFFFu, words[16];
+
+		if (!rt_glow_still_instance(index, rt_glow_still_objects, still_count) ||
+			!(glow_hash = rt_glow_instance_hash(index)) || rt_glow_changing(rt.facts[index][0] * 31u + given->mesh + 1u, glow_hash))
+			continue;
+		words[0] = rt.facts[index][0];
+		words[1] = given->mesh;
+		words[2] = given->kind;
+		memcpy(words + 3, given->transform, sizeof(given->transform));
+		rt_store_hash_words(hash, words, 15u);
+		if (given->kind == XGPU_WORLD_AO_INSTANCE_GLOW)
+			glows_at = RT_HIT_GLOWS + rt.glow_copy * RT_GLOW_COPY + (uint32_t)rt.glow_first[index] * XGPU_WORLD_RT_GLOW_WORDS;
+		record = rt.hit_words + RT_HIT_MESH + given->mesh * 4u;
+		triangles = rt.meshes[given->mesh]->count;
+		corners = record[0];
+		attributes = record[1];
+		materials = record[2];
+		positions = materials + (triangles + 1u) / 2u;
+		for (t = 0; t < triangles; t++)
+		{
+			uint32_t material = (rt.hit_words[materials + t / 2u] >> ((t & 1u) * 16u)) & 0xFFFFu, c, two_sided, g;
+			float p[3][3], normal[3] = { 0.0f, 0.0f, 0.0f }, e1[3], e2[3], cross[3], area;
+			int k, glowing = 0;
+
+			if (material >= XGPU_WORLD_RT_MATERIALS)
+				continue;
+			if (given->kind == XGPU_WORLD_AO_INSTANCE_GLOW)
+			{
+				for (g = 0; g < rt.glow_count[index] && !glowing; g++)
+					glowing = rt.hit_words[glows_at + g * XGPU_WORLD_RT_GLOW_WORDS + 1u] == material;
+				two_sided = 1u;
+			}
+			else
+			{
+				glowing = rt_emitter_glows(index, material);
+				two_sided = (rt.hit_words[RT_HIT_MATERIAL + material * 16u + 2u] & 2u) != 0u;
+			}
+			if (!glowing)
+				continue;
+			/* (counted alone: no list) */
+			if (!out)
+			{
+				found++;
+				continue;
+			}
+			for (c = 0; c < 3; c++)
+			{
+				uint32_t v = rt.hit_words[corners + t * 3u + c];
+				float local[3], n[3], m[3];
+
+				memcpy(local, rt.hit_words + positions + v * 3u, sizeof(local));
+				rt_store_unfold(rt.hit_words[attributes + v * 6u + 2u], n);
+				for (k = 0; k < 3; k++)
+				{
+					p[c][k] = given->transform[k][0] * local[0] + given->transform[k][1] * local[1] +
+						given->transform[k][2] * local[2] + given->transform[k][3];
+					m[k] = given->transform[k][0] * n[0] + given->transform[k][1] * n[1] + given->transform[k][2] * n[2];
+					normal[k] += m[k];
+				}
+			}
+			for (k = 0; k < 3; k++)
+			{
+				e1[k] = p[1][k] - p[0][k];
+				e2[k] = p[2][k] - p[0][k];
+			}
+			cross[0] = e1[1] * e2[2] - e1[2] * e2[1];
+			cross[1] = e1[2] * e2[0] - e1[0] * e2[2];
+			cross[2] = e1[0] * e2[1] - e1[1] * e2[0];
+			area = 0.5f * sqrtf(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]);
+			if (!(area > 0.0f) || !isfinite(area))
+				continue;
+			if (cross[0] * normal[0] + cross[1] * normal[1] + cross[2] * normal[2] < 0.0f)
+			{
+				float swap[3];
+
+				memcpy(swap, e1, sizeof(swap));
+				memcpy(e1, e2, sizeof(e1));
+				memcpy(e2, swap, sizeof(e2));
+			}
+			if (found < most)
+			{
+				uint32_t w;
+
+				memcpy(out[found], p[0], sizeof(p[0]));
+				memcpy(out[found] + 3, &given->mesh, sizeof(uint32_t));
+				memcpy(out[found] + 4, e1, sizeof(e1));
+				out[found][7] = area;
+				memcpy(out[found] + 8, e2, sizeof(e2));
+				memcpy(out[found] + 11, &t, sizeof(t));
+				memcpy(out[found] + 12, &rt.built_of[index], sizeof(uint32_t));
+				memcpy(out[found] + 13, &glows_at, sizeof(uint32_t));
+				w = material | ((uint32_t)rt.glow_count[index] << 16) | (two_sided << 31);
+				if (given->kind != XGPU_WORLD_AO_INSTANCE_GLOW)
+					w = material | (two_sided << 31);
+				memcpy(out[found] + 14, &w, sizeof(w));
+				memcpy(out[found] + 15, &rt.facts[index][0], sizeof(uint32_t));
+			}
+			found++;
+		}
+	}
+	return found;
+}
+
+/* the objects whose glows the bake holds now (handles, count of them):
+lane D's glows leave them out while they stay still (xgpu_vulkan_rt_
+glowing); none forgets them, and the glows seen to change (a map's) */
+void xgpu_vulkan_rt_store_object_glows_baked(const uint32_t *objects, int count);
+
+void xgpu_vulkan_rt_store_object_glows_baked(const uint32_t *objects, int count)
+{
+	if (!objects)
+		memset(rt_glow_seen, 0, sizeof(rt_glow_seen));
+	rt_glows_baked_count = 0;
+	for (; objects && count > 0 && rt_glows_baked_count < RT_GLOW_OBJECTS; count--)
+		rt_glows_baked[rt_glows_baked_count++] = *objects++;
+	qsort(rt_glows_baked, rt_glows_baked_count, sizeof(uint32_t), rt_glow_u32_order);
+}
+
 
 /* the emitters' list's slots' words this frame (xgpu_vulkan_rt_emitter_slots_at's,
 rt.emitter_slot_count of them, RT_EMITTER_SLOT_WORDS each) */
@@ -4220,8 +4559,11 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 	uint32_t index;
 	int count = 0, k;
 
+	uint32_t still_count;
+
 	if (!rt.ready || !rt.hit_words || most <= 0)
 		return 0;
+	still_count = rt_glows_baked_count ? rt_glow_stills() : 0u;
 	for (index = 0; index < rt.given_count; index++)
 	{
 		const struct xgpu_world_ao_instance *given = &rt.given[index];
@@ -4242,6 +4584,12 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 			mesh->skinned || rt.built_of[index] == RT_NOT_BUILT)
 			continue;
 		if (given->kind != XGPU_WORLD_AO_INSTANCE_GLOW && (given->pad & XGPU_WORLD_AO_INSTANCE_OWN_LIGHT))
+			continue;
+		/* (a still object's whose glow the bake holds: the bake's light,
+		xgpu_vulkan_rt_store_object_glows; one demoted is lane D's at once) */
+		if (rt_glows_baked_count && rt.facts_known && rt.facts[index][0] != 0xFFFFFFFFu &&
+			rt_glow_u32_in(rt_glows_baked, rt_glows_baked_count, rt.facts[index][0]) &&
+			rt_glow_still_instance(index, rt_glow_still_objects, still_count))
 			continue;
 		memset(job, 0, sizeof(job));
 		memcpy(job, given->transform, sizeof(given->transform));

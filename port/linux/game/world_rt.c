@@ -89,6 +89,10 @@ enum
 	/* the BSPs whose meshes are kept by index (a scenario's most:
 	scenario_definitions.h's MAXIMUM_STRUCTURE_BSPS_PER_SCENARIO) */
 	WORLD_RT_BSPS = 32,
+	/* an object that casts no shadow and is of the sky's size (its bounding
+	sphere's radius past this: b30's ring overhead), whose glows light
+	nothing (world_rt_frame) */
+	WORLD_RT_SKY_RADIUS = 512,
 };
 
 /* an object's glow (display.ray_traced_lighting) is the backend's light
@@ -2450,7 +2454,7 @@ void world_rt_frame(unsigned long frame)
 			WORLD_RT_PLAYER : WORLD_RT_OBJECT;
 
 		short node_count, node_index, permutation_count;
-		int fixture_lit;
+		int fixture_lit, sky;
 
 		/* (as drawn: at the detail it is drawn at, render_model's; but with
 		the ray-traced lighting an object of its still world (one the
@@ -2488,6 +2492,11 @@ void world_rt_frame(unsigned long frame)
 		flag left such a shadow to the lightmap, which held it only where it
 		lightmapped them; lt2 traces the sun (WORLD_RT_SHADOWLESS no longer
 		given) */
+		/* (its glows: none of one that casts no shadow and is of the sky's
+		size, b30's ring overhead, as before every object cast the traced
+		sun's shadow; one that casts no shadow otherwise glows as any other,
+		a50's Covenant field generators' shields) */
+		sky = object->shadowless && definition->sphere[3] > WORLD_RT_SKY_RADIUS;
 		world_rt.adding_object = object->id;
 		world_rt.adding_definition = definition->drawn ? object->definition : -1;
 		node_count = world_proxies_source_nodes(object->id, world_rt.frames, WORLD_RT_NODES);
@@ -2552,14 +2561,14 @@ void world_rt_frame(unsigned long frame)
 			instance->pad = (unsigned int)object->id;
 			/* (its glowing parts the light tree's emitters, read from its
 			skinning: xgpu_vulkan_rt.c's rt_emitters_mesh) */
-			if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && !object->shadowless &&
+			if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && !sky &&
 				definition->drawn)
 				world_rt.instance_glows[count - 1] = 1;
 			/* (its additive parts' glows, on their nodes as posed; none of a
 			light fixture lit live: its light is its spot, its lens's glow that
 			light seen. port: a held weapon's too, lt2's light of its own,
 			xgpu_vulkan_rt_glowing) */
-			if (definition->glow_count > 0 && kind == WORLD_RT_OBJECT && !object->shadowless &&
+			if (definition->glow_count > 0 && kind == WORLD_RT_OBJECT && !sky &&
 				!dynamic_lights_fixture_lit(object->id) && lt_lights_pass_on())
 				world_rt_glows_add(definition, object->id, owner, node_count, &count);
 			/* (measuring: whether the first-person body's nodes move) */
@@ -2592,7 +2601,7 @@ void world_rt_frame(unsigned long frame)
 					instance->pad = WORLD_RT_INSTANCE_OWN_LIGHT;
 				/* (else its glowing parts the light tree's emitters, as its
 				node's render mesh: xgpu_vulkan_rt.c's rt_emitters_mesh) */
-				else if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && !object->shadowless &&
+				else if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && !sky &&
 					definition->drawn)
 					world_rt.instance_glows[count - 1] = 1;
 			}
@@ -2602,7 +2611,7 @@ void world_rt_frame(unsigned long frame)
 		takes each glowing object as a light of its own, a needler's in its
 		holder's hand lighting the ground about it (xgpu_vulkan_rt.c's
 		xgpu_vulkan_rt_glowing), its holder left unlit by it (its owner) */
-		if (definition->glow_count > 0 && !object->shadowless && !fixture_lit &&
+		if (definition->glow_count > 0 && !sky && !fixture_lit &&
 			lt_lights_pass_on())
 			world_rt_glows_add(definition, object->id, owner, node_count, &count);
 	}
