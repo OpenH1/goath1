@@ -23,8 +23,8 @@ Lt2Light), the rest lt2_lights.glsl's Lt2LightMore:
      shape (LT2_SHAPE_*)
   3  x the emitter's radius (the disk the old pass samples; a sun: its angular
      diameter, radians), y the gel: 0 none, -1 the flashlight's cookie, k > 0
-     the hit set's gel cube k - 1 (xgpu_vulkan_rt_gels' entries, set 1
-     binding 4), z the gel's half width (tan; 0 none), w the cone's inner
+     the hit set's gel cube k - 1 (the cube of scene texture slot k - 1,
+     set 1 binding 4: one entry a slot), z the gel's half width (tan; 0 none), w the cone's inner
      cosine (-1 none; a hard edge where it is no more than the outer)
   4  up xyz (the gel's and the disk's frame); w the LT2_LIGHT_* flags (a
      float's bits)
@@ -44,9 +44,11 @@ Lt2Light), the rest lt2_lights.glsl's Lt2LightMore:
      radius of the spot specular pass the game draws it with, where z is a
      scale (the record's spot_specular_radius: its highlight that pass's
      term, lt/lt2_direct_classic.glsl's lt2_light_spot_shine), 0 none
-The rows: the suns (LT2_LIGHTS_SUNS), then the still lights
-(LT2_LIGHTS_STILL_MOST: the bake's, for lane C's kernels), then the changing
-lights' slots (a light keeps its slot while it is listed, by its id), as many
+The rows: the suns (LT2_LIGHTS_SUNS), then the still lights (the bake's,
+for lane C's kernels: every one the BSP has, their room still_capacity,
+doubling from LT2_LIGHTS_STILL_FIRST, the changing lights' rows moved up
+after it when it grows), then from changing_row (the lane's w over 2,
+lt/lt2_lights.glsl) the changing lights' slots (a light keeps its slot while it is listed, by its id), as many
 as the frame has: the rows and the slots grow (doubling, from
 LT2_LIGHTS_FIRST) when a frame's lights need more, and the image with them
 (rows_capacity). No light is left out for want of a slot.
@@ -89,10 +91,10 @@ lt/lt2_direct_classic.glsl).
 #include "xgpu_stream.h"
 
 #define LT2_LIGHTS_SUNS 8
-#define LT2_LIGHTS_STILL_MOST 512
+/* the still lights' room at first (more as the BSP has them) */
+#define LT2_LIGHTS_STILL_FIRST 512
 #define LT2_LIGHT_TEXELS 8
 #define LT2_LIGHT_ROW_STILL LT2_LIGHTS_SUNS
-#define LT2_LIGHT_ROW_CHANGING (LT2_LIGHT_ROW_STILL + LT2_LIGHTS_STILL_MOST)
 /* the changing lights' slots at first (more as a frame needs them) */
 #define LT2_LIGHTS_FIRST 256
 /* a cell's list's least room (words), and the lists' buffer's first size */
@@ -275,20 +277,19 @@ struct lt2_frame_light;
 struct lt2_lights
 {
 	/* the lights' image as the GPU has it after this frame's uploads: its
-	rows (rows_capacity of them: the suns', the still lights', then
-	slot_capacity changing lights') */
+	rows (rows_capacity of them: the suns', still_capacity still lights',
+	then from changing_row slot_capacity changing lights') */
 	float (*rows)[LT2_LIGHT_TEXELS][4];
-	int rows_capacity, slot_capacity;
+	int rows_capacity, slot_capacity, still_capacity, changing_row;
 	int suns, top, still_count;
 	struct lt2_lights_slot *slots;
-	/* the still lights: their ids and their records (the suns' first, then the
-	lights': xgpu_vulkan_lt2_lights_still's) */
-	uint32_t still_ids[LT2_LIGHTS_STILL_MOST][2];
-	float still_records[LT2_LIGHTS_SUNS + LT2_LIGHTS_STILL_MOST][4][4];
-	int still_records_count;
-	/* ids seen demoted this map (a power of two, open addressing; id[1] 0 empty) */
-	uint32_t demoted[1024][2];
-	int demoted_count;
+	/* the still lights' ids (still_capacity of room) */
+	uint32_t (*still_ids)[2];
+	/* ids seen demoted this map (demoted_capacity, a power of two, open
+	addressing, no more than three quarters full: it doubles; id[1] 0
+	empty) */
+	uint32_t (*demoted)[2];
+	int demoted_count, demoted_capacity;
 	/* this frame's changes for the bake */
 	float changed[LT2_CHANGED_MOST][2][3];
 	int changed_count, changed_read;
@@ -309,9 +310,7 @@ struct lt2_lights
 	/* the lights' rows this frame changed (low, high + 1) */
 	int light_rows[2];
 	/* the gel cubes' entries (their scene texture slots, 0 none) and when named */
-	uint32_t gels[8], gel_named[8];
-	uint32_t gel_frame;
-	int gels_full_said, range_said;
+	int range_said;
 	/* the cells' lists (lists_capacity words; lists_top the words ever
 	given out), each room's words free by its size's class (a power of two
 	times LT2_LIST_LEAST: free[class] of them, free_capacity[class] room),

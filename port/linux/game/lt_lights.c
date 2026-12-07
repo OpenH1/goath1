@@ -184,15 +184,17 @@ static struct
 	char dump_path[1024];
 	FILE *dump;
 	unsigned int frame;
-	struct xgpu_stream_lt_light lights[XGPU_STREAM_LT_LIGHTS_MAXIMUM];
+	/* the frame's list (lights_room of room: it grows to the frame's
+	count, lt_records_room) */
+	struct xgpu_stream_lt_light *lights;
+	int lights_room;
 	/* the frame's inputs (lt_lights_inputs.h): the header, its lights, its
-	lamps, one record */
-	union
-	{
-		struct lt_inputs head;
-		unsigned char bytes[sizeof(struct lt_inputs) + LT_INPUTS_LIGHTS_MOST * sizeof(struct lt_input_light) +
-			LT_INPUTS_LAMPS_MOST * sizeof(struct lt_input_lamp)];
-	} inputs;
+	lamps, one record (inputs_room bytes of room: it grows with the
+	frame's lights) */
+	struct lt_inputs *inputs;
+	size_t inputs_room;
+	/* the lamps' room in the inputs (it doubles to the frame's lamps) */
+	long lamps_room;
 	/* the sky lights.json names (the most clusters'), for the BSP it was found for */
 	void const *sky_bsp;
 	short sky_index;
@@ -200,6 +202,62 @@ static struct
 	void const *real_bsp;
 	int live;
 } lt = { -1 };
+
+/* room for count records in the frame's list (lt.lights: it doubles, its
+records kept): the list, NULL where memory is out */
+static struct xgpu_stream_lt_light *lt_records_room(int count)
+{
+	if (count > lt.lights_room)
+	{
+		int room = lt.lights_room ? lt.lights_room : 1024;
+		struct xgpu_stream_lt_light *grown;
+
+		while (room < count)
+			room *= 2;
+		grown = realloc(lt.lights, (size_t)room * sizeof(*grown));
+		if (!grown)
+			return NULL;
+		lt.lights = grown;
+		lt.lights_room = room;
+	}
+	return lt.lights;
+}
+
+/* bytes of room for the frame's inputs (lt.inputs: what it holds kept):
+FALSE where memory is out */
+static boolean lt_inputs_room(size_t bytes)
+{
+	struct lt_inputs *grown;
+
+	if (bytes <= lt.inputs_room)
+		return TRUE;
+	grown = realloc(lt.inputs, bytes);
+	if (!grown)
+		return FALSE;
+	lt.inputs = grown;
+	lt.inputs_room = bytes;
+	return TRUE;
+}
+
+/* an array of count elements of size bytes at *array (*room of them: it
+doubles): FALSE where memory is out */
+static boolean lt_array_room(void *array, long *room, long count, size_t size)
+{
+	void **at = (void **)array;
+	long grown_room = *room ? *room : 256;
+	void *grown;
+
+	if (count <= *room)
+		return TRUE;
+	while (grown_room < count)
+		grown_room *= 2;
+	grown = realloc(*at, (size_t)grown_room * size);
+	if (!grown)
+		return FALSE;
+	*at = grown;
+	*room = grown_room;
+	return TRUE;
+}
 
 /* the effects' lights and particles (lt_lights.h's lt_lights_effect_*):
 by absolute index, the datum's handle and its effect's (render-only) */
@@ -367,9 +425,14 @@ and its glowing parts are not lamps as well (lt_gather_particle_lamps,
 lt_gather_system_lamps) */
 static void lt_gather_visible(struct lt_input_light *lights, long count)
 {
-	static long effects[LT_INPUTS_LIGHTS_MOST];
-	static double sums[LT_INPUTS_LIGHTS_MOST][2];
+	static long *effects, effects_room;
+	static double (*sums)[2];
+	static long sums_room;
 	long index, handle, any = 0;
+
+	if (!lt_array_room(&effects, &effects_room, count, sizeof(*effects)) ||
+		!lt_array_room(&sums, &sums_room, count, sizeof(*sums)))
+		return;
 
 	for (index = 0; index < count; index++)
 	{
@@ -696,7 +759,7 @@ static void lt_gather_sky(struct lt_inputs *in)
 	in->sky_index = sky_index;
 	in->live = lt_lights_real_sky();
 	block = (struct tag_block const *)(sky + LT_SKY_LIGHTS_OFFSET);
-	for (index = 0; block->address && index < block->count && index < XGPU_STREAM_LT_LIGHTS_MAXIMUM; index++)
+	for (index = 0; block->address && index < block->count; index++)
 	{
 		struct lt_sky_light const *light = (struct lt_sky_light const *)block->address + index;
 		struct lt_input_sky_light *out;
@@ -909,6 +972,10 @@ static void lt_gather_one(struct lt_input_light *out, struct halo_dynamic_light 
 	out->still = lt_light_still(source, key, drawn ? (void const *)drawn->definition : NULL);
 }
 
+/* (dynamic_lights.c) a light's parameters as drawn: the window's or one past
+it; NULL none */
+struct rasterizer_light_submit_parameters const *dynamic_lights_drawn_parameters(long index);
+
 /* the lights' part: each light as drawn and what its rasterizer light, its
 tag, its datum, the gel pass and its object say of it */
 static void lt_gather_lights(struct lt_inputs *in, struct lt_input_light *out_lights,
@@ -919,16 +986,10 @@ static void lt_gather_lights(struct lt_inputs *in, struct lt_input_light *out_li
 
 	in->light_count = (int)count;
 	in->game_count = (int)game_count;
-	if (count > LT_INPUTS_LIGHTS_MOST)
-	{
-		in->version = 0;
-		in->light_count = 0;
-		return;
-	}
 	for (index = 0; index < count; index++)
 	{
 		lt_gather_one(&out_lights[index], &lights[index], keys[index], objects[index], owners[index], baked[index],
-			index < rasterizer_lights.light_count ? &rasterizer_lights.lights[index] : NULL);
+			dynamic_lights_drawn_parameters(index));
 	}
 	lt_gather_visible(out_lights, count);
 }
@@ -968,14 +1029,29 @@ long dynamic_lights_fixtures_survey(struct halo_dynamic_light *lights, unsigned 
 static struct
 {
 	unsigned int fingerprint, generation;
-	int made, count, next, over_said;
-	struct lt_input_light inputs[XGPU_STREAM_LT_STILL_MAXIMUM];
-	struct xgpu_stream_lt_light built[XGPU_STREAM_LT_LIGHTS_MAXIMUM];
-	struct xgpu_stream_lt_light records[XGPU_STREAM_LT_STILL_MAXIMUM];
-	struct halo_dynamic_light fixtures[XGPU_STREAM_LT_STILL_MAXIMUM];
-	unsigned long long fixture_keys[XGPU_STREAM_LT_STILL_MAXIMUM];
-	long fixture_objects[XGPU_STREAM_LT_STILL_MAXIMUM];
+	int made, count, next;
+	/* (each array's room: they grow to the BSP's count, lt_still_room) */
+	long inputs_room, built_room, records_room, fixtures_room, keys_room, objects_room;
+	struct lt_input_light *inputs;
+	struct xgpu_stream_lt_light *built;
+	struct xgpu_stream_lt_light *records;
+	struct halo_dynamic_light *fixtures;
+	unsigned long long *fixture_keys;
+	long *fixture_objects;
 } lt_still;
+
+/* the survey's room for count lights (games and fixtures together, the
+list built from them its suns and skies more): FALSE where it cannot be */
+static boolean lt_still_room(long count)
+{
+	return lt_array_room(&lt_still.inputs, &lt_still.inputs_room, count, sizeof(*lt_still.inputs)) &&
+		lt_array_room(&lt_still.built, &lt_still.built_room, count + LT_INPUTS_SKY_LIGHTS + 2,
+			sizeof(*lt_still.built)) &&
+		lt_array_room(&lt_still.records, &lt_still.records_room, count, sizeof(*lt_still.records)) &&
+		lt_array_room(&lt_still.fixtures, &lt_still.fixtures_room, count, sizeof(*lt_still.fixtures)) &&
+		lt_array_room(&lt_still.fixture_keys, &lt_still.keys_room, count, sizeof(*lt_still.fixture_keys)) &&
+		lt_array_room(&lt_still.fixture_objects, &lt_still.objects_room, count, sizeof(*lt_still.fixture_objects));
+}
 
 static unsigned int lt_still_mix(unsigned int hash, unsigned int value)
 {
@@ -1010,7 +1086,8 @@ static unsigned int lt_still_fingerprint(struct lt_inputs const *in)
 (by id), for its log */
 static void lt_still_changes(int *came, int *went)
 {
-	static unsigned int ids[XGPU_STREAM_LT_STILL_MAXIMUM][2];
+	static unsigned int (*ids)[2];
+	static long ids_room;
 	static int count;
 	int index, other;
 
@@ -1026,7 +1103,7 @@ static void lt_still_changes(int *came, int *went)
 		else
 			(*went)++;
 	}
-	count = lt_still.count;
+	count = lt_array_room(&ids, &ids_room, lt_still.count, sizeof(*ids)) ? lt_still.count : 0;
 	for (index = 0; index < count; index++)
 	{
 		ids[index][0] = lt_still.records[index].id[0];
@@ -1053,7 +1130,7 @@ static void lt_still_survey(struct lt_inputs const *frame)
 	would make them: its flags and cone noted with the enhanced lights
 	only, dynamic_lights_note) */
 	for (light_index = light_data ? data_next_index(light_data, NONE) : NONE;
-		light_index != NONE && games < XGPU_STREAM_LT_STILL_MAXIMUM; light_index = data_next_index(light_data, light_index))
+		light_index != NONE; light_index = data_next_index(light_data, light_index))
 	{
 		struct rasterizer_light_submit_parameters drawn;
 		struct halo_dynamic_light light;
@@ -1083,13 +1160,30 @@ static void lt_still_survey(struct lt_inputs const *frame)
 		light.flags = enhanced ? flags : 0;
 		light.cone_scale = enhanced ? cone_scale : 0.0f;
 		light.cone_offset = enhanced ? cone_offset : 1.0f;
+		if (!lt_still_room(games + 1))
+			break;
 		lt_gather_one(&lt_still.inputs[games], &light, key, object_index,
 			enhanced ? world_rt_owner(world_proxies_source_rays_object(object_index)) : 0, 0, &drawn);
 		games++;
 	}
 	/* (the fixtures' lights the lightmap holds, after them) */
+	/* (every one: where there was not room for them all, room made for the
+	count and surveyed again) */
+	if (!lt_still_room(games + 64))
+		return;
 	fixtures = dynamic_lights_fixtures_survey(lt_still.fixtures, lt_still.fixture_keys, lt_still.fixture_objects,
-		XGPU_STREAM_LT_STILL_MAXIMUM - games);
+		lt_still.fixtures_room);
+	if (fixtures > lt_still.fixtures_room)
+	{
+		if (!lt_still_room(games + fixtures))
+			return;
+		fixtures = dynamic_lights_fixtures_survey(lt_still.fixtures, lt_still.fixture_keys, lt_still.fixture_objects,
+			lt_still.fixtures_room);
+		if (fixtures > lt_still.fixtures_room)
+			fixtures = lt_still.fixtures_room;
+	}
+	if (!lt_still_room(games + fixtures))
+		return;
 	for (index = 0; index < (int)fixtures; index++)
 	{
 		lt_gather_one(&lt_still.inputs[games + index], &lt_still.fixtures[index], lt_still.fixture_keys[index],
@@ -1098,7 +1192,7 @@ static void lt_still_survey(struct lt_inputs const *frame)
 	in.light_count = games + (int)fixtures;
 	in.game_count = games;
 	lt_gather_visible(lt_still.inputs, in.light_count);
-	written = lt_lights_build_list(&in, lt_still.inputs, lt_still.built);
+	written = lt_lights_build_list(&in, lt_still.inputs, lt_still.built, (int)lt_still.built_room);
 	/* (the still ones, and every fixture's the lightmap holds, whatever the
 	game classed it: what the bake's still set takes) */
 	lt_still.count = 0;
@@ -1113,12 +1207,6 @@ static void lt_still_survey(struct lt_inputs const *frame)
 			continue;
 		record->flags |= XGPU_LT_LIGHT_SURVEYED;
 		lt_still.records[lt_still.count++] = *record;
-	}
-	if (games + fixtures >= XGPU_STREAM_LT_STILL_MAXIMUM && !lt_still.over_said)
-	{
-		platform_log("lt lights: the BSP's still lights past %d: the rest not in the bake's set",
-			XGPU_STREAM_LT_STILL_MAXIMUM);
-		lt_still.over_said = 1;
 	}
 	for (index = 0; index < lt_still.count * (int)sizeof(lt_still.records[0]); index++)
 		hash = lt_still_mix(hash, ((unsigned char const *)lt_still.records)[index]);
@@ -1242,8 +1330,7 @@ static void lt_gather_lamps(struct lt_inputs *in, struct lt_input_lamp *out)
 	in->camera[2] = render.camera.position.z;
 	in->lamps_in_world = (int)lamps;
 	in->has_sides = sides != NULL;
-	taken = lamps <= LT_INPUTS_LAMPS_MOST ? lamps : XGPU_STREAM_LT_LIGHTS_MAXIMUM < LT_INPUTS_LAMPS_MOST ?
-		XGPU_STREAM_LT_LIGHTS_MAXIMUM : LT_INPUTS_LAMPS_MOST;
+	taken = lamps <= lt.lamps_room ? lamps : lt.lamps_room;
 	for (index = 0; index < taken; index++)
 	{
 		memcpy(out[index].corners, corners[index], sizeof(out[index].corners));
@@ -1478,11 +1565,12 @@ static boolean lt_particle_light(long particle_index, real_point3d *position, re
 static void lt_gather_particle_lamps(struct lt_inputs *in, struct lt_input_lamp *out, long room,
 	struct lt_input_light const *lights)
 {
-	static long lit[LT_INPUTS_LIGHTS_MOST];
+	static long *lit, lit_room;
 	real_vector3d left, up;
 	long particle_index, count = in->lamp_count, lit_count = 0, index;
 
-	if (!particle_data || in->lamp_count != in->lamps_in_world)
+	if (!particle_data || in->lamp_count != in->lamps_in_world ||
+		!lt_array_room(&lit, &lit_room, in->light_count, sizeof(*lit)))
 		return;
 	for (index = 0; index < in->light_count; index++)
 	{
@@ -2006,7 +2094,7 @@ not each frame); none past its own sphere, no light.
 
 No budget: every glow that lights is sent, and lane D's grid samples them
 as it does every light (none is left out by a count; the table holds
-LT_GLOWS_KEPT, the light list XGPU_STREAM_LT_LIGHTS_MAXIMUM). An effect
+the table grows to as many as glow, and the light list's room with it). An effect
 is known by the parts it made (lt_effect_made): an explosion's effect ends
 in the tick it makes its parts, which glow on, so its light is theirs, at
 the place it made them. A
@@ -2019,7 +2107,10 @@ does not light its far side.
 
 HALO_LT_GLOWS=0 sends none; HALO_LT_GLOWS_LOG=1 logs each second the
 lights sent and the strongest. Render-only: nothing the game reads. */
-#define LT_GLOWS_KEPT 512
+/* (the table's room to start: it doubles as more glow at once; a glow
+fading on past its effect's end holds its slot, so no count of effects or
+contrails bounds it) */
+#define LT_GLOWS_FIRST 512
 #define LT_GLOW_PIECES 4
 #define LT_GLOW_PIECE 8.0f
 #define LT_GLOW_EMISSION 48.0f
@@ -2056,14 +2147,22 @@ struct lt_glow
 
 static struct
 {
-	struct lt_glow glows[LT_GLOWS_KEPT];
+	/* the glows (top of them used, capacity room), the free slots below
+	top, and the slots by handle and kind (hash_size of them, a power of
+	two, -1 none: lt_glow_slot) */
+	struct lt_glow *glows;
+	int top, capacity;
+	int *free_slots, free_count;
+	int *hash, hash_size;
+	int *chosen;
 	double seconds, said;
 	int started, sent, strongest_kind;
 	float strongest;
 	/* the one-time effects alive this frame and their places */
 	int alive_count, effect_count;
-	/* the effects with a light of their own in the frame's list */
-	long lit[LT_INPUTS_LIGHTS_MOST];
+	/* the effects with a light of their own in the frame's list (lit_room
+	of room: it grows with the list) */
+	long *lit, lit_room;
 	int lit_count;
 } lt_glows;
 
@@ -2077,29 +2176,114 @@ static float lt_glow_luminance(float const power[3])
 	return 0.2126f * power[0] + 0.7152f * power[1] + 0.0722f * power[2];
 }
 
-/* the slot of (handle, kind), made where make and there is room: NULL none */
-static struct lt_glow *lt_glow_slot(long handle, unsigned int kind, boolean make)
+static unsigned int lt_glow_hash(long handle, unsigned int kind)
 {
-	struct lt_glow *free_slot = NULL;
+	return ((unsigned int)handle * 0x9e3779b1u) ^ (kind * 0x85ebca77u);
+}
+
+static void lt_glow_hash_put(int index)
+{
+	unsigned int mask = (unsigned int)lt_glows.hash_size - 1u;
+	unsigned int at = lt_glow_hash(lt_glows.glows[index].handle, lt_glows.glows[index].kind) & mask;
+
+	while (lt_glows.hash[at] >= 0)
+		at = (at + 1u) & mask;
+	lt_glows.hash[at] = index;
+}
+
+/* the slots by handle and kind made again from the glows, and the free
+slots: a slot freed since (its glow gone) is no longer found. Each moment
+of the clock, before the glows are summed */
+static void lt_glows_index(void)
+{
 	int index;
 
-	for (index = 0; index < LT_GLOWS_KEPT; index++)
+	for (index = 0; index < lt_glows.hash_size; index++)
+		lt_glows.hash[index] = -1;
+	lt_glows.free_count = 0;
+	for (index = lt_glows.top - 1; index >= 0; index--)
 	{
-		struct lt_glow *glow = &lt_glows.glows[index];
+		if (lt_glows.glows[index].handle == NONE)
+			lt_glows.free_slots[lt_glows.free_count++] = index;
+		else
+			lt_glow_hash_put(index);
+	}
+}
+
+/* room for capacity glows (and the hash twice that): FALSE where memory
+is out */
+static boolean lt_glows_room(int capacity)
+{
+	struct lt_glow *glows;
+	int *free_slots, *hash, *chosen, index;
+
+	if (capacity <= lt_glows.capacity)
+		return TRUE;
+	glows = realloc(lt_glows.glows, (size_t)capacity * sizeof(*glows));
+	if (glows)
+		lt_glows.glows = glows;
+	free_slots = realloc(lt_glows.free_slots, (size_t)capacity * sizeof(*free_slots));
+	if (free_slots)
+		lt_glows.free_slots = free_slots;
+	chosen = realloc(lt_glows.chosen, (size_t)capacity * sizeof(*chosen));
+	if (chosen)
+		lt_glows.chosen = chosen;
+	hash = realloc(lt_glows.hash, (size_t)capacity * 2u * sizeof(*hash));
+	if (hash)
+		lt_glows.hash = hash;
+	if (!glows || !free_slots || !chosen || !hash)
+		return FALSE;
+	for (index = lt_glows.capacity; index < capacity; index++)
+		lt_glows.glows[index].handle = NONE;
+	lt_glows.capacity = capacity;
+	lt_glows.hash_size = capacity * 2;
+	lt_glows_index();
+	return TRUE;
+}
+
+/* the slot of (handle, kind), made where make (the table grows: none is
+refused for room): NULL none */
+static struct lt_glow *lt_glow_slot(long handle, unsigned int kind, boolean make)
+{
+	struct lt_glow *free_slot;
+	unsigned int mask, at;
+	int index;
+
+	if (!lt_glows.hash_size && !lt_glows_room(LT_GLOWS_FIRST))
+		return NULL;
+	mask = (unsigned int)lt_glows.hash_size - 1u;
+	for (at = lt_glow_hash(handle, kind) & mask; lt_glows.hash[at] >= 0; at = (at + 1u) & mask)
+	{
+		struct lt_glow *glow = &lt_glows.glows[lt_glows.hash[at]];
 
 		if (glow->handle == handle && glow->kind == kind)
 			return glow;
-		if (glow->handle == NONE && !free_slot)
-			free_slot = glow;
 	}
-	if (!make || !free_slot)
+	if (!make)
 		return NULL;
+	if (lt_glows.free_count > 0)
+		index = lt_glows.free_slots[--lt_glows.free_count];
+	else
+	{
+		if (lt_glows.top == lt_glows.capacity && !lt_glows_room(lt_glows.capacity * 2))
+			return NULL;
+		index = lt_glows.top++;
+	}
+	free_slot = &lt_glows.glows[index];
 	memset(free_slot, 0, sizeof(*free_slot));
 	free_slot->handle = handle;
 	free_slot->kind = kind;
 	free_slot->object = 0xffffffffu;
 	free_slot->definition = NONE;
+	lt_glow_hash_put(index);
 	return free_slot;
+}
+
+static int lt_long_order(void const *a, void const *b)
+{
+	long x = *(long const *)a, y = *(long const *)b;
+
+	return x < y ? -1 : x > y;
 }
 
 /* an effect's slot for a sprite of it: its own, else made where the effect
@@ -2109,13 +2293,12 @@ static struct lt_glow *lt_glow_effect(long effect)
 {
 	struct lt_glow *glow;
 	long absolute = DATUM_INDEX_TO_ABSOLUTE_INDEX(effect);
-	int index;
 
 	if (effect == NONE || absolute >= HALO_PORT_MAXIMUM_EFFECTS)
 		return NULL;
-	for (index = 0; index < lt_glows.lit_count; index++)
-		if (lt_glows.lit[index] == effect)
-			return NULL;
+	if (lt_glows.lit_count && bsearch(&effect, lt_glows.lit, (size_t)lt_glows.lit_count, sizeof(lt_glows.lit[0]),
+		lt_long_order))
+		return NULL;
 	if ((glow = lt_glow_slot(effect, 0, FALSE)) != NULL)
 		return glow;
 	if (lt_effects.made[absolute].handle != effect || !lt_effects.made[absolute].one_time ||
@@ -2333,14 +2516,16 @@ static void lt_glows_contrails(void)
 	}
 }
 
-/* the glows' lights after count records (maximum of room): the count after */
-static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int maximum,
-	struct lt_input_light const *lights, long light_count)
+/* the glows' lights after count records of the frame's list (lt.lights,
+room made for every one): the count after */
+static int lt_glows_append(int count, struct lt_input_light const *lights, long light_count)
 {
+	struct xgpu_stream_lt_light *records;
+	int maximum;
 	static int on = -1, log = -1;
 	double seconds = ((double)game_time_get() + (double)game_time_get_tick_fraction()) / (double)TICKS_PER_SECOND;
 	float dt = 0.0f, a;
-	int index, k, taken[2] = { 0, 0 }, chosen[LT_GLOWS_KEPT], chosen_count = 0;
+	int index, k, taken[2] = { 0, 0 }, *chosen, chosen_count = 0;
 	unsigned int sky = lt_lights_real_sky() ? XGPU_LT_LIGHT_REAL_SKY : 0u;
 
 	if (on < 0)
@@ -2348,13 +2533,13 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 		on = lt_switch("HALO_LT_GLOWS") != 0;
 		log = lt_switch("HALO_LT_GLOWS_LOG") > 0;
 	}
-	if (!on)
+	if (!on || !lt_glows_room(LT_GLOWS_FIRST))
 		return count;
 	/* (a new map, a jump back or far ahead of the clock: none kept) */
 	if (!lt_glows.started || seconds < lt_glows.seconds || seconds - lt_glows.seconds > 1.0)
 	{
-		for (index = 0; index < LT_GLOWS_KEPT; index++)
-			lt_glows.glows[index].handle = NONE;
+		lt_glows.top = 0;
+		lt_glows_index();
 		lt_glows.started = TRUE;
 		lt_glows.seconds = lt_glows.said = seconds;
 	}
@@ -2366,6 +2551,8 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 	{
 		lt_glows.seconds = seconds;
 		lt_glows.lit_count = 0;
+		if (!lt_array_room(&lt_glows.lit, &lt_glows.lit_room, light_count, sizeof(lt_glows.lit[0])))
+			light_count = 0;
 		for (index = 0; index < light_count; index++)
 		{
 			long effect = lt_light_effect(((unsigned long long)lights[index].key[1] << 32) | lights[index].key[0]);
@@ -2373,7 +2560,9 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 			if (effect != NONE)
 				lt_glows.lit[lt_glows.lit_count++] = effect;
 		}
-		for (index = 0; index < LT_GLOWS_KEPT; index++)
+		qsort(lt_glows.lit, (size_t)lt_glows.lit_count, sizeof(lt_glows.lit[0]), lt_long_order);
+		lt_glows_index();
+		for (index = 0; index < lt_glows.top; index++)
 		{
 			struct lt_glow *glow = &lt_glows.glows[index];
 
@@ -2385,7 +2574,7 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 		lt_glows_effects();
 		lt_glows_contrails();
 		a = 1.0f - expf(-dt / LT_GLOW_SMOOTH);
-		for (index = 0; index < LT_GLOWS_KEPT; index++)
+		for (index = 0; index < lt_glows.top; index++)
 		{
 			struct lt_glow *glow = &lt_glows.glows[index];
 			real radius = glow->now_radius;
@@ -2421,7 +2610,8 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 	/* (every one that lights: lane D's grid samples them as it does every
 	light, none left out by a count; a projectile's trail only past a
 	beam's light a world unit) */
-	for (index = 0; index < LT_GLOWS_KEPT; index++)
+	chosen = lt_glows.chosen;
+	for (index = 0; index < lt_glows.top; index++)
 	{
 		struct lt_glow const *glow = &lt_glows.glows[index];
 		float p = glow->handle == NONE ? 0.0f : lt_glow_luminance(glow->power);
@@ -2432,6 +2622,9 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 		taken[glow->kind != 0]++;
 		chosen[chosen_count++] = index;
 	}
+	if (!(records = lt_records_room(count + chosen_count)))
+		return count;
+	maximum = count + chosen_count;
 	for (index = 0; index < chosen_count && count < maximum; index++)
 	{
 		struct lt_glow const *glow = &lt_glows.glows[chosen[index]];
@@ -2468,7 +2661,7 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 	{
 		int kept = 0;
 
-		for (index = 0; index < LT_GLOWS_KEPT; index++)
+		for (index = 0; index < lt_glows.top; index++)
 			kept += lt_glows.glows[index].handle != NONE;
 		platform_log("lt lights: glows: %d kept (%d effects, %d one-time, %d with lights of their own), %d effects and %d contrail pieces sent "
 			"now, %d this second; the strongest %.3g (%s)", kept, lt_glows.effect_count, lt_glows.alive_count, lt_glows.lit_count, taken[0], taken[1],
@@ -2571,14 +2764,25 @@ static int lt_inputs_sent(void)
 static void lt_lights_frame_timed(struct halo_dynamic_light const *lights, unsigned long long const *keys, long const *objects,
 	unsigned long const *owners, unsigned char const *baked, long game_count, long count)
 {
-	int written, window = render.window_index;
-	struct lt_inputs *in = &lt.inputs.head;
-	struct lt_input_light *in_lights = (struct lt_input_light *)(in + 1);
+	int written, total, window = render.window_index;
+	size_t bytes;
+	struct lt_inputs *in;
+	struct lt_input_light *in_lights;
 	struct lt_input_lamp *in_lamps;
 
 	lt_lights_announce(lt_lights_wanted());
 	if (!lt_lights_wanted())
 		return;
+	/* (room for the inputs of every light the frame has, and its lamps':
+	lt_lights_room) */
+	if (!lt.lamps_room)
+		lt.lamps_room = LT_INPUTS_LAMPS_FIRST;
+	bytes = sizeof(struct lt_inputs) + (size_t)count * sizeof(struct lt_input_light) +
+		(size_t)lt.lamps_room * sizeof(struct lt_input_lamp);
+	if (!lt_inputs_room(bytes))
+		return;
+	in = lt.inputs;
+	in_lights = (struct lt_input_light *)(in + 1);
 	/* (what the building reads of the game, then the list built from it
 	alone: lt_lights_build.c) */
 	memset(in, 0, sizeof(*in));
@@ -2586,17 +2790,35 @@ static void lt_lights_frame_timed(struct halo_dynamic_light const *lights, unsig
 	in->window = window;
 	lt_gather_sky(in);
 	lt_gather_lights(in, in_lights, lights, keys, objects, owners, baked, game_count, count);
-	in_lamps = (struct lt_input_lamp *)(in_lights + in->light_count);
-	lt_gather_lamps(in, in_lamps);
-	lt_gather_particle_lamps(in, in_lamps, LT_INPUTS_LAMPS_MOST, in_lights);
-	lt_gather_system_lamps(in, in_lamps, LT_INPUTS_LAMPS_MOST, in_lights);
-	lt_gather_contrail_lamps(in, in_lamps, LT_INPUTS_LAMPS_MOST);
+	/* (every lamp: where the room ran short of one (each gatherer's
+	steps are no more than LT_INPUTS_LAMPS_STEP), the room doubled and the
+	lamps taken again, the lights before them kept) */
+	for (;;)
+	{
+		in_lamps = (struct lt_input_lamp *)(in_lights + in->light_count);
+		lt_gather_lamps(in, in_lamps);
+		lt_gather_particle_lamps(in, in_lamps, lt.lamps_room, in_lights);
+		lt_gather_system_lamps(in, in_lamps, lt.lamps_room, in_lights);
+		lt_gather_contrail_lamps(in, in_lamps, lt.lamps_room);
+		if (in->lamps_in_world <= lt.lamps_room - LT_INPUTS_LAMPS_STEP &&
+			in->lamp_count <= lt.lamps_room - LT_INPUTS_LAMPS_STEP)
+			break;
+		bytes = sizeof(struct lt_inputs) + (size_t)in->light_count * sizeof(struct lt_input_light) +
+			(size_t)lt.lamps_room * 2 * sizeof(struct lt_input_lamp);
+		if (lt.lamps_room > (1L << 24) || !lt_inputs_room(bytes))
+			break;
+		lt.lamps_room *= 2;
+		in = lt.inputs;
+		in_lights = (struct lt_input_light *)(in + 1);
+	}
 	/* (the game's distance attenuation, the lights' falloff: d3d8_device.c's
 	reading of the globals' texture) */
 	in->has_falloff = halo_dynamic_lights_falloff(in->falloff, LT_INPUTS_FALLOFF);
 	lt_gather_default(in);
 	in->bytes = (unsigned int)(sizeof(*in) + in->light_count * sizeof(*in_lights) + in->lamp_count * sizeof(*in_lamps));
-	written = lt_lights_build_list(in, in_lights, lt.lights);
+	if (!lt_records_room(LT_LIGHTS_BUILD_MOST(in)))
+		return;
+	written = lt_lights_build_list(in, in_lights, lt.lights, LT_LIGHTS_BUILD_MOST(in));
 	lt.frame++;
 	if (lt_inputs_sent())
 		xgpu_backend_lt_inputs(in, in->bytes, window, lt.frame);
@@ -2604,11 +2826,18 @@ static void lt_lights_frame_timed(struct halo_dynamic_light const *lights, unsig
 	which may place lights; lt2's bake waits for such a list) */
 	xgpu_backend_lt_level_started(game_time_get() >= 1);
 	/* (and this frame's share of the level's light sources' triangles, after
-	the lights, and of the BSP's still lights: not in the dump) */
-	xgpu_backend_lt_lights(lt.lights, lt_lights_build_lamps(in, in_lamps, lt.lights,
-		lt_glows_append(lt.lights, lt_still_append(in, lt.lights,
-		lt_emitters_append(lt.lights, written, XGPU_STREAM_LT_LIGHTS_MAXIMUM), XGPU_STREAM_LT_LIGHTS_MAXIMUM),
-		XGPU_STREAM_LT_LIGHTS_MAXIMUM, in_lights, in->light_count), XGPU_STREAM_LT_LIGHTS_MAXIMUM), window, lt.frame);
+	the lights, and of the BSP's still lights, the glows and the object
+	lamps: not in the dump; the list's room made for each first, as much as
+	it may write) */
+	total = written;
+	if (lt_records_room(total + LT_EMITTERS_A_FRAME + 1))
+		total = lt_emitters_append(lt.lights, total, total + LT_EMITTERS_A_FRAME + 1);
+	if (lt_records_room(total + LT_STILL_A_FRAME + 1))
+		total = lt_still_append(in, lt.lights, total, total + LT_STILL_A_FRAME + 1);
+	total = lt_glows_append(total, in_lights, in->light_count);
+	if (lt_records_room(total + in->lamp_count))
+		total = lt_lights_build_lamps(in, in_lamps, lt.lights, total, total + in->lamp_count);
+	xgpu_backend_lt_lights(lt.lights, total, window, lt.frame);
 	lt_dump(written, window);
 }
 

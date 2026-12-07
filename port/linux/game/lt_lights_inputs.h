@@ -22,12 +22,13 @@ inputs are then not taken) */
 #define LT_INPUTS_VERSION 8
 /* the sky's lights taken (the sky tag's block) */
 #define LT_INPUTS_SKY_LIGHTS 64
-/* the frame's lights taken (dynamic_lights_submit's count; more, and the
-frame's inputs are not built from) */
-#define LT_INPUTS_LIGHTS_MOST 2048
-/* the object lamps taken: every one up to the most lt_lights_build.c's
-choice ranks (4096), else the first it sends (its LT_OBJECT_LAMPS_SENT) */
-#define LT_INPUTS_LAMPS_MOST 4096
+/* (the frame's lights: every one dynamic_lights_submit gives, the inputs'
+room grown to them, lt_lights.c) */
+/* the object lamps taken: every one, the inputs' room for them first this
+many (lt_lights.c doubles it to the frame's lamps), and the most a
+gatherer takes in one step (a system particle's four) */
+#define LT_INPUTS_LAMPS_FIRST 4096
+#define LT_INPUTS_LAMPS_STEP 4
 /* the game's distance attenuation's samples, 0 to the radius
 (xgpu.h's XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_FALLOFF) */
 #define LT_INPUTS_FALLOFF 32
@@ -113,7 +114,8 @@ struct lt_input_lamp
 struct lt_inputs
 {
 	unsigned int version, bytes;
-	/* the frame's lights: count, and the first game_count the rasterizer's;
+	/* the frame's lights: count, and the first game_count the game's (the
+	rasterizer's window's, then those past it: dynamic_lights_beyond);
 	the window */
 	int light_count, game_count, window;
 	/* the sky (the one the most BSP clusters name): there, its index, lit
@@ -143,12 +145,13 @@ struct lt_inputs
 };
 
 /* (lt_lights_build.c) the lights' records and the suns' after them, every
-float finite, into records (XGPU_STREAM_LT_LIGHTS_MAXIMUM of room): their
-count; then the object lamps after count of them, no more than maximum: the
-count with them */
+float finite, into records (maximum of room: LT_LIGHTS_BUILD_MOST holds
+every one): their count; then the object lamps after count of them, no
+more than maximum: the count with them */
+#define LT_LIGHTS_BUILD_MOST(in) ((in)->light_count + (in)->sky_light_count + 2)
 struct xgpu_stream_lt_light;
 int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const *lights,
-	struct xgpu_stream_lt_light *records);
+	struct xgpu_stream_lt_light *records, int maximum);
 int lt_lights_build_lamps(struct lt_inputs const *in, struct lt_input_lamp const *lamps,
 	struct xgpu_stream_lt_light *lights, int count, int maximum);
 

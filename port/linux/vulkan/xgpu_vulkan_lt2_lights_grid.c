@@ -35,7 +35,7 @@ Classified:
 #include <string.h>
 
 _Static_assert(LT2_GRID_X == 64 && LT2_GRID_Y == 64 && LT2_GRID_Z == 32 && LT2_CELL_TEXELS == 1 &&
-	LT2_LIGHT_ROW_STILL == 8 && LT2_LIGHT_ROW_CHANGING == 520, "lt/lt2_lights.glsl's grid and rows");
+	LT2_LIGHT_ROW_STILL == 8, "lt/lt2_lights.glsl's grid and rows");
 _Static_assert((LT2_LISTS_FIRST & (LT2_LISTS_FIRST - 1)) == 0 && LT2_LISTS_FIRST % LT2_LIST_PAGE == 0,
 	"the lists' buffer's size a power of two, of whole pages");
 _Static_assert(LT2_COOKIE_ROWS * LT2_GRID_WIDTH * 16 >= LT2_COOKIE_SIZE * LT2_COOKIE_SIZE, "the cookie's rows");
@@ -132,24 +132,48 @@ static uint32_t lt2_id_hash(const uint32_t id[2], uint32_t size)
 
 static int lt2_demoted(const struct lt2_lights *lights, const uint32_t id[2])
 {
-	uint32_t at;
+	uint32_t at, mask = (uint32_t)lights->demoted_capacity - 1u;
 
-	for (at = lt2_id_hash(id, 1024u); lights->demoted[at][1]; at = (at + 1u) & 1023u)
+	if (!lights->demoted)
+		return 0;
+	for (at = lt2_id_hash(id, (uint32_t)lights->demoted_capacity); lights->demoted[at][1]; at = (at + 1u) & mask)
 		if (lights->demoted[at][0] == id[0] && lights->demoted[at][1] == id[1])
 			return 1;
 	return 0;
 }
 
+/* an id into the table (room there) */
+static void lt2_demoted_put(uint32_t (*table)[2], int capacity, const uint32_t id[2])
+{
+	uint32_t at, mask = (uint32_t)capacity - 1u;
+
+	for (at = lt2_id_hash(id, (uint32_t)capacity); table[at][1]; at = (at + 1u) & mask)
+		;
+	table[at][0] = id[0];
+	table[at][1] = id[1];
+}
+
 static void lt2_demote(struct lt2_lights *lights, const uint32_t id[2])
 {
-	uint32_t at;
-
-	if (!id[1] || lights->demoted_count >= 768 || lt2_demoted(lights, id))
+	if (!id[1] || lt2_demoted(lights, id))
 		return;
-	for (at = lt2_id_hash(id, 1024u); lights->demoted[at][1]; at = (at + 1u) & 1023u)
-		;
-	lights->demoted[at][0] = id[0];
-	lights->demoted[at][1] = id[1];
+	/* (no more than three quarters full: the table doubles, its ids put
+	again) */
+	if ((lights->demoted_count + 1) * 4 > lights->demoted_capacity * 3)
+	{
+		int capacity = lights->demoted_capacity ? lights->demoted_capacity * 2 : 1024, index;
+		uint32_t (*table)[2] = calloc((size_t)capacity, sizeof(*table));
+
+		if (!table)
+			return;
+		for (index = 0; index < lights->demoted_capacity; index++)
+			if (lights->demoted[index][1])
+				lt2_demoted_put(table, capacity, lights->demoted[index]);
+		free(lights->demoted);
+		lights->demoted = table;
+		lights->demoted_capacity = capacity;
+	}
+	lt2_demoted_put(lights->demoted, lights->demoted_capacity, id);
 	lights->demoted_count++;
 }
 
@@ -199,32 +223,19 @@ static void lt2_changed_light(struct lt2_lights *lights, const float t[4][4])
 	lt2_changed(lights, low, high);
 }
 
-/* ---------- the gels (xgpu_vulkan_lt.c's lt_gel: entries kept while named this frame or the last) */
+/* ---------- the gels
 
+A light's gel cube is the hit set's gel cube of its own scene texture slot
+(set 1 binding 4, one entry a slot, xgpu_vulkan_rt.c): every gel a frame
+names has its entry, whatever their count. Its code (row 3's y) the slot
+plus one; -1 where its cube is not made yet (the light waits for it) */
 static int lt2_gel(struct lt2_lights *lights, const struct lt2_lights_input *input, uint32_t texture)
 {
-	uint32_t entry, free = 8;
-
-	if (!input->gel_found || !input->gel_found(input->context, texture))
+	(void)lights;
+	if (!texture || texture >= XGPU_WORLD_RT_TEXTURES || !input->gel_found ||
+		!input->gel_found(input->context, texture))
 		return -1;
-	for (entry = 0; entry < 8; entry++)
-	{
-		if (lights->gels[entry] == texture)
-		{
-			lights->gel_named[entry] = lights->gel_frame;
-			return (int)entry + 1;
-		}
-		if (free == 8 && (!lights->gels[entry] || lights->gel_named[entry] + 1 < lights->gel_frame))
-			free = entry;
-	}
-	if (free == 8)
-	{
-		lights->gels_full_said = 1;
-		return -1;
-	}
-	lights->gels[free] = texture;
-	lights->gel_named[free] = lights->gel_frame;
-	return (int)free + 1;
+	return (int)texture + 1;
 }
 
 /* ---------- a light's record */
@@ -596,7 +607,7 @@ static void lt2_cell_make(struct lt2_lights *lights, const int c[3], const int *
 
 		if (!s->used || !s->boxed || c[0] < s->box[0][0] || c[0] > s->box[1][0] || c[1] < s->box[0][1] ||
 			c[1] > s->box[1][1] || c[2] < s->box[0][2] || c[2] > s->box[1][2] ||
-			!lt2_reaches((const float (*)[4])lights->rows[LT2_LIGHT_ROW_CHANGING + slot], c, &strength))
+			!lt2_reaches((const float (*)[4])lights->rows[lights->changing_row + slot], c, &strength))
 			continue;
 		lights->cell_strengths[slot] = strength;
 		lights->cell_slots[count++] = slot;
@@ -760,8 +771,40 @@ void lt2_lights_forget(struct lt2_lights *lights)
 {
 	while (lights->still_count > 0)
 		lt2_still_remove(lights, lights->still_count - 1);
-	memset(lights->demoted, 0, sizeof(lights->demoted));
+	if (lights->demoted)
+		memset(lights->demoted, 0, sizeof(lights->demoted[0]) * (size_t)lights->demoted_capacity);
 	lights->demoted_count = 0;
+}
+
+/* room for count still lights: their ids' and rows' (the changing lights'
+rows moved up after the still lights' new room, their slots kept): FALSE
+where it cannot be */
+static int lt2_still_room(struct lt2_lights *lights, int count)
+{
+	int capacity = lights->still_capacity ? lights->still_capacity : LT2_LIGHTS_STILL_FIRST, ids = lights->still_capacity;
+	int rows = lights->rows_capacity, changing;
+
+	if (count <= lights->still_capacity && lights->still_ids)
+		return 1;
+	while (capacity < count)
+		capacity *= 2;
+	if (!lt2_grow((void **)&lights->still_ids, &ids, capacity, sizeof(lights->still_ids[0]), capacity))
+		return 0;
+	changing = LT2_LIGHT_ROW_STILL + capacity;
+	if (!lt2_grow((void **)&lights->rows, &rows, changing + lights->slot_capacity, sizeof(lights->rows[0]),
+		changing + LT2_LIGHTS_FIRST))
+		return 0;
+	lights->rows_capacity = rows;
+	if (lights->changing_row && lights->slot_capacity)
+	{
+		memmove(lights->rows[changing], lights->rows[lights->changing_row],
+			sizeof(lights->rows[0]) * (size_t)lights->slot_capacity);
+		memset(lights->rows[LT2_LIGHT_ROW_STILL + lights->still_capacity], 0,
+			sizeof(lights->rows[0]) * (size_t)(changing - LT2_LIGHT_ROW_STILL - lights->still_capacity));
+	}
+	lights->still_capacity = capacity;
+	lights->changing_row = changing;
+	return 1;
 }
 
 /* whether a light is a fixture's the lightmap holds: dynamic_lights.c's baked
@@ -796,7 +839,7 @@ static void lt2_still_add(struct lt2_lights *lights, const struct lt2_lights_inp
 	int gel;
 
 	if ((light->flags & XGPU_LT_LIGHT_UNSTABLE_ID) || lt2_demoted(lights, light->id) ||
-		lt2_still_find(lights, light->id) >= 0 || lights->still_count >= LT2_LIGHTS_STILL_MOST)
+		lt2_still_find(lights, light->id) >= 0 || !lt2_still_room(lights, lights->still_count + 1))
 		return;
 	gel = light->gel_slot >= XGPU_LT_GEL_TEXTURE ?
 		lt2_gel(lights, input, (uint32_t)(light->gel_slot - XGPU_LT_GEL_TEXTURE)) : 0;
@@ -921,6 +964,8 @@ void lt2_lights_free(struct lt2_lights *lights)
 	int class;
 
 	free(lights->rows);
+	free(lights->still_ids);
+	free(lights->demoted);
 	free(lights->slots);
 	free(lights->lists);
 	free(lights->list_dirty);
@@ -967,8 +1012,8 @@ static int lt2_slots_room(struct lt2_lights *lights, int slots)
 	k = lights->slot_capacity;
 	if (!lt2_grow((void **)&lights->box_slots, &k, capacity, sizeof(int), LT2_LIGHTS_FIRST))
 		return 0;
-	if (!lt2_grow((void **)&lights->rows, &rows, LT2_LIGHT_ROW_CHANGING + capacity, sizeof(lights->rows[0]),
-		LT2_LIGHT_ROW_CHANGING + LT2_LIGHTS_FIRST))
+	if (!lt2_grow((void **)&lights->rows, &rows, lights->changing_row + capacity, sizeof(lights->rows[0]),
+		lights->changing_row + LT2_LIGHTS_FIRST))
 		return 0;
 	lights->slot_capacity = capacity;
 	lights->rows_capacity = rows;
@@ -978,6 +1023,7 @@ static int lt2_slots_room(struct lt2_lights *lights, int slots)
 void lt2_lights_reset(struct lt2_lights *lights)
 {
 	lt2_lights_free(lights);
+	lt2_still_room(lights, LT2_LIGHTS_STILL_FIRST);
 	lt2_slots_room(lights, LT2_LIGHTS_FIRST);
 	lights->all_dirty = 1;
 }
@@ -1381,7 +1427,7 @@ static void lt2_slots(struct lt2_lights *lights, struct lt2_frame_light *frame, 
 		for (slot = 0; slot < lights->top; slot++)
 		{
 			const struct lt2_lights_slot *s = &lights->slots[slot];
-			const float (*was)[4] = lights->rows[LT2_LIGHT_ROW_CHANGING + slot];
+			const float (*was)[4] = lights->rows[lights->changing_row + slot];
 
 			if (!s->used || taken[slot] || s->identified != light->identified)
 				continue;
@@ -1441,7 +1487,6 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 	frame = lights->frame;
 
 	lights->serial++;
-	lights->gel_frame++;
 	/* (the last frame's changes gone, those since kept: a forgetting
 	between frames) */
 	if (lights->changed_count > lights->changed_read)
@@ -1460,15 +1505,6 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 		lt2_still_take(lights, input);
 		lights->list_frame = input->list_frame;
 		lights->list_seen = 1;
-	}
-
-	/* (the still lights' gels named, so that their entries are kept) */
-	for (index = 0; index < lights->still_count; index++)
-	{
-		float code = lights->rows[LT2_LIGHT_ROW_STILL + index][3][1];
-
-		if (code > 0.0f && code <= 8.0f)
-			lights->gel_named[(int)code - 1] = lights->gel_frame;
 	}
 
 	/* (the changing lights, in their slots) */
@@ -1525,7 +1561,7 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 		if (s->boxed)
 			memcpy(regions[region_count++], s->box, sizeof(s->box));
 		s->boxed = 0;
-		memset(lights->rows[LT2_LIGHT_ROW_CHANGING + gone[index]], 0, sizeof(lights->rows[0]));
+		memset(lights->rows[lights->changing_row + gone[index]], 0, sizeof(lights->rows[0]));
 	}
 	lights->changing = 0;
 	for (index = 0; index < count; index++)
@@ -1538,7 +1574,7 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 		if (light->slot < 0)
 			continue;
 		s = &lights->slots[light->slot];
-		row = lights->rows[LT2_LIGHT_ROW_CHANGING + light->slot];
+		row = lights->rows[lights->changing_row + light->slot];
 		fresh = !s->used;
 		/* (its place, reach, shape, cone and gel: all but its power) */
 		place = fresh || memcmp(row[0], light->t[0], sizeof(row[0])) || row[1][3] != light->t[1][3] ||
@@ -1619,8 +1655,8 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 	still ones') */
 	lights->light_rows[0] = 0;
 	lights->light_rows[1] = LT2_LIGHT_ROW_STILL + lights->still_count;
-	if (lights->light_rows[1] < LT2_LIGHT_ROW_CHANGING + lights->top)
-		lights->light_rows[1] = LT2_LIGHT_ROW_CHANGING + lights->top;
+	if (lights->light_rows[1] < lights->changing_row + lights->top)
+		lights->light_rows[1] = lights->changing_row + lights->top;
 	lights->changed_read = lights->changed_count;
 }
 

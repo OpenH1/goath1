@@ -17,8 +17,9 @@ alike in the guest and on the host.
 
 #ifndef XGPU_STREAM_LT_LIGHTS_MAXIMUM
 
-/* the most records a frame */
-#define XGPU_STREAM_LT_LIGHTS_MAXIMUM 1024
+/* a stream's sanity: a list longer is broken (the list is no fixed size:
+as many records as the frame has) */
+#define XGPU_STREAM_LT_LIGHTS_MAXIMUM (1 << 20)
 
 /* a light's kind */
 enum
@@ -61,8 +62,10 @@ enum
 	it, flagged XGPU_LT_LIGHT_SURVEYED */
 	XGPU_LT_LIGHT_STILL_SET,
 };
-/* the most lights the BSP's still set has (lt_lights.c's still survey) */
-#define XGPU_STREAM_LT_STILL_MAXIMUM 512
+/* a still set's size past which a share's head is not believed (a
+sanity bound on a damaged stream, not a cap: the set is every still light
+the BSP has, its storage grown to it) */
+#define XGPU_STREAM_LT_STILL_MAXIMUM (1 << 20)
 /* an XGPU_LT_LIGHT_OBJECT_EMITTER record's flags (xgpu_stream.h's): an
 additive part drawn from both sides, which glows toward both */
 #define XGPU_LT_LAMP_TWO_SIDED 1u
@@ -256,7 +259,9 @@ int lt_lights_real_sky(void);
 BSP has glowing surfaces by the one rule (the level then lit live); whether
 they are the per-BSP solve from its lightmap instead (HALO_LT_EMITTERS=
 solved, the check); and this frame's share of their records, after count
-records of lights (at most maximum in all): the count of all */
+records of lights (at most maximum in all, LT_EMITTERS_A_FRAME of them at
+most): the count of all */
+#define LT_EMITTERS_A_FRAME 192
 int lt_emitters_live(void);
 int lt_emitters_fitted(void);
 int lt_emitters_append(struct xgpu_stream_lt_light *lights, int count, int maximum);

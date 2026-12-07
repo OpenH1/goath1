@@ -1545,7 +1545,9 @@ static struct
 	unsigned char *inputs[4];
 	uint32_t bytes[4], capacity[4], frame[4];
 	int have[4];
-	struct xgpu_stream_lt_light lights[XGPU_STREAM_LT_LIGHTS_MAXIMUM];
+	/* the list rebuilt (lights_room of room: it grows) */
+	struct xgpu_stream_lt_light *lights;
+	uint32_t lights_room;
 	/* lists rebuilt, of them the same as recorded, the others, the first
 	other's list count; lists played as recorded (no inputs) */
 	uint32_t rebuilt, same, differ, first_differ, as_recorded;
@@ -1623,8 +1625,28 @@ static void outer_lt_lights(void *context, const struct xgpu_stream_lt_lights *r
 		return;
 	}
 	unit.have[window] = 0;
+	/* (room for every record the inputs and the recorded list can make: each
+	of the inputs' lights and lamps, its header's sky lights among them, is
+	more than 16 bytes) */
+	{
+		uint32_t room = record->count + unit.bytes[window] / 16u + 128u;
+
+		if (room > unit.lights_room)
+		{
+			struct xgpu_stream_lt_light *grown = realloc(unit.lights, (size_t)room * sizeof(*grown));
+
+			if (!grown)
+			{
+				unit.as_recorded++;
+				play.inner->lt_lights(context, record);
+				return;
+			}
+			unit.lights = grown;
+			unit.lights_room = room;
+		}
+	}
 	count = unit.build(unit.inputs[window], unit.bytes[window], recorded, (int)record->count, unit.lights,
-		XGPU_STREAM_LT_LIGHTS_MAXIMUM);
+		(int)unit.lights_room);
 	if (count < 0)
 	{
 		unit.as_recorded++;
