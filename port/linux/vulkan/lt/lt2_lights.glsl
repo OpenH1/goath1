@@ -56,6 +56,10 @@ struct Lt2LightMore
 };
 #define LT2_LIGHT_FLAG_FIRST_PERSON 1u
 #define LT2_LIGHT_FLAG_FLASHLIGHT 2u
+// the flashlight's light over its derived power (lt2_light_unshadowed)
+#ifndef LT2_FLASHLIGHT_GAIN
+#define LT2_FLASHLIGHT_GAIN 4.0
+#endif
 #define LT2_LIGHT_FLAG_NO_SPECULAR 4u
 #define LT2_LIGHT_FLAG_PROJECTILE 8u
 #define LT2_LIGHT_FLAG_MODELS_ONLY 16u
@@ -72,8 +76,8 @@ struct Lt2LightMore
 #define LT2_LIGHT_ROW_CHANGING 8u
 #define LT2_LIGHT_ROW_STILL 264u
 #define LT2_CELL 4.0
-#define LT2_CELL_CAP 24u
-#define LT2_GRID_WIDTH 128
+#define LT2_CELL_CAP 56u
+#define LT2_GRID_WIDTH 256
 #define LT2_COOKIE_ROW 2048
 #define LT2_COOKIE_SIZE 80
 
@@ -174,7 +178,7 @@ uvec2 lt2_lights_at(vec3 p)
     ivec3 c = clamp(ivec3(floor(p / LT2_CELL)), ivec3(-1023, -1023, -511), ivec3(1022, 1022, 510));
     uint key = uint(c.x + 1024) | uint(c.y + 1024) << 11 | uint(c.z + 512) << 22;
     ivec3 m = c & ivec3(63, 63, 31);
-    ivec2 texel = ivec2(m.x * 2, m.z * 64 + m.y);
+    ivec2 texel = ivec2(m.x * 4, m.z * 64 + m.y);
     uvec4 head = texelFetch(lt2_uint[LT2_IMAGE_OWN_LIGHTS], texel, 0);
     if (head.x != key)
         return uvec2(0u);
@@ -252,7 +256,8 @@ float lt2_cookie(float a, float b)
 }
 
 // the light's gel at p (linear: the old pass's pow(gel, 2.2)): 1 none; the cookie's from the gel's origin (0 outside
-// its frame), a gel cube's from the emitter's middle (lt/e1.frag's gel_cube)
+// its frame), a gel cube's from the emitter's middle (lt/e1.frag's gel_cube), the flashlight's cube from the gel's
+// origin (its texels whole: the cookie's 80 squared, warped, lost the gel's rings)
 vec3 lt2_light_gel(Lt2Light l, Lt2LightMore m, vec3 p)
 {
     if (l.extent.y == 0.0)
@@ -269,7 +274,8 @@ vec3 lt2_light_gel(Lt2Light l, Lt2LightMore m, vec3 p)
             return vec3(0.0);
         return vec3(pow(max(lt2_cookie(a, b), 0.0), 2.2));
     }
-    vec3 v = p - l.position.xyz;
+    // (the flashlight's gel from where the game projects it, behind the eye, as the cookie is: its lamp is its emitter)
+    vec3 v = p - ((m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? m.gel_origin : l.position.xyz);
     vec3 c = textureLod(lt2_gel_cubes[nonuniformEXT(int(l.extent.y) - 1)], vec3(dot(v, f), dot(v, m.left),
         dot(v, m.up)), 0.0).rgb;
     return pow(max(c, vec3(0.0)), vec3(2.2));
@@ -328,7 +334,10 @@ vec3 lt2_light_unshadowed(Lt2Light l, Lt2LightMore m, vec3 q, vec3 p, vec3 n, ve
     float lit = profile * max(dot(shaded, dir), 0.0) * window;
     if (lit <= 0.0)
         return vec3(0.0);
-    return l.colour.rgb * lit * lt2_light_gel(l, m, p);
+    // (the flashlight LT2_FLASHLIGHT_GAIN times its derived power: the game's light reads dim beside a torch
+    // ray-traced, and the view's eye adaptation (lt2_final.comp's exposure) takes the hot spot close up)
+    float gain = (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? LT2_FLASHLIGHT_GAIN : 1.0;
+    return l.colour.rgb * (lit * gain) * lt2_light_gel(l, m, p);
 }
 
 // the light at p from its emitter's middle, unshadowed, as E / pi, the one definition every lane lights by (lane C's

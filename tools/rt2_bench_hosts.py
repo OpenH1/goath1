@@ -134,6 +134,7 @@ NOT_RENDER_SIDE = (
     "port/linux/src/xgpu_spirv.*", "port/linux/src/xgpu_msl.*",  # (the backends' shader translation)
     "port/linux/game/lt_lights_build.c",  # (the light-list unit: rebuilt by the replay from LT_INPUTS)
     "port/linux/game/lt_sky_fill.h",  # (its sun/fill bound, which only it and the backend read)
+    "port/assets/rt/materials.toml",  # (lt2's material table: embedded in the backend, xgpu_vulkan_lt2_materials_table.inc)
     # bots and AI
     "source/ai/*", "port/linux/game/bots*", "port/assets/bots/*",
     # menus and their assets

@@ -77,6 +77,7 @@ structure's 3D BSP, from which a pixel finds its cluster
 #include "tag_files/tag_files.h"
 #include "objects/object_definitions.h"
 #include "lt_light_colour.h"
+#include "lt_emitter_lights.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -679,26 +680,40 @@ static boolean dynamic_lights_object_stays(long object_index)
 intensity x LT_TOOL_K, the colour linearized keeping its luminance, a
 spot of the tag's cone), or the survey's (dynamic_lights_survey); the count
 after it */
+static long dynamic_lights_power_add(long count, real_point3d const *position, real_vector3d const *forward,
+	float const power[3], float inner, float outer, long object_index, unsigned long long key);
+
 static long dynamic_lights_baked_add(long count, real_point3d const *position, real_vector3d const *forward,
 	float intensity, real_rgb_color const *color, float inner, float outer, long object_index,
 	unsigned long long key)
 {
-	struct halo_dynamic_light *out;
-	short clusters[MAXIMUM_CLUSTERS_PER_STRUCTURE];
-	short cluster_count;
-	struct location location;
-	real_vector3d to;
-	float colour[3], power[3], strongest, reach;
+	float colour[3], power[3];
 	int channel;
 
-	if (count >= MAXIMUM_LIGHTS_PER_WINDOW && !dynamic_lights_survey.lights)
-		return count;
 	colour[0] = color->red;
 	colour[1] = color->green;
 	colour[2] = color->blue;
 	lt_light_colour_tool(colour, power);
 	for (channel = 0; channel < 3; channel++)
 		power[channel] *= intensity * LT_TOOL_K;
+	return dynamic_lights_power_add(count, position, forward, power, inner, outer, object_index, key);
+}
+
+/* one light of its power (E / pi units, linear) as a light of the frame,
+or the survey's; the count after it */
+static long dynamic_lights_power_add(long count, real_point3d const *position, real_vector3d const *forward,
+	float const power[3], float inner, float outer, long object_index, unsigned long long key)
+{
+	struct halo_dynamic_light *out;
+	short clusters[MAXIMUM_CLUSTERS_PER_STRUCTURE];
+	short cluster_count;
+	struct location location;
+	real_vector3d to;
+	float strongest, reach;
+	int channel;
+
+	if (count >= MAXIMUM_LIGHTS_PER_WINDOW && !dynamic_lights_survey.lights)
+		return count;
 	strongest = MAX(power[0], MAX(power[1], power[2]));
 	if (!(strongest > 0.0f))
 		return count;
@@ -758,7 +773,7 @@ static long dynamic_lights_baked_add(long count, real_point3d const *position, r
 neither dynamic nor with a lens flare; b30's and c10's "generic light"
 fixtures, the consoles' holo lights), from the placed objects' attachments,
 at the attachment's first marker as light_new's would be */
-static unsigned char dynamic_lights_datumless_known[0x10000]; /* 0 unknown, 1 none, 2 some */
+static unsigned char dynamic_lights_datumless_known[0x10000]; /* 0 unknown, 1 none, 2 some, 3 an emitter's */
 static void const *dynamic_lights_datumless_scenario;
 
 static boolean dynamic_lights_datumless_attachment(struct object_attachment_definition const *attachment)
@@ -775,6 +790,60 @@ static boolean dynamic_lights_datumless_attachment(struct object_attachment_defi
 	memcpy(&flags, definition + DYNAMIC_LIGHTS_TAG_FLAGS, sizeof(flags));
 	memcpy(&lens_flare, definition + DYNAMIC_LIGHTS_TAG_LENS_FLARE_INDEX, sizeof(lens_flare));
 	return !TEST_FLAG(flags, 0) && lens_flare == NONE;
+}
+
+/* the placed emitters' lights (lt_emitter_lights.h): an object's entry
+there, by its definition's name; NULL none */
+#define DYNAMIC_LIGHTS_EFFECT_TAG 0x65666665 /* 'effe' */
+#define DYNAMIC_LIGHTS_PARTICLE_SYSTEM_TAG 0x7063746c /* 'pctl' */
+static struct lt_emitter_light const *dynamic_lights_emitter(long definition_index)
+{
+	char const *name = tag_get_name(definition_index);
+	size_t entry;
+
+	for (entry = 0; name && entry < sizeof(lt_emitter_lights) / sizeof(lt_emitter_lights[0]); entry++)
+	{
+		char const *a = name, *b = lt_emitter_lights[entry].object;
+
+		while (*a && *b && (*a == *b || ((*a | 0x20) == (*b | 0x20) && (*a | 0x20) >= 'a' && (*a | 0x20) <= 'z')))
+		{
+			a++;
+			b++;
+		}
+		if (!*a && !*b)
+			return &lt_emitter_lights[entry];
+	}
+	return NULL;
+}
+
+/* an emitter's light (its entry's), at its first effect or particle
+system attachment's marker, a point; the count after it */
+static long dynamic_lights_emitter_add(long count, long object_index, struct object_definition const *definition,
+	struct lt_emitter_light const *emitter)
+{
+	long attachment_index;
+
+	for (attachment_index = 0; attachment_index < definition->object.attachments.count &&
+		attachment_index < MAXIMUM_NUMBER_OF_ATTACHMENTS_PER_OBJECT; attachment_index++)
+	{
+		struct object_attachment_definition const *attachment = TAG_BLOCK_GET_ELEMENT(
+			&definition->object.attachments, attachment_index, struct object_attachment_definition);
+		struct object_marker marker;
+		float power[3], luminance = lt_light_luminance(emitter->colour);
+		int channel;
+
+		if (attachment->type.index == NONE || (attachment->type.group_tag != DYNAMIC_LIGHTS_EFFECT_TAG &&
+			attachment->type.group_tag != DYNAMIC_LIGHTS_PARTICLE_SYSTEM_TAG) || !(luminance > 0.0f))
+			continue;
+		for (channel = 0; channel < 3; channel++)
+			power[channel] = emitter->colour[channel] / luminance * emitter->power;
+		object_get_marker_by_name(object_index, attachment->marker_name, &marker, 1);
+		return dynamic_lights_power_add(count, &marker.matrix.position, &marker.matrix.forward, power,
+			DYNAMIC_LIGHTS_BAKED_POINT_CUTOFF + 0.001f, DYNAMIC_LIGHTS_BAKED_POINT_CUTOFF, object_index,
+			((unsigned long long)XGPU_LT_LIGHT_SOURCE_FIXTURE << 56) | ((unsigned long long)(attachment_index + 1) << 40) |
+			((unsigned long long)(unsigned long)object_index & 0xffffffffull));
+	}
+	return count;
 }
 
 static long dynamic_lights_datumless(long count)
@@ -818,8 +887,16 @@ static long dynamic_lights_datumless(long count)
 				if (dynamic_lights_baked_definition(light, &intensity, &color, &inner, &outer))
 					*known = 2;
 			}
+			/* (an emitter with no light of its own: lt_emitter_lights.h's) */
+			if (*known == 1 && dynamic_lights_emitter(definition_index))
+				*known = 3;
 			if (*known == 1)
 				continue;
+		}
+		if (*known == 3)
+		{
+			count = dynamic_lights_emitter_add(count, iterator.index, definition, dynamic_lights_emitter(definition_index));
+			continue;
 		}
 		for (attachment_index = 0; attachment_index < definition->object.attachments.count &&
 			attachment_index < MAXIMUM_NUMBER_OF_ATTACHMENTS_PER_OBJECT; attachment_index++)

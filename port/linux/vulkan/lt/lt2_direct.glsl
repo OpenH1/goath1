@@ -294,7 +294,7 @@ bool lt2_candidate_taken(rayQueryEXT q, vec3 d, float wide, out vec3 through)
 
 // the light the segment from origin along the unit d for t_max lets through: 0 where something blocks it, else the
 // product of the transparent surfaces' tints. skip: up to three instances (their custom index) that do not block it
-// (the light's owner and carrier, the receiver's own object; 0 none: the structure is never left out). One scene, its
+// (the light's owner and carrier; 0 none: the structure is never left out). One scene, its
 // opaque triangles opaque (xgpu_vulkan_rt.c: no candidates' twin): the walk keeps the hardware's opaque path, the
 // left-out instances' alpha-tested and transparent candidates passed over; it is exact where it ends on nothing or on
 // a surface taken. Only where the surface it ended on is a left-out instance's (an opaque triangle the hardware took
@@ -890,8 +890,11 @@ vec3 lt2_light_at(Lt2Light light, Lt2LightMore more, Lt2Receiver r, out vec3 to,
     to = lt2_light_point(light, more, lt2_light_centre(light, more, r.weapon), r.p, vec2(0.5));
     // (short of the emitter's body, its rays not to end inside it; an object's glow named by its emitter passes its
     // emitter, and its rays end at its middle: whatever else lies near it, a vehicle's legs about its glowing ring,
-    // shadows it)
-    short_by = (more.flags & LT2_LIGHT_FLAG_INSTANCES) != 0u ? 0.0 : max(light.extent.x, 0.0);
+    // shadows it. A glow whose emitter no ray meets (a GLOW instance with no rigid carrier: one riding a skinned body,
+    // a Jackal's shield's) passes nothing, so its rays stop short of its body as any light's: ending at its middle, on
+    // the shield's face, the shield shadowed its own light or not as the arm moved by a hair, a pool of blue light at
+    // the Jackal's feet on and off from one frame to the next (the a50 playtest, 2026-12-06))
+    short_by = (more.flags & LT2_LIGHT_FLAG_INSTANCES) != 0u && more.emitter != 0u ? 0.0 : max(light.extent.x, 0.0);
     // (an object's glow leaves its own glowing instances unlit: their light is their emission, and its middle is
     // inside them)
     if (int(light.axis.w + 0.5) == LT2_LIGHT_SUN || (more.unlit != 0u && more.unlit == r.owner) ||
@@ -918,10 +921,13 @@ bool lt2_light_misses(Lt2Light light, Lt2Receiver r)
         ((shape == LT2_LIGHT_SPOT || shape == LT2_LIGHT_PANEL) && dot(light.axis.xyz, to) >= 0.0);
 }
 
+// (the receiver's own object is not left out: it shadows itself, as from the suns. Left out, every changing light
+// reached all of an object through its own body: an empty Shade's ring, hidden under its lowered pod, lit its legs
+// and the pod's top cyan from inside)
 vec3 lt2_light_shadow(Lt2LightMore more, Lt2Receiver r, vec3 to, float short_by)
 {
     return lt2_receiver_through(r, to, short_by, lt2_receiver_mask(r, LT2_MASK_SHADOW),
-        uvec3(more.owner, more.carrier, r.owner != 0u && !r.weapon ? r.owner : LT2_SKIP_NONE), more.emitter);
+        uvec3(more.owner, more.carrier, LT2_SKIP_NONE), more.emitter);
 }
 
 // ---------- the changing lights' highlight (LT2_IMAGE_SHINE: classic's dynamic-light specular pass,

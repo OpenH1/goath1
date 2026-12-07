@@ -569,7 +569,12 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 			if ((light->flags & XGPU_LT_LIGHT_FLASHLIGHT) && !(light->flags & XGPU_LT_LIGHT_MODELS_ONLY) &&
 				flashlights < LT_FLASHLIGHT_SLOTS)
 			{
-				out->gel_slot = flashlights++;
+				/* (its gel cube itself where the scene has it, its texels whole,
+				projected per pixel as the game does: the table's cookie, 80
+				texels square and warped, lost the gel's rings) */
+				out->gel_slot = light->gel_texture_slot ? (int)(XGPU_LT_GEL_TEXTURE + light->gel_texture_slot) :
+					flashlights;
+				flashlights++;
 				if (light->object != NONE && light->has_lamp)
 					lt_copy3(out->emitter, light->lamp[0], light->lamp[1], light->lamp[2]);
 			}
@@ -779,8 +784,10 @@ __attribute__((visibility("default"))) int lt_lights_unit_build(void const *reco
 	count = lt_lights_build_list(in, lights, out);
 	for (index = 0; index < recorded_count && count < XGPU_STREAM_LT_LIGHTS_MAXIMUM; index++)
 	{
+		/* (and the effects' and contrails' glows, lt_lights.c's, of no input) */
 		if (recorded[index].kind == XGPU_LT_LIGHT_EMITTER || recorded[index].kind == XGPU_LT_LIGHT_STILL_SET ||
-			(recorded[index].flags & XGPU_LT_LIGHT_SURVEYED))
+			(recorded[index].flags & XGPU_LT_LIGHT_SURVEYED) ||
+			(recorded[index].id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_EFFECT)
 			out[count++] = recorded[index];
 	}
 	return lt_lights_build_lamps(in, lamps, out, count, XGPU_STREAM_LT_LIGHTS_MAXIMUM);

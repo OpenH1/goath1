@@ -60,15 +60,15 @@ static char const *value_reason(char const *label, char const *word, int not)
 true and false as ON and OFF, "!" as "Not with" */
 static void value(void)
 {
-	CHECK(!strcmp(value_reason("VSYNC", "ON", 0), "Only with VSYNC ON."), "VSYNC ON gives %s",
+	CHECK(!strcmp(value_reason("VSYNC", "ON", 0), "Only with VSYNC ON: change VSYNC to use this."), "VSYNC ON gives %s",
 		value_reason("VSYNC", "ON", 0));
-	CHECK(!strcmp(value_reason("VSYNC", "true", 0), "Only with VSYNC ON."), "vsync=true gives %s",
+	CHECK(!strcmp(value_reason("VSYNC", "true", 0), "Only with VSYNC ON: change VSYNC to use this."), "vsync=true gives %s",
 		value_reason("VSYNC", "true", 0));
-	CHECK(!strcmp(value_reason("COLOR FILTER", "false", 1), "Not with COLOR FILTER OFF."), "!filter=false gives %s",
+	CHECK(!strcmp(value_reason("COLOR FILTER", "false", 1), "Not with COLOR FILTER OFF: change COLOR FILTER to use this."), "!filter=false gives %s",
 		value_reason("COLOR FILTER", "false", 1));
-	CHECK(!strcmp(value_reason("VRR", "AUTO", 0), "Only with VRR AUTO."), "VRR AUTO gives %s",
+	CHECK(!strcmp(value_reason("VRR", "AUTO", 0), "Only with VRR AUTO: change VRR to use this."), "VRR AUTO gives %s",
 		value_reason("VRR", "AUTO", 0));
-	CHECK(!strcmp(value_reason("X", "trueish", 0), "Only with X trueish."), "a word starting true gives %s",
+	CHECK(!strcmp(value_reason("X", "trueish", 0), "Only with X trueish: change X to use this."), "a word starting true gives %s",
 		value_reason("X", "trueish", 0));
 }
 

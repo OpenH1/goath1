@@ -48,6 +48,7 @@ void main()
     r.seen = lt2_vis_read(pixel);
     r.width = float(pass.corners.z - pass.corners.x);
     r.light_pixel = pixel;
+    r.pixel = pixel;
     float scale, shine;
     vec3 radiance = lt2_reflect_pixel(r, scale, shine);
     uint debug = pass.lane[LT2_LANE_REFLECT].w;

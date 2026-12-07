@@ -120,6 +120,7 @@ symbols in this file:
 #include "networking/network_connection.h"
 #include "objects/objects.h"
 #include "objects/object_lights.h" /* port: (the flashlight's helmet marker) */
+#include "physics/collisions.h" /* port: (the flashlight's lamp kept out of the walls) */
 #include "rasterizer/rasterizer_model_types.h"
 #include "render/render.h"
 #include "saved games/game_state.h"
@@ -1122,6 +1123,15 @@ its marker is not on the head: more than LAMP_HEAD_REACH from it), at the
 weapon in hand's barrel (its primary trigger marker, else its flashlight
 marker) brought back to the eye's depth, below and beside the view's axis */
 #define LAMP_HEAD_REACH 0.3f
+/* (the lamp set out from the eye by at least this much to the marker's side
+and above it: the helmet's own lamp, a few centimeters off the eye, hid
+every shadow it cast behind what cast it (a grunt in the beam cast none
+the player could see); out here a character's shadow falls beside it on the
+floor and the walls, the beam still aimed at the crosshair) */
+#define LAMP_SHADOW_SIDE 0.2f
+#define LAMP_SHADOW_ABOVE 0.24f
+/* (how far short of a surface about the head the lamp stays) */
+#define LAMP_WALL_MARGIN 0.02f
 
 static boolean first_person_weapon_helmet_lamp(
 	long unit_index,
@@ -1158,6 +1168,10 @@ static boolean first_person_weapon_helmet_lamp(
 	ahead= dot_product3d(&offset, &look);
 	side= dot_product3d(&offset, &left);
 	above= dot_product3d(&offset, &up);
+	if ((side<0.0f ? -side : side)<LAMP_SHADOW_SIDE)
+		side= side<0.0f ? -LAMP_SHADOW_SIDE : LAMP_SHADOW_SIDE;
+	if (above<LAMP_SHADOW_ABOVE)
+		above= LAMP_SHADOW_ABOVE;
 	/* (the view's frame alike) */
 	view_up= world_up;
 	scale_vector3d(&first_person_weapon->render_forward, dot_product3d(&view_up, &first_person_weapon->render_forward),
@@ -1172,12 +1186,34 @@ static boolean first_person_weapon_helmet_lamp(
 		side * view_left.j + above * view_up.j;
 	position->z= first_person_weapon->render_position.z + ahead * first_person_weapon->render_forward.k +
 		side * view_left.k + above * view_up.k;
+	/* (never inside what is about the head: a low ceiling, a vent's sides,
+	the wall beside it; the lamp drawn back along its way out from the eye
+	short of anything there. Read only, no game state touched) */
+	{
+		struct collision_result collision;
+		real_vector3d out;
+
+		vector_from_points3d(&first_person_weapon->render_position, position, &out);
+		if (collision_test_vector(FLAG(_collision_test_front_facing_surfaces_bit) |
+				FLAG(_collision_test_back_facing_surfaces_bit) | FLAG(_collision_test_structure_bit) |
+				FLAG(_collision_test_objects_bit) | _collision_test_objects_sight_blocking_flags,
+				&first_person_weapon->render_position, &out, unit_index, &collision))
+		{
+			real length= magnitude3d(&out);
+			real keep= length>0.0f ? collision.t - LAMP_WALL_MARGIN / length : 0.0f;
+
+			keep= keep<0.0f ? 0.0f : keep;
+			position->x= first_person_weapon->render_position.x + out.i * keep;
+			position->y= first_person_weapon->render_position.y + out.j * keep;
+			position->z= first_person_weapon->render_position.z + out.k * keep;
+		}
+	}
 	if (!said)
 	{
 		void platform_log(char const *format, ...);
 
 		said= TRUE;
-		platform_log("flashlight: its lamp at the helmet's marker \"%s\", %.3f ahead of the head, %.3f to its left, %.3f above",
+		platform_log("flashlight: its lamp by the helmet's marker \"%s\", %.3f ahead of the eye, %.3f to its left, %.3f above",
 			marker_name, ahead, side, above);
 	}
 	return TRUE;

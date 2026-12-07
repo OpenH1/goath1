@@ -2,7 +2,7 @@
 """The ray-traced lighting's material table (port/assets/rt/materials.toml) as the renderer embeds it: its text as a C
 string, port/linux/vulkan/xgpu_vulkan_lt2_materials_table.inc, which xgpu_vulkan_lt2_materials.c includes and parses
 (the hosts need no file beside them). The table is checked as the renderer reads it: each table a quoted shader path,
-each key one of the four fields, each value a number in its range, and an optional reason (a string: why the entry is
+each key one of the seven fields, each value a number in its range, and an optional reason (a string: why the entry is
 there, which the renderer reads past).
 
     python3 tools/lt2_materials.py           # writes the .inc again
@@ -19,7 +19,8 @@ TABLE = ROOT / "port/assets/rt/materials.toml"
 OUTPUT = ROOT / "port/linux/vulkan/xgpu_vulkan_lt2_materials_table.inc"
 # (xgpu_vulkan_lt2_materials.c's fields and their ranges)
 FIELDS = {"roughness": (0.0, 1.0), "reflection_scale": (0.0, None), "highlight_scale": (0.0, None),
-          "emission_scale": (0.0, None)}
+          "emission_scale": (0.0, None), "reflectance": (0.0, 1.0),
+          "body": (0.0, 1.0), "bump_scale": (0.0, 1.0)}
 
 
 def problems(text: str) -> list:

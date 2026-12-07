@@ -1102,6 +1102,9 @@ in the hit table */
 #define XGPU_VULKAN_RT_GLOW_JOB_WORDS 20u
 #define XGPU_VULKAN_RT_GLOW_ALL 0xFFFFFFFFu
 int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_GLOW_JOB_WORDS], int most);
+/* whether a GLOW job's glows' maps are found (its words 16 and 17: their
+first word in the hit table and count): one not yet found is not summed */
+int xgpu_vulkan_rt_store_glow_maps_found(uint32_t at, uint32_t count);
 /* (xgpu_vulkan_stream.c's, for xgpu_vulkan_rt.c) the skinning's compute
 shader (xgpu_spirv.h's xgpu_spirv_rt_skin: its words, which the caller
 frees; 0 none), of XGPU_VULKAN_RT_SKIN_GROUP invocations a group */

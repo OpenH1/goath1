@@ -59,6 +59,11 @@ light falls under LT2_LAMP_LEAST (xgpu_vulkan_lt2_lights_grid.h): a
 needler's about 11 to 13 world units. On by default; HALO_LT2_GLOWS=0
 turns it off.
 
+THE EFFECTS' AND CONTRAILS' GLOWS: the list's records of their own source
+(XGPU_LT_LIGHT_SOURCE_EFFECT: lt_lights.c's lt_glows_append, which places,
+smooths and budgets them), each taken as a changing light as its record
+says. HALO_LT2_EFFECT_GLOWS=0 (checking) leaves them out.
+
 A held weapon's instances are its holder's (world_rt.c: its owner the
 holder's), so the holder is neither lit by its own weapon's glow nor casts
 its shadow: an Elite's needler lights the ground about it, not the Elite.
@@ -140,10 +145,13 @@ the jobs, the buffers in turn (host memory: written by the CPU, the
 summaries by the GPU, read once it is done) */
 #define LT2_GLOW_KERNEL "lt2_lights_glow.comp"
 #define LT2_GLOW_SLOT (LT2_BUFFER_OWN_LIGHTS + 1)
-#define LT2_GLOW_JOBS 64
-#define LT2_GLOW_SUMMARY (LT2_GLOW_JOBS * XGPU_VULKAN_RT_GLOW_JOB_WORDS)
+#define LT2_GLOW_JOBS 256
+/* (the buffer's room for jobs, lt/lt2_lights_glow.comp's GLOW_JOBS: a
+frame's kernel sums at most LT2_GLOW_REFRESH of them) */
+#define LT2_GLOW_BUFFER_JOBS 64
+#define LT2_GLOW_SUMMARY (LT2_GLOW_BUFFER_JOBS * XGPU_VULKAN_RT_GLOW_JOB_WORDS)
 #define LT2_GLOW_SUMMARY_WORDS 12u
-#define LT2_GLOW_BYTES (4u * (LT2_GLOW_SUMMARY + LT2_GLOW_JOBS * LT2_GLOW_SUMMARY_WORDS))
+#define LT2_GLOW_BYTES (4u * (LT2_GLOW_SUMMARY + LT2_GLOW_BUFFER_JOBS * LT2_GLOW_SUMMARY_WORDS))
 #define LT2_GLOW_TURNS 4
 /* a glow's emitted radiance over what it draws (scene-referred over
 display-referred): a self-illuminated surface draws at most white, the
@@ -160,10 +168,10 @@ its owner: its glow's power, middle, weight and area in its mesh's space,
 which its instance's transform places each frame), and how many are summed
 again a frame (those with none first, then those summed longest ago): a
 glow's emission changes only as its colours or its glow's animation do, so
-the kernel sums each of the frame's 64 nearest glowing instances once in
+the kernel sums each of the frame's LT2_GLOW_JOBS nearest glowing instances once in
 LT2_GLOW_JOBS / LT2_GLOW_REFRESH frames, not every one every frame (0.58 ms
 a frame on an RTX 4090 at a50's firefight, 47 glowing objects) */
-#define LT2_GLOW_KEPT 256
+#define LT2_GLOW_KEPT 512
 #define LT2_GLOW_REFRESH 8
 struct lt2_glow_turn
 {
@@ -210,7 +218,7 @@ static struct
 	whether on (HALO_LT2_GLOWS), whether the map's were said */
 	struct lt2_glow_turn glow_turns[LT2_GLOW_TURNS];
 	struct lt2_glow_in glows[LT2_GLOW_JOBS];
-	int glow_count, glows_on, glows_said;
+	int glow_count, glows_on, glows_said, effect_glows_off;
 	/* the kept summaries, the frame's number, its glowing instances (the
 	jobs) and each one's kept entry (-1 none) */
 	struct lt2_glow_kept kept[LT2_GLOW_KEPT];
@@ -408,6 +416,12 @@ static void lt2d_glows(struct xgpu_vulkan_lt2_frame *frame)
 			come, waits) */
 			if (kept->asked && lt2d.glow_frame - kept->asked < (uint32_t)LT2_GLOW_TURNS)
 				continue;
+			/* (a GLOW instance whose maps are not all found yet waits for
+			them: summed before, its slots read no texel and it lit white, a
+			flash as it came into the frame) */
+			if (lt2d.jobs[j][15] == XGPU_VULKAN_RT_GLOW_ALL &&
+				!xgpu_vulkan_rt_store_glow_maps_found(lt2d.jobs[j][16], lt2d.jobs[j][17]))
+				continue;
 			was = best >= 0 ? &lt2d.kept[lt2d.job_kept[best]] : NULL;
 			if (!was || (!kept->asked && was->asked) || (kept->asked && was->asked && kept->asked < was->asked))
 				best = j;
@@ -485,10 +499,13 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 		lt2d.log_read = 1;
 		lt2d.log = given && atoi(given) > 0;
 		lt2d.glows_on = !glows || atoi(glows) != 0;
+		glows = getenv("HALO_LT2_EFFECT_GLOWS");
+		lt2d.effect_glows_off = glows && atoi(glows) == 0;
 		if (!lt2d.glows_on)
 			lt2d.glow_count = 0;
 	}
 	memset(&input, 0, sizeof(input));
+	input.effect_glows_off = lt2d.effect_glows_off;
 	input.list = window >= 0 ? xgpu_vulkan_lt_lights(window, &input.listed, &input.list_frame) : NULL;
 	if (input.list)
 	{

@@ -30,8 +30,8 @@ static int failures;
 	} while (0)
 
 static struct lt2_lights lights;
-static struct xgpu_stream_lt_light list[64];
-static uint32_t bits[64];
+static struct xgpu_stream_lt_light list[96];
+static uint32_t bits[96];
 static float position[128][4], color[128][4], cone[128][4];
 
 static int found(void *context, uint32_t texture)
@@ -265,14 +265,14 @@ int main(void)
 	check_reach("a light demoted");
 
 	/* many lights in one place: the cap, strongest first */
-	for (index = 0; index < 40; index++)
+	for (index = 0; index < 70; index++)
 	{
 		record(5 + index, XGPU_LT_LIGHT_POINT, 20.0f + 0.01f * (float)index, -20.0f, 0.0f, 3.0f);
 		list[5 + index].power[0] = list[5 + index].power[1] = list[5 + index].power[2] = 1.0f + (float)index;
 		bits[5 + index] = SCENE_LIGHT_NEW;
 		row_of(3 + index, &list[5 + index]);
 	}
-	input_make(&input, 45, 43, 5);
+	input_make(&input, 75, 73, 5);
 	lt2_lights_frame(&lights, &input);
 	CHECK(lights.cells_over > 0 && lights.longest == LT2_CELL_CAP);
 	p[0] = 20.0f;
@@ -620,6 +620,78 @@ int main(void)
 		input.still_set_version = 2;
 		lt2_lights_frame(&lights, &input);
 		CHECK(lights.still_count == 3 && !still_has(set[0].id) && still_has(set[3].id) && !still_has(list_id_2002));
+	}
+
+	/* an effect's glow (lt_lights.c's lt_glows_append): a list record the game
+	draws no row of, a changing light as its record says, a glowing sphere;
+	its slot kept while its power changes; gone with its record. A record of
+	the game's source with no row is still no light */
+	{
+		struct lt2_lights_input input;
+		struct xgpu_stream_lt_light *glow = record(0, XGPU_LT_LIGHT_POINT, 5, 5, 1, 12), *other;
+		int found = -1, changing;
+
+		glow->id[0] = 0x00120034u;
+		glow->id[1] = (uint32_t)XGPU_LT_LIGHT_SOURCE_EFFECT << 24;
+		glow->flags = XGPU_LT_LIGHT_GLOWING_EMITTER;
+		glow->emitter_radius = 0.75f;
+		glow->power[0] = 2.0f;
+		other = record(1, XGPU_LT_LIGHT_POINT, -5, 5, 1, 12);
+		(void)other;
+		input_make(&input, 0, 0, 40);
+		lt2_lights_frame(&lights, &input);
+		changing = lights.changing;
+		input_make(&input, 2, 0, 41);
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.changing == changing + 1);
+		for (index = 0; index < lights.top; index++)
+			if (lights.slots[index].used && lights.slots[index].id[0] == glow->id[0] &&
+				lights.slots[index].id[1] == glow->id[1])
+				found = index;
+		CHECK(found >= 0);
+		if (found >= 0)
+		{
+			const float (*t)[4] = lights.rows[LT2_LIGHT_ROW_CHANGING + found];
+			uint32_t flags;
+
+			memcpy(&flags, &t[4][3], sizeof(flags));
+			CHECK(t[0][0] == 5.0f && t[0][3] == 12.0f && t[1][0] == 2.0f && t[3][0] == 0.75f);
+			CHECK((flags & LT2_LIGHT_GLOWING) != 0 && t[7][2] == 0.0f);
+			glow->power[0] = 1.0f;
+			input_make(&input, 2, 0, 42);
+			lt2_lights_frame(&lights, &input);
+			CHECK(lights.slots[found].used && lights.slots[found].id[0] == glow->id[0] &&
+				lights.rows[LT2_LIGHT_ROW_CHANGING + found][1][0] == 1.0f);
+		}
+		input_make(&input, 0, 0, 43);
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.changing == changing);
+	}
+
+	/* the view's flashlight lit through its gel cube itself where the scene
+	has it (its rings whole), its cookie while the cube is not there yet */
+	{
+		int k, cookie = 0, cube = 0;
+
+		record(0, XGPU_LT_LIGHT_SPOT, 0, 0, 0, 20)->flags = XGPU_LT_LIGHT_FLASHLIGHT;
+		list[0].cone_outer = 0.8f;
+		list[0].cone_inner = 0.9f;
+		list[0].gel_slot = XGPU_LT_GEL_TEXTURE + 99;
+		list[0].gel_width = 0.6f;
+		list[0].id[0] = 78u;
+		bits[0] = SCENE_LIGHT_NEW;
+		row_of(0, &list[0]);
+		input_make(&input, 1, 1, 35);
+		lt2_lights_frame(&lights, &input);
+		for (k = 0; k < (int)lights.changing; k++)
+			cookie |= lights.rows[LT2_LIGHT_ROW_CHANGING + k][3][1] == -1.0f;
+		CHECK(cookie);
+		list[0].gel_slot = XGPU_LT_GEL_TEXTURE + 6;
+		input_make(&input, 1, 1, 36);
+		lt2_lights_frame(&lights, &input);
+		for (k = 0; k < (int)lights.changing; k++)
+			cube |= lights.rows[LT2_LIGHT_ROW_CHANGING + k][3][1] > 0.0f;
+		CHECK(cube);
 	}
 
 	if (failures)
