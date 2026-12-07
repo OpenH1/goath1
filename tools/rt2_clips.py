@@ -290,6 +290,11 @@ MOMENTS = {
         [(46, "ai_erase_all"), (49, cam(-138.0, -41.5, 39.8, 305, -6))],
         "",
         "c10's swamp in its fog under the canopy, a held camera"),
+    "c10_swampflash": (
+        "levels\\c10\\c10", 50, 58,
+        [(46, "ai_erase_all")] + [(t, f"unit_set_desired_flashlight_state {PLAYER} 1") for t in (47, 48, 49)],
+        "50-54 move=0,1; 50-58 look=0.1,0",
+        "c10's swamp in first person at night with the flashlight on, walking into the mist, a slow turn"),
     "d40_bsp4": (
         "levels\\d40\\d40", 7, 17,
         [(3, "ai_erase_all"), (4, "switch_bsp 4"),
