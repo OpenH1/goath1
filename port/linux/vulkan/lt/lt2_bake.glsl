@@ -47,6 +47,10 @@
 // (a glow's fixture, xgpu_vulkan_lt2_bake.c's lt2_bake_glow_fixture: a triangle lamp that lights its mount about the
 // glow, never the glow's own face: no point straight behind it, where the glow is drawn)
 #define LT2_BAKE_LAMP_FIXTURE 1u
+// (a lamp's kind: its word 3's low bits; a fixture's lift above them, in LT2_BAKE_LAMP_LIFT_UNIT wu: how far behind it
+// its glow's own plane lies, xgpu_vulkan_lt2_bake.c's lt2_bake_glow_fixture)
+#define LT2_BAKE_LAMP_KIND_BITS 8u
+#define LT2_BAKE_LAMP_LIFT_UNIT 1.0e-4
 // (lane D's still light: its index in lane D's still list, word 4; lt/lt2_lights.glsl evaluates it)
 #define LT2_BAKE_LAMP_STILL 3u
 #define LT2_BAKE_CANDIDATES 8
@@ -466,12 +470,17 @@ float lt2_bake_triangle_draw(vec3 c0, vec3 e1, vec3 e2, float area, vec3 p, inou
 // lamp k's light at p (n: the normal the light is taken for; flat: the surface's own, whose side a ray leaves from),
 // unshadowed, E / pi, for its point xi; its point (where the shadow ray ends) into y, and the density its point was
 // drawn with into density (over area, a triangle's; 1 lane D's light's: its chance alone)
+// (how far in front of a glow's plane a point must be for its fixture to light it: the structure's coplanar faces
+// are a float's rounding apart, a decal's are behind its wall's, both well inside this)
+#define LT2_BAKE_GLOW_FIXTURE_FRONT 1.0e-3
+
 vec3 lt2_bake_lamp(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, out float density, out float bound)
 {
     uint at = LT2_BAKE_LAMPS_AT + k * 16u;
     vec4 w0 = lt2_bake_vec4(at), w1 = lt2_bake_vec4(at + 4u), w2 = lt2_bake_vec4(at + 8u),
         w3 = lt2_bake_vec4(at + 12u);
-    uint kind = lt2_bake_word(at + 3u);
+    uint kind = lt2_bake_word(at + 3u) & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u);
+    float lift = float(lt2_bake_word(at + 3u) >> LT2_BAKE_LAMP_KIND_BITS) * LT2_BAKE_LAMP_LIFT_UNIT;
     y = w0.xyz;
     density = 1.0;
     // (the most light, E / pi's luminance, the lamp can give a point: a triangle its radiance's, all of a point's
@@ -482,13 +491,18 @@ vec3 lt2_bake_lamp(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, out
         vec3 e1 = w1.xyz, e2 = w2.xyz;
         float area = w1.w;
         // (a fixture's footprint: a point whose foot on its plane is inside it; lit there, a lit panel's bars and the
-        // gaps between them were washed into one blob)
+        // gaps between them were washed into one blob. And a flat emitter puts no light on the plane it lies in: a
+        // fixture lights only what is in front of its glow's own plane (its lift behind it, LT2_BAKE_GLOW_FIXTURE_FRONT
+        // short of it), a recess's sides, a lip, the floor below, never the glow's own face or its sign's face
+        // around it, which Blood Gulch's emblems tinted)
         if (kind == LT2_BAKE_LAMP_FIXTURE)
         {
             vec3 facing = cross(e1, e2), rel = p - w0.xyz;
             float f2 = dot(facing, facing);
             float b1 = dot(cross(rel, e2), facing) / max(f2, 1.0e-24), b2 = dot(cross(e1, rel), facing) / max(f2, 1.0e-24);
             if (f2 > 0.0 && b1 >= 0.0 && b2 >= 0.0 && b1 + b2 <= 1.0)
+                return vec3(0.0);
+            if (!(f2 > 0.0) || dot(rel, facing) * inversesqrt(f2) >= lift - LT2_BAKE_GLOW_FIXTURE_FRONT)
                 return vec3(0.0);
         }
         float drawn = lt2_bake_triangle_draw(w0.xyz, e1, e2, area, p, xi);

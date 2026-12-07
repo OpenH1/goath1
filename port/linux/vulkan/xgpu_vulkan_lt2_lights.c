@@ -450,8 +450,11 @@ static void lt2d_glows_place(const float eye[3])
 		/* (a GLOW instance's, which no ray meets: its carrier's, the part
 		it rides, whose body holds its light's middle (a needler's crystals'
 		its gun); none, none) */
+		/* (a lightmapped placement's, owner 0 as the structure's (world_rt.c):
+		its own instance, so that each placement is a light apart, b30's
+		hologram consoles and light fixture devices among them) */
 		glow->instance = job[15] != XGPU_VULKAN_RT_GLOW_ALL ? job[14] : job[18] != 0xFFFFFFFFu ? job[18] :
-			LT2_GLOW_UNMET;
+			!kept->key[0] ? job[14] : LT2_GLOW_UNMET;
 		glow->mesh = job[12];
 		glow->material = job[15];
 		glow->first_material = job[19];

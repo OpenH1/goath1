@@ -526,6 +526,18 @@ int main(void)
 			}
 			CHECK(named == 1 && none == 1);
 		}
+		/* (lightmapped placements, owner 0 as the structure's: each with its
+		instance a light apart, one mesh's two placements two lights; owner
+		0 with no instance, no object's, none) */
+		glows[0].owner = glows[1].owner = 0u;
+		glows[0].instance = 20u;
+		glows[1].instance = 21u;
+		glows[1].mesh = glows[0].mesh;
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.lamps_taken == 2);
+		glows[1].instance = LT2_GLOW_UNMET;
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.lamps_taken == 1);
 	}
 
 	/* a fixture's light the lightmap holds (its id's source FIXTURE), not

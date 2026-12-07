@@ -66,7 +66,7 @@ float lt2_bake_near_distance(vec3 p, vec3 a, vec3 b, vec3 c)
 float lt2_bake_near_bound(uint lamp, vec3 corner[3], vec3 front)
 {
     uint word = LT2_BAKE_LAMPS_AT + lamp * 16u;
-    if (lt2_bake_word(word + 3u) == LT2_BAKE_LAMP_TRIANGLE || lt2_bake_word(word + 3u) == LT2_BAKE_LAMP_FIXTURE)
+    if ((lt2_bake_word(word + 3u) & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u)) == LT2_BAKE_LAMP_TRIANGLE || (lt2_bake_word(word + 3u) & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u)) == LT2_BAKE_LAMP_FIXTURE)
     {
         vec4 w0 = lt2_bake_vec4(word), w1 = lt2_bake_vec4(word + 4u), w2 = lt2_bake_vec4(word + 8u),
             w3 = lt2_bake_vec4(word + 12u);
@@ -105,7 +105,7 @@ float lt2_bake_near_bound(uint lamp, vec3 corner[3], vec3 front)
 vec3 lt2_bake_near_point(uint lamp, vec2 u)
 {
     uint word = LT2_BAKE_LAMPS_AT + lamp * 16u;
-    if (lt2_bake_word(word + 3u) == LT2_BAKE_LAMP_TRIANGLE || lt2_bake_word(word + 3u) == LT2_BAKE_LAMP_FIXTURE)
+    if ((lt2_bake_word(word + 3u) & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u)) == LT2_BAKE_LAMP_TRIANGLE || (lt2_bake_word(word + 3u) & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u)) == LT2_BAKE_LAMP_FIXTURE)
     {
         vec3 c0 = lt2_bake_vec4(word).xyz, e1 = lt2_bake_vec4(word + 4u).xyz, e2 = lt2_bake_vec4(word + 8u).xyz;
         if (u.x + u.y > 1.0)
