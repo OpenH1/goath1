@@ -308,6 +308,20 @@ int world_rt_source_glow(long shader, struct world_rt_source_shading const *shad
 	return 0;
 }
 
+/* (nor the structure: it has no additive surfaces) */
+long world_rt_source_structure_glows(short index, struct world_rt_source_mesh *mesh)
+{
+	CHECK(index == bsp_index, "another BSP's glows: %d", index);
+	mesh->vertex_count = mesh->triangle_count = mesh->opaque_count = mesh->material_count = mesh->left_out = 0;
+	return 0;
+}
+
+int world_rt_source_glow_still(long shader, struct world_rt_source_shading const *shading, struct world_rt_glow *glow,
+	struct world_rt_source_map maps[4])
+{
+	return world_rt_source_glow(shader, shading, glow, maps);
+}
+
 void halo_world_rt_glows(struct world_rt_glow const *glows, unsigned long count)
 {
 	(void)glows;
