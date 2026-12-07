@@ -1940,6 +1940,9 @@ enum
 	XGPU_LT_LIGHT_SOURCE_EMITTER = 8,
 	XGPU_LT_LIGHT_SOURCE_FIXTURE = 9,
 	XGPU_LT_LIGHT_SOURCE_STILL_SET = 10,
+	/* an effect's or a contrail's glow (lt_lights.h has its members): a
+	changing light of the list alone, no dynamic light's row of the game's */
+	XGPU_LT_LIGHT_SOURCE_EFFECT = 11,
 };
 /* a record's gel_slot from here on: its gel's cube map, the ray-traced
 scene's texture slot gel_slot - XGPU_LT_GEL_TEXTURE (xgpu_world_rt_texture's),

@@ -59,6 +59,11 @@ light falls under LT2_LAMP_LEAST (xgpu_vulkan_lt2_lights_grid.h): a
 needler's about 11 to 13 world units. On by default; HALO_LT2_GLOWS=0
 turns it off.
 
+THE EFFECTS' AND CONTRAILS' GLOWS: the list's records of their own source
+(XGPU_LT_LIGHT_SOURCE_EFFECT: lt_lights.c's lt_glows_append, which places,
+smooths and budgets them), each taken as a changing light as its record
+says. HALO_LT2_EFFECT_GLOWS=0 (checking) leaves them out.
+
 A held weapon's instances are its holder's (world_rt.c: its owner the
 holder's), so the holder is neither lit by its own weapon's glow nor casts
 its shadow: an Elite's needler lights the ground about it, not the Elite.
@@ -210,7 +215,7 @@ static struct
 	whether on (HALO_LT2_GLOWS), whether the map's were said */
 	struct lt2_glow_turn glow_turns[LT2_GLOW_TURNS];
 	struct lt2_glow_in glows[LT2_GLOW_JOBS];
-	int glow_count, glows_on, glows_said;
+	int glow_count, glows_on, glows_said, effect_glows_off;
 	/* the kept summaries, the frame's number, its glowing instances (the
 	jobs) and each one's kept entry (-1 none) */
 	struct lt2_glow_kept kept[LT2_GLOW_KEPT];
@@ -485,10 +490,13 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 		lt2d.log_read = 1;
 		lt2d.log = given && atoi(given) > 0;
 		lt2d.glows_on = !glows || atoi(glows) != 0;
+		glows = getenv("HALO_LT2_EFFECT_GLOWS");
+		lt2d.effect_glows_off = glows && atoi(glows) == 0;
 		if (!lt2d.glows_on)
 			lt2d.glow_count = 0;
 	}
 	memset(&input, 0, sizeof(input));
+	input.effect_glows_off = lt2d.effect_glows_off;
 	input.list = window >= 0 ? xgpu_vulkan_lt_lights(window, &input.listed, &input.list_frame) : NULL;
 	if (input.list)
 	{
