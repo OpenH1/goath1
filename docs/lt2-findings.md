@@ -1307,3 +1307,42 @@ Raw light at exposure 1 against classic, stops; before, then after:
 
 In the open, the old level-plane measure also left the Pelicans at 0.8 of their points' light (their pixels under
 the sunlit sand's bounce, which a level plane does not see); from every side it is about 1.
+
+## Source-lit PT on the Silent Cartographer
+
+The south gate gives two separate checks on a relight. Its door needs the level's placed lamp power. Its floor
+needs to reflect thin cyan strips while the camera moves. A high-sample image can distinguish an input error
+from a one-sample reconstruction error at the same camera pose.
+
+In the build-2565 recording the two gate lamps reached the renderer with identical white power of 0.03183 per
+channel and reach 7.98 world units. In a new recording from the corrected guest they also carry placement power
+of (0.12238, 0.12654, 0.07407) and reach 15.91. The PT renderer chooses the placement. These values come from
+the map and the existing radiosity conversion. The camera and the scene stayed fixed for each paired comparison.
+Both host revisions played the same new recording. Each reference used 64 plays at 16 paths per pixel, with the
+diffuse and specular means composed in scene-linear space.
+
+| Camera | Door diffuse luminance before | With placement | Change | Paired standard error of the difference |
+| --- | ---: | ---: | ---: | ---: |
+| Hall, frame 626 | 0.11571 | 0.12950 | +11.9% | 0.00112 |
+| Closer, frame 686 | 0.13350 | 0.14706 | +10.2% | 0.00125 |
+
+The region was the center door, from 47.4% to 52.7% across and 22% to 54% down the 960×540 frame. Its
+display-linear luminance rose from 0.03253 to 0.03598 in the hall. The left wall's diffuse change was
+−0.000077 with paired standard error 0.000072.
+
+At one sample per pixel, rough metal still breaks up during motion. In the earlier hall reference the outgoing
+specular luminance averaged 0.234 on the floor below a cyan strip and 0.0036 on the neighboring floor.
+Even at 768 paths per pixel the 90th percentile of relative specular sampling error across 32-pixel tiles was
+10.1%. Compare changes to emitter sampling and specular history against the raw lobe and the moving frames
+together. The high-sample reference shares the candidate's scene and material assumptions.
+
+The packaged Linux x86-64 preview from `63e1d22f2` ran on 5900x.fabric's RTX 4090 (NVIDIA 620.85.02).
+These are live whole-frame times from the beach firefight and south-gate hall, 240 frames per scene per run.
+The game used FSR from 1920×1080 to 3840×2160, one path per lighting pixel, one bounce and no frame generation.
+
+| Scene | First run p50 / p90 | Warm repeat p50 / p90 |
+| --- | ---: | ---: |
+| Beach firefight | 16.26 / 18.93 ms | 9.48 / 12.38 ms |
+| South-gate hall | 7.90 / 9.03 ms | 7.96 / 9.31 ms |
+
+Both warm captures fit the 16.67 ms budget. The first beach capture exceeded it.
