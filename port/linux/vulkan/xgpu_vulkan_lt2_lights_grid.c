@@ -223,32 +223,19 @@ static void lt2_changed_light(struct lt2_lights *lights, const float t[4][4])
 	lt2_changed(lights, low, high);
 }
 
-/* ---------- the gels (xgpu_vulkan_lt.c's lt_gel: entries kept while named this frame or the last) */
+/* ---------- the gels
 
+A light's gel cube is the hit set's gel cube of its own scene texture slot
+(set 1 binding 4, one entry a slot, xgpu_vulkan_rt.c): every gel a frame
+names has its entry, whatever their count. Its code (row 3's y) the slot
+plus one; -1 where its cube is not made yet (the light waits for it) */
 static int lt2_gel(struct lt2_lights *lights, const struct lt2_lights_input *input, uint32_t texture)
 {
-	uint32_t entry, free = 8;
-
-	if (!input->gel_found || !input->gel_found(input->context, texture))
+	(void)lights;
+	if (!texture || texture >= XGPU_WORLD_RT_TEXTURES || !input->gel_found ||
+		!input->gel_found(input->context, texture))
 		return -1;
-	for (entry = 0; entry < 8; entry++)
-	{
-		if (lights->gels[entry] == texture)
-		{
-			lights->gel_named[entry] = lights->gel_frame;
-			return (int)entry + 1;
-		}
-		if (free == 8 && (!lights->gels[entry] || lights->gel_named[entry] + 1 < lights->gel_frame))
-			free = entry;
-	}
-	if (free == 8)
-	{
-		lights->gels_full_said = 1;
-		return -1;
-	}
-	lights->gels[free] = texture;
-	lights->gel_named[free] = lights->gel_frame;
-	return (int)free + 1;
+	return (int)texture + 1;
 }
 
 /* ---------- a light's record */
@@ -1500,7 +1487,6 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 	frame = lights->frame;
 
 	lights->serial++;
-	lights->gel_frame++;
 	/* (the last frame's changes gone, those since kept: a forgetting
 	between frames) */
 	if (lights->changed_count > lights->changed_read)
@@ -1519,15 +1505,6 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 		lt2_still_take(lights, input);
 		lights->list_frame = input->list_frame;
 		lights->list_seen = 1;
-	}
-
-	/* (the still lights' gels named, so that their entries are kept) */
-	for (index = 0; index < lights->still_count; index++)
-	{
-		float code = lights->rows[LT2_LIGHT_ROW_STILL + index][3][1];
-
-		if (code > 0.0f && code <= 8.0f)
-			lights->gel_named[(int)code - 1] = lights->gel_frame;
 	}
 
 	/* (the changing lights, in their slots) */

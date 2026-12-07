@@ -358,7 +358,7 @@ int main(void)
 	list[0].gel_slot = XGPU_LT_GEL_TEXTURE + 5;
 	input_make(&input, 1, 1, 11);
 	lt2_lights_frame(&lights, &input);
-	CHECK(lights.changing == 1 && lights.gels[0] == 5u && lights.rows[lights.changing_row][3][1] == 1.0f);
+	CHECK(lights.changing == 1 && lights.rows[lights.changing_row][3][1] == 6.0f);
 
 	/* the view's flashlight: its lamp ahead on the barrel, its gel from behind
 	the eye; the weapon's points behind the lamp still listed (lt2_light_centre) */

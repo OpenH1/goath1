@@ -23,8 +23,8 @@ Lt2Light), the rest lt2_lights.glsl's Lt2LightMore:
      shape (LT2_SHAPE_*)
   3  x the emitter's radius (the disk the old pass samples; a sun: its angular
      diameter, radians), y the gel: 0 none, -1 the flashlight's cookie, k > 0
-     the hit set's gel cube k - 1 (xgpu_vulkan_rt_gels' entries, set 1
-     binding 4), z the gel's half width (tan; 0 none), w the cone's inner
+     the hit set's gel cube k - 1 (the cube of scene texture slot k - 1,
+     set 1 binding 4: one entry a slot), z the gel's half width (tan; 0 none), w the cone's inner
      cosine (-1 none; a hard edge where it is no more than the outer)
   4  up xyz (the gel's and the disk's frame); w the LT2_LIGHT_* flags (a
      float's bits)
@@ -310,9 +310,7 @@ struct lt2_lights
 	/* the lights' rows this frame changed (low, high + 1) */
 	int light_rows[2];
 	/* the gel cubes' entries (their scene texture slots, 0 none) and when named */
-	uint32_t gels[8], gel_named[8];
-	uint32_t gel_frame;
-	int gels_full_said, range_said;
+	int range_said;
 	/* the cells' lists (lists_capacity words; lists_top the words ever
 	given out), each room's words free by its size's class (a power of two
 	times LT2_LIST_LEAST: free[class] of them, free_capacity[class] room),

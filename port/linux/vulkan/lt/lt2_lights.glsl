@@ -86,10 +86,11 @@ struct Lt2LightMore
 #define LT2_LISTS_BUFFER (LT2_BUFFER_OWN_LIGHTS + 2)
 #define LT2_COOKIE_SIZE 80
 
-// (the hit set's gel cubes, xgpu_vulkan_rt_gels' entries: lt/e1.frag's gels)
+// (the hit set's gel cubes: xgpu_vulkan_rt.c's set 1 binding 4)
 #ifndef LT2_GELS_DECLARED
 #define LT2_GELS_DECLARED
-layout(set = 1, binding = 4) uniform samplerCube lt2_gel_cubes[8];
+// (one a scene texture slot: xgpu_stream.h's XGPU_WORLD_RT_TEXTURES, each slot's cube, a stand-in where it has none)
+layout(set = 1, binding = 4) uniform samplerCube lt2_gel_cubes[512];
 #endif
 
 // what this file gives beyond the contract's stub (lane F tests them)

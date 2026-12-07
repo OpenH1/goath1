@@ -26,8 +26,8 @@ The GPU reads them through lt/lt2_lights.glsl alone:
 Both images are kept between frames; each frame uploads the lights' rows in
 use and the grid's entries that changed.
 
-The cube gels the lights name are put in the hit set's gel entries
-(xgpu_vulkan_rt_gels: set 1 binding 4), which the old pass's lt_table did.
+The cube gels the lights name are the hit set's gel entries (set 1 binding
+4: each scene texture slot's cube, so every gel has its entry).
 
 THE LIGHT IN THE AIR (lt/lt2_lights_air.comp): the light grid the
 transparents read (xgpu.h's XGPU_LT_GRID_*, the old pass's layout and
@@ -230,7 +230,7 @@ static struct
 	struct lt2_lamp_in *lamps;
 	int lamps_capacity;
 	float said_at;
-	int said_gels, said_range;
+	int said_range;
 	/* the objects' glows: the buffers in turn, the last summaries read,
 	whether on (HALO_LT2_GLOWS), whether the map's were said */
 	struct lt2_glow_turn glow_turns[LT2_GLOW_TURNS];
@@ -721,8 +721,6 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 			(double)lt2_lights.lamps_strongest, sqrt((double)lt2_lights.lamps_strongest / LT2_LAMP_LEAST));
 		lt2d.glows_said = 1;
 	}
-	/* (the gels named, in the hit set before any of the frame's kernels) */
-	xgpu_vulkan_rt_gels(lt2_lights.gels);
 
 	/* (the still lights for the bake: the suns, then the lights) */
 	lt2d.still_count = 0;
@@ -742,11 +740,6 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 	lt/lt2_lights.glsl's LT2_LIGHT_ROW_CHANGING, LT2_LIGHTS_COOKIE_ON) */
 	lane[3] = (uint32_t)lt2_lights.changing_row << 1 | (uint32_t)(lt2d.cookie != 0);
 
-	if (lt2_lights.gels_full_said && !lt2d.said_gels)
-	{
-		host_logf(HOST_LOG_WARN, "vulkan: lt2: more than 8 gels in a frame: a light waits for room");
-		lt2d.said_gels = 1;
-	}
 	if (lt2_lights.range_said && !lt2d.said_range)
 	{
 		host_logf(HOST_LOG_INFO, "vulkan: lt2: a light of no range or longer than %.0f world units: listed to %.0f",
