@@ -756,6 +756,43 @@ int main(void)
 		lt2_lights_free(&lights);
 	}
 
+	/* a still set far past the still rows' first room
+	(LT2_LIGHTS_STILL_FIRST): every one taken, the rows grown, and a
+	changing light already slotted moved up with its slot and record */
+	{
+		static struct xgpu_stream_lt_light set[TEST_MANY];
+		struct lt2_lights_input input;
+		int k, first;
+
+		lt2_lights_reset(&lights);
+		first = lights.changing_row;
+		record(0, XGPU_LT_LIGHT_POINT, 7.0f, 1.0f, 0.5f, 12.0f)->id[1] = (uint32_t)XGPU_LT_LIGHT_SOURCE_EFFECT << 24;
+		bits[0] = SCENE_LIGHT_NEW;
+		input_make(&input, 1, 0, 60);
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.changing == 1 && lights.slots[0].used && lights.rows[first][0][0] == 7.0f);
+		for (k = 0; k < TEST_MANY; k++)
+		{
+			set[k] = *record(1, XGPU_LT_LIGHT_POINT, 0.01f * (float)k, 40.0f, 2.0f, 5.0f);
+			set[k].id[0] = 70000u + (uint32_t)k;
+			set[k].flags = XGPU_LT_LIGHT_STILL;
+		}
+		bits[0] = 0;
+		input_make(&input, 1, 0, 61);
+		input.still_set_sent = 1;
+		input.still_set = set;
+		input.still_set_count = TEST_MANY;
+		input.still_set_version = 1;
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.still_count == TEST_MANY && lights.still_capacity >= TEST_MANY);
+		CHECK(lights.changing_row == LT2_LIGHT_ROW_STILL + lights.still_capacity && lights.changing_row > first);
+		CHECK(lights.rows_capacity >= lights.changing_row + lights.slot_capacity);
+		CHECK(lights.changing == 1 && lights.slots[0].used && lights.rows[lights.changing_row][0][0] == 7.0f);
+		CHECK(lights.rows[LT2_LIGHT_ROW_STILL + TEST_MANY - 1][0][1] == 40.0f);
+		CHECK(lights.light_rows[1] >= lights.changing_row + lights.top);
+		lt2_lights_free(&lights);
+	}
+
 	if (failures)
 		printf("%d failures\n", failures);
 	else
