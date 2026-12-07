@@ -35,14 +35,16 @@ hint that costs speed when wrong, never a wrong picture.
 
 /* the most lights demoted a map (a power of two, kept below 3/4 full: past
 it every light is), and the comparison's table of the last list's ids (a
-power of two, at least twice the most lights) */
+power of two, at least twice the last list's lights: it grows, from this) */
 #define LT_DEMOTED 2048u
 #define LT_SLOTS 2048u
 
 static struct
 {
-	struct xgpu_stream_lt_light lights[4][XGPU_STREAM_LT_LIGHTS_MAXIMUM];
-	int counts[4];
+	/* each window's lights (capacities[window] of room, as many as its
+	longest list: they grow) */
+	struct xgpu_stream_lt_light *lights[4];
+	int counts[4], capacities[4];
 	uint32_t frames[4];
 	int received, last_window;
 	/* the pass on: a list received, none saying it is off since */
@@ -64,7 +66,7 @@ static struct
 	lights' order), whether its list made the light sources' set whole
 	again, and the set's number it last saw; the lights demoted from still
 	(their ids, open addressing by id: id[1] 0 empty, which no light's is) */
-	uint32_t changes[4][XGPU_STREAM_LT_LIGHTS_MAXIMUM];
+	uint32_t *changes[4];
 	uint32_t emitters_new[4];
 	int emitter_version_seen[4];
 	uint32_t demoted[LT_DEMOTED][2];
@@ -74,8 +76,9 @@ static struct
 	ids, a sun's its sky's index, with that map's values) */
 	int fresh[4];
 	/* (a window's list before this one, for the comparison) */
-	struct xgpu_stream_lt_light last[XGPU_STREAM_LT_LIGHTS_MAXIMUM];
-	uint16_t slots[LT_SLOTS];
+	struct xgpu_stream_lt_light *last;
+	int last_capacity;
+	uint32_t *slots, slot_count;
 	/* each window's last list's object lamps (its own frame's whole: lt2's
 	objects' glows, xgpu_vulkan_lt_object_lamps) */
 	struct xgpu_vulkan_lt_object_lamp lamps[4][XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM];
@@ -274,13 +277,32 @@ static void lt_changes_make(int window, int last_count)
 	int count = lt_lights.counts[window], index;
 	uint32_t at;
 
-	/* (the last list's ids, each its index plus one) */
-	memset(lt_lights.slots, 0, sizeof(lt_lights.slots));
+	/* (the last list's ids, each its index plus one, in a table at least
+	twice as long) */
+	if (lt_lights.slot_count < LT_SLOTS || lt_lights.slot_count < 2u * (uint32_t)last_count)
+	{
+		uint32_t size = LT_SLOTS, *slots;
+
+		while (size < 2u * (uint32_t)last_count)
+			size *= 2u;
+		slots = realloc(lt_lights.slots, (size_t)size * sizeof(*slots));
+		if (!slots)
+			last_count = 0;
+		else
+		{
+			lt_lights.slots = slots;
+			lt_lights.slot_count = size;
+		}
+	}
+	if (!lt_lights.slots)
+		return;
+	memset(lt_lights.slots, 0, (size_t)lt_lights.slot_count * sizeof(lt_lights.slots[0]));
 	for (index = 0; index < last_count; index++)
 	{
-		for (at = lt_id_hash(lt_lights.last[index].id, LT_SLOTS); lt_lights.slots[at]; at = (at + 1u) & (LT_SLOTS - 1u))
+		for (at = lt_id_hash(lt_lights.last[index].id, lt_lights.slot_count); lt_lights.slots[at];
+			at = (at + 1u) & (lt_lights.slot_count - 1u))
 			;
-		lt_lights.slots[at] = (uint16_t)(index + 1);
+		lt_lights.slots[at] = (uint32_t)(index + 1);
 	}
 	for (index = 0; index < count; index++)
 	{
@@ -290,7 +312,8 @@ static void lt_changes_make(int window, int last_count)
 		/* (an id the game made for this frame alone matches none) */
 		if (!(light->flags & XGPU_LT_LIGHT_UNSTABLE_ID))
 		{
-			for (at = lt_id_hash(light->id, LT_SLOTS); lt_lights.slots[at]; at = (at + 1u) & (LT_SLOTS - 1u))
+			for (at = lt_id_hash(light->id, lt_lights.slot_count); lt_lights.slots[at];
+				at = (at + 1u) & (lt_lights.slot_count - 1u))
 			{
 				const struct xgpu_stream_lt_light *other = &lt_lights.last[lt_lights.slots[at] - 1u];
 
@@ -410,7 +433,39 @@ void xgpu_vulkan_lt_lights_take(const struct xgpu_stream_lt_light *lights, uint3
 		uint32_t index;
 		int kept = 0, last_count = lt_lights.fresh[window] ? 0 : lt_lights.counts[window];
 
-		/* (the list before, for its changes: lt_changes_make) */
+		/* (room for every light the list has, in the window's lights and
+		changes; the list before, for its changes: lt_changes_make) */
+		if ((int)record->count > lt_lights.capacities[window])
+		{
+			int room = lt_lights.capacities[window] ? lt_lights.capacities[window] : 1024;
+			struct xgpu_stream_lt_light *grown;
+			uint32_t *changes;
+
+			while (room < (int)record->count)
+				room *= 2;
+			grown = realloc(lt_lights.lights[window], (size_t)room * sizeof(*grown));
+			if (grown)
+				lt_lights.lights[window] = grown;
+			changes = realloc(lt_lights.changes[window], (size_t)room * sizeof(*changes));
+			if (changes)
+				lt_lights.changes[window] = changes;
+			if (!grown || !changes)
+				return;
+			lt_lights.capacities[window] = room;
+		}
+		if (last_count > lt_lights.last_capacity)
+		{
+			struct xgpu_stream_lt_light *grown = realloc(lt_lights.last, (size_t)lt_lights.capacities[window] *
+				sizeof(*grown));
+
+			if (!grown)
+				last_count = 0;
+			else
+			{
+				lt_lights.last = grown;
+				lt_lights.last_capacity = lt_lights.capacities[window];
+			}
+		}
 		if (last_count)
 			memcpy(lt_lights.last, lt_lights.lights[window], (size_t)last_count * sizeof(lt_lights.last[0]));
 
@@ -493,8 +548,18 @@ void xgpu_vulkan_lt_lights_reset(void)
 	FILE *log = lt_lights.log;
 	int log_read = lt_lights.log_read;
 
+	int window;
+
 	/* (as at the stream's start: no list received, the pass off until one
-	comes, no light sources' set, no lamps; the log kept open) */
+	comes, no light sources' set, no lamps; the log kept open, the lists'
+	room let go) */
+	for (window = 0; window < 4; window++)
+	{
+		free(lt_lights.lights[window]);
+		free(lt_lights.changes[window]);
+	}
+	free(lt_lights.last);
+	free(lt_lights.slots);
 	memset(&lt_lights, 0, sizeof(lt_lights));
 	lt_lights.log = log;
 	lt_lights.log_read = log_read;

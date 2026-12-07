@@ -69,8 +69,6 @@ boolean tag_index_is_group(long tag_index, long group_tag);
 table has room for them: xgpu_vulkan_lt.c's LT_EMITTER_*_MAXIMUM) */
 #define LT_EMITTERS_TRIANGLES_MAXIMUM 8192
 #define LT_EMITTERS_GROUPS_MAXIMUM 1024
-/* records a frame (of the list's XGPU_STREAM_LT_LIGHTS_MAXIMUM) */
-#define LT_EMITTERS_A_FRAME 192
 /* (the one emission rule's constant is lt_light_colour.h's LT_TOOL_K: a
 shader's radiosity power x colour of emitted light is the lightmap tool's
 emitted exitance M, and a Lambertian emitter of exitance M has radiance

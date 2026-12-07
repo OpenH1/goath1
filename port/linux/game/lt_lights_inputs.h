@@ -22,9 +22,8 @@ inputs are then not taken) */
 #define LT_INPUTS_VERSION 8
 /* the sky's lights taken (the sky tag's block) */
 #define LT_INPUTS_SKY_LIGHTS 64
-/* the frame's lights taken (dynamic_lights_submit's count; more, and the
-frame's inputs are not built from) */
-#define LT_INPUTS_LIGHTS_MOST 2048
+/* (the frame's lights: every one dynamic_lights_submit gives, the inputs'
+room grown to them, lt_lights.c) */
 /* the object lamps taken: every one up to the most lt_lights_build.c's
 choice ranks (4096), else the first it sends (its LT_OBJECT_LAMPS_SENT) */
 #define LT_INPUTS_LAMPS_MOST 4096
@@ -144,12 +143,16 @@ struct lt_inputs
 };
 
 /* (lt_lights_build.c) the lights' records and the suns' after them, every
-float finite, into records (XGPU_STREAM_LT_LIGHTS_MAXIMUM of room): their
-count; then the object lamps after count of them, no more than maximum: the
-count with them */
+float finite, into records (maximum of room: LT_LIGHTS_BUILD_MOST holds
+every one): their count; then the object lamps after count of them, no
+more than maximum: the count with them */
+/* the object lamps a view's pass takes (xgpu_vulkan_lt_lights.h's
+XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM): lt_lights_build_lamps's most */
+#define LT_OBJECT_LAMPS_SENT 512
+#define LT_LIGHTS_BUILD_MOST(in) ((in)->light_count + (in)->sky_light_count + 2)
 struct xgpu_stream_lt_light;
 int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const *lights,
-	struct xgpu_stream_lt_light *records);
+	struct xgpu_stream_lt_light *records, int maximum);
 int lt_lights_build_lamps(struct lt_inputs const *in, struct lt_input_lamp const *lamps,
 	struct xgpu_stream_lt_light *lights, int count, int maximum);
 
