@@ -10993,8 +10993,8 @@ static int lt_grid_view(void)
 static unsigned int lt_grid_view_slice;
 
 /* HALO_LT_GRID_VIEW=2 (checking): the transparents lit by the grid in their
-light input's place (lt_light_combiners) magenta, at their own alpha: where
-they are on screen */
+light input's place (lt_light_combiners) magenta, the lit sheets
+(lt_sheet_light) cyan, at their own alpha: where they are on screen */
 static int lt_light_view(void)
 {
 	static int on = -1;
