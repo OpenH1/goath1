@@ -291,6 +291,9 @@ def cmd_make(argv):
     parser.add_argument("--name", help="the moment's name (default f8-<the report's stamp>)")
     parser.add_argument("--bake-from", default=None, help="the machine whose Beta's lt2 bake the lt2 side draws "
                         "with (default the report's machine, else 5900x; none: no bake given)")
+    parser.add_argument("--before", type=float, default=2, help="seconds recorded before the report's tick "
+                        "(default 2; more for a walk or a change that builds up)")
+    parser.add_argument("--after", type=float, default=1, help="seconds recorded after it (default 1)")
     parser.add_argument("--set", action="append", default=[], help="VAR=value for the game, again for more")
     args = parser.parse_args(argv)
 
@@ -334,7 +337,7 @@ def cmd_make(argv):
         bake = [f"HALO_LT2_BAKE_CACHE={ssh(args.host, 'echo $HOME').strip()}/{RIG_BAKE}"]
     say(f"f8-moment: recording classic and lt2 on {args.host} (tools/demo_to_recording.py)")
     run([sys.executable, str(ROOT / "tools" / "demo_to_recording.py"), "--host", args.host, "--demo", str(demo),
-         "--report", str(folder / "report"), "--tick", str(tick), "--before", "2", "--after", "1", "--name", name,
+         "--report", str(folder / "report"), "--tick", str(tick), "--before", f"{args.before:g}", "--after", f"{args.after:g}", "--name", name,
          "--build", args.build, "--replay", args.build, "--size", args.size, "--set", "HALO_LT2=1",
          *[item for value in replay_gpu(args.host) for item in ("--replay-set", value)],
          *[item for value in bake + args.set for item in ("--set", value)]])
