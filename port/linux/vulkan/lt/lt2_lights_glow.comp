@@ -34,7 +34,9 @@ layout(local_size_x = 64) in;
 #define GLOW_SUMMARY own.jobs.y
 #define GLOW_SUMMARY_WORDS 20u
 #define GLOW_ALL 0xFFFFFFFFu
-#define GLOW_SAMPLES 4u
+// (every frame: fewer points than the bake's measures, lt/lt2_glow_points.glsl)
+#define GLOW_SAMPLES 64u
+#include "lt2_glow_points.glsl"
 
 // ---------- what lt/material.glsl asks its includer for (lt/e1.frag's, copied)
 
@@ -272,13 +274,10 @@ void main()
                 break;
             vec3 e1 = position[1] - position[0], e2 = position[2] - position[0];
             float a = 0.5 * length(cross(e1, e2));
-            // (its mean radiance, linear: GLOW_SAMPLES points over it (the middles of the four triangles its edges'
-            // middles cut it into, each a quarter of it), each read over its own share of the triangle and taken to
-            // linear light before the mean. One read over the whole triangle averaged the texture in Halo's gamma
-            // first: a needle's or a shield's sparse bright veins, 10% of the map at 1, came out 0.1^2.2 = 0.006 where
-            // their linear mean is 0.1. Sixteen points (a 4 x 4 grid folded onto it) cost about four times as much:
-            // 0.14 to 0.35 ms a frame for 8 objects on an RTX 4090)
-            vec2 dx = (uv[1] - uv[0]) * 0.5, dy = (uv[2] - uv[0]) * 0.5;
+            // (its mean radiance, linear: GLOW_SAMPLES points over it, each read at the maps' own texels and taken to
+            // linear light before the mean, lt/lt2_glow_points.glsl: a needle's or a shield's sparse bright veins, 10%
+            // of the map at 1, read blurred came out 0.1^2.2 = 0.006 where their linear mean is 0.1)
+            vec2 dx = GLOW_FOOTPRINT, dy = GLOW_FOOTPRINT;
             vec3 radiance = vec3(0.0);
             float k = 0.25;
             uint glow_at = 0xFFFFFFFFu;
@@ -304,9 +303,7 @@ void main()
                 continue;
             for (uint sample_ = 0u; sample_ < GLOW_SAMPLES; sample_++)
             {
-                const vec2 middles[4] = vec2[4](vec2(1.0 / 6.0), vec2(2.0 / 3.0, 1.0 / 6.0), vec2(1.0 / 6.0, 2.0 / 3.0),
-                    vec2(1.0 / 3.0));
-                vec2 q = middles[sample_];
+                vec2 q = glow_point(sample_);
                 vec2 at = (1.0 - q.x - q.y) * uv[0] + q.x * uv[1] + q.y * uv[2];
                 if (wanted == GLOW_ALL)
                     radiance += pow(glow_run(glow_at, at, dx, dy), vec3(2.2));

@@ -22,7 +22,7 @@ layout(local_size_x = 64) in;
 #define GLOW_LIST lt2_buffers[LT2_BUFFER_OWN_STILL + 2].words
 // (the samples a triangle: a 4 x 4 grid folded onto it, each read over its own share of the triangle and taken to
 // linear light before the mean, as lt/lt2_glow_measure.comp's)
-#define GLOW_SAMPLES 16u
+#include "lt2_glow_points.glsl"
 
 // ---------- what lt/material.glsl asks its includer for (lt/e1.frag's, copied)
 
@@ -249,12 +249,10 @@ void main()
             }
         if (glow_at != 0xFFFFFFFFu)
         {
-            vec2 dx = (uv[1] - uv[0]) * 0.25, dy = (uv[2] - uv[0]) * 0.25;
+            vec2 dx = GLOW_FOOTPRINT, dy = GLOW_FOOTPRINT;
             for (uint s = 0u; s < GLOW_SAMPLES; s++)
             {
-                vec2 q = (vec2(float(s & 3u), float(s >> 2)) + 0.5) * 0.25;
-                if (q.x + q.y > 1.0)
-                    q = 1.0 - q;
+                vec2 q = glow_point(s);
                 vec2 at = (1.0 - q.x - q.y) * uv[0] + q.x * uv[1] + q.y * uv[2];
                 emission += pow(glow_run(glow_at, at, dx, dy), vec3(2.2));
             }
