@@ -1764,7 +1764,9 @@ play is written to the ring as the recording has it, then changed here:
   ray-traced pass turns its noise by (the occlusion's rays, the lights'
   shadows, the bounce's pixel a tile), is the recorded one plus the play's;
 - with reset, the first play's histories begin again (the pre-pass's
-  history[0] 0, MOTION's motion[3] 0, the temporal technique's reset 1).
+  history[0] 0, MOTION's motion[3] 0, the temporal technique's reset 1);
+- time goes on: FRAME_END's frames' clock and input time (lt2's clock,
+  xgpu_vulkan_lt2.c's lt2_seconds) a sixtieth of a second later each play.
 The jitter stays the frame's (it is in its projection). */
 static struct
 {
@@ -1804,6 +1806,29 @@ static void hold_patch(unsigned char *bytes, const struct record *record)
 			struct xgpu_temporal_pass *temporal = (void *)&motion->pass;
 
 			temporal->reset = hold.reset && hold.play == 1;
+		}
+	}
+	else if (record->type == XGPU_STREAM_FRAME_END && record->bytes >= offsetof(struct xgpu_stream_frame_end, clock_low))
+	{
+		struct xgpu_stream_frame_end *end = (void *)bytes;
+		uint64_t input = (uint64_t)end->input_high << 32 | end->input_low;
+
+		if (input)
+		{
+			input += (uint64_t)hold.play * (1000000000u / 60u);
+			end->input_low = (uint32_t)input;
+			end->input_high = (uint32_t)(input >> 32);
+		}
+		if (record->bytes >= sizeof(struct xgpu_stream_frame_end))
+		{
+			uint64_t clock = (uint64_t)end->clock_high << 32 | end->clock_low;
+
+			if (clock)
+			{
+				clock += (uint64_t)hold.play * (1000000u / 60u);
+				end->clock_low = (uint32_t)clock;
+				end->clock_high = (uint32_t)(clock >> 32);
+			}
 		}
 	}
 	else if (record->type == XGPU_STREAM_WORLD_AO_PREPASS && record->bytes >= sizeof(struct xgpu_stream_world_ao_prepass))
@@ -5972,6 +5997,16 @@ int host_render_replay_main(int argc, char *argv[], const struct host_render_rep
 	double started;
 
 	platform = given;
+	/* (lt2's bake sliced by work, not by the GPU's time: a replay draws the
+	same frames the same, xgpu_vulkan_lt2_bake.c) */
+	if (!getenv("HALO_LT2_BAKE_BY_WORK"))
+	{
+#ifdef _WIN32
+		_putenv_s("HALO_LT2_BAKE_BY_WORK", "1");
+#else
+		setenv("HALO_LT2_BAKE_BY_WORK", "1", 0);
+#endif
+	}
 	if (getenv("HALO_KERNEL_TIMES") && *getenv("HALO_KERNEL_TIMES"))
 		host_kernel_times = atoi(getenv("HALO_KERNEL_TIMES"));
 	if (argc == 4 && !strcmp(argv[1], "--compare"))

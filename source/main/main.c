@@ -3115,6 +3115,20 @@ and whether its time is the computer's (main_frame_lead_seconds); 0 none */
 static unsigned long long main_frame_read_microseconds;
 static boolean main_frame_time_real;
 
+/* port: the frames' own clock, the sum of every frame's time as it ran
+(main_globals.seconds_elapsed: debug.frame_time's, a movie's, a fixed
+step's, VR's or the computer's), in microseconds, which the render stream's
+FRAME_END carries (xgpu_stream_encode.c) for the ray-traced lighting's clock
+(xgpu_vulkan_lt2.c's lt2_seconds): its eye adapts by the time the frames
+show, a replay's as the game's, not by when the renderer drew them */
+static double main_frames_seconds;
+
+unsigned long long main_frames_clock_microseconds(
+	void)
+{
+	return (unsigned long long)(main_frames_seconds * 1.0e6);
+}
+
 static void main_update_time_unthrottled(
 	void)
 {
@@ -3182,6 +3196,7 @@ static void main_update_time_unthrottled(
 
 	main_globals.frame_start_milliseconds = system_milliseconds();
 	main_globals.seconds_elapsed = seconds_elapsed;
+	main_frames_seconds += (double)seconds_elapsed;
 	profile_seconds_elapsed(seconds_elapsed);
 	main_globals.rasterizer_initial_index =
 		rasterizer_globals.frame_and_vertical_blank_index;
@@ -3462,6 +3477,7 @@ static void main_update_time(
 	main_globals.frame_start_milliseconds = end_milliseconds;
 	main_globals.rasterizer_target_index = target_index;
 	main_globals.seconds_elapsed = seconds_elapsed;
+	main_frames_seconds += (double)seconds_elapsed;
 	profile_seconds_elapsed(seconds_elapsed);
 	main_globals.rasterizer_initial_index =
 		rasterizer_globals.frame_and_vertical_blank_index;

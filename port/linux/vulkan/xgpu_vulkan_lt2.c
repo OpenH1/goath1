@@ -12,6 +12,7 @@ the counts of a sparse pass's launch the GPU's own (an indirect dispatch).
 #include "xgpu_vulkan_exposure.h"
 #include "xgpu_vulkan_lt.h"
 #include "host.h"
+#include "host_render_stream.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,7 +28,7 @@ _Static_assert(sizeof(struct xgpu_vulkan_lt2_common) == (15 + 6 + LT2_LANES) * 1
 	F(vkCreateDescriptorSetLayout) F(vkCreatePipelineLayout) F(vkCreateComputePipelines) F(vkCreateDescriptorPool) \
 	F(vkResetDescriptorPool) F(vkAllocateDescriptorSets) F(vkUpdateDescriptorSets) F(vkCreateSampler) \
 	F(vkCmdBindPipeline) F(vkCmdBindDescriptorSets) F(vkCmdPushConstants) F(vkCmdDispatch) F(vkCmdDispatchIndirect) \
-	F(vkCmdFillBuffer) F(vkCmdPipelineBarrier) F(vkFreeDescriptorSets) F(vkDestroyPipeline)
+	F(vkCmdFillBuffer) F(vkCmdCopyBuffer) F(vkCmdPipelineBarrier) F(vkFreeDescriptorSets) F(vkDestroyPipeline)
 
 /* the descriptor pools in turn: one a frame in flight and more, each reset
 once the GPU is done with the submission that last used it */
@@ -1294,6 +1295,23 @@ void xgpu_vulkan_lt2_fill(struct xgpu_vulkan_lt2_frame *frame, int buffer_slot, 
 	lt2.vkCmdFillBuffer(commands, xgpu_vulkan_buffer_handle(buffer), offset, size ? size : VK_WHOLE_SIZE, value);
 }
 
+int xgpu_vulkan_lt2_copy(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_buffer *from,
+	struct xgpu_vulkan_buffer *to, uint32_t size)
+{
+	VkCommandBuffer commands;
+	VkBufferCopy copy;
+
+	if (!from || !to || !size || !lt2_make())
+		return 0;
+	/* (in the frame's piece, its barrier before the work after it) */
+	commands = lt2_section(frame);
+	lt2.section_kernel = "a buffer's copy";
+	memset(&copy, 0, sizeof(copy));
+	copy.size = size;
+	lt2.vkCmdCopyBuffer(commands, xgpu_vulkan_buffer_handle(from), xgpu_vulkan_buffer_handle(to), 1, &copy);
+	return 1;
+}
+
 /* the eye's exposure buffer (lt/lt2_final.comp's LT2_EXPOSURE_BINS: 2
 parities x 64 bins x 2 words, then the exposure) */
 #define LT2_EXPOSURE_BYTES ((2u * 64u * 2u + 4u) * 4u)
@@ -1395,11 +1413,36 @@ int xgpu_vulkan_lt2_clock_stepped(void)
 	return lt2_step > 0.0;
 }
 
-static double lt2_seconds(void)
+/* lt2's frame clock, and whether it is the game's: with
+HALO_LT2_FRAME_SECONDS its steps; else the frames' own clock (the stream's
+FRAME_END: the sum of the frames' times as the game ran them, debug.frame
+_time's where it is fixed, the computer's in play), which a recording
+carries, so that the eye's adaptation and the bake's waits go by the time
+the frames show, not by when this thread got to them (a picture saved, a
+hitch of the renderer's), and a replay draws the frames the game drew,
+whatever its own speed; a stream before it, the game's input times
+(FRAME_END's too); the wall clock only before the game has ended a frame.
+(A frame's own FRAME_END comes after its draws: its time is the last
+frame's, a frame behind, as every frame's is) */
+static double lt2_seconds(int *game)
 {
+	uint64_t clock, input;
+
+	*game = 2;
 	/* (a step a frame drawn, from one step past nothing) */
 	if (xgpu_vulkan_lt2_clock_stepped())
+	{
 		lt2_stepped += lt2_step;
+		return xgpu_vulkan_lt2_clock();
+	}
+	clock = host_render_stream_frame_clock();
+	if (clock)
+		return (double)(clock - 1u) * 1.0e-6;
+	*game = 1;
+	input = host_render_stream_frame_input();
+	if (input)
+		return (double)input * 1.0e-9;
+	*game = 0;
 	return xgpu_vulkan_lt2_clock();
 }
 
@@ -1409,6 +1452,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	static struct lt2_internal internal;
 	static struct xgpu_vulkan_lt2_common common;
 	static double start, before;
+	static int before_game = -1;
+	int game;
 	struct xgpu_vulkan_lt2_frame frame;
 	struct xgpu_vulkan_image *materials[3];
 	const struct xgpu_vulkan_image_description *size;
@@ -1457,10 +1502,19 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	frame.width = (frame.full_width + (uint32_t)frame.scale - 1) / (uint32_t)frame.scale;
 	frame.height = (frame.full_height + (uint32_t)frame.scale - 1) / (uint32_t)frame.scale;
 	lt2_scale_corners(frame.full_rectangle, frame.scale, frame.width, frame.height, frame.rectangle);
-	now = lt2_seconds();
-	/* (the clock never goes back: from lt2's first frame, not each cut's) */
+	now = lt2_seconds(&game);
+	/* (the clock never goes back: from lt2's first frame, not each cut's.
+	Where it changes clocks (the wall's to the game's once the game has
+	ended a frame, or a replay's recording begun again) no time passes:
+	its seconds go on from where they were) */
 	if (!start)
 		start = before = now;
+	else if (game != before_game || now < before)
+	{
+		start += now - before;
+		before = now;
+	}
+	before_game = game;
 	frame.seconds = (float)(now - start);
 	frame.delta = (float)(now - before);
 	before = now;

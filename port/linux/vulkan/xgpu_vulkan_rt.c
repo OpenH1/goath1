@@ -4392,6 +4392,9 @@ static int rt_glow_changing(uint32_t object, uint32_t hash)
 		}
 		if (rt_glow_seen[slot].object == object)
 		{
+			if (!rt_glow_seen[slot].changing && rt_glow_seen[slot].hash != hash)
+				host_logf(HOST_LOG_INFO, "vulkan: rt glows: an object's glow (key %08x) seen to change: lane D's "
+					"from now, not the still world's (its hash %08x, first %08x)", object, hash, rt_glow_seen[slot].hash);
 			rt_glow_seen[slot].changing |= rt_glow_seen[slot].hash != hash;
 			return rt_glow_seen[slot].changing;
 		}
