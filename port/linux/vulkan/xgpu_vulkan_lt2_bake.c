@@ -263,6 +263,10 @@ back onto what it is mounted on, and from how far off it, world units */
 #define LT2_BAKE_LAMPS_AT (LT2_BAKE_SKY_AT + LT2_BAKE_SKY_MOST * 8u)
 #define LT2_BAKE_LAMP_TRIANGLE 0u
 #define LT2_BAKE_LAMP_FIXTURE 1u
+/* (a lamp's kind its word 3's low bits; a fixture's lift above them, in
+1e-4 wu: lt/lt2_bake.glsl's) */
+#define LT2_BAKE_LAMP_KIND_BITS 8u
+#define LT2_BAKE_LAMP_LIFT_UNIT 1.0e-4f
 #define LT2_BAKE_LAMP_STILL 3u
 #define LT2_BAKE_ROW_GROUPS 16384u
 #define LT2_BAKE_FROM_LIST 1u
@@ -1514,8 +1518,11 @@ static void lt2_bake_glow_fixture(const float g[16], const float light[3])
 		back[k] = light[k] * bake.glow_back;
 	}
 	/* (its edges swapped: lit toward its mount; about the glow alone, lt/lt2_bake.glsl's LT2_BAKE_LAMP_FIXTURE) */
+	/* (its kind's word's high bits its lift, in LT2_BAKE_LAMP_LIFT_UNIT: the
+	glow's own plane that far behind it, which it never lights, lt/lt2_bake.glsl's) */
 	if (lt2_bake_triangle(c0, g + 8, g + 4, back))
-		lamp_words[LT2_BAKE_LAMPS_AT + (bake.lamp_count - 1u) * 16u + 3u] = LT2_BAKE_LAMP_FIXTURE;
+		lamp_words[LT2_BAKE_LAMPS_AT + (bake.lamp_count - 1u) * 16u + 3u] = LT2_BAKE_LAMP_FIXTURE |
+			(uint32_t)(bake.glow_lift / LT2_BAKE_LAMP_LIFT_UNIT + 0.5f) << LT2_BAKE_LAMP_KIND_BITS;
 }
 
 /* the still objects' glows: an object classed still whose glow does not
