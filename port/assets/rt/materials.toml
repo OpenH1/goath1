@@ -45,12 +45,12 @@
 # source on, the rest left dark with their reason.
 
 ["levels/b40/shaders/b40_shaftenergy"]
-glow_light = 48
+glow_light = 75
 emission_scale = 1.0
 reason = "b40/c40 BSP 3's energy shaft is a light source, drawn bright; the level gave it no power"
 
 ["levels/b40/shaders/b40_tubeenergy"]
-glow_light = 48
+glow_light = 75
 emission_scale = 2.0
 reason = "b40/c40's energy columns: two thin additive shells draw a small share of the light such a column throws; more washed b40's Covenant room"
 
@@ -88,128 +88,129 @@ reason = "d20's coolant sheen: a see-through effect, not a light"
 
 
 ["levels/c10/shaders/c10light 25paleblue"]
-glow_light = 48
+glow_light = 75
 emission_scale = 0.3
 reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
 
 ["levels/c10/shaders/c10light 50paleblue"]
-glow_light = 48
+glow_light = 75
 emission_scale = 0.3
 reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
 
 ["levels/c10/shaders/c10light 100paleblue"]
-glow_light = 48
+glow_light = 75
 emission_scale = 0.3
 reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
 
 ["levels/c10/shaders/c10light 150paleblue"]
-glow_light = 48
+glow_light = 75
 emission_scale = 0.3
 reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
 
 # ---------- the structure's light fixtures (glow_light: lt2_bake_glows_decide).
 # A self-lit structure surface gives off what it draws, x1, as an object's
 # glow does: panels, screens, signs, hot metal. One that is a lamp (a light
-# fixture, clipped white or near it on screen) lights at the lamps' x48.
+# fixture, clipped white or near it on screen) lights at x75, the gain
+# the campaign's structure lamps were approved at (#1893).
 
 ["levels/a10/shaders/flourescent"]
-glow_light = 48
-reason = "a10's fluorescent tubes: light sources, at the lamps' x48"
+glow_light = 75
+reason = "a10's fluorescent tubes: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/a30/shaders/a30light bright overhead"]
-glow_light = 48
-reason = "a30's light fixtures and indicators: light sources, at the lamps' x48"
+glow_light = 75
+reason = "a30's light fixtures and indicators: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/a30/shaders/a30light bright white"]
-glow_light = 48
-reason = "a30's light fixtures and indicators: light sources, at the lamps' x48"
+glow_light = 75
+reason = "a30's light fixtures and indicators: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/a30/shaders/a30light dim blue"]
-glow_light = 48
-reason = "a30's light fixtures and indicators: light sources, at the lamps' x48"
+glow_light = 75
+reason = "a30's light fixtures and indicators: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/a30/shaders/a30light dim white"]
-glow_light = 48
-reason = "a30's light fixtures and indicators: light sources, at the lamps' x48"
+glow_light = 75
+reason = "a30's light fixtures and indicators: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/a30/shaders/a30lightbrighter"]
-glow_light = 48
-reason = "a30's light fixtures and indicators: light sources, at the lamps' x48"
+glow_light = 75
+reason = "a30's light fixtures and indicators: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/a30/shaders/light large bright"]
-glow_light = 48
-reason = "a30's light fixtures and indicators: light sources, at the lamps' x48"
+glow_light = 75
+reason = "a30's light fixtures and indicators: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/a30/shaders/light large thin dim"]
-glow_light = 48
-reason = "a30's light fixtures and indicators: light sources, at the lamps' x48"
+glow_light = 75
+reason = "a30's light fixtures and indicators: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/b30/shaders/light bright overhead"]
-glow_light = 48
-reason = "b30's light fixtures: light sources, at the lamps' x48"
+glow_light = 75
+reason = "b30's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/b30/shaders/light bright white"]
-glow_light = 48
-reason = "b30's light fixtures: light sources, at the lamps' x48"
+glow_light = 75
+reason = "b30's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/b30/shaders/light dim blue"]
-glow_light = 48
-reason = "b30's light fixtures: light sources, at the lamps' x48"
+glow_light = 75
+reason = "b30's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/b30/shaders/light dim white"]
-glow_light = 48
-reason = "b30's light fixtures: light sources, at the lamps' x48"
+glow_light = 75
+reason = "b30's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/b30/shaders/light pin bright"]
-glow_light = 48
-reason = "b30's light fixtures: light sources, at the lamps' x48"
+glow_light = 75
+reason = "b30's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/b40/shaders/b40_light_25green"]
-glow_light = 48
-reason = "b40's light fixtures: light sources, at the lamps' x48"
+glow_light = 75
+reason = "b40's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/b40/shaders/b40_light_25orange"]
-glow_light = 48
-reason = "b40's light fixtures: light sources, at the lamps' x48"
+glow_light = 75
+reason = "b40's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/b40/shaders/b40_light_50orange_flare"]
-glow_light = 48
-reason = "b40's light fixtures: light sources, at the lamps' x48"
+glow_light = 75
+reason = "b40's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/b40/shaders/b40_light_yellow"]
-glow_light = 48
-reason = "b40's light fixtures: light sources, at the lamps' x48"
+glow_light = 75
+reason = "b40's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/c10/shaders/c10light 100blue"]
-glow_light = 48
-reason = "c10's Covenant light fixtures: light sources, at the lamps' x48"
+glow_light = 75
+reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/c10/shaders/c10light bright overhead"]
-glow_light = 48
-reason = "c10's Covenant light fixtures: light sources, at the lamps' x48"
+glow_light = 75
+reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/c10/shaders/c10light bright white"]
-glow_light = 48
-reason = "c10's Covenant light fixtures: light sources, at the lamps' x48"
+glow_light = 75
+reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/c10/shaders/c10light dim white"]
-glow_light = 48
-reason = "c10's Covenant light fixtures: light sources, at the lamps' x48"
+glow_light = 75
+reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/c10/shaders/c10light pin bright"]
-glow_light = 48
-reason = "c10's Covenant light fixtures: light sources, at the lamps' x48"
+glow_light = 75
+reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/test/chillout/shaders/chillout pin light"]
-glow_light = 48
-reason = "Chillout's light fixtures: light sources, at the lamps' x48"
+glow_light = 75
+reason = "Chillout's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/test/chillout/shaders/chillout yellow light"]
-glow_light = 48
-reason = "Chillout's light fixtures: light sources, at the lamps' x48"
+glow_light = 75
+reason = "Chillout's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/b30/shaders/tech dense circuits"]
-glow_light = 48
+glow_light = 75
 reason = "b30's display walls behind the hologram consoles are their dark rooms' light: at x1 they lit nothing past their own face"
 
 ["levels/test/bloodgulch/shaders/bloodgulch light red"]
