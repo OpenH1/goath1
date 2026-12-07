@@ -806,8 +806,15 @@ static long dynamic_lights_power_add(long count, real_point3d const *position, r
 		return count;
 	if (dynamic_lights_survey.lights)
 	{
-		if (dynamic_lights_survey.count >= dynamic_lights_survey.most || !dynamic_lights_object_stays(object_index))
+		if (!dynamic_lights_object_stays(object_index))
 			return count;
+		/* (one past the room counted, not written: the caller makes room
+		for the count and surveys again) */
+		if (dynamic_lights_survey.count >= dynamic_lights_survey.most)
+		{
+			dynamic_lights_survey.count++;
+			return count;
+		}
 		out = &dynamic_lights_survey.lights[dynamic_lights_survey.count];
 		dynamic_lights_survey.keys[dynamic_lights_survey.count] = key;
 		dynamic_lights_survey.objects[dynamic_lights_survey.count] = object_index;
@@ -1063,8 +1070,10 @@ static long dynamic_lights_fixtures(
 is in view): every baked light lit live this frame would light
 (dynamic_lights_fixtures's, the light datums' and the datumless
 attachments'), wherever the camera is and whatever room the frame's window
-has, each in a cluster of the BSP, into lights, keys and objects (at most
-most of them); how many. None where they are not lit live */
+has, each in a cluster of the BSP, into lights, keys and objects (room for
+most of them); how many there are, more than most where there was not room
+for every one (the caller makes room and surveys again). None where they
+are not lit live */
 long dynamic_lights_fixtures_survey(struct halo_dynamic_light *lights, unsigned long long *keys, long *objects,
 	long most)
 {

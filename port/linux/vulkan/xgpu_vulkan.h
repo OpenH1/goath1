@@ -1123,8 +1123,10 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void);
 array of cube maps: the old light pass's gels): each entry's texture slot (the
 scene's, xgpu_stream.h's xgpu_world_rt_texture; 0 none, a white cube), set
 each frame before the pass; and whether a slot's cube map has been found */
-#define XGPU_VULKAN_RT_GELS 8u
-void xgpu_vulkan_rt_gels(const uint32_t slots[XGPU_VULKAN_RT_GELS]);
+/* the hit set's gel cubes (set 1 binding 4): one a scene texture slot, its
+cube (a stand-in where it has none), so every gel a frame names has its
+entry (lt/lt2_lights.glsl's lt2_gel_cubes) */
+#define XGPU_VULKAN_RT_GELS 512u
 int xgpu_vulkan_rt_gel_found(uint32_t slot);
 /* the fog screen's layers' maps (the hit set's binding 1 past the scene's
 slots: XGPU_VULKAN_RT_FOG_SCREEN_SLOT, one a layer, which the compose reads,

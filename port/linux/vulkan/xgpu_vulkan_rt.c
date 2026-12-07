@@ -216,6 +216,8 @@ hundred thousand) */
 /* the textures' slots: the scene's, then the fog screen's layers' maps
 (xgpu_vulkan_rt_fog_screen_maps), which the game's slots never name */
 #define RT_TEXTURE_SLOTS (XGPU_WORLD_RT_TEXTURES + XGPU_VULKAN_RT_FOG_SCREEN_LAYERS)
+_Static_assert(XGPU_VULKAN_RT_GELS == XGPU_WORLD_RT_TEXTURES,
+	"a gel entry a scene texture slot (lt/lt2_lights.glsl's lt2_gel_cubes)");
 _Static_assert(XGPU_VULKAN_RT_FOG_SCREEN_SLOT == XGPU_WORLD_RT_TEXTURES, "the fog screen's slots past the scene's");
 /* a mesh of so many triangles has a buffer of its own, and is compacted */
 #define RT_OWN_TRIANGLES 1024u
@@ -524,11 +526,9 @@ static struct
 	one, so writing a set again writes only the slots changed since its
 	own version, rt_texture_changed, xgpu_vulkan_rt_hit_set) */
 	uint64_t texture_versions[RT_TEXTURE_SLOTS], textures_all_version;
-	/* (each slot's cube map's view, a light's gel: VK_NULL_HANDLE none),
-	the gels the light pass projects this frame (their slots, 0 none:
-	xgpu_vulkan_rt_gels) and their stand-in, a white cube */
+	/* (each slot's cube map's view, a light's gel: VK_NULL_HANDLE none;
+	the gels' entries, one a slot) and their stand-in, a white cube */
 	VkImageView cube_views[RT_TEXTURE_SLOTS];
-	uint32_t gels[XGPU_VULKAN_RT_GELS];
 	struct xgpu_vulkan_image *cube_stand_in;
 	struct xgpu_vulkan_image *stand_in;
 	VkSampler sampler;
@@ -1794,14 +1794,6 @@ void xgpu_vulkan_rt_textures(const struct xgpu_world_rt_texture *textures, uint3
 	}
 }
 
-void xgpu_vulkan_rt_gels(const uint32_t slots[XGPU_VULKAN_RT_GELS])
-{
-	if (!rt.ready || !memcmp(rt.gels, slots, sizeof(rt.gels)))
-		return;
-	memcpy(rt.gels, slots, sizeof(rt.gels));
-	rt.hit_version++;
-}
-
 void xgpu_vulkan_rt_fog_screen_maps(const struct xgpu_stream_texture_stage *stages, uint32_t count)
 {
 	uint32_t layer;
@@ -1909,7 +1901,7 @@ static void rt_texture_find(uint32_t slot)
 	map's vector palette, not its indices as grey) */
 	if (stage->source == XGPU_STREAM_SOURCE_TEXTURE || stage->source == XGPU_STREAM_SOURCE_IMAGE)
 		image = xgpu_vulkan_textures_get(stage);
-	/* (a cube map, a light's gel, in the gels' array: xgpu_vulkan_rt_gels) */
+	/* (a cube map, a light's gel, in the gels' array at its slot) */
 	view = image && xgpu_vulkan_image_description(image)->type == XGPU_VULKAN_IMAGE_CUBE ?
 		xgpu_vulkan_image_view(image) : VK_NULL_HANDLE;
 	if (view != rt.cube_views[slot])
@@ -1988,7 +1980,6 @@ void xgpu_vulkan_rt_textures_again(void)
 	memset(rt.texture_views, 0, sizeof(rt.texture_views));
 	rt.textures_all_version = rt.hit_version + 1u;
 	memset(rt.cube_views, 0, sizeof(rt.cube_views));
-	memset(rt.gels, 0, sizeof(rt.gels));
 	rt.textures_serial = 0;
 	rt.hit_version++;
 }
@@ -4897,11 +4888,8 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 	/* (the gels the lights project: lt/lt2_lights.glsl's lt2_gel_cubes) */
 	for (slot = 0; slot < XGPU_VULKAN_RT_GELS; slot++)
 	{
-		uint32_t texture = rt.gels[slot];
-
 		gels[slot].sampler = rt.sampler;
-		gels[slot].imageView = texture && texture < XGPU_WORLD_RT_TEXTURES && rt.cube_views[texture] ?
-			rt.cube_views[texture] : cube_stand_in;
+		gels[slot].imageView = slot && rt.cube_views[slot] ? rt.cube_views[slot] : cube_stand_in;
 		gels[slot].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 	}
 	writes[1] = writes[0];

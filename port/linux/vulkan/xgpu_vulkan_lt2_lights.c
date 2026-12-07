@@ -26,8 +26,8 @@ The GPU reads them through lt/lt2_lights.glsl alone:
 Both images are kept between frames; each frame uploads the lights' rows in
 use and the grid's entries that changed.
 
-The cube gels the lights name are put in the hit set's gel entries
-(xgpu_vulkan_rt_gels: set 1 binding 4), which the old pass's lt_table did.
+The cube gels the lights name are the hit set's gel entries (set 1 binding
+4: each scene texture slot's cube, so every gel has its entry).
 
 THE LIGHT IN THE AIR (lt/lt2_lights_air.comp): the light grid the
 transparents read (xgpu.h's XGPU_LT_GRID_*, the old pass's layout and
@@ -224,10 +224,13 @@ static struct
 	before's; whether any frame's end came (the stream gives them) */
 	float effects_next[LT2_AIR_BOXES][2][3], effects[LT2_AIR_BOXES][2][3];
 	int effects_next_count, effects_count, effects_given;
-	struct xgpu_vulkan_lt2_light still[LT2_LIGHTS_SUNS + LT2_LIGHTS_STILL_MOST];
-	int still_count, cookie;
+	struct xgpu_vulkan_lt2_light *still;
+	int still_count, still_capacity, cookie;
+	/* the window's object lamps as lt2 takes them (lamps_capacity of room) */
+	struct lt2_lamp_in *lamps;
+	int lamps_capacity;
 	float said_at;
-	int said_gels, said_range;
+	int said_range;
 	/* the objects' glows: the buffers in turn, the last summaries read,
 	whether on (HALO_LT2_GLOWS), whether the map's were said */
 	struct lt2_glow_turn glow_turns[LT2_GLOW_TURNS];
@@ -683,11 +686,14 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 	/* (the objects' glows: the window's object lamps, xgpu_vulkan_lt_object_lamps) */
 	if (window >= 0)
 	{
-		static struct lt2_lamp_in lamps[XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM];
 		int lamp_count = 0, k;
 		const struct xgpu_vulkan_lt_object_lamp *given = xgpu_vulkan_lt_object_lamps(window, &lamp_count);
+		struct lt2_lamp_in *lamps;
 
-		for (k = 0; given && k < lamp_count && k < XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM; k++)
+		if (given && !lt2d_grow((void **)&lt2d.lamps, &lt2d.lamps_capacity, lamp_count, sizeof(lt2d.lamps[0]), 512))
+			given = NULL;
+		lamps = lt2d.lamps;
+		for (k = 0; given && k < lamp_count; k++)
 		{
 			memcpy(lamps[k].corners, given[k].corners, sizeof(lamps[k].corners));
 			memcpy(lamps[k].radiance, given[k].radiance, sizeof(lamps[k].radiance));
@@ -715,26 +721,25 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 			(double)lt2_lights.lamps_strongest, sqrt((double)lt2_lights.lamps_strongest / LT2_LAMP_LEAST));
 		lt2d.glows_said = 1;
 	}
-	/* (the gels named, in the hit set before any of the frame's kernels) */
-	xgpu_vulkan_rt_gels(lt2_lights.gels);
 
 	/* (the still lights for the bake: the suns, then the lights) */
 	lt2d.still_count = 0;
-	for (index = 0; index < lt2_lights.suns; index++)
-		memcpy(&lt2d.still[lt2d.still_count++], lt2_lights.rows[index], sizeof(lt2d.still[0]));
-	for (index = 0; index < lt2_lights.still_count; index++)
-		memcpy(&lt2d.still[lt2d.still_count++], lt2_lights.rows[LT2_LIGHT_ROW_STILL + index], sizeof(lt2d.still[0]));
+	if (lt2d_grow((void **)&lt2d.still, &lt2d.still_capacity, lt2_lights.suns + lt2_lights.still_count,
+		sizeof(lt2d.still[0]), LT2_LIGHTS_SUNS + LT2_LIGHTS_STILL_FIRST))
+	{
+		for (index = 0; index < lt2_lights.suns; index++)
+			memcpy(&lt2d.still[lt2d.still_count++], lt2_lights.rows[index], sizeof(lt2d.still[0]));
+		for (index = 0; index < lt2_lights.still_count; index++)
+			memcpy(&lt2d.still[lt2d.still_count++], lt2_lights.rows[LT2_LIGHT_ROW_STILL + index], sizeof(lt2d.still[0]));
+	}
 
 	lane[0] = (uint32_t)lt2_lights.suns;
 	lane[1] = (uint32_t)lt2_lights.top;
 	lane[2] = (uint32_t)lt2_lights.still_count;
-	lane[3] = (uint32_t)lt2d.cookie;
+	/* (w: the changing lights' first row over 1 bit, the cookie's:
+	lt/lt2_lights.glsl's LT2_LIGHT_ROW_CHANGING, LT2_LIGHTS_COOKIE_ON) */
+	lane[3] = (uint32_t)lt2_lights.changing_row << 1 | (uint32_t)(lt2d.cookie != 0);
 
-	if (lt2_lights.gels_full_said && !lt2d.said_gels)
-	{
-		host_logf(HOST_LOG_WARN, "vulkan: lt2: more than 8 gels in a frame: a light waits for room");
-		lt2d.said_gels = 1;
-	}
 	if (lt2_lights.range_said && !lt2d.said_range)
 	{
 		host_logf(HOST_LOG_INFO, "vulkan: lt2: a light of no range or longer than %.0f world units: listed to %.0f",

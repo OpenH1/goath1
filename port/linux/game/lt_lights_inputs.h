@@ -24,9 +24,11 @@ inputs are then not taken) */
 #define LT_INPUTS_SKY_LIGHTS 64
 /* (the frame's lights: every one dynamic_lights_submit gives, the inputs'
 room grown to them, lt_lights.c) */
-/* the object lamps taken: every one up to the most lt_lights_build.c's
-choice ranks (4096), else the first it sends (its LT_OBJECT_LAMPS_SENT) */
-#define LT_INPUTS_LAMPS_MOST 4096
+/* the object lamps taken: every one, the inputs' room for them first this
+many (lt_lights.c doubles it to the frame's lamps), and the most a
+gatherer takes in one step (a system particle's four) */
+#define LT_INPUTS_LAMPS_FIRST 4096
+#define LT_INPUTS_LAMPS_STEP 4
 /* the game's distance attenuation's samples, 0 to the radius
 (xgpu.h's XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_FALLOFF) */
 #define LT_INPUTS_FALLOFF 32
@@ -146,9 +148,6 @@ struct lt_inputs
 float finite, into records (maximum of room: LT_LIGHTS_BUILD_MOST holds
 every one): their count; then the object lamps after count of them, no
 more than maximum: the count with them */
-/* the object lamps a view's pass takes (xgpu_vulkan_lt_lights.h's
-XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM): lt_lights_build_lamps's most */
-#define LT_OBJECT_LAMPS_SENT 512
 #define LT_LIGHTS_BUILD_MOST(in) ((in)->light_count + (in)->sky_light_count + 2)
 struct xgpu_stream_lt_light;
 int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const *lights,

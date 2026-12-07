@@ -62,8 +62,10 @@ enum
 	it, flagged XGPU_LT_LIGHT_SURVEYED */
 	XGPU_LT_LIGHT_STILL_SET,
 };
-/* the most lights the BSP's still set has (lt_lights.c's still survey) */
-#define XGPU_STREAM_LT_STILL_MAXIMUM 512
+/* a still set's size past which a share's head is not believed (a
+sanity bound on a damaged stream, not a cap: the set is every still light
+the BSP has, its storage grown to it) */
+#define XGPU_STREAM_LT_STILL_MAXIMUM (1 << 20)
 /* an XGPU_LT_LIGHT_OBJECT_EMITTER record's flags (xgpu_stream.h's): an
 additive part drawn from both sides, which glows toward both */
 #define XGPU_LT_LAMP_TWO_SIDED 1u

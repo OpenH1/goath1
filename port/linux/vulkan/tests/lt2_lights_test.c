@@ -109,7 +109,7 @@ static int brute(const float p[3], int *slots)
 
 	for (slot = 0; slot < lights.top; slot++)
 	{
-		const float (*t)[4] = lights.rows[LT2_LIGHT_ROW_CHANGING + slot];
+		const float (*t)[4] = lights.rows[lights.changing_row + slot];
 		float dx = p[0] - t[0][0], dy = p[1] - t[0][1], dz = p[2] - t[0][2];
 
 		if (!lights.slots[slot].used)
@@ -199,8 +199,8 @@ int main(void)
 	/* (the still light's box and the suns' every place, for the bake) */
 	CHECK(lights.changed_count == 2);
 	/* the spot's power and cone as the record's */
-	CHECK(lights.rows[LT2_LIGHT_ROW_CHANGING + 1][2][3] == (float)LT2_SHAPE_SPOT);
-	CHECK(lights.rows[LT2_LIGHT_ROW_CHANGING + 1][1][3] == 0.7f && lights.rows[LT2_LIGHT_ROW_CHANGING + 1][3][3] == 0.9f);
+	CHECK(lights.rows[lights.changing_row + 1][2][3] == (float)LT2_SHAPE_SPOT);
+	CHECK(lights.rows[lights.changing_row + 1][1][3] == 0.7f && lights.rows[lights.changing_row + 1][3][3] == 0.9f);
 	/* the point light's own cell lists it; the still one's does not (the bake's) */
 	p[0] = 1.0f;
 	p[1] = 2.0f;
@@ -241,7 +241,7 @@ int main(void)
 	row_of(1, &list[3]);
 	input_make(&input, 5, 3, 3);
 	lt2_lights_frame(&lights, &input);
-	CHECK(lights.cells_made > 0 && lights.slots[0].used && lights.rows[LT2_LIGHT_ROW_CHANGING][0][0] == 9.0f);
+	CHECK(lights.cells_made > 0 && lights.slots[0].used && lights.rows[lights.changing_row][0][0] == 9.0f);
 	count = lt2_lights_regions(&lights, regions, LT2_REGIONS_MOST);
 	CHECK(count > 0);
 	for (k = 0; k < count; k++)
@@ -287,8 +287,8 @@ int main(void)
 	CHECK(count == 70);
 	for (k = 1; k < count; k++)
 	{
-		const float *a = lights.rows[LT2_LIGHT_ROW_CHANGING + slots[k - 1]][1];
-		const float *b = lights.rows[LT2_LIGHT_ROW_CHANGING + slots[k]][1];
+		const float *a = lights.rows[lights.changing_row + slots[k - 1]][1];
+		const float *b = lights.rows[lights.changing_row + slots[k]][1];
 
 		CHECK(a[0] >= b[0]);
 	}
@@ -358,7 +358,7 @@ int main(void)
 	list[0].gel_slot = XGPU_LT_GEL_TEXTURE + 5;
 	input_make(&input, 1, 1, 11);
 	lt2_lights_frame(&lights, &input);
-	CHECK(lights.changing == 1 && lights.gels[0] == 5u && lights.rows[LT2_LIGHT_ROW_CHANGING][3][1] == 1.0f);
+	CHECK(lights.changing == 1 && lights.rows[lights.changing_row][3][1] == 6.0f);
 
 	/* the view's flashlight: its lamp ahead on the barrel, its gel from behind
 	the eye; the weapon's points behind the lamp still listed (lt2_light_centre) */
@@ -378,7 +378,7 @@ int main(void)
 	row_of(0, &list[0]);
 	input_make(&input, 1, 1, 12);
 	lt2_lights_frame(&lights, &input);
-	CHECK(lights.changing == 1 && lights.rows[LT2_LIGHT_ROW_CHANGING][3][1] == -1.0f);
+	CHECK(lights.changing == 1 && lights.rows[lights.changing_row][3][1] == -1.0f);
 	p[0] = 1.0f;
 	p[1] = 0.0f;
 	p[2] = -0.5f;
@@ -414,7 +414,7 @@ int main(void)
 		CHECK(found >= 0);
 		if (found >= 0)
 		{
-			const float (*t)[4] = lights.rows[LT2_LIGHT_ROW_CHANGING + found];
+			const float (*t)[4] = lights.rows[lights.changing_row + found];
 
 			power = 2.0f * 2.0f * area * 0.25f / 3.14159265f;
 			CHECK(fabsf(t[1][0] - power) < 1.0e-5f);
@@ -427,7 +427,7 @@ int main(void)
 			lamps[index].corners[2] = lamps[index].corners[5] = lamps[index].corners[8] = 2.0f;
 		lt2_lights_frame(&lights, &input);
 		CHECK(found >= 0 && lights.slots[found].used && lights.slots[found].id[0] == 4u &&
-			lights.rows[LT2_LIGHT_ROW_CHANGING + found][0][2] == 2.0f);
+			lights.rows[lights.changing_row + found][0][2] == 2.0f);
 		/* (lamps on no object, particles' sprites: no light, not one at
 		their middle) */
 		lamps[0].owner = lamps[1].owner = 0u;
@@ -469,7 +469,7 @@ int main(void)
 		CHECK(found >= 0);
 		if (found >= 0)
 		{
-			const float (*t)[4] = lights.rows[LT2_LIGHT_ROW_CHANGING + found];
+			const float (*t)[4] = lights.rows[lights.changing_row + found];
 			float power = 0.5f + 2.0f * 2.0f * 0.5f * 0.25f / 3.14159265f;
 
 			CHECK(fabsf(t[1][0] - power) < 1.0e-5f);
@@ -482,8 +482,8 @@ int main(void)
 		lt2_lights_frame(&lights, &input);
 		CHECK(lights.changing == 1 && lights.lamps_taken == 1);
 		CHECK(found >= 0 && lights.slots[found].used && lights.slots[found].id[0] == 4u &&
-			fabsf(lights.rows[LT2_LIGHT_ROW_CHANGING + found][0][0] - 3.0f) < 1.0e-5f &&
-			fabsf(lights.rows[LT2_LIGHT_ROW_CHANGING + found][1][0] - 0.5f) < 1.0e-6f);
+			fabsf(lights.rows[lights.changing_row + found][0][0] - 3.0f) < 1.0e-5f &&
+			fabsf(lights.rows[lights.changing_row + found][1][0] - 0.5f) < 1.0e-6f);
 		/* (its emitter, not its owner, is what its rays pass and it leaves
 		unlit: a held weapon's owner is its holder's, whose body must take
 		its light and cast its shadow; a vehicle's legs about its glowing
@@ -497,7 +497,7 @@ int main(void)
 		CHECK(found >= 0);
 		if (found >= 0)
 		{
-			const float (*t)[4] = lights.rows[LT2_LIGHT_ROW_CHANGING + found];
+			const float (*t)[4] = lights.rows[lights.changing_row + found];
 			uint32_t flags;
 
 			memcpy(&flags, &t[4][3], sizeof(flags));
@@ -517,7 +517,7 @@ int main(void)
 
 			for (index = 0; index < lights.top; index++)
 			{
-				const float (*t)[4] = lights.rows[LT2_LIGHT_ROW_CHANGING + index];
+				const float (*t)[4] = lights.rows[lights.changing_row + index];
 
 				if (!lights.slots[index].used || lights.slots[index].id[0] != 4u)
 					continue;
@@ -656,7 +656,7 @@ int main(void)
 		CHECK(found >= 0);
 		if (found >= 0)
 		{
-			const float (*t)[4] = lights.rows[LT2_LIGHT_ROW_CHANGING + found];
+			const float (*t)[4] = lights.rows[lights.changing_row + found];
 			uint32_t flags;
 
 			memcpy(&flags, &t[4][3], sizeof(flags));
@@ -666,7 +666,7 @@ int main(void)
 			input_make(&input, 2, 0, 42);
 			lt2_lights_frame(&lights, &input);
 			CHECK(lights.slots[found].used && lights.slots[found].id[0] == glow->id[0] &&
-				lights.rows[LT2_LIGHT_ROW_CHANGING + found][1][0] == 1.0f);
+				lights.rows[lights.changing_row + found][1][0] == 1.0f);
 		}
 		input_make(&input, 0, 0, 43);
 		lt2_lights_frame(&lights, &input);
@@ -689,13 +689,13 @@ int main(void)
 		input_make(&input, 1, 1, 35);
 		lt2_lights_frame(&lights, &input);
 		for (k = 0; k < (int)lights.changing; k++)
-			cookie |= lights.rows[LT2_LIGHT_ROW_CHANGING + k][3][1] == -1.0f;
+			cookie |= lights.rows[lights.changing_row + k][3][1] == -1.0f;
 		CHECK(cookie);
 		list[0].gel_slot = XGPU_LT_GEL_TEXTURE + 6;
 		input_make(&input, 1, 1, 36);
 		lt2_lights_frame(&lights, &input);
 		for (k = 0; k < (int)lights.changing; k++)
-			cube |= lights.rows[LT2_LIGHT_ROW_CHANGING + k][3][1] > 0.0f;
+			cube |= lights.rows[lights.changing_row + k][3][1] > 0.0f;
 		CHECK(cube);
 	}
 
@@ -723,7 +723,7 @@ int main(void)
 		input_make(&input, TEST_MANY, 0, 50);
 		lt2_lights_frame(&lights, &input);
 		CHECK(lights.changing == TEST_MANY && lights.top == TEST_MANY);
-		CHECK(lights.slot_capacity >= TEST_MANY && lights.rows_capacity >= LT2_LIGHT_ROW_CHANGING + TEST_MANY);
+		CHECK(lights.slot_capacity >= TEST_MANY && lights.rows_capacity >= lights.changing_row + TEST_MANY);
 		CHECK(lights.longest == TEST_MANY && lights.peak_longest == TEST_MANY);
 		CHECK(lights.lists_grown && lights.lists_capacity > LT2_LISTS_FIRST);
 		p[0] = 1.0f;
@@ -732,8 +732,8 @@ int main(void)
 		count = lt2_lights_at(&lights, p, slots, LISTED_MOST);
 		CHECK(count == TEST_MANY);
 		for (k = 1; k < count && k < LISTED_MOST; k++)
-			sorted &= lights.rows[LT2_LIGHT_ROW_CHANGING + slots[k - 1]][1][0] >=
-				lights.rows[LT2_LIGHT_ROW_CHANGING + slots[k]][1][0];
+			sorted &= lights.rows[lights.changing_row + slots[k - 1]][1][0] >=
+				lights.rows[lights.changing_row + slots[k]][1][0];
 		CHECK(sorted);
 		check_reach("many lights");
 		count = lt2_lights_list_regions(&lights, runs, 64);
@@ -753,6 +753,43 @@ int main(void)
 		input_make(&input, TEST_MANY, 0, 53);
 		lt2_lights_frame(&lights, &input);
 		CHECK(lights.changing == TEST_MANY && lights.lists_top == top && !lights.lists_grown);
+		lt2_lights_free(&lights);
+	}
+
+	/* a still set far past the still rows' first room
+	(LT2_LIGHTS_STILL_FIRST): every one taken, the rows grown, and a
+	changing light already slotted moved up with its slot and record */
+	{
+		static struct xgpu_stream_lt_light set[TEST_MANY];
+		struct lt2_lights_input input;
+		int k, first;
+
+		lt2_lights_reset(&lights);
+		first = lights.changing_row;
+		record(0, XGPU_LT_LIGHT_POINT, 7.0f, 1.0f, 0.5f, 12.0f)->id[1] = (uint32_t)XGPU_LT_LIGHT_SOURCE_EFFECT << 24;
+		bits[0] = SCENE_LIGHT_NEW;
+		input_make(&input, 1, 0, 60);
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.changing == 1 && lights.slots[0].used && lights.rows[first][0][0] == 7.0f);
+		for (k = 0; k < TEST_MANY; k++)
+		{
+			set[k] = *record(1, XGPU_LT_LIGHT_POINT, 0.01f * (float)k, 40.0f, 2.0f, 5.0f);
+			set[k].id[0] = 70000u + (uint32_t)k;
+			set[k].flags = XGPU_LT_LIGHT_STILL;
+		}
+		bits[0] = 0;
+		input_make(&input, 1, 0, 61);
+		input.still_set_sent = 1;
+		input.still_set = set;
+		input.still_set_count = TEST_MANY;
+		input.still_set_version = 1;
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.still_count == TEST_MANY && lights.still_capacity >= TEST_MANY);
+		CHECK(lights.changing_row == LT2_LIGHT_ROW_STILL + lights.still_capacity && lights.changing_row > first);
+		CHECK(lights.rows_capacity >= lights.changing_row + lights.slot_capacity);
+		CHECK(lights.changing == 1 && lights.slots[0].used && lights.rows[lights.changing_row][0][0] == 7.0f);
+		CHECK(lights.rows[LT2_LIGHT_ROW_STILL + TEST_MANY - 1][0][1] == 40.0f);
+		CHECK(lights.light_rows[1] >= lights.changing_row + lights.top);
 		lt2_lights_free(&lights);
 	}
 
