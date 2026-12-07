@@ -147,6 +147,9 @@ vec3 lt2_offset_ray(vec3 p, vec3 n)
 
 #define LT2_MATERIAL_TRANSPARENT 4u
 #define LT2_TRANSMISSION_ALPHA 2u
+// (a shape's: a breakable pane's flying shard, Halo's sprite of it its map: clear where its alpha is at most the
+// cutoff, else the colour alone; world_rt.h's WORLD_RT_TRANSMISSION_SHAPE)
+#define LT2_TRANSMISSION_SHAPE 3u
 #define LT2_TRANSMISSION_MODE_SHIFT 24
 #define LT2_TRANSMISSION_SCALE 127.0
 
@@ -285,9 +288,12 @@ bool lt2_candidate_taken(rayQueryEXT q, vec3 d, float wide, out vec3 through)
         table.words[at + 4u] != 0u ? lt2_candidate_texel(q, d, wide, at) : vec4(1.0);
     if (!transparent)
         return texel.a > uintBitsToFloat(table.words[at + 3u]);
-    uint word = table.words[at + 15u];
-    vec3 let_through = (word >> LT2_TRANSMISSION_MODE_SHIFT) == LT2_TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
-        unpackUnorm4x8(word).rgb * (255.0 / LT2_TRANSMISSION_SCALE) * texel.rgb;
+    uint word = table.words[at + 15u], mode = word >> LT2_TRANSMISSION_MODE_SHIFT;
+    if (mode == LT2_TRANSMISSION_SHAPE && !(texel.a > uintBitsToFloat(table.words[at + 3u])))
+        return false;
+    vec3 let_through = mode == LT2_TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
+        unpackUnorm4x8(word).rgb * (255.0 / LT2_TRANSMISSION_SCALE) * (mode == LT2_TRANSMISSION_SHAPE ? vec3(1.0) :
+        texel.rgb);
     through = pow(max(let_through, vec3(0.0)), vec3(2.2));
     return false;
 }

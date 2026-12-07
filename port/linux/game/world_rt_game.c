@@ -35,6 +35,9 @@ render-only.
 #include "game/game.h"
 #include "math/periodic_functions.h"
 #include "structures/structure_bsp_definitions.h"
+#include "physics/breakable_surfaces.h"
+#include "effects/particles.h"
+#include "effects/material_effect_definitions.h"
 #include "tag_files/tag_groups.h"
 #include "cache/cache_files.h"
 #include "bitmaps/bitmap_group.h"
@@ -51,6 +54,7 @@ render-only.
 #include "world_scene.h"
 #include "model_detail.h"
 #include "render/render.h"
+#include "render/render_sprite.h"
 #include "rasterizer/rasterizer_console_vars.h"
 #include "lt_light_colour.h"
 #include "../src/xgpu_coverage.h"
@@ -640,6 +644,16 @@ static unsigned long material_roughness(struct shader const *shader, float stren
 	return (unsigned long)code << WORLD_RT_MATERIAL_ROUGHNESS_SHIFT;
 }
 
+/* (shader_transparent_glass's reflection: its type, its colours head-on and
+at grazing view (real_argb_color, brightness first), its cube map's tag
+index: rasterizer_xbox_transparent_geometry.c's
+shader_transparent_glass_definition) */
+#define WORLD_RT_GLASS_REFLECTION_TYPE 0x8A
+#define WORLD_RT_GLASS_REFLECTION_DYNAMIC_MIRROR 2
+#define WORLD_RT_GLASS_REFLECTION_PERPENDICULAR 0x8C
+#define WORLD_RT_GLASS_REFLECTION_PARALLEL 0x9C
+#define WORLD_RT_GLASS_REFLECTION_MAP_INDEX (0xAC + 12)
+
 static void material_reflection(struct shader const *shader, struct world_rt_source_material *material)
 {
 	float perpendicular, parallel;
@@ -663,6 +677,29 @@ static void material_reflection(struct shader const *shader, struct world_rt_sou
 		parallel = shader_real(shader, WORLD_RT_MODEL_REFLECTION_PARALLEL) *
 			shader_luminance(shader, WORLD_RT_MODEL_REFLECTION_PARALLEL + 4);
 		material->flags |= WORLD_RT_MATERIAL_MASK_MULTIPURPOSE;
+	}
+	else if (shader->base.type == _world_rt_shader_type_transparent_glass)
+	{
+		/* (glass: its reflection pass's colours head-on and at grazing view,
+		each its brightness (alpha) times its colour's luminance, where the
+		game draws the pass: a reflection map, or the ray-traced lighting's
+		own mirror ray, and a brightness; lt2's traced glass reads them,
+		lt/lt2_glass.comp. A mirror's, roughness none) */
+		long reflection_map;
+
+		memcpy(&reflection_map, (char const *)shader + WORLD_RT_GLASS_REFLECTION_MAP_INDEX, sizeof(reflection_map));
+		perpendicular = shader_real(shader, WORLD_RT_GLASS_REFLECTION_PERPENDICULAR) *
+			shader_luminance(shader, WORLD_RT_GLASS_REFLECTION_PERPENDICULAR + 4);
+		parallel = shader_real(shader, WORLD_RT_GLASS_REFLECTION_PARALLEL) *
+			shader_luminance(shader, WORLD_RT_GLASS_REFLECTION_PARALLEL + 4);
+		if (reflection_map == NONE && shader_short(shader, WORLD_RT_GLASS_REFLECTION_TYPE) !=
+			WORLD_RT_GLASS_REFLECTION_DYNAMIC_MIRROR)
+			perpendicular = parallel = 0.0f;
+		material->flags |= reflection_byte(perpendicular) << WORLD_RT_MATERIAL_REFLECTION_PERPENDICULAR_SHIFT |
+			reflection_byte(parallel) << WORLD_RT_MATERIAL_REFLECTION_PARALLEL_SHIFT;
+		if (perpendicular > 0.0f || parallel > 0.0f)
+			material->flags |= 1ul << WORLD_RT_MATERIAL_ROUGHNESS_SHIFT;
+		return;
 	}
 	else
 		return;
@@ -884,21 +921,329 @@ long world_rt_source_structure(short bsp_index, float *triangles, long maximum)
 }
 
 enum { STRUCTURE_MESH_TRACED, STRUCTURE_MESH_ALL, STRUCTURE_MESH_LEFT_OUT };
-static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, int mode);
+/* (structure_mesh's pane: every material but the breakable panes', the
+structure's own; every material, the panes' too) */
+#define STRUCTURE_MESH_NO_PANES (-2)
+#define STRUCTURE_MESH_EVERY (-1)
+
+static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, int mode, short pane);
+
+/* a structure material's breakable pane: its breakable surface's index, one
+the game can break (NONE: none, or one past the breakable surfaces' flags,
+which breakable_surface_extant holds whole for good: the structure's own) */
+static short structure_material_pane(struct structure_bsp const *structure_bsp,
+	struct structure_material const *material)
+{
+	short pane = material->breakable_surface_index;
+
+	if (pane < 0 || pane >= structure_bsp->breakable_surfaces.count || pane >= MAXIMUM_BREAKABLE_SURFACES_PER_MAP)
+		return NONE;
+	return pane;
+}
 
 long world_rt_source_structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh)
 {
-	return structure_mesh(bsp_index, mesh, STRUCTURE_MESH_TRACED);
+	return structure_mesh(bsp_index, mesh, STRUCTURE_MESH_TRACED, STRUCTURE_MESH_NO_PANES);
 }
 
 long world_rt_source_structure_mesh_all(short bsp_index, struct world_rt_source_mesh *mesh)
 {
-	return structure_mesh(bsp_index, mesh, STRUCTURE_MESH_ALL);
+	return structure_mesh(bsp_index, mesh, STRUCTURE_MESH_ALL, STRUCTURE_MESH_EVERY);
+}
+
+short world_rt_source_pane_count(short bsp_index)
+{
+	struct structure_bsp const *structure_bsp;
+
+	if (bsp_index < 0 || bsp_index != world_rt_source_bsp() || !(structure_bsp = global_structure_bsp_get()))
+		return 0;
+	return (short)MIN(structure_bsp->breakable_surfaces.count, MAXIMUM_BREAKABLE_SURFACES_PER_MAP);
+}
+
+long world_rt_source_pane_mesh(short bsp_index, short pane, struct world_rt_source_mesh *mesh)
+{
+	return pane >= 0 ? structure_mesh(bsp_index, mesh, STRUCTURE_MESH_TRACED, pane) : 0;
+}
+
+int world_rt_source_pane_centre(short bsp_index, short pane, float centre[3])
+{
+	struct structure_bsp const *structure_bsp;
+	struct structure_breakable_surface const *surface;
+
+	if (bsp_index < 0 || bsp_index != world_rt_source_bsp() || !(structure_bsp = global_structure_bsp_get()) ||
+		pane < 0 || pane >= structure_bsp->breakable_surfaces.count || !structure_bsp->breakable_surfaces.address)
+		return 0;
+	surface = TAG_BLOCK_GET_ELEMENT(&structure_bsp->breakable_surfaces, pane, struct structure_breakable_surface);
+	centre[0] = surface->centroid.x;
+	centre[1] = surface->centroid.y;
+	centre[2] = surface->centroid.z;
+	return 1;
+}
+
+/* a shard's mesh: Halo's sprite of it (build_sprite's quad: its corners at
+their offsets from the registration point in the plane z 0, facing +z, its
+coordinates the sprite's in its bitmap), of the pane's first traced
+material (the glass it is of: world_rt_source_structure_mesh's material,
+its tint and reflection) with the sprite its shape: its map the sprite's
+bitmap, clear where the texel's alpha is at most WORLD_RT_SHARD_CUTOFF
+(WORLD_RT_TRANSMISSION_SHAPE), the glass's tint colour elsewhere, seen from
+both sides, no lightmap (a shard flies off the page its pane had); its
+counts, then its data (0: none). The cutoff half the shards' alpha: b40's
+sprites (effects\particles\solid\bitmaps\glass breakable large, DXT3)
+are 0 around each piece and 0.2 over it, which the game blends by */
+#define WORLD_RT_SHARD_CUTOFF 0.1f
+
+long world_rt_source_shard_mesh(short bsp_index, short pane, struct world_rt_shard_sprite const *sprite,
+	struct world_rt_source_mesh *mesh)
+{
+	struct world_rt_source_mesh found;
+	long count, corner;
+	int filled = mesh->vertices && mesh->triangles && mesh->triangle_materials && mesh->materials;
+
+	memset(&found, 0, sizeof(found));
+	count = sprite && sprite->bitmap != NONE ? world_rt_source_pane_mesh(bsp_index, pane, &found) : 0;
+	mesh->vertex_count = mesh->triangle_count = mesh->opaque_count = mesh->material_count = mesh->left_out = 0;
+	if (count <= 0 || found.material_count <= 0)
+		return 0;
+	/* (the pane's materials described, the first taken) */
+	found.vertices = malloc(sizeof(*found.vertices) * (size_t)found.vertex_count);
+	found.triangles = malloc(sizeof(*found.triangles) * (size_t)found.triangle_count);
+	found.triangle_materials = malloc(sizeof(*found.triangle_materials) * (size_t)found.triangle_count);
+	found.materials = malloc(sizeof(*found.materials) * (size_t)found.material_count);
+	if (!found.vertices || !found.triangles || !found.triangle_materials || !found.materials ||
+		world_rt_source_pane_mesh(bsp_index, pane, &found) != count)
+	{
+		count = 0;
+	}
+	if (count > 0 && filled)
+	{
+		struct world_rt_source_material *material = &mesh->materials[0];
+		unsigned int tint = found.materials[0].transmission & ((1u << WORLD_RT_TRANSMISSION_MODE_SHIFT) - 1u);
+
+		*material = found.materials[0];
+		material->flags |= WORLD_RT_MATERIAL_TWO_SIDED;
+		material->maps[WORLD_RT_MAP_LIGHTMAP].bitmap = NONE;
+		material->maps[WORLD_RT_MAP_LIGHTMAP].index = NONE;
+		/* (its shape the sprite's alpha, its tint the glass's colour alone) */
+		material->maps[WORLD_RT_MAP_BASE].bitmap = sprite->bitmap;
+		material->maps[WORLD_RT_MAP_BASE].index = sprite->bitmap_index;
+		material->alpha_map = WORLD_RT_MAP_BASE;
+		material->alpha_scale[0] = material->alpha_scale[1] = 1.0f;
+		material->alpha_cutoff = WORLD_RT_SHARD_CUTOFF;
+		material->transmission = (found.materials[0].transmission ? tint : 0x7F7F7Fu) |
+			(unsigned int)WORLD_RT_TRANSMISSION_SHAPE << WORLD_RT_TRANSMISSION_MODE_SHIFT;
+		for (corner = 0; corner < 4; corner++)
+		{
+			struct world_rt_source_vertex *out = &mesh->vertices[corner];
+			/* (build_sprite's corner: its u and v, and their offsets from the
+			registration point) */
+			float u = (((corner >> 1) ^ corner) & 1) ? sprite->bounds[1] : sprite->bounds[0];
+			float v = (corner & 2) ? sprite->bounds[2] : sprite->bounds[3];
+
+			memset(out, 0, sizeof(*out));
+			out->position[0] = u - (sprite->bounds[0] + sprite->registration[0]);
+			out->position[1] = (sprite->registration[1] + sprite->bounds[2]) - v;
+			out->normal[2] = 1.0f;
+			out->tangent[0] = 1.0f;
+			out->binormal[1] = 1.0f;
+			out->uv[0] = u;
+			out->uv[1] = v;
+			out->weight = 1.0f;
+		}
+		mesh->triangles[0][0] = 0;
+		mesh->triangles[0][1] = 1;
+		mesh->triangles[0][2] = 2;
+		mesh->triangles[1][0] = 0;
+		mesh->triangles[1][1] = 2;
+		mesh->triangles[1][2] = 3;
+		mesh->triangle_materials[0] = mesh->triangle_materials[1] = 0;
+	}
+	if (count > 0)
+	{
+		mesh->vertex_count = 4;
+		mesh->triangle_count = 2;
+		/* (opaque where its pane's glass is, else past the opaque ones) */
+		mesh->opaque_count = found.opaque_count > 0 ? 2 : 0;
+		mesh->material_count = 1;
+	}
+	free(found.vertices);
+	free(found.triangles);
+	free(found.triangle_materials);
+	free(found.materials);
+	return count > 0 ? 2 : 0;
+}
+
+/* whether a particle definition is a breakable surface's shard: one of a
+game material's breakable surface particle effects' particles */
+static boolean shard_definition(long definition_index)
+{
+	struct game_globals *globals = scenario_get_game_globals();
+	long material, effect;
+
+	if (definition_index == NONE || !globals || !globals->materials.address)
+		return FALSE;
+	for (material = 0; material < globals->materials.count; material++)
+	{
+		struct material_definition const *definition = TAG_BLOCK_GET_ELEMENT(&globals->materials, material,
+			struct material_definition);
+
+		for (effect = 0; effect < definition->breakable_surface.particle_effects.count &&
+			definition->breakable_surface.particle_effects.address; effect++)
+		{
+			struct breakable_surface_particle_effect const *particle = TAG_BLOCK_GET_ELEMENT(
+				&definition->breakable_surface.particle_effects, effect, struct breakable_surface_particle_effect);
+
+			if (particle->particle.index == definition_index)
+				return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+int world_rt_source_shard_particle(long definition_index)
+{
+	return shard_definition(definition_index) ? 1 : 0;
+}
+
+real render_frustum_sphere_diameter_in_pixels(struct render_frustum const *frustum, real_point3d const *center,
+	real radius);
+
+/* (world_rt_source_shards) a shard particle's sprite and its corners'
+basis in the world, as build_sprite draws it (render_sprite.c: its basis by
+the definition's orientation in the view's space, then its spin, mirroring
+and size; render_particles.c: its size from its radius, at least the
+definition's least pixels, none under its cutoff): FALSE where the game
+draws none */
+static boolean shard_sprite(struct particle_definition const *definition, struct particle_datum const *particle,
+	long particle_index, struct world_rt_shard *shard)
+{
+	struct bitmap_group *group;
+	struct bitmap_group_sequence const *sequence;
+	struct bitmap_group_sprite const *sprite;
+	struct bitmap_data const *bitmap;
+	real_point3d origin;
+	real_vector3d direction, forward, left, world_forward, world_left;
+	real radius = particle_get_radius(particle_index), diameter, scale, c = 1.0f, s = 0.0f, mx, my;
+	int axis;
+
+	if (definition->bitmap.index == NONE || !(group = bitmap_group_get(definition->bitmap.index)) ||
+		particle->sequence_index < 0 || particle->sequence_index >= group->sequences.count)
+		return FALSE;
+	sequence = TAG_BLOCK_GET_ELEMENT(&group->sequences, particle->sequence_index, struct bitmap_group_sequence);
+	if (sequence->first_bitmap_index == NONE || particle->frame_index < 0 ||
+		particle->frame_index >= sequence->sprites.count)
+		return FALSE;
+	sprite = TAG_BLOCK_GET_ELEMENT(&sequence->sprites, particle->frame_index, struct bitmap_group_sprite);
+	if (sprite->bitmap_index == NONE || sprite->bitmap_index < 0 || sprite->bitmap_index >= group->bitmaps.count)
+		return FALSE;
+	bitmap = TAG_BLOCK_GET_ELEMENT(&group->bitmaps, sprite->bitmap_index, struct bitmap_data);
+	/* (its size: render_particles.c's) */
+	diameter = render_frustum_sphere_diameter_in_pixels(&render.frustum, &particle->position, radius);
+	if (!(diameter > definition->lod_cutoff))
+		return FALSE;
+	scale = (radius + radius) * definition->runtime_oo_width;
+	if (diameter < definition->minimum_pixels)
+		scale *= definition->minimum_pixels / diameter;
+	scale *= (real)bitmap->width * mod_bitmaps_size_scale(bitmap);
+	/* (its basis in the view's space: build_sprite_compute_basis') */
+	matrix4x3_transform_point(&render.frustum.world_to_view, &particle->position, &origin);
+	matrix4x3_transform_normal(&render.frustum.world_to_view, &particle->direction, &direction);
+	if (definition->sprite_orientation == _build_sprite_parallel)
+	{
+		forward = direction;
+		if (normalize3d(&forward) == 0.0f)
+			return FALSE;
+		cross_product3d((real_vector3d const *)&origin, &forward, &left);
+		normalize3d(&left);
+	}
+	else if (definition->sprite_orientation == _build_sprite_perpendicular)
+	{
+		real_vector3d reference, up;
+		real dot;
+
+		matrix4x3_transform_normal(&render.frustum.world_to_view, global_up3d, &reference);
+		dot = dot_product3d(&direction, &reference);
+		if (dot * dot > magnitude_squared3d(&direction) * 0.99f)
+			matrix4x3_transform_normal(&render.frustum.world_to_view, global_left3d, &reference);
+		cross_product3d(&direction, &reference, &forward);
+		if (normalize3d(&forward) == 0.0f)
+			return FALSE;
+		left = forward;
+		up = direction;
+		normalize3d(&up);
+		rotate_vector_about_axis(&left, &up, -1.0f, 0.0f);
+	}
+	else
+	{
+		set_real_vector3d(&forward, 1.0f, 0.0f, 0.0f);
+		set_real_vector3d(&left, 0.0f, 1.0f, 0.0f);
+	}
+	matrix4x3_transform_normal(&render.frustum.view_to_world, &forward, &world_forward);
+	matrix4x3_transform_normal(&render.frustum.view_to_world, &left, &world_left);
+	/* (its spin and mirroring: build_sprite's x, y of a corner's offsets) */
+	if (particle->rotation != 0.0f)
+	{
+		s = sine(particle->rotation);
+		c = cosine(particle->rotation);
+	}
+	mx = TEST_FLAG(particle->flags, _particle_datum_u_mirror_bit) ? -scale : scale;
+	my = TEST_FLAG(particle->flags, _particle_datum_v_mirror_bit) ? -scale : scale;
+	for (axis = 0; axis < 3; axis++)
+	{
+		real f = world_forward.n[axis], l = world_left.n[axis];
+
+		shard->axes[0][axis] = mx * c * f + my * s * l;
+		shard->axes[1][axis] = -mx * s * f + my * c * l;
+		shard->position[axis] = particle->position.n[axis];
+	}
+	shard->sprite.bitmap = definition->bitmap.index;
+	shard->sprite.bitmap_index = sprite->bitmap_index;
+	shard->sprite.bounds[0] = sprite->bounds.x0;
+	shard->sprite.bounds[1] = sprite->bounds.x1;
+	shard->sprite.bounds[2] = sprite->bounds.y0;
+	shard->sprite.bounds[3] = sprite->bounds.y1;
+	shard->sprite.registration[0] = sprite->registration_point.x;
+	shard->sprite.registration[1] = sprite->registration_point.y;
+	return TRUE;
+}
+
+long world_rt_source_shards(struct world_rt_shard *shards, long most)
+{
+	long particle_index, count = 0, last_definition = NONE;
+	boolean last_shard = FALSE;
+
+	if (!particle_data)
+		return 0;
+	for (particle_index = data_next_index(particle_data, NONE); particle_index != NONE && count < most;
+		particle_index = data_next_index(particle_data, particle_index))
+	{
+		struct particle_datum const *particle = particle_get(particle_index);
+
+		if (particle->object_index != NONE)
+			continue;
+		if (particle->definition_index != last_definition)
+		{
+			last_definition = particle->definition_index;
+			last_shard = shard_definition(last_definition);
+		}
+		if (!last_shard)
+			continue;
+		memset(&shards[count], 0, sizeof(shards[count]));
+		if (shard_sprite(particle_definition_get(particle->definition_index), particle, particle_index,
+			&shards[count]))
+			count++;
+	}
+	return count;
+}
+
+int world_rt_source_pane_whole(short pane)
+{
+	return breakable_surface_extant(pane) ? 1 : 0;
 }
 
 long world_rt_source_structure_glows(short bsp_index, struct world_rt_source_mesh *mesh)
 {
-	return structure_mesh(bsp_index, mesh, STRUCTURE_MESH_LEFT_OUT);
+	return structure_mesh(bsp_index, mesh, STRUCTURE_MESH_LEFT_OUT, STRUCTURE_MESH_EVERY);
 }
 
 /* (the structure's render surfaces: the opaque, then the alpha-tested, then
@@ -906,7 +1251,7 @@ the transparent; traced, the scene's, those that block nothing left out;
 all, every one: lt_emitters.c's glowing surfaces; left out, only the
 transparent ones the scene leaves out, those that let all light through:
 world_rt.c's structure glows) */
-static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, int mode)
+static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, int mode, short pane)
 {
 	boolean traced = mode != STRUCTURE_MESH_ALL;
 	struct structure_bsp const *structure_bsp;
@@ -948,6 +1293,12 @@ static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, i
 					material->compressed_vertex_data.size >= vertex_count * (vertex_size + 8) ?
 					vertices + vertex_count * vertex_size : NULL;
 
+				/* (a breakable pane's materials its own mesh's, which the scene
+				holds while the pane is whole, not the structure's) */
+				if (pane != STRUCTURE_MESH_EVERY &&
+					(pane == STRUCTURE_MESH_NO_PANES ? structure_material_pane(structure_bsp, material) != NONE :
+						structure_material_pane(structure_bsp, material) != pane))
+					continue;
 				if (left_out && surfaces == WORLD_RT_SURFACES_OPAQUE)
 					mesh->left_out += MAX(material->surface_count, 0);
 				/* (left out: those alone, once) */

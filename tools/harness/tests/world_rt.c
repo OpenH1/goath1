@@ -80,6 +80,58 @@ long world_rt_source_structure(short index, float *triangles, long maximum)
 	return 2;
 }
 
+/* (no breakable panes) */
+short world_rt_source_pane_count(short index)
+{
+	(void)index;
+	return 0;
+}
+
+long world_rt_source_pane_mesh(short index, short pane, struct world_rt_source_mesh *mesh)
+{
+	(void)index;
+	(void)pane;
+	(void)mesh;
+	return 0;
+}
+
+int world_rt_source_pane_whole(short pane)
+{
+	(void)pane;
+	return 1;
+}
+
+int world_rt_source_pane_centre(short index, short pane, float centre[3])
+{
+	(void)index;
+	(void)pane;
+	(void)centre;
+	return 0;
+}
+
+long world_rt_source_shard_mesh(short index, short pane, struct world_rt_shard_sprite const *sprite,
+	struct world_rt_source_mesh *mesh)
+{
+	(void)index;
+	(void)pane;
+	(void)sprite;
+	(void)mesh;
+	return 0;
+}
+
+int world_rt_source_shard_particle(long definition_index)
+{
+	(void)definition_index;
+	return 0;
+}
+
+long world_rt_source_shards(struct world_rt_shard *shards, long most)
+{
+	(void)shards;
+	(void)most;
+	return 0;
+}
+
 /* (the render mesh: two opaque triangles of material 0, an alpha-tested
 one of material 1, one transparent left out; and the times it was read,
 and filled) */

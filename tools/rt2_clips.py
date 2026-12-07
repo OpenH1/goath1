@@ -336,6 +336,29 @@ MOMENTS = {
          (49, cam(269.48, -577.3, 23.87, 240, -9)), (50, cam(269.48, -577.3, 23.87, 270, -9, 10))],
         "",
         "b40's BSP 8 (cells x1.12): a lamp-lit room, live from its emitter file; a slow pan"),
+    # (b40's BSP 8 again, its room's breakable glass windows (levels\\b30\\shaders\\glass floor, the breakable surfaces
+    # 0-2: 7 wu slanted panes over the lit troughs at the base of the room's walls): the script's camera in the room,
+    # low, looking at window 2 in the south wall, which is shot at 53 s (breakable_surface_break, from the camera)
+    "b40_glass": (
+        "levels\\b40\\b40", 50, 57,
+        [(46, "ai_erase_all"), (47, "switch_bsp 8"),
+         (49, cam(261.6, -584.0, 23.35, 285, -10)), (49.5, "cheat_teleport_to_camera"),
+         (53, "breakable_surface_break 2 261.6 -584.0 23.35")],
+        "",
+        "b40's BSP 8: a breakable glass window at the base of the room's south wall, shot and breaking"),
+    # (the same window, aimed at: from beside b40_glass's camera, a little higher, looking straight at BSP 8's pane 2
+    # (its middle at (265.45, -587.34, 23.02), a 7 unit slanted pane over the trough at the south wall's base; the
+    # room's lit column stands just north of it, at about (265.5, -584)); the shot from behind it (the trough's side), so
+    # Halo's big shards fly out into the room toward the camera and fall. The player is put at the camera (cheat_teleport_to_camera) in both glass moments: Halo makes
+    # a particle only in a cluster its local players' units can see (particles.c's new_particle_is_visible), so with
+    # the player left in another BSP no shard was ever made)
+    "b40_glass_near": (
+        "levels\\b40\\b40", 50, 57,
+        [(46, "ai_erase_all"), (47, "switch_bsp 8"),
+         (49, cam(262.5, -584.85, 24.2, 320, -16)), (49.5, "cheat_teleport_to_camera"),
+         (53, "breakable_surface_break 2 265.45 -590.0 22.0")],
+        "",
+        "b40's BSP 8 south window seen close and straight on from the room, shot and breaking into Halo's shards"),
     "b40_shaft": (
         "levels\\b40\\b40", 50, 60,
         [(46, "ai_erase_all"), (47, "switch_bsp 3"),

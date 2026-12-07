@@ -7534,6 +7534,24 @@ static int rt_scene_room(struct rt_scene *scene, uint32_t count, int again)
 	return 1;
 }
 
+/* how many of the instances given are traced glass (XGPU_WORLD_AO_INSTANCE_
+GLASS: lt2's traced glass draws nothing where none) */
+uint32_t xgpu_vulkan_rt_glass_count(void)
+{
+	uint32_t index, count = 0;
+
+	for (index = 0; index < rt.given_count; index++)
+	{
+		const struct xgpu_world_ao_instance *given = &rt.given[index];
+
+		if ((given->pad & XGPU_WORLD_AO_INSTANCE_GLASS) && given->mesh < XGPU_STREAM_WORLD_AO_MESHES &&
+			rt.meshes[given->mesh] && !rt.meshes[given->mesh]->skinned &&
+			(given->kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE || given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT))
+			count++;
+	}
+	return count;
+}
+
 /* an instance as the device takes it (0: left out) */
 static int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelerationStructureInstanceKHR *instance)
 {
@@ -7573,6 +7591,12 @@ static int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelera
 	/* (any other object's: one that can move, XGPU_VULKAN_INSTANCE_MOVING) */
 	else if (given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT)
 		instance->mask |= XGPU_VULKAN_INSTANCE_MOVING;
+	/* (traced glass: the shadowless objects' bit, which nothing sends any
+	more, its own, lt/lt2_glass.comp's mask; a rigid mesh's alone, a skinned
+	one's pad being its pose's key) */
+	if ((given->pad & XGPU_WORLD_AO_INSTANCE_GLASS) && !mesh->skinned &&
+		(given->kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE || given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT))
+		instance->mask |= XGPU_WORLD_AO_INSTANCE_SHADOWLESS;
 	/* (its mesh, for the hit table: ray queries have no other use for it) */
 	instance->instanceShaderBindingTableRecordOffset = given->mesh;
 	/* (the structure's opaque geometry stops a ray at once, its

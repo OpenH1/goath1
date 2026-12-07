@@ -734,6 +734,19 @@ static struct
 	uint64_t clean_serial;
 } glass;
 
+/* The ray-traced glass (the structure's breakable panes and their fragments:
+xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_GLASS, which the game draws no
+raster glass for), once a view as its queued transparents begin
+(traced_glass): the window's colour copied into screen (its format, a
+storage image), lt2's kernel over it in place (xgpu_vulkan_lt2_reflect_
+traced_glass), and copied back. said: its first draw told, or why none */
+#define TRACED_GLASS_CATEGORY 22u
+static struct
+{
+	struct xgpu_vulkan_image *screen;
+	int said;
+} traced;
+
 /* The level's water's refraction with the ray-traced lighting (xgpu.h's
 XGPU_RT_REFLECTION_REFRACTION, rasterizer_xbox_water.c's
 rasterizer_water_refraction): just before its pass, the window's colour
@@ -4799,6 +4812,73 @@ static void glass_trace(const struct draw_input *input)
 	targets_bind();
 }
 
+/* the traced glass (the struct traced above), as the view's queued
+transparents begin: the glass over what the view has drawn, in the
+window's colour, before the transparents in front of it are drawn over it */
+static void traced_glass(void)
+{
+	struct xgpu_vulkan_image *color;
+	const struct xgpu_vulkan_image_description *size;
+	int32_t rectangle[4];
+	int axis;
+
+	if (stream.preparing || !xgpu_vulkan_lt_mode() || !stream.capabilities.ray_queries || stream.samples > 1 ||
+		stream.views > 1 || !xgpu_vulkan_lt2_reflect_glass_ready() || !xgpu_vulkan_rt_glass_count())
+		return;
+	color = target_image(stream.color);
+	if (!color)
+		return;
+	size = xgpu_vulkan_image_description(color);
+	if (size->samples > 1 || size->depth_or_layers > 1)
+		return;
+	if (!traced.screen || xgpu_vulkan_image_description(traced.screen)->width != size->width ||
+		xgpu_vulkan_image_description(traced.screen)->height != size->height ||
+		xgpu_vulkan_image_description(traced.screen)->format != size->format)
+	{
+		struct xgpu_vulkan_image_description description;
+
+		xgpu_vulkan_image_destroy(traced.screen);
+		memset(&description, 0, sizeof(description));
+		description.type = XGPU_VULKAN_IMAGE_2D;
+		description.format = size->format;
+		description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COPIED | XGPU_VULKAN_USAGE_COMPUTE;
+		description.width = size->width;
+		description.height = size->height;
+		description.depth_or_layers = 1;
+		description.levels = 1;
+		traced.screen = xgpu_vulkan_image_create(&description);
+	}
+	if (!traced.screen || !xgpu_vulkan_image_storage(traced.screen))
+	{
+		if (!traced.said)
+			host_logf(HOST_LOG_WARN, "vulkan: lt2: traced glass not drawn: the window's colour (format %u) has no "
+				"storage copy on this device", (unsigned)size->format);
+		traced.said = 1;
+		return;
+	}
+	/* (the pre-pass's window corners, within the window) */
+	for (axis = 0; axis < 2; axis++)
+	{
+		int32_t extent = (int32_t)(axis ? size->height : size->width);
+
+		rectangle[axis] = glass.corners[axis] < 0 ? 0 : glass.corners[axis] > extent ? extent : glass.corners[axis];
+		rectangle[axis + 2] = glass.corners[axis + 2] < rectangle[axis] ? rectangle[axis] :
+			glass.corners[axis + 2] > extent ? extent : glass.corners[axis + 2];
+	}
+	if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
+		return;
+	xgpu_vulkan_image_copy_rectangle(color, 0, traced.screen, rectangle);
+	if (xgpu_vulkan_lt2_reflect_traced_glass(traced.screen, rectangle, glass.corners))
+	{
+		xgpu_vulkan_image_copy_rectangle(traced.screen, 0, color, rectangle);
+		if (traced.said != 2)
+			host_logf(HOST_LOG_INFO, "vulkan: lt2: traced glass drawn over the view (%dx%d)",
+				(int)(rectangle[2] - rectangle[0]), (int)(rectangle[3] - rectangle[1]));
+		traced.said = 2;
+	}
+	targets_bind();
+}
+
 /* the water's refraction's textures (the struct refraction above): the
 stages' and in textures 1 and 2 the window's colour and depth as they are
 now, copied (in the stream's order, before the draw: the screen the pass
@@ -8499,6 +8579,9 @@ static void stream_pass_times(void *context, uint32_t frames)
 static void stream_category(void *context, uint32_t category)
 {
 	(void)context;
+	/* (the view's queued transparents begun: its traced glass first) */
+	if (category == TRACED_GLASS_CATEGORY && sky.category != TRACED_GLASS_CATEGORY)
+		traced_glass();
 	sky.category = category;
 	/* (the decals' categories ended: the compose again at their pixels) */
 	if (decal.pending && !decal_categories(category))

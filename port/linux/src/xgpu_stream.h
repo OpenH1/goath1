@@ -2367,9 +2367,13 @@ blend's factor on what is behind it as the game draws it (world_rt_game.c's
 material_transmission), of its alpha map's texel (the alpha map's slot at
 its scale; slot 0, none: white), gamma as drawn: RGB a colour in bytes of
 1/XGPU_WORLD_RT_TRANSMISSION_SCALE (R low: 0 to 2) times the texel's colour
-(_COLOUR), or 1 less the texel's alpha (_ALPHA), its mode in the top byte) */
+(_COLOUR), or 1 less the texel's alpha (_ALPHA), or a shape's (_SHAPE, a
+breakable pane's flying shard, its map Halo's sprite of it: clear where the
+texel's alpha is at most the alpha cutoff, else the colour alone), its mode
+in the top byte) */
 #define XGPU_WORLD_RT_TRANSMISSION_COLOUR 1u
 #define XGPU_WORLD_RT_TRANSMISSION_ALPHA 2u
+#define XGPU_WORLD_RT_TRANSMISSION_SHAPE 3u
 #define XGPU_WORLD_RT_TRANSMISSION_MODE_SHIFT 24
 #define XGPU_WORLD_RT_TRANSMISSION_SCALE 127.0f
 /* (the light transport's reflections, the old light pass: how much a
@@ -2613,6 +2617,15 @@ fixture lit live (dynamic_lights.c's dynamic_lights_fixture_lit: its light
 is its spot, its lens's glow that light seen): the light tree leaves its
 glow out, as the object lamps did */
 #define XGPU_WORLD_AO_INSTANCE_OWN_LIGHT (1u << 31)
+/* (pad, a STRUCTURE or a rigid OBJECT instance, with the ray-traced
+lighting) ray-traced glass: a breakable pane of the structure while it
+stands, or a shard it broke into (port/linux/game/world_rt.c's panes and
+shards). Its instance takes mask bit 16 too (the shadowless objects'
+bit, which nothing sends any more: xgpu_vulkan_rt.c's rt_instance_of), so
+that lt2's traced glass (lt/lt2_glass.comp) meets it alone; every other ray
+meets it by its kind, as before. The game draws no raster glass for it.
+Read on those kinds alone: a GLOW instance's same bit is _STILL_GLOW */
+#define XGPU_WORLD_AO_INSTANCE_GLASS (1u << 30)
 /* (a GLOW instance's pad) the structure's own additive surfaces (b40's
 energy column), still, at the identity, owner 0: lt2's bake lights them
 (xgpu_vulkan_lt2_bake.c's lt2_bake_glows), so the objects' glow lights

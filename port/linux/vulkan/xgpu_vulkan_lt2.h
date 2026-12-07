@@ -649,5 +649,14 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass(struct xgpu_vulkan_image
 side, the block's ripples' spread as the lobe, no reflection scale (its cube
 map is the game's sky as it is) */
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water(struct xgpu_vulkan_image *layer, const int32_t rectangle[4]);
+/* the traced glass (lt/lt2_glass.comp): the structure's breakable panes and
+their fragments (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_GLASS), drawn into
+screen (a copy of the window's colour, its format, a storage image) over
+rectangle, in place, each pixel's eye ray through the window's corners
+(the pre-pass's) to the opaque surface: the frame behind tinted, the glass's
+mirror ray's light added. 1 drawn, 0 not (no lt2 frame in this submission,
+no glass in the scene, the kernel not made) */
+int xgpu_vulkan_lt2_reflect_traced_glass(struct xgpu_vulkan_image *screen, const int32_t rectangle[4],
+	const int32_t corners[4]);
 
 #endif
