@@ -109,18 +109,25 @@ int world_rt_source_pane_centre(short index, short pane, float centre[3])
 	return 0;
 }
 
-long world_rt_source_shard_mesh(short index, short pane, struct world_rt_source_mesh *mesh)
+int world_rt_source_pane_break(short pane, float epicenter[3], float direction[3])
 {
-	(void)index;
 	(void)pane;
-	(void)mesh;
+	(void)epicenter;
+	(void)direction;
 	return 0;
 }
 
-long world_rt_source_shards(struct world_rt_shard *shards, long most)
+int world_rt_source_floor(float const point[3], float reach, float *floor)
 {
-	(void)shards;
-	(void)most;
+	(void)point;
+	(void)reach;
+	(void)floor;
+	return 0;
+}
+
+int world_rt_source_shard_particle(long definition_index)
+{
+	(void)definition_index;
 	return 0;
 }
 

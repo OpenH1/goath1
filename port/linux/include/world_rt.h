@@ -419,18 +419,21 @@ is whole now (breakable_surface_extant: a broken one leaves the scene) */
 short world_rt_source_pane_count(short bsp_index);
 long world_rt_source_pane_mesh(short bsp_index, short pane, struct world_rt_source_mesh *mesh);
 int world_rt_source_pane_whole(short pane);
-/* a pane's middle (breakable_surfaces' centroid; 0: none), and its shard's
-mesh (a square of side 1 in its plane z 0, of the pane's glass: 0 none) */
+/* a pane's middle (breakable_surfaces' centroid; 0: none); its last break
+(breakable_surfaces.c's record: the epicenter and the damage's direction,
+zero where none came; 0: none); the floor under a point (the structure's
+first surface within reach below it, breakable ones passed: its height; 0
+none); and whether a particle definition is a breakable surface's shard
+(the game's materials' breakable surface particle effects: drawn as the
+fragments, not as particles, where the panes are traced) */
 int world_rt_source_pane_centre(short bsp_index, short pane, float centre[3]);
-long world_rt_source_shard_mesh(short bsp_index, short pane, struct world_rt_source_mesh *mesh);
-/* the breakable panes' shards flying now (the game's particles of a
-material's breakable surface effect, not on an object): each one's place,
-facing, spin about it (radians) and radius; how many, at most most */
-struct world_rt_shard
-{
-	float position[3], direction[3], rotation, radius;
-};
-long world_rt_source_shards(struct world_rt_shard *shards, long most);
+int world_rt_source_pane_break(short pane, float epicenter[3], float direction[3]);
+int world_rt_source_floor(float const point[3], float reach, float *floor);
+int world_rt_source_shard_particle(long definition_index);
+/* (render_particles.c) whether a particle is left undrawn: a breakable
+pane's shard where the panes are the ray-traced glass, which breaks into
+fragments of its own (world_rt.c) */
+int world_rt_particle_traced(long definition_index, long object_index);
 /* the detail a definition's model is drawn at (an object's, at its size on
 the screen; object_index -1 a view model's, the first-person weapon's or
 hands'), as render_model chooses it (models.c, display.model_detail's

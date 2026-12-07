@@ -92,9 +92,10 @@ enum
 	/* a BSP's breakable panes taken (breakable_surfaces.h's
 	MAXIMUM_BREAKABLE_SURFACES_PER_MAP) */
 	WORLD_RT_PANES = 256,
-	/* the most shards of broken panes taken a frame (the instances' room
-	bounds them first) */
-	WORLD_RT_SHARDS = 4096,
+	/* the ray-traced glass's fragments: the most at once, and the pieces a
+	pane breaks into (world_rt_fragments_add) */
+	WORLD_RT_FRAGMENTS = 1024,
+	WORLD_RT_PANE_FRAGMENTS = 40,
 	/* an object that casts no shadow and is of the sky's size (its bounding
 	sphere's radius past this: b30's ring overhead), whose glows light
 	nothing (world_rt_frame) */
@@ -228,8 +229,6 @@ static struct
 		/* (as drawn) its breakable panes' meshes (0: none), made with its
 		render mesh; an instance each while its pane is whole */
 		unsigned long panes[WORLD_RT_PANES];
-		/* (and each pane's shard's: world_rt_shards_add) */
-		unsigned long shards[WORLD_RT_PANES];
 		short pane_count;
 	} bsps[WORLD_RT_BSPS];
 	/* (as drawn) the map's materials (their keys; how many) and textures'
@@ -1279,19 +1278,6 @@ static void world_rt_panes_render(short bsp_index)
 			made++;
 		}
 		world_rt_source_mesh_free(&mesh);
-		/* (its shard's: the glass it breaks into) */
-		world_rt.bsps[bsp_index].shards[pane] = 0;
-		memset(&mesh, 0, sizeof(mesh));
-		if (id && world_rt_source_shard_mesh(bsp_index, pane, &mesh) > 0 && world_rt_source_mesh_make(&mesh) &&
-			world_rt_source_shard_mesh(bsp_index, pane, &mesh) > 0 && (size = world_rt_blob(&mesh)) != 0 &&
-			(id = world_rt_id_take()) != 0)
-		{
-			halo_world_rt_mesh(id, world_rt.blob, size);
-			world_rt.count_triangles += mesh.triangle_count;
-			world_rt.render_bytes += (unsigned long long)mesh.triangle_count * WORLD_RT_TRIANGLE_BYTES;
-			world_rt.bsps[bsp_index].shards[pane] = id;
-		}
-		world_rt_source_mesh_free(&mesh);
 	}
 	world_rt.bsps[bsp_index].pane_count = count < WORLD_RT_PANES ? count : WORLD_RT_PANES;
 	if (count > 0)
@@ -1327,7 +1313,6 @@ static void world_rt_panes_add(long *count)
 	}
 }
 
-int lt_lights_pass_on(void);
 
 /* whether a breakable pane of the loaded BSP is the ray-traced glass's (its
 mesh made, with the ray-traced lighting on), which the game then draws no
@@ -1341,94 +1326,412 @@ int world_rt_pane_traced(short pane)
 		pane < world_rt.bsps[bsp_index].pane_count && world_rt.bsps[bsp_index].panes[pane] != 0;
 }
 
-static void world_rt_unit(float vector[3]);
+/* ---------- the ray-traced glass's fragments
 
-/* (as drawn) the shards of the broken panes flying now (the game's
-particles of a breakable surface's effect: world_rt_source_shards), each an
-instance of its pane's shard (a square of the pane's glass, its side the
-particle's diameter, facing the particle's direction, turned by its spin),
-an object that moves: the rays pass it tinted and see its reflection as
-they do the pane's, through the whole break, until the particle dies. Its
-pane the nearest broken one of the BSP (the shards fly from their own) */
-static void world_rt_shards_add(long *count)
+(as drawn) A breakable pane that breaks (whole last frame, not now) breaks
+into pieces of itself: its glass triangles split, each time the largest
+across its longest edge at a point between a third and two thirds along
+it, until there are WORLD_RT_PANE_FRAGMENTS, each piece a mesh of its own
+(the pane's vertices' attributes there, its material seen from both sides
+and no lightmap: it flies off the page), an instance of an object with the
+glass bit (WORLD_RT_INSTANCE_GLASS: lt2's traced glass draws it, the
+shadows and reflections pass through it tinted as through the pane). Each
+flies from where it was in the pane: along the shot's direction (the pane's
+normal where none came: a network client's break), away from the epicenter
+in the pane's plane, less as it lies further from it, turning about an axis
+of its own, falling under gravity, until it meets the floor under it (one
+collision ray down at the break) and rests there, its mesh let go of
+WORLD_RT_FRAGMENT_REST seconds later (one with no floor within reach after
+its fall's time). Every number from the pane, the break and the game's
+seconds (world_rt_source_game_time): render-only, the same each time the
+break is played, whatever the tick rate. Halo's own shard particles are not
+drawn where the panes are traced (world_rt_particle_traced) */
+#define WORLD_RT_FRAGMENT_GRAVITY 3.2f
+#define WORLD_RT_FRAGMENT_REST 8.0f
+#define WORLD_RT_FRAGMENT_FALL 3.0f
+#define WORLD_RT_FRAGMENT_REACH 40.0f
+
+struct world_rt_fragment
 {
-	static struct world_rt_shard shards[WORLD_RT_SHARDS];
-	short bsp_index = world_rt.bsp_index, pane, broken[WORLD_RT_PANES];
-	float centres[WORLD_RT_PANES][3];
-	long shard_count, index, broken_count = 0;
+	unsigned long mesh;
+	/* its middle at the break, velocity, turning axis (unit) and rate
+	(radians a second) */
+	float centre[3], velocity[3], axis[3], spin;
+	/* the game's seconds at the break, after which it lands (WORLD_RT_
+	FRAGMENT_FALL where no floor), and the height it rests at */
+	double broke_at;
+	float lands_after, floor;
+};
 
-	if (bsp_index < 0 || bsp_index >= WORLD_RT_BSPS || world_rt.structure != world_rt.bsps[bsp_index].render)
-		return;
-	for (pane = 0; pane < world_rt.bsps[bsp_index].pane_count; pane++)
+static struct
+{
+	struct world_rt_fragment items[WORLD_RT_FRAGMENTS];
+	long count;
+	/* the loaded BSP's panes whole last frame (whole_bsp: whose; -1 none
+	known: no break is seen until a frame has been) */
+	unsigned char whole[WORLD_RT_PANES];
+	short whole_bsp;
+	/* fragments' meshes' ids let go of, taken again first */
+	unsigned long free_ids[WORLD_RT_FRAGMENTS];
+	long free_count;
+	int said;
+} world_rt_fragments = { .whole_bsp = -1 };
+
+/* (a number of the break's: the same for the same pane and piece) */
+static float world_rt_fragment_random(unsigned long *state)
+{
+	*state = *state * 1664525ul + 1013904223ul;
+	return (float)((*state >> 8) & 0xFFFFFFul) / 16777216.0f;
+}
+
+static void world_rt_fragment_vertex_mix(struct world_rt_source_vertex const *a,
+	struct world_rt_source_vertex const *b, float t, struct world_rt_source_vertex *out)
+{
+	int axis;
+
+	*out = *a;
+	for (axis = 0; axis < 3; axis++)
 	{
-		if (world_rt.bsps[bsp_index].shards[pane] && !world_rt_source_pane_whole(pane) &&
-			world_rt_source_pane_centre(bsp_index, pane, centres[broken_count]))
-			broken[broken_count++] = pane;
+		out->position[axis] = a->position[axis] + (b->position[axis] - a->position[axis]) * t;
+		out->normal[axis] = a->normal[axis] + (b->normal[axis] - a->normal[axis]) * t;
+		out->tangent[axis] = a->tangent[axis] + (b->tangent[axis] - a->tangent[axis]) * t;
+		out->binormal[axis] = a->binormal[axis] + (b->binormal[axis] - a->binormal[axis]) * t;
+		out->incident[axis] = a->incident[axis] + (b->incident[axis] - a->incident[axis]) * t;
 	}
-	if (!broken_count)
-		return;
-	shard_count = world_rt_source_shards(shards, WORLD_RT_SHARDS);
-	for (index = 0; index < shard_count && *count < WORLD_RT_INSTANCES; index++)
-	{
-		struct world_rt_shard const *shard = &shards[index];
-		struct world_ao_instance *instance;
-		float n[3], u[3], v[3], length, side = 2.0f * shard->radius, c = cosf(shard->rotation),
-			s = sinf(shard->rotation), best = -1.0f;
-		long nearest = 0, at;
-		int axis;
+	out->uv[0] = a->uv[0] + (b->uv[0] - a->uv[0]) * t;
+	out->uv[1] = a->uv[1] + (b->uv[1] - a->uv[1]) * t;
+}
 
-		if (!(side > 0.0f) || !isfinite(shard->position[0] + shard->position[1] + shard->position[2]))
+static float world_rt_fragment_area(struct world_rt_source_vertex const corners[3])
+{
+	float e1[3], e2[3], c[3];
+	int axis;
+
+	for (axis = 0; axis < 3; axis++)
+	{
+		e1[axis] = corners[1].position[axis] - corners[0].position[axis];
+		e2[axis] = corners[2].position[axis] - corners[0].position[axis];
+	}
+	c[0] = e1[1] * e2[2] - e1[2] * e2[1];
+	c[1] = e1[2] * e2[0] - e1[0] * e2[2];
+	c[2] = e1[0] * e2[1] - e1[1] * e2[0];
+	return 0.5f * sqrtf(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+}
+
+/* a fragment's mesh: its triangle about its middle, the material given */
+static unsigned long world_rt_fragment_mesh(struct world_rt_source_vertex const corners[3], float const centre[3],
+	struct world_rt_source_material const *material)
+{
+	struct world_rt_source_mesh mesh;
+	unsigned long size, id = 0;
+	int corner, axis;
+
+	memset(&mesh, 0, sizeof(mesh));
+	mesh.vertex_count = 3;
+	mesh.triangle_count = 1;
+	mesh.material_count = 1;
+	if (!world_rt_source_mesh_make(&mesh))
+	{
+		world_rt_source_mesh_free(&mesh);
+		return 0;
+	}
+	for (corner = 0; corner < 3; corner++)
+	{
+		mesh.vertices[corner] = corners[corner];
+		for (axis = 0; axis < 3; axis++)
+			mesh.vertices[corner].position[axis] -= centre[axis];
+		mesh.triangles[0][corner] = (unsigned long)corner;
+	}
+	mesh.triangle_materials[0] = 0;
+	mesh.materials[0] = *material;
+	mesh.materials[0].flags |= WORLD_RT_MATERIAL_TWO_SIDED;
+	mesh.materials[0].maps[WORLD_RT_MAP_LIGHTMAP].bitmap = NONE;
+	mesh.materials[0].maps[WORLD_RT_MAP_LIGHTMAP].index = NONE;
+	/* (glass: past the opaque ones, a candidate every ray passes tinted) */
+	mesh.opaque_count = (material->flags & WORLD_RT_MATERIAL_TRANSPARENT) ? 0 : 1;
+	size = world_rt_blob(&mesh);
+	if (size)
+	{
+		if (world_rt_fragments.free_count > 0)
+			id = world_rt_fragments.free_ids[--world_rt_fragments.free_count];
+		else
+			id = world_rt_id_take();
+		if (id)
+			halo_world_rt_mesh(id, world_rt.blob, size);
+	}
+	world_rt_source_mesh_free(&mesh);
+	return id;
+}
+
+/* a pane broken now: its fragments made and set flying */
+static void world_rt_fragments_break(short bsp_index, short pane, double now)
+{
+	struct world_rt_source_vertex (*pieces)[3];
+	unsigned short *materials;
+	struct world_rt_source_mesh mesh;
+	long expected, triangle, count = 0, piece, made = 0;
+	float epicenter[3], direction[3], normal[3] = { 0.0f, 0.0f, 1.0f }, length;
+	unsigned long state = 0x9E3779B9ul ^ ((unsigned long)bsp_index << 16) ^ (unsigned long)pane;
+	int axis;
+
+	memset(&mesh, 0, sizeof(mesh));
+	expected = world_rt_source_pane_mesh(bsp_index, pane, &mesh);
+	if (expected <= 0 || expected > WORLD_RT_MESH_TRIANGLES || !world_rt_source_mesh_make(&mesh) ||
+		world_rt_source_pane_mesh(bsp_index, pane, &mesh) != expected)
+	{
+		world_rt_source_mesh_free(&mesh);
+		return;
+	}
+	pieces = malloc(sizeof(*pieces) * (size_t)(mesh.triangle_count + WORLD_RT_PANE_FRAGMENTS));
+	materials = malloc(sizeof(*materials) * (size_t)(mesh.triangle_count + WORLD_RT_PANE_FRAGMENTS));
+	if (!pieces || !materials)
+	{
+		free(pieces);
+		free(materials);
+		world_rt_source_mesh_free(&mesh);
+		return;
+	}
+	/* (its glass's triangles: past the opaque ones, transparent) */
+	for (triangle = mesh.opaque_count; triangle < mesh.triangle_count; triangle++)
+	{
+		int corner;
+
+		if (mesh.triangle_materials[triangle] >= mesh.material_count ||
+			!(mesh.materials[mesh.triangle_materials[triangle]].flags & WORLD_RT_MATERIAL_TRANSPARENT))
 			continue;
-		for (at = 0; at < broken_count; at++)
+		for (corner = 0; corner < 3; corner++)
+			pieces[count][corner] = mesh.vertices[mesh.triangles[triangle][corner]];
+		materials[count++] = mesh.triangle_materials[triangle];
+	}
+	if (count <= 0)
+	{
+		free(pieces);
+		free(materials);
+		world_rt_source_mesh_free(&mesh);
+		return;
+	}
+	/* (split: the largest across its longest edge) */
+	while (count > 0 && count < WORLD_RT_PANE_FRAGMENTS && count < mesh.triangle_count + WORLD_RT_PANE_FRAGMENTS)
+	{
+		long largest = 0, at;
+		float most = -1.0f, longest = -1.0f, t;
+		int edge = 0, e;
+		struct world_rt_source_vertex split, a[3], b[3];
+
+		for (at = 0; at < count; at++)
+		{
+			float area = world_rt_fragment_area(pieces[at]);
+
+			if (area > most)
+			{
+				most = area;
+				largest = at;
+			}
+		}
+		if (!(most > 1.0e-6f))
+			break;
+		for (e = 0; e < 3; e++)
 		{
 			float d = 0.0f;
 
 			for (axis = 0; axis < 3; axis++)
-				d += (shard->position[axis] - centres[at][axis]) * (shard->position[axis] - centres[at][axis]);
-			if (best < 0.0f || d < best)
 			{
-				best = d;
-				nearest = at;
+				float s = pieces[largest][(e + 1) % 3].position[axis] - pieces[largest][e].position[axis];
+
+				d += s * s;
+			}
+			if (d > longest)
+			{
+				longest = d;
+				edge = e;
 			}
 		}
-		/* (its facing; a basis about it, turned by its spin) */
-		memcpy(n, shard->direction, sizeof(n));
-		length = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-		if (!(length > 1.0e-6f))
+		t = 0.33f + 0.34f * world_rt_fragment_random(&state);
+		world_rt_fragment_vertex_mix(&pieces[largest][edge], &pieces[largest][(edge + 1) % 3], t, &split);
+		a[0] = pieces[largest][edge];
+		a[1] = split;
+		a[2] = pieces[largest][(edge + 2) % 3];
+		b[0] = split;
+		b[1] = pieces[largest][(edge + 1) % 3];
+		b[2] = pieces[largest][(edge + 2) % 3];
+		memcpy(pieces[largest], a, sizeof(a));
+		memcpy(pieces[count], b, sizeof(b));
+		materials[count++] = materials[largest];
+	}
+	if (count > 0)
+	{
+		/* (the pane's facing: its first piece's) */
+		float e1[3], e2[3];
+
+		for (axis = 0; axis < 3; axis++)
 		{
-			n[0] = n[1] = 0.0f;
-			n[2] = length = 1.0f;
+			e1[axis] = pieces[0][1].position[axis] - pieces[0][0].position[axis];
+			e2[axis] = pieces[0][2].position[axis] - pieces[0][0].position[axis];
+		}
+		normal[0] = e1[1] * e2[2] - e1[2] * e2[1];
+		normal[1] = e1[2] * e2[0] - e1[0] * e2[2];
+		normal[2] = e1[0] * e2[1] - e1[1] * e2[0];
+		length = sqrtf(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
+		for (axis = 0; axis < 3; axis++)
+			normal[axis] = length > 0.0f ? normal[axis] / length : (axis == 2 ? 1.0f : 0.0f);
+	}
+	/* (the break: its epicenter and direction, else the pane's middle and
+	normal) */
+	if (!world_rt_source_pane_break(pane, epicenter, direction) &&
+		!world_rt_source_pane_centre(bsp_index, pane, epicenter))
+		memcpy(epicenter, pieces[0][0].position, sizeof(epicenter));
+	length = sqrtf(direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]);
+	if (!(length > 1.0e-4f))
+		memcpy(direction, normal, sizeof(direction));
+	else
+		for (axis = 0; axis < 3; axis++)
+			direction[axis] /= length;
+	for (piece = 0; piece < count && world_rt_fragments.count < WORLD_RT_FRAGMENTS; piece++)
+	{
+		struct world_rt_fragment *fragment = &world_rt_fragments.items[world_rt_fragments.count];
+		float centre[3], away[3], along, distance, speed, out, lift, drop;
+
+		for (axis = 0; axis < 3; axis++)
+			centre[axis] = (pieces[piece][0].position[axis] + pieces[piece][1].position[axis] +
+				pieces[piece][2].position[axis]) / 3.0f;
+		fragment->mesh = world_rt_fragment_mesh(pieces[piece], centre, &mesh.materials[materials[piece]]);
+		if (!fragment->mesh)
+			break;
+		/* (away from the epicenter, in the pane's plane) */
+		for (axis = 0; axis < 3; axis++)
+			away[axis] = centre[axis] - epicenter[axis];
+		along = away[0] * normal[0] + away[1] * normal[1] + away[2] * normal[2];
+		for (axis = 0; axis < 3; axis++)
+			away[axis] -= along * normal[axis];
+		distance = sqrtf(away[0] * away[0] + away[1] * away[1] + away[2] * away[2]);
+		for (axis = 0; axis < 3; axis++)
+			away[axis] = distance > 1.0e-4f ? away[axis] / distance : 0.0f;
+		speed = (1.0f + 1.4f * world_rt_fragment_random(&state)) / (1.0f + 0.6f * distance);
+		out = 0.3f + 0.9f * world_rt_fragment_random(&state);
+		lift = 0.4f * world_rt_fragment_random(&state);
+		for (axis = 0; axis < 3; axis++)
+			fragment->velocity[axis] = direction[axis] * speed + away[axis] * out + (axis == 2 ? lift : 0.0f);
+		memcpy(fragment->centre, centre, sizeof(centre));
+		/* (its turn: a random axis, 3 to 12 radians a second) */
+		for (axis = 0; axis < 3; axis++)
+			fragment->axis[axis] = world_rt_fragment_random(&state) * 2.0f - 1.0f;
+		length = sqrtf(fragment->axis[0] * fragment->axis[0] + fragment->axis[1] * fragment->axis[1] +
+			fragment->axis[2] * fragment->axis[2]);
+		if (!(length > 1.0e-3f))
+		{
+			fragment->axis[0] = 1.0f;
+			fragment->axis[1] = fragment->axis[2] = 0.0f;
+			length = 1.0f;
 		}
 		for (axis = 0; axis < 3; axis++)
-			n[axis] /= length;
-		if (fabsf(n[2]) < 0.9f)
+			fragment->axis[axis] /= length;
+		fragment->spin = 3.0f + 9.0f * world_rt_fragment_random(&state);
+		fragment->broke_at = now;
+		/* (its fall to the floor under it: z0 + vz t - g t^2 / 2 = floor) */
+		if (world_rt_source_floor(centre, WORLD_RT_FRAGMENT_REACH, &fragment->floor) && fragment->floor < centre[2])
 		{
-			u[0] = -n[1];
-			u[1] = n[0];
-			u[2] = 0.0f;
+			drop = centre[2] - fragment->floor;
+			fragment->lands_after = (fragment->velocity[2] + sqrtf(fragment->velocity[2] * fragment->velocity[2] +
+				2.0f * WORLD_RT_FRAGMENT_GRAVITY * drop)) / WORLD_RT_FRAGMENT_GRAVITY;
 		}
 		else
 		{
-			u[0] = 0.0f;
-			u[1] = n[2];
-			u[2] = -n[1];
+			fragment->floor = -1.0e9f;
+			fragment->lands_after = WORLD_RT_FRAGMENT_FALL;
 		}
-		world_rt_unit(u);
-		v[0] = n[1] * u[2] - n[2] * u[1];
-		v[1] = n[2] * u[0] - n[0] * u[2];
-		v[2] = n[0] * u[1] - n[1] * u[0];
-		instance = world_rt_instance_add(count, world_rt.bsps[bsp_index].shards[broken[nearest]], 0, WORLD_RT_OBJECT);
-		if (!instance)
-			break;
-		instance->pad = WORLD_RT_INSTANCE_GLASS;
-		for (axis = 0; axis < 3; axis++)
-		{
-			instance->transform[axis][0] = side * (c * u[axis] + s * v[axis]);
-			instance->transform[axis][1] = side * (c * v[axis] - s * u[axis]);
-			instance->transform[axis][2] = side * n[axis];
-			instance->transform[axis][3] = shard->position[axis];
-		}
+		world_rt_fragments.count++;
+		made++;
 	}
+	if (world_rt_fragments.said < 8)
+	{
+		platform_log("world ao: the ray-traced glass: BSP %d's pane %d broke into %ld fragments (%ld at once)",
+			(int)bsp_index, (int)pane, made, world_rt_fragments.count);
+		world_rt_fragments.said++;
+	}
+	free(pieces);
+	free(materials);
+	world_rt_source_mesh_free(&mesh);
+}
+
+/* (as drawn) the panes broken since the last frame broken into fragments;
+every fragment an instance where it is now, those done let go of */
+static void world_rt_fragments_add(long *count)
+{
+	short bsp_index = world_rt.bsp_index, pane;
+	double now = world_rt_source_game_time();
+	long index, kept = 0;
+
+	if (bsp_index < 0 || bsp_index >= WORLD_RT_BSPS || world_rt.structure != world_rt.bsps[bsp_index].render)
+		return;
+	if (world_rt_fragments.whole_bsp != bsp_index)
+	{
+		for (pane = 0; pane < world_rt.bsps[bsp_index].pane_count; pane++)
+			world_rt_fragments.whole[pane] = (unsigned char)world_rt_source_pane_whole(pane);
+		world_rt_fragments.whole_bsp = bsp_index;
+	}
+	for (pane = 0; pane < world_rt.bsps[bsp_index].pane_count; pane++)
+	{
+		unsigned char whole = (unsigned char)world_rt_source_pane_whole(pane);
+
+		if (world_rt_fragments.whole[pane] && !whole && world_rt.bsps[bsp_index].panes[pane])
+			world_rt_fragments_break(bsp_index, pane, now);
+		world_rt_fragments.whole[pane] = whole;
+	}
+	for (index = 0; index < world_rt_fragments.count; index++)
+	{
+		struct world_rt_fragment *fragment = &world_rt_fragments.items[index];
+		struct world_ao_instance *instance;
+		float t = (float)(now - fragment->broke_at), fly, angle, c, s, k, *a = fragment->axis;
+		int axis;
+
+		if (t < 0.0f)
+			t = 0.0f;
+		/* (done: rested its time, or fallen out of reach) */
+		if (t > fragment->lands_after + (fragment->floor > -1.0e8f ? WORLD_RT_FRAGMENT_REST : 0.0f) ||
+			*count >= WORLD_RT_INSTANCES)
+		{
+			halo_world_ao_mesh_release(fragment->mesh);
+			if (world_rt_fragments.free_count < WORLD_RT_FRAGMENTS)
+				world_rt_fragments.free_ids[world_rt_fragments.free_count++] = fragment->mesh;
+			continue;
+		}
+		world_rt_fragments.items[kept++] = *fragment;
+		fragment = &world_rt_fragments.items[kept - 1];
+		instance = world_rt_instance_add(count, fragment->mesh, 0, WORLD_RT_OBJECT);
+		if (!instance)
+			continue;
+		instance->pad = WORLD_RT_INSTANCE_GLASS;
+		fly = t < fragment->lands_after ? t : fragment->lands_after;
+		/* (its turn, Rodrigues's: about its axis by spin x its flight) */
+		angle = fragment->spin * fly;
+		c = cosf(angle);
+		s = sinf(angle);
+		k = 1.0f - c;
+		instance->transform[0][0] = c + a[0] * a[0] * k;
+		instance->transform[0][1] = a[0] * a[1] * k - a[2] * s;
+		instance->transform[0][2] = a[0] * a[2] * k + a[1] * s;
+		instance->transform[1][0] = a[1] * a[0] * k + a[2] * s;
+		instance->transform[1][1] = c + a[1] * a[1] * k;
+		instance->transform[1][2] = a[1] * a[2] * k - a[0] * s;
+		instance->transform[2][0] = a[2] * a[0] * k - a[1] * s;
+		instance->transform[2][1] = a[2] * a[1] * k + a[0] * s;
+		instance->transform[2][2] = c + a[2] * a[2] * k;
+		for (axis = 0; axis < 3; axis++)
+			instance->transform[axis][3] = fragment->centre[axis] + fragment->velocity[axis] * fly -
+				(axis == 2 ? 0.5f * WORLD_RT_FRAGMENT_GRAVITY * fly * fly : 0.0f);
+	}
+	world_rt_fragments.count = kept;
+}
+
+/* (render_particles.c) a breakable pane's shard particle, where the loaded
+BSP's panes are the ray-traced glass: not drawn (its fragments are) */
+int world_rt_particle_traced(long definition_index, long object_index)
+{
+	short bsp_index = world_rt.bsp_index;
+
+	return object_index == NONE && lt_lights_pass_on() && bsp_index >= 0 && bsp_index < WORLD_RT_BSPS &&
+		world_rt.structure == world_rt.bsps[bsp_index].render && world_rt.bsps[bsp_index].pane_count > 0 &&
+		world_rt_source_shard_particle(definition_index);
 }
 
 /* (as drawn) the structure's render mesh in its collision
@@ -2638,7 +2941,7 @@ void world_rt_frame(unsigned long frame)
 			memcpy(instance->transform, identity, sizeof(identity));
 	}
 	world_rt_panes_add(&count);
-	world_rt_shards_add(&count);
+	world_rt_fragments_add(&count);
 	/* (the objects; the static scenery the field and its pages hold, a
 	tree or a rock, as the structure is: owner 0, so it stops a ray and
 	occludes nothing, its occlusion the field's, not counted twice, yet a
@@ -2923,6 +3226,9 @@ void world_rt_map_unloaded(void)
 		halo_world_ao_mesh(0, 0, NULL);
 	world_rt.sent = 0;
 	world_rt.next_mesh = 1;
+	/* (the fragments' meshes went with the scene) */
+	world_rt_fragments.count = world_rt_fragments.free_count = 0;
+	world_rt_fragments.whole_bsp = -1;
 	world_rt.structure = world_rt.box = 0;
 	world_rt.bsp_index = -1;
 	world_rt.render_due = 0;

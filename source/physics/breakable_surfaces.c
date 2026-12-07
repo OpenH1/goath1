@@ -34,6 +34,45 @@ BREAKABLE_SURFACES.C
 
 /* ---------- structures */
 
+/* port: each breakable surface's last break as the renderer reads it (the
+ray-traced glass's fragments: port/linux/game/world_rt.c): its epicenter
+and the damage's direction (zero where none came: a network client's
+break). Never read by the game: the simulation is the same with it */
+static struct
+{
+	real_point3d epicenter;
+	real_vector3d direction;
+	boolean known;
+} breakable_surface_port_breaks[MAXIMUM_BREAKABLE_SURFACES_PER_MAP];
+
+static void breakable_surface_port_note(
+	short breakable_surface_index,
+	real_point3d const *epicenter,
+	real_vector3d const *direction)
+{
+	if (breakable_surface_index < 0 || breakable_surface_index >= MAXIMUM_BREAKABLE_SURFACES_PER_MAP || !epicenter)
+		return;
+	breakable_surface_port_breaks[breakable_surface_index].epicenter = *epicenter;
+	if (direction)
+		breakable_surface_port_breaks[breakable_surface_index].direction = *direction;
+	else
+		csmemset(&breakable_surface_port_breaks[breakable_surface_index].direction, 0, sizeof(real_vector3d));
+	breakable_surface_port_breaks[breakable_surface_index].known = TRUE;
+}
+
+boolean breakable_surface_port_last_break(
+	short breakable_surface_index,
+	real_point3d *epicenter,
+	real_vector3d *direction)
+{
+	if (breakable_surface_index < 0 || breakable_surface_index >= MAXIMUM_BREAKABLE_SURFACES_PER_MAP ||
+		!breakable_surface_port_breaks[breakable_surface_index].known)
+		return FALSE;
+	*epicenter = breakable_surface_port_breaks[breakable_surface_index].epicenter;
+	*direction = breakable_surface_port_breaks[breakable_surface_index].direction;
+	return TRUE;
+}
+
 struct breakable_surface_globals
 {
 	boolean enabled;
@@ -242,6 +281,9 @@ void breakable_surface_damage(
 						if (surface->vitality <= 0.0f)
 						{
 							BIT_VECTOR_SET_FLAG((long *)breakable_surface_flags_get(), breakable_surface_index, FALSE);
+							/* port: (the renderer's record of it) */
+							breakable_surface_port_note(breakable_surface_index, &damage_data->epicenter,
+								&damage_data->direction);
 
 							breakable_surface_effect(breakable_surface_index, damage_data, seed_surface_index);
 							/* port: and on network co-op's clients */
@@ -332,6 +374,7 @@ void breakable_surface_port_break(
 	scenario_location_from_point(&damage.location, epicenter);
 	breakable_surface_get(breakable_surface_index)->vitality = 0.0f;
 	BIT_VECTOR_SET_FLAG((long *)breakable_surface_flags_get(), breakable_surface_index, FALSE);
+	breakable_surface_port_note(breakable_surface_index, epicenter, NULL);
 	breakable_surface_effect(breakable_surface_index, &damage, breakable_surface->collision_surface_index);
 }
 

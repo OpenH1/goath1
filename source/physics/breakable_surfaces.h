@@ -82,6 +82,12 @@ void breakable_surface_port_break(
 	real_point3d const *epicenter);
 boolean breakable_surface_port_command(
 	char const *expression);
+/* port: a breakable surface's last break (its epicenter, the damage's
+direction: zero where none came), for the renderer; FALSE none */
+boolean breakable_surface_port_last_break(
+	short breakable_surface_index,
+	real_point3d *epicenter,
+	real_vector3d *direction);
 void breakable_surfaces_initialize(
 	void);
 void breakable_surfaces_dispose(
