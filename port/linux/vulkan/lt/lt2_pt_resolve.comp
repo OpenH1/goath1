@@ -1,0 +1,136 @@
+// The playable path stores diffuse illumination before albedo, and specular
+// radiance after its BRDF. Keep their histories separate. The reference and
+// capture of raw estimates bypass this pass.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uint reuse;
+#include "lt2_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define PT_LIGHT_BEFORE LT2_IMAGE_OWN_VIS
+#define PT_SURFACE_BEFORE (LT2_IMAGE_OWN_VIS + 1)
+#define PT_LIGHT_NOW (LT2_IMAGE_OWN_VIS + 2)
+#define PT_SURFACE_NOW (LT2_IMAGE_OWN_VIS + 3)
+
+bool inside(ivec2 p, ivec4 rectangle)
+{
+    return all(greaterThanEqual(p, rectangle.xy)) && all(lessThan(p, rectangle.zw));
+}
+
+// Use the same screen convention as the raster and its skinned vertex
+// history. Motion omits camera jitter. The camera fallback is for the BSP.
+bool previous_pixel(ivec2 p, vec3 point, uint owner, uint motion, out ivec2 previous)
+{
+    vec4 cam[4] = pass.previous;
+    vec2 at;
+    if (motion != 0u)
+    {
+        vec2 delta = unpackSnorm2x16(motion ^ 0x80008000u) * 0.25;
+        vec2 uv = (vec2(p - pass.corners.xy) + 0.5 -
+            camera_drawn(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, pass.corners)) /
+            vec2(pass.corners.zw - pass.corners.xy);
+        at = vec2(pass.previous_corners.xy) + (uv - delta) * vec2(pass.previous_corners.zw - pass.previous_corners.xy)
+            + camera_drawn(cam[1].xyz, cam[2].xyz, cam[3].xyz, pass.previous_corners);
+    }
+    else
+    {
+        if (owner != 0u)
+            return false;
+        float along;
+        vec2 screen = camera_screen(cam[1].xyz, cam[2].xyz, cam[3].xyz, point - cam[0].xyz, 1.0, along);
+        if (!(along > 0.0))
+            return false;
+        at = vec2(pass.previous_corners.xy) + (0.5 * screen + 0.5) * vec2(pass.previous_corners.zw - pass.previous_corners.xy);
+    }
+    previous = ivec2(floor(at));
+    return inside(previous, pass.rectangle) && inside(previous, pass.previous_corners);
+}
+
+void main()
+{
+    ivec2 p;
+    if (!lt2_pixel(p))
+        return;
+    if (all(equal(p, pass.rectangle.xy)))
+        for (int i = 0; i <= min(8, pass.size.x * 2 - 1); ++i)
+        {
+            ivec2 q = ivec2(i, pass.size.y);
+            imageStore(lt2_float_out[PT_LIGHT_NOW], q, lt2_fetch(LT2_IMAGE_FINAL, q));
+        }
+    ivec2 gloss = ivec2(pass.size.x, 0);
+    vec4 diffuse = lt2_fetch(LT2_IMAGE_FINAL, p), specular = lt2_fetch(LT2_IMAGE_FINAL, p + gloss);
+    uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, p), guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, p);
+    uint length_frames = 0u;
+    uint mesh = lt2_fetch_uint(LT2_IMAGE_VIS, p).x;
+    // A 24-bit mesh/material fingerprint plus the history length. Keep the
+    // full owner word to distinguish instances sharing a mesh.
+    uint material = guide.z & 0x3fffu;
+    uint identity = ((mesh * 0x9e3779b1u) ^ material) & 0xffffffu;
+    float depth = uintBitsToFloat(words.z);
+    if ((words.y & LT2_INPUT_PRESENT) != 0u && depth > 0.0)
+    {
+        length_frames = 1u;
+        vec3 normal = lt2_unfold(unpackSnorm2x16(guide.x));
+        vec3 point = pass.camera[0].xyz + lt2_pixel_ray(p, words.w) * depth;
+        vec3 low_d = diffuse.rgb, high_d = diffuse.rgb, low_s = specular.rgb, high_s = specular.rgb;
+        vec3 sum_d = diffuse.rgb, sum_s = specular.rgb;
+        float roughness = float((guide.z >> 16u) & 255u) / 255.0;
+        float taps = 1.0;
+        const ivec2 neighbors[8] = ivec2[8](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1),
+            ivec2(-1,-1), ivec2(1,-1), ivec2(-1,1), ivec2(1,1));
+        for (int i = 0; i < 8; ++i)
+        {
+            ivec2 q = p + neighbors[i];
+            if (!inside(q, pass.rectangle))
+                continue;
+            uvec4 b = lt2_fetch_uint(LT2_IMAGE_INPUTS, q);
+            uvec4 nearby = lt2_fetch_uint(LT2_IMAGE_GUIDES, q);
+            if ((nearby.z & 0x3fffu) != material || (b.y & LT2_INPUT_PRESENT) == 0u || b.w != words.w || abs(uintBitsToFloat(b.z) - depth) > 0.008 * depth ||
+                lt2_fetch_uint(LT2_IMAGE_VIS, q).x != mesh ||
+                dot(normal, lt2_unfold(unpackSnorm2x16(nearby.x))) < 0.94)
+                continue;
+            vec3 d = lt2_fetch(LT2_IMAGE_FINAL, q).rgb, s = lt2_fetch(LT2_IMAGE_FINAL, q + gloss).rgb;
+            low_d = min(low_d, d);
+            high_d = max(high_d, d);
+            low_s = min(low_s, s);
+            high_s = max(high_s, s);
+            float w = i < 4 ? 0.75 : 0.5;
+            sum_d += w * d;
+            // A smooth specular reflection varies with view direction. Only
+            // share the broad part of the lobe with like material texels.
+            bool like_lobe = abs(int(nearby.z >> 24u) - int(guide.z >> 24u)) < 12 &&
+                abs(int((nearby.z >> 16u) & 255u) - int((guide.z >> 16u) & 255u)) < 12;
+            sum_s += w * (like_lobe ? s : specular.rgb);
+            taps += w;
+        }
+        // Filter the new estimate once, before temporal blending. Feeding
+        // the previous filtered image into this spatial gather each frame
+        // would progressively blur a stationary image.
+        diffuse.rgb = mix(diffuse.rgb, sum_d / taps, 0.70);
+        specular.rgb = mix(specular.rgb, sum_s / taps, 0.85 * smoothstep(0.10, 0.45, roughness));
+        ivec2 old;
+        if (own.reuse != 0u && previous_pixel(p, point, words.w, guide.w, old))
+        {
+            uvec4 before = lt2_fetch_uint(PT_SURFACE_BEFORE, old);
+            float expected = length(point - pass.previous[0].xyz);
+            if ((before.w >> 24u) != 0u && (before.w & 0xffffffu) == identity && before.z == words.w &&
+                abs(uintBitsToFloat(before.y) - expected) < max(0.003, 0.012 * expected) &&
+                dot(normal, lt2_unfold(unpackSnorm2x16(before.x))) > 0.94)
+            {
+                uint cap = lt2_first_person(words.w) ? 4u : 12u;
+                length_frames = min((before.w >> 24u) + 1u, cap);
+                vec3 d = lt2_fetch(PT_LIGHT_BEFORE, old).rgb, s = lt2_fetch(PT_LIGHT_BEFORE, old + gloss).rgb;
+                // Expanding the local range slightly retains low-energy
+                // histories, while bounding a shadow or muzzle flash trail.
+                vec3 pad = 0.15 * (high_d - low_d) + 0.005;
+                diffuse.rgb = mix(clamp(d, low_d - pad, high_d + pad), diffuse.rgb, 1.0 / float(length_frames));
+                pad = 0.10 * (high_s - low_s) + 0.002;
+                specular.rgb = mix(clamp(s, low_s - pad, high_s + pad), specular.rgb, 1.0 / float(min(length_frames, 4u)));
+            }
+        }
+    }
+    imageStore(lt2_uint_out[PT_SURFACE_NOW], p, uvec4(guide.x, words.z, words.w, identity | (length_frames << 24u)));
+    imageStore(lt2_float_out[PT_LIGHT_NOW], p, diffuse);
+    imageStore(lt2_float_out[PT_LIGHT_NOW], p + gloss, specular);
+}

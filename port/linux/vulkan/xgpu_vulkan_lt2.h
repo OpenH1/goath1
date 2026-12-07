@@ -68,6 +68,8 @@ game's light lists say: xgpu_vulkan_lt_mode): lt2 then draws the frame's
 light (in xgpu_vulkan_lt_draw's place), and DLSS Super Resolution takes Ray
 Reconstruction's place */
 int xgpu_vulkan_lt2_on(void);
+/* Experimental path tracing, selected by HALO_PT when ray-traced lighting is enabled. */
+int xgpu_vulkan_pt_on(void);
 /* HALO_LT2_VIEW (read once): the final light shows one lane's output alone,
 for the checkpoints: LT2_VIEW_* (0 none). Each lane's output must be
 readable in its view */

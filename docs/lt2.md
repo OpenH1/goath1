@@ -10,6 +10,58 @@ still measured 13.37 ms p50. The old pass samples every light every frame and sp
 noise that makes. lt2 computes what is still once and traces only what changes. Its budget is 8.33 ms at 4K (1080p
 internal, DLSS Super Resolution), p90, on b30, a10 and a50.
 
+## Experimental source-lit path
+
+The Vulkan host can light opaque world and character surfaces directly from Halo's lights, emissive geometry and
+sky tags. Enable the ray-traced lighting setting and start the game with `HALO_PT=1`. From a Linux x86-64 source
+build, both switches can be set at launch.
+
+```sh
+HALO_RAY_TRACED_LIGHTING=1 HALO_PT=1 build/linux_x86_64/halo
+```
+
+`lt2_pt.comp` starts at the rasterized surface, evaluates diffuse and rough GGX reflection, samples registered
+sources with visibility rays, and follows a diffuse or specular continuation through the posed ray-tracing scene.
+The diffuse lighting per unit albedo and the already-weighted specular radiance occupy separate halves of the light
+image. The final material pass applies albedo, adds specular radiance and surface emission, and applies the game's
+fog and display mapping. Opaque lighting uses fixed exposure in this mode. The painted sky, forward effects, glass
+and water still use the existing renderer. The sky lighting uses the authored ambient color and directional fills.
+The static source table still uses lt2's map preparation. Levels can require work to recover the sources that
+produced the original baked lighting.
+
+| Launch option | Effect |
+| --- | --- |
+| `HALO_PT_SPP` | Independent paths per lighting pixel and frame, 1 through 16, default 1. |
+| `HALO_PT_BOUNCES` | Surface bounces after the primary hit, 1 through 8, default 1. |
+| `HALO_LT2_SCALE` | Existing lighting divisor, 1 through 4. The default selects a divisor from the input resolution. |
+| `HALO_PT_REFERENCE=1` | Runs the same estimator with playable filtering disabled. The replay can accumulate its output across held plays. |
+
+`lt2_pt_resolve.comp` reconstructs playable lighting before composition. It reprojects with the raster motion
+vectors (including skinned models), falls back to the previous camera for the BSP, and tests receiver, material,
+normal and depth before reusing history. Diffuse history reaches 12 frames. Gloss and first-person history reach
+four. Camera cuts, resolution changes and skipped frames begin fresh history.
+
+### Compare a change
+
+`b30_beach_gate` in `tools/rt2_clips.py` stages the landing-zone firefight, cuts to the south gate, moves inside
+and turns toward daylight. Record it once with ray-traced lighting and render marks enabled. On the Vulkan machine,
+give the comparison tool that recording, the replay from the build under test, and frame numbers from the recording.
+The following example draws 60 consecutive frames and holds one of them. Actual frame numbers depend on the recording.
+
+```sh
+python tools/pt_compare.py beach.hrpl --replay build/linux_x86_64/halo_replay \
+    --start 300 --count 60 --frame 326 --plays 64 --out build/pt-beach
+```
+
+The tool requires NumPy and Pillow. Its two PNG sequences use the same frame IDs. The held reference averages diffuse and
+specular separately in scene-linear RGB before composition (1,024 samples per pixel in this example). It keeps
+the raw float fields, their tile-level batch error, a three-way image and the playable image's RGB error in display space. A discrepancy that survives increasing the reference's
+sampling budget points to the scene inputs, material conversion or transport model. A discrepancy confined to
+the playable image points to sampling or reconstruction. Use a separate live run for frame-time percentiles.
+The initial quality target is 4K output at 60 rendered frames per second on the RTX 4090, or 16.67 ms p90 without
+frame generation.
+
+
 ## The frame
 
 | Order | Lane | Output (slot) | What |

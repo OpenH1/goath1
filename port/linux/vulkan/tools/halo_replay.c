@@ -25,6 +25,7 @@ lighting's kernels from that folder's SPIR-V (tools/vulkan_lt_shaders.py
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt2.h"
+#include "xgpu_vulkan_pt_mean.h"
 #include "xgpu_vulkan_lt_lights.h"
 #include "xgpu_vulkan_stream.h"
 
@@ -207,6 +208,8 @@ static const struct host_render_replay_platform vulkan_platform =
 	.lt_lights_take = xgpu_vulkan_lt_lights_take,
 	/* (an image or buffer the device had no memory for: the replay fails) */
 	.failed = xgpu_vulkan_failed,
+	.pt_mean_begin = xgpu_vulkan_pt_mean_begin,
+	.pt_mean_end = xgpu_vulkan_pt_mean_end,
 };
 
 int main(int argc, char *argv[])

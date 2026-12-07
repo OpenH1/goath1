@@ -81,6 +81,7 @@
 #define LT2_READ_MIRRORS 1u
 #define LT2_READ_SUNS 2u
 #define LT2_READ_AIR 4u
+#define LT2_READ_PT 8u  // Left RGB is E/pi, right RGB is reflected radiance including the surface BRDF.
 #define LT2_READ_PARAMETERS 8
 // (xgpu.h's XGPU_WORLD_AO_INPUT_PRESENT; world_rt.h's WORLD_RT_OWNER_FIRST_PERSON)
 #define LT2_READ_PRESENT 0x400u
@@ -194,7 +195,7 @@ float lt2_read_luminance(vec3 c)
 // the pixel's surface
 struct Lt2ReadPixel
 {
-    uint owner;
+    uint owner, material;
     vec3 n, s, p;
     float tolerance, distance;
     bool mirror;
@@ -205,14 +206,14 @@ struct Lt2ReadPixel
 struct Lt2ReadSum
 {
     vec3 left, right, highlight, reflection, air, air_nearest;
-    float weight, air_weight, air_apart;
+    float weight, specular_weight, air_weight, air_apart;
 };
 
 Lt2ReadSum lt2_read_none()
 {
     Lt2ReadSum a;
     a.left = a.right = a.highlight = a.reflection = a.air = a.air_nearest = vec3(0.0);
-    a.weight = a.air_weight = 0.0;
+    a.weight = a.specular_weight = a.air_weight = 0.0;
     a.air_apart = 1.0e30;
     return a;
 }
@@ -223,7 +224,21 @@ void lt2_read_add(Lt2Read r, Lt2ReadPixel g, ivec2 texel, float w, inout Lt2Read
     vec4 left = texelFetch(lt2_read_light, texel, 0);
     a.left += w * left.rgb;
     a.highlight += w * lt2_highlight_unpack(left.a);
-    a.right += w * texelFetch(lt2_read_light, texel + ivec2(r.width, 0), 0).rgb;
+    float ws = w;
+    if ((r.flags & LT2_READ_PT) != 0u)
+    {
+        uint other = texelFetch(lt2_read_guides, texel, 0).z;
+        uint mask = g.material >> 24, other_mask = other >> 24;
+        if (((g.material ^ other) & 0x3fffu) != 0u || (mask == 0u) != (other_mask == 0u))
+            ws = 0.0;
+        else
+        {
+            vec2 apart = vec2(int(mask) - int(other_mask), int((g.material >> 16) & 255u) - int((other >> 16) & 255u));
+            ws *= exp(-dot(apart, apart) / (32.0 * 32.0));
+        }
+    }
+    a.right += ws * texelFetch(lt2_read_light, texel + ivec2(r.width, 0), 0).rgb;
+    a.specular_weight += ws;
     if (g.mirror)
     {
         vec4 reflected = texelFetch(lt2_read_reflect, texel, 0);
@@ -324,7 +339,7 @@ Lt2ReadSum lt2_read_normalized(Lt2ReadSum a)
 {
     float k = 1.0 / a.weight;
     a.left *= k;
-    a.right *= k;
+    a.right *= 1.0 / max(a.specular_weight, 0.01 * a.weight);
     a.highlight *= k;
     a.reflection *= k;
     return a;
@@ -442,9 +457,8 @@ Lt2ReadSum lt2_read_fallback(Lt2Read r, Lt2ReadPixel g, ivec2 base, vec2 f, floa
 
 // both halves of lt2's light at the output's pixel (gl_FragCoord's), as the old full light image held them; and air,
 // lane V's sun in the fog at the pixel (what the compose adds to the grid's fog; 0 where it drew none)
-void lt2_light_both(ivec2 pixel, out vec4 left, out vec4 right, out vec3 air)
+void lt2_light_both(Lt2Read r, ivec2 pixel, out vec4 left, out vec4 right, out vec3 air)
 {
-    Lt2Read r = lt2_read_parameters();
     left = vec4(0.0, 0.0, 0.0, lt2_highlight_pack(vec3(0.0)));
     right = vec4(0.0, 0.0, 0.0, 1.0);
     air = vec3(0.0);
@@ -475,7 +489,9 @@ void lt2_light_both(ivec2 pixel, out vec4 left, out vec4 right, out vec3 air)
     g.tolerance = 0.01 * distance + 1.0e-4;
     g.distance = distance;
     g.n = lt2_read_unfold(unpackSnorm2x16(words.x));
-    g.s = lt2_read_shaded(texelFetch(lt2_read_full_guides, pixel, 0).x, g.n);
+    uvec4 guides = texelFetch(lt2_read_full_guides, pixel, 0);
+    g.s = lt2_read_shaded(guides.x, g.n);
+    g.material = guides.z;
     g.p = lt2_read_ray(r, screen, g.owner) * distance;
     vec4 mirror = (r.flags & LT2_READ_MIRRORS) != 0u ? texelFetch(lt2_read_mirrors, pixel, 0) : vec4(0.0);
     g.mirror = mirror.a > 0.0;
@@ -517,7 +533,7 @@ vec4 lt2_light_at(ivec2 pixel, bool reflection_half)
 {
     vec4 left, right;
     vec3 air;
-    lt2_light_both(pixel, left, right, air);
+    lt2_light_both(lt2_read_parameters(), pixel, left, right, air);
     return reflection_half ? right : left;
 }
 

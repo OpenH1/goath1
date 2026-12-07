@@ -162,6 +162,8 @@ vec4 check;
 vec4 klass;
 #endif
 
+#define MATERIAL_FLAG_PT 64u
+#define MATERIAL_PT ((uint(draw.material_view.w + 0.5) & MATERIAL_FLAG_PT) != 0u)
 #include "material.glsl"
 
 // ---------- the inputs' and guides' words (xgpu_spirv.c's world_ao_inputs, lt_octahedral, lt_e1_guides,
@@ -278,6 +280,17 @@ uvec4 guide_words(vec3 shaded, bool has_shaded, float roughness, float variance)
         motion_word());
 }
 
+// PT's specular image already includes F0. The upsample needs the material and its per-texel mask to avoid
+// carrying a glossy neighbour's radiance onto a coplanar matte surface. The top byte is free in this mode.
+void pt_material_guide(uint index, vec3 f0)
+{
+    if (MATERIAL_PT && index != 0u && index < GUIDES_MATERIAL_AUTHORED)
+    {
+        float peak = max(f0.r, max(f0.g, f0.b));
+        guides.z = (guides.z & 0x00ff4000u) | GUIDES_MATERIAL_MARK | index | (share_byte(sqrt(peak)) << 24);
+    }
+}
+
 #ifdef MODEL
 // the fog register (xgpu_spirv.c's fog_register): its colour, and its factor by the draw's pixel program's function
 // (xgpu_vulkan_stream.c's material_fog: 0 none, 1 exp, 2 exp2, 3 linear, 4 the vertex's fog itself)
@@ -391,9 +404,9 @@ void main()
     vec4 b2 = texture(stage2, projected(t2) * draw.texture_scale[2].xy);
     vec4 cube = texture(stage3, t3.xyz);
     vec4 classic, fogged;
-    Material m = material_model_at(bits, b0, b1, b2, cube, clamp(d0, 0.0, 1.0), clamp(d1, 0.0, 1.0),
-        draw.ps_c0[1].rgb, draw.ps_c0[2].rgb, draw.ps_c0[5].rgb, draw.ps_c1[5].rgb, draw.ps_final_c0, model_fog(),
-        classic, fogged);
+    Material m = material_model_at(HIT_EVALS + (index - 1u) * 32u, bits, b0, b1, b2, cube, clamp(d0, 0.0, 1.0),
+        clamp(d1, 0.0, 1.0), draw.ps_c0[1].rgb, draw.ps_c0[2].rgb, draw.ps_c0[5].rgb, draw.ps_c1[5].rgb,
+        draw.ps_final_c0, model_fog(), classic, fogged);
     // (the specular albedo the draw's own v1, classic's exactly: its vertex program's lerp(parallel, perpendicular,
     // N.V) of the shader's tints and brightnesses by the object's reflection tint (object_lights.c's
     // build_distant_lights: the ground's diffuse texel and the lightmap's under the object, averaged over its
@@ -403,6 +416,8 @@ void main()
     diffuse_albedo = vec4(m.diffuse, 1.0);
     specular_albedo = vec4(m.specular, m.mask);
     emission = vec4(m.emission, 1.0);
+    if ((flags & MATERIAL_FLAG_INPUTS) != 0u)
+        pt_material_guide(index, m.specular);
     fog = fogged;
     // (with lt2, a model's still light as classic lights it, in the fog's place, which lt2 reads not as fog: the
     // compose's, lt/compose.frag, with lt2_final's share the other objects leave)
@@ -470,6 +485,8 @@ void main()
         // (a filtered mean of length 0 has no direction: by symmetry the surface's own)
         vec3 mean = world_tangent * bump.x + world_binormal * bump.y + surface * bump.z;
         vec3 shaded = dot(mean, mean) > 0.0 ? normalize(mean) : surface;
+        if (MATERIAL_PT && ((table.words[at + 1u] & EVAL_BUMP_IS_SPECULAR_MASK) != 0u || dot(mean, mean) < 1.0e-8))
+            shaded = surface;
         // (its roughness from its shader's own data, the bump's spread in: lt/material.glsl's environment_roughness,
         // the value a ray's hit of it takes too)
         guides = guide_words(shaded, true, environment_roughness(at, table.words[at + 1u], bump_texel), -1.0);
@@ -483,6 +500,7 @@ void main()
     diffuse_albedo = vec4(m.diffuse, 1.0);
     specular_albedo = vec4(m.specular, m.mask);
     emission = vec4(m.emission, 1.0);
+    pt_material_guide(index, m.specular);
     check = vec4(m.texture_result, m.mask);
     // (the specular pass's albedo, in the fog's place: above)
     {

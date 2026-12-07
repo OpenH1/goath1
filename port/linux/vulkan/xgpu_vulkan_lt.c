@@ -23,6 +23,7 @@ frames).
 #include "xgpu_vulkan.h"
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt2.h"
+#include "xgpu_vulkan_pt_mean.h"
 #include "xgpu_vulkan_lt_lights.h"
 
 #include <stddef.h>
@@ -657,6 +658,8 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	fog_undrawn) */
 	params.fog_screen_count[2] = lt.undrawn_clear ? 1.0f : 0.0f;
 	lt_triangle_draw(into, rectangle, pass, &params, &lt.compose, textures, 7, 'C');
+	if (!decals_alone)
+		xgpu_vulkan_pt_mean_composed(light);
 	return 1;
 }
 

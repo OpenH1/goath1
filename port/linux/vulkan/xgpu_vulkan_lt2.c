@@ -10,6 +10,8 @@ the counts of a sparse pass's launch the GPU's own (an indirect dispatch).
 
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_exposure.h"
+#include "xgpu_vulkan_pt_resolve.h"
+#include "xgpu_vulkan_pt_mean.h"
 #include "xgpu_vulkan_lt.h"
 #include "host.h"
 #include "host_render_stream.h"
@@ -167,6 +169,47 @@ int xgpu_vulkan_lt2_settings_fresh(unsigned *seen)
 		return 0;
 	*seen = now;
 	return 1;
+}
+
+static struct
+{
+	int enabled, reference, bounces, samples, announced, no_materials;
+	uint32_t number;
+} pt;
+
+static int pt_count(const char *name, int fallback, int low, int high)
+{
+	const char *value = getenv(name);
+	char *end;
+	long parsed;
+
+	if (!value || !*value)
+		return fallback;
+	parsed = strtol(value, &end, 10);
+	if (*end)
+		return fallback;
+	return parsed < low ? low : parsed > high ? high : (int)parsed;
+}
+
+int xgpu_vulkan_pt_on(void)
+{
+	static unsigned seen;
+
+	if (xgpu_vulkan_lt2_settings_fresh(&seen))
+	{
+		const char *mode = getenv("HALO_PT");
+		const char *reference = getenv("HALO_PT_REFERENCE");
+
+		pt.enabled = mode && !strcmp(mode, "1");
+		pt.announced = 0;
+		pt.reference = reference && !strcmp(reference, "1");
+		pt.bounces = pt_count("HALO_PT_BOUNCES", 1, 1, 8);
+		pt.samples = pt_count("HALO_PT_SPP", 1, 1, 16);
+		if (pt.enabled)
+			host_logf(HOST_LOG_INFO, "vulkan: source-lit path tracing enabled, %d sample(s), %d bounce(s), %s",
+				pt.samples, pt.bounces, pt.reference ? "raw reference" : "playable");
+	}
+	return pt.enabled && xgpu_vulkan_lt_mode() != 0;
 }
 
 int xgpu_vulkan_lt2_on(void)
@@ -1328,6 +1371,12 @@ void xgpu_vulkan_lt2_prepare(void)
 	lt2_prepare_batch.batching = 1;
 	lt2_prepare_batch.count = 0;
 	xgpu_vulkan_lt2_kernel_prepare("lt2_final.comp");
+	if (xgpu_vulkan_pt_on())
+	{
+		xgpu_vulkan_lt2_kernel_prepare("lt2_pt.comp");
+		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_resolve.comp");
+		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_mean.comp");
+	}
 	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air_mark.comp");
 	xgpu_vulkan_lt2_lights_prepare();
@@ -1460,7 +1509,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	unsigned char *bytes;
 	double now;
 	uint32_t groups[3];
-	int axis, written, cut, sky_whole;
+	int axis, written, cut, sky_whole, have_materials, path_traced = xgpu_vulkan_pt_on();
 
 	if (!inputs || !pass || !lt2_make())
 		return 0;
@@ -1522,7 +1571,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	/* (the exposure snaps on a cut, not adapting across it) */
 	if (cut)
 		xgpu_vulkan_exposure_cut();
-	if (xgpu_vulkan_stream_material_targets(materials))
+	have_materials = xgpu_vulkan_stream_material_targets(materials);
+	if (have_materials)
 		memcpy(frame.materials, materials, sizeof(materials));
 
 	/* the common uniforms; each lane's row in its _begin */
@@ -1610,6 +1660,14 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		xgpu_vulkan_lt2_still_draw(&frame);
 		return 0;
 	}
+	if (path_traced && !have_materials)
+	{
+		if (!pt.no_materials)
+			host_logf(HOST_LOG_INFO, "vulkan: source-lit path tracing skipped: no opaque material targets for this window");
+		pt.no_materials = 1;
+		return 0;
+	}
+	pt.no_materials = 0;
 	lt2.drawn_frames++;
 	groups[0] = (uint32_t)(frame.rectangle[2] - frame.rectangle[0] + 7) / 8;
 	groups[1] = (uint32_t)(frame.rectangle[3] - frame.rectangle[1] + 7) / 8;
@@ -1642,12 +1700,17 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	}
 	xgpu_vulkan_lt2_lights_draw(&frame);
 	xgpu_vulkan_lt2_still_draw(&frame);
-	xgpu_vulkan_lt2_direct_draw(&frame);
-	xgpu_vulkan_lt2_movers_draw(&frame);
-	/* (the lit air: after the direct light and the probes it reads) */
-	lt2.volume = xgpu_vulkan_lt2_volume_draw(&frame);
-	xgpu_vulkan_lt2_reflect_draw(&frame);
-	xgpu_vulkan_lt2_effects_debug(&frame);
+	if (path_traced)
+		lt2.volume = 0;
+	else
+	{
+		xgpu_vulkan_lt2_direct_draw(&frame);
+		xgpu_vulkan_lt2_movers_draw(&frame);
+		/* (the lit air: after the direct light and the probes it reads) */
+		lt2.volume = xgpu_vulkan_lt2_volume_draw(&frame);
+		xgpu_vulkan_lt2_reflect_draw(&frame);
+		xgpu_vulkan_lt2_effects_debug(&frame);
+	}
 
 	/* the light its readers read (lt/lt2_light_read.glsl), at the
 	lighting's resolution at every scale: no light image at the output's.
@@ -1663,99 +1726,145 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		return 0;
 	internal.images[LT2_IMAGE_FINAL] = lt2.final;
 	written = LT2_IMAGE_FINAL;
-	/* (the eye's exposure: 64 bins of two words for each parity, then the
-	exposure, zero at first: lt/lt2_final.comp) */
-	if (!lt2.exposure)
+	lt2.light_read.light = lt2.final;
+	lt2.light_read.reads[4] = NULL;
+	lt2.light_read.reads[5] = NULL;
+	lt2.light_read.reads[6] = NULL;
+	lt2.light_read.reads[7] = NULL;
+	if (path_traced)
 	{
-		lt2.exposure = xgpu_vulkan_lt2_buffer(LT2_EXPOSURE_BYTES);
-		if (!lt2.exposure)
-			return 0;
-		internal.buffers[LT2_BUFFER_EXPOSURE] = lt2.exposure;
-		xgpu_vulkan_lt2_fill(&frame, LT2_BUFFER_EXPOSURE, 0, LT2_EXPOSURE_BYTES, 0u);
-	}
-	internal.buffers[LT2_BUFFER_EXPOSURE] = lt2.exposure;
-	{
-		struct xgpu_vulkan_image *suns = frame.scale > 1 ? xgpu_vulkan_lt2_direct_suns_full(&frame) : NULL;
-		struct xgpu_vulkan_image *mirrors = frame.scale > 1 ? internal.images[LT2_IMAGE_OWN_REFLECT + 3] : NULL;
-		struct xgpu_vulkan_image *air = xgpu_vulkan_lt2_volume_sun();
 		struct
 		{
-			/* x: HALO_LT2_REFLECT_PREVIEW; y: HALO_LT2_STILL_SHINE */
-			float preview[4];
-			/* the output's window corners; x the scale, y the readers'
-			flags (lt2_light_read.glsl's LT2_READ_*) */
-			int32_t full_corners[4];
-			int32_t read[4];
-		} own;
-		/* (HALO_LT2_REFLECT_PREVIEW=k: the reflections' light times k, a
-		look's preview, the maintainer's choice of their brightness) */
-		static float preview = -1.0f;
-		static unsigned preview_seen;
+			uint32_t seed[4];
+			int32_t full_corners[4], read[4];
+		} args = { 0 };
+		struct xgpu_vulkan_image *resolved;
 
-		memset(&own, 0, sizeof(own));
-		if (xgpu_vulkan_lt2_settings_fresh(&preview_seen))
-			preview = getenv("HALO_LT2_REFLECT_PREVIEW") ? (float)atof(getenv("HALO_LT2_REFLECT_PREVIEW")) : 1.0f;
-		own.preview[0] = preview > 0.0f ? preview : 1.0f;
-		/* (HALO_LT2_STILL_SHINE=white: the still lamps' highlight by their brightness alone, classic's,
-		for the maintainer's choice; else in the light's own colour) */
-		own.preview[1] = getenv("HALO_LT2_STILL_SHINE") && !strcmp(getenv("HALO_LT2_STILL_SHINE"), "white") ? 1.0f :
-			getenv("HALO_LT2_STILL_SHINE") && !strcmp(getenv("HALO_LT2_STILL_SHINE"), "all") ? 2.0f : 0.0f;
-		memcpy(own.full_corners, pass->corners, sizeof(own.full_corners));
-		own.read[0] = frame.scale;
-		own.read[1] = (mirrors ? 1 : 0) | (suns ? 2 : 0) | (air ? 4 : 0);
-		own.read[2] = (int32_t)(lt2.exposure_frames++ & 1u);
+		args.seed[0] = pt.number++;
+		args.seed[1] = (uint32_t)pt.bounces;
+		args.seed[2] = (uint32_t)pt.samples;
+		memcpy(args.full_corners, pass->corners, sizeof(args.full_corners));
+		args.read[0] = frame.scale;
+		args.read[1] = 8; /* lt2_light_read.glsl's LT2_READ_PT */
+		if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt.comp", groups, &args, sizeof(args), &written, 1))
 		{
-			int writes[2] = { LT2_IMAGE_FINAL, LT2_WRITES_BUFFER(LT2_BUFFER_EXPOSURE) };
-
-			if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_final.comp", groups, &own, sizeof(own), writes, 2))
-				return 0;
+			host_logf(HOST_LOG_WARN, "vulkan: source-lit path tracing dispatch failed");
+			return 0;
 		}
-		lt2.light_read.light = lt2.final;
-		lt2.light_read.reads[0] = internal.images[LT2_IMAGE_INPUTS];
-		lt2.light_read.reads[1] = internal.images[LT2_IMAGE_GUIDES];
-		lt2.light_read.reads[2] = internal.images[LT2_IMAGE_FULL_INPUTS];
-		lt2.light_read.reads[3] = internal.images[LT2_IMAGE_FULL_GUIDES];
-		lt2.light_read.reads[4] = internal.images[LT2_IMAGE_REFLECT];
-		lt2.light_read.reads[5] = mirrors;
-		lt2.light_read.reads[6] = suns;
-		lt2.light_read.reads[7] = air;
-		lt2.light_read_valid = 1;
-		xgpu_vulkan_lt2_read_set(lt2.light_read.reads);
+		if (!pt.announced)
+		{
+			host_logf(HOST_LOG_INFO, "vulkan: source-lit path tracing dispatched at %ux%u (%u spp, %u bounces)",
+				frame.width, frame.height, args.seed[2], args.seed[1]);
+			pt.announced = 1;
+		}
+		resolved = pt.reference ? xgpu_vulkan_pt_mean(&frame, lt2.final) : xgpu_vulkan_pt_resolve(&frame, lt2.final);
+		if (resolved)
+			lt2.light_read.light = resolved;
 	}
+	else
+	{
+		/* (the eye's exposure: 64 bins of two words for each parity, then the
+		exposure, zero at first: lt/lt2_final.comp) */
+		if (!lt2.exposure)
+		{
+			lt2.exposure = xgpu_vulkan_lt2_buffer(LT2_EXPOSURE_BYTES);
+			if (!lt2.exposure)
+				return 0;
+			internal.buffers[LT2_BUFFER_EXPOSURE] = lt2.exposure;
+			xgpu_vulkan_lt2_fill(&frame, LT2_BUFFER_EXPOSURE, 0, LT2_EXPOSURE_BYTES, 0u);
+		}
+		internal.buffers[LT2_BUFFER_EXPOSURE] = lt2.exposure;
+		{
+			struct xgpu_vulkan_image *suns = frame.scale > 1 ? xgpu_vulkan_lt2_direct_suns_full(&frame) : NULL;
+			struct xgpu_vulkan_image *mirrors = frame.scale > 1 ? internal.images[LT2_IMAGE_OWN_REFLECT + 3] : NULL;
+			struct xgpu_vulkan_image *air = xgpu_vulkan_lt2_volume_sun();
+			struct
+			{
+				/* x: HALO_LT2_REFLECT_PREVIEW; y: HALO_LT2_STILL_SHINE */
+				float preview[4];
+				/* the output's window corners; x the scale, y the readers'
+				flags (lt2_light_read.glsl's LT2_READ_*) */
+				int32_t full_corners[4];
+				int32_t read[4];
+			} own;
+			/* (HALO_LT2_REFLECT_PREVIEW=k: the reflections' light times k, a
+			look's preview, the maintainer's choice of their brightness) */
+			static float preview = -1.0f;
+			static unsigned preview_seen;
+
+			memset(&own, 0, sizeof(own));
+			if (xgpu_vulkan_lt2_settings_fresh(&preview_seen))
+				preview = getenv("HALO_LT2_REFLECT_PREVIEW") ? (float)atof(getenv("HALO_LT2_REFLECT_PREVIEW")) : 1.0f;
+			own.preview[0] = preview > 0.0f ? preview : 1.0f;
+			/* (HALO_LT2_STILL_SHINE=white: the still lamps' highlight by their brightness alone, classic's,
+			for the maintainer's choice; else in the light's own colour) */
+			own.preview[1] = getenv("HALO_LT2_STILL_SHINE") && !strcmp(getenv("HALO_LT2_STILL_SHINE"), "white") ? 1.0f :
+				getenv("HALO_LT2_STILL_SHINE") && !strcmp(getenv("HALO_LT2_STILL_SHINE"), "all") ? 2.0f : 0.0f;
+			memcpy(own.full_corners, pass->corners, sizeof(own.full_corners));
+			own.read[0] = frame.scale;
+			own.read[1] = (mirrors ? 1 : 0) | (suns ? 2 : 0) | (air ? 4 : 0);
+			own.read[2] = (int32_t)(lt2.exposure_frames++ & 1u);
+			{
+				int writes[2] = { LT2_IMAGE_FINAL, LT2_WRITES_BUFFER(LT2_BUFFER_EXPOSURE) };
+
+				if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_final.comp", groups, &own, sizeof(own), writes, 2))
+					return 0;
+			}
+			lt2.light_read.reads[4] = internal.images[LT2_IMAGE_REFLECT];
+			lt2.light_read.reads[5] = mirrors;
+			lt2.light_read.reads[6] = suns;
+			lt2.light_read.reads[7] = air;
+		}
+	}
+	lt2.light_read.reads[0] = internal.images[LT2_IMAGE_INPUTS];
+	lt2.light_read.reads[1] = internal.images[LT2_IMAGE_GUIDES];
+	lt2.light_read.reads[2] = internal.images[LT2_IMAGE_FULL_INPUTS];
+	lt2.light_read.reads[3] = internal.images[LT2_IMAGE_FULL_GUIDES];
+	lt2.light_read_valid = 1;
+	xgpu_vulkan_lt2_read_set(lt2.light_read.reads);
+
 	/* (HALO_LT2_REFERENCE=<bounces>, the replay's reference,
 	tools/lt2_reference.py: lt/lt2_reference.comp's path-traced sample of
 	the light, every light by its own ray and every bounce to the number
 	given, no bake, written over lt2_final's, a new sample each frame: the
 	views' sum over a held frame's plays is the converged light) */
 	{
-		static int bounces;
+		static int bounces, flashlight_bounce;
 		static unsigned bounces_seen;
 		static uint32_t number;
 		struct
 		{
-			/* x the frame's number, y the bounces */
+			/* x the frame's number, y the bounces, z the flashlight's first diffuse bounce alone */
 			uint32_t seed[4];
 		} reference;
 
 		if (xgpu_vulkan_lt2_settings_fresh(&bounces_seen))
 		{
+			const char *term = getenv("HALO_LT2_REFERENCE_FLASHLIGHT_BOUNCE");
+			flashlight_bounce = term && !strcmp(term, "1");
 			bounces = getenv("HALO_LT2_REFERENCE") ? atoi(getenv("HALO_LT2_REFERENCE")) : 0;
 			if (bounces > 0)
-				host_logf(HOST_LOG_INFO, "vulkan: lt2: the reference, %d bounces, in the light's place "
-					"(HALO_LT2_REFERENCE)", bounces);
+				host_logf(HOST_LOG_INFO, "vulkan: lt2: the reference, %d bounces%s, in the light's place "
+					"(HALO_LT2_REFERENCE)", flashlight_bounce ? 1 : bounces,
+					flashlight_bounce ? " (flashlight diffuse alone)" : "");
 		}
-		if (bounces > 0)
+		if (!path_traced && bounces > 0)
 		{
 			memset(&reference, 0, sizeof(reference));
 			reference.seed[0] = number++;
 			reference.seed[1] = (uint32_t)bounces;
-			(void)xgpu_vulkan_lt2_dispatch(&frame, "lt2_reference.comp", groups, &reference, sizeof(reference),
-				&written, 1);
+			reference.seed[2] = (uint32_t)flashlight_bounce;
+			if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_reference.comp", groups, &reference, sizeof(reference),
+				&written, 1))
+			{
+				host_logf(HOST_LOG_WARN, "vulkan: lt2: reference dispatch failed");
+				return 0;
+			}
 		}
 	}
 	/* (the replay's views: the light at the lighting's resolution) */
 	xgpu_vulkan_lt2_view_keep(&frame, lt2.final);
-	xgpu_vulkan_rt_bounce_set(lt2.final);
+	xgpu_vulkan_rt_bounce_set(lt2.light_read.light);
 	if (lt2.whole_frames < LT2_WHOLE_NONE_HELD)
 		lt2.whole_frames++;
 	if (!lt2.said_drawn)

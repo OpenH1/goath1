@@ -636,7 +636,11 @@ vec3 lt2_bake_lamps_near_which(uint triangle, vec3 p, vec3 origin, vec3 n, vec3 
         // point (bound): one past it is the sampler's spike, not light (a point beside a lamp drawn by area, its
         // 1 / d^2), which a texel's mean of hundreds keeps for good as a white speck. The light so is a hair low at
         // worst, never bright)
+        #ifdef LT2_BAKE_LAMP_UNCLAMPED
+        float weight = q > 0.0 && target > 0.0 ? target / q : 0.0;
+#else
         float weight = q > 0.0 && target > 0.0 ? min(target / q, bound / chance) : 0.0;
+#endif
         if (!(weight > 0.0) || isinf(weight))
             continue;
         sum += weight;

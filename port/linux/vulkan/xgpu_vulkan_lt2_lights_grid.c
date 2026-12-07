@@ -1146,7 +1146,8 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 				gel = 0;
 			if (gel < 0)
 				continue;
-			lt2_from_record(r, gel, input->cookie_width, 0u, light->t);
+			lt2_from_record(r, gel, input->cookie_width,
+				lt2_lightmap_fixture(r) && lt2_still_find(lights, r->id) >= 0 ? LT2_LIGHT_STILL_COPY : 0u, light->t);
 			light->identified = !(r->flags & XGPU_LT_LIGHT_UNSTABLE_ID);
 			memcpy(light->id, r->id, sizeof(light->id));
 			/* (a vehicle's headlight's other lamps: its copies in the list,

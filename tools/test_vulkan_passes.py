@@ -41,7 +41,8 @@ def host_platform(tmp_path):
     (folder / "xdk_enums.h").write_text("\n".join(pdb[start:end] + d3d8) + "\n")
     return folder
 
-def test_vulkan_passes(tmp_path):
+@pytest.mark.parametrize("source", ["passes_test.c", "pt_mean_test.c"])
+def test_vulkan_passes(tmp_path, source):
     cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc")
     if not cc or not sys.platform.startswith("linux"):
         pytest.skip("needs a C compiler on Linux")
@@ -54,7 +55,7 @@ def test_vulkan_passes(tmp_path):
     subprocess.run([
         cc, "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
         f"-I{host_platform(tmp_path)}", f"-I{headers}", f"-I{ROOT / 'port/android/host'}", f"-I{ROOT / 'port/android/include'}",
-        f"-I{ROOT / 'port/linux/src'}", str(ROOT / "port/linux/vulkan/tests/passes_test.c"), "-o", str(binary), "-ldl", "-lm", "-pthread",
+        f"-I{ROOT / 'port/linux/src'}", str(ROOT / "port/linux/vulkan/tests" / source), "-o", str(binary), "-ldl", "-lm", "-pthread",
     ], check=True)
     run = subprocess.run([str(binary)], capture_output=True, text=True)
     assert run.returncode == 0, run.stdout + run.stderr

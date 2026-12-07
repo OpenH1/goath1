@@ -569,6 +569,7 @@ enum { MATERIAL_KIND_STRUCTURE, MATERIAL_KIND_MODEL, MATERIAL_KIND_FIRST_PERSON,
 #define MATERIAL_FLAG_CUBE 8u
 #define MATERIAL_FLAG_INPUTS 16u
 #define MATERIAL_FLAG_OCCLUDER 32u
+#define MATERIAL_FLAG_PT 64u
 /* (a model's alpha test, its program's D3DCMP_* function, in bits 8-11) */
 #define MATERIAL_ALPHA_SHIFT 8
 
@@ -7628,6 +7629,8 @@ static int material_draw(const struct draw_input *input)
 			(unsigned)(stream.uniforms.material[0] + 0.5f) - 1u);
 	}
 	material.flags = material_flags(definition, model);
+	if (material.replaces && xgpu_vulkan_pt_on())
+		material.flags = (float)((unsigned)material.flags | MATERIAL_FLAG_PT);
 	if (material.check > 0 && !model && material.counted &&
 		(uint32_t)(stream.uniforms.material[0] + 0.5f) - 1u < XGPU_WORLD_RT_MATERIALS)
 		material.counted[(uint32_t)(stream.uniforms.material[0] + 0.5f) - 1u][3]++;
