@@ -11371,6 +11371,11 @@ static unsigned int lt_sheet_light(struct module *m, struct pixel_state *state, 
 	s = op(m, OP_IMAGE_FETCH, m->t_v4, 4, operands);
 	traced = select_n(m, 3, compare(m, OP_F_ORD_GREATER_THAN, extract(m, s, 3), constant_float(m, 0.5f)),
 		fmax_scalar(m, 3, xyz(m, s), 0.0f), mirrored);
+	/* (HALO_LT_GRID_VIEW=3, checking: the sheet's mirror ray's light alone, red where none was traced) */
+	if (getenv("HALO_LT_GRID_VIEW") && atoi(getenv("HALO_LT_GRID_VIEW")) == 3)
+		return vec4_of(m, select_n(m, 3, compare(m, OP_F_ORD_GREATER_THAN, extract(m, s, 3), constant_float(m, 0.5f)),
+			ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, s), 0.0f), constant_splat(m, 3, 1.0f / 2.2f)),
+			constant_vector(m, 3, (const float[]){ 1.0f, 0.0f, 0.0f })), constant_float(m, 1.0f));
 	lit = fscale(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, colour), 0.0f), constant_splat(m, 3, 2.2f)),
 		fmax_scalar(m, 1, shading, 0.0f));
 	lit = ext3(m, GLSL_F_MIX, m->t_v3, lit, traced, splat(m, 3, fresnel));
