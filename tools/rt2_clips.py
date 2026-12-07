@@ -323,24 +323,6 @@ MOMENTS = {
          (53, "breakable_surface_break 2 261.6 -584.0 23.35")],
         "",
         "b40's BSP 8: a breakable glass window at the base of the room's south wall, shot and breaking"),
-    # (the largest breakable glass found (breakable_surface_list): b40's BSP 4 breakable surface 0, 4.4 wu across,
-    # levels\\b30\\shaders\\glass floor at (46.25, -100.01, 55.0), and its three 3.5 wu panes at the floor (z 0.7);
-    # c10's BSP 4 floor glass (glass floor dark, four 2 wu panes about (2.9, 84.9, -35.7)). Looked at from about them,
-    # a slow turn: where the glass is and what is behind it)
-    "glz_b40_bsp4": (
-        "levels\\b40\\b40", 50, 60,
-        [(46, "ai_erase_all"), (47, "switch_bsp 4"),
-         (49, cam(46.25, -100.01, 12.0, 0, 60)), (50, cam(46.25, -100.01, 12.0, 350, 60, 5)),
-         (55, cam(30.0, -100.01, 8.0, 0, -15)), (56, cam(30.0, -100.01, 8.0, 0, -15, 4))],
-        "",
-        "b40's BSP 4: its big breakable glass overhead, then its floor panes"),
-    "glz_c10_bsp4": (
-        "levels\\c10\\c10", 50, 60,
-        [(46, "ai_erase_all"), (47, "switch_bsp 4"),
-         (49, cam(2.9, 78.0, -33.5, 90, -30)), (50, cam(2.9, 78.0, -33.5, 90, -30, 4)),
-         (54, cam(8.0, 84.9, -34.0, 180, -25)), (55, cam(-3.0, 84.9, -34.0, 180, -25, 5))],
-        "",
-        "c10's BSP 4: its floor glass from above, two sides"),
     # (b40's frozen pools, BSP 0 (levels\\b40\\shaders\\b40_cliff_ice at about (136, -62.6, -1) and (137, -38, -1)): the
     # script's camera a unit over the ice, looking along it at a low angle, moved slowly sideways past it (lt2's
     # reflections: the ice's Fresnel, its motion and stability)
