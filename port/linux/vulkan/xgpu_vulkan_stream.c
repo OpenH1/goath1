@@ -286,6 +286,9 @@ struct stream_pipeline
 	/* M6: its pixel shader lights it by the light grid in its light
 	input's place (xgpu_spirv_vertex_light): the grid's sets bound */
 	uint8_t lt_light;
+	/* ... its whole colour, a sheet's (xgpu_spirv.h's lt_lit_sheet): the
+	window's eye in its uniforms (refraction_uniforms) */
+	uint8_t lt_sheet;
 	/* the volumetric fog: its pixel shader's fog register the light grid's
 	medium (xgpu_spirv.h's lt_fog): the grid's sets bound */
 	uint8_t lt_fog;
@@ -2464,7 +2467,7 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	struct program_entry *program_record, *lighting_record;
 	struct xgpu_vertex_program *program;
 	struct xgpu_pixel_program pixel;
-	struct nv2a_vertex_lighting model, light_normal;
+	struct nv2a_vertex_lighting model, light_normal, sheet_normal;
 	const struct nv2a_vertex_lighting *lighting;
 	const char *light_why;
 	int light_stage;
@@ -2542,7 +2545,7 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	the game's grid choice (xgpu_draw_lt_grid leaves glass out, its group
 	being a specular kind, and the blends other than alpha), as the light
 	input is light whatever the draw's blend) */
-	entry->lt_light = 0;
+	entry->lt_light = entry->lt_sheet = 0;
 	pixel_program_convert(&definition->pixel_program, &pixel);
 	/* (the light-transport pass on: a draw that fogs reads the volumetric
 	fog in its fog register's place, lt/fog.glsl) */
@@ -2568,6 +2571,22 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	{
 		entry->lt_light = 1;
 		options.lt_lit_colour = TRUE;
+	}
+	/* (... and a sheet the game's choice says reflects the light falling on
+	it (xgpu_draw_lt_grid: an alpha blend over what is behind it) but whose
+	vertex program lights nothing, the colour its own: a chicago or generic
+	shader's foam, spray, waterfall or river top, which Halo drew as bright in
+	a shaded gorge as in the sun. Its colour, the light Halo assumed (white),
+	is lit by the grid's light at its place, as a lit particle's is) */
+	else if (variant->light_transport && !lighting && !decal.making && !glass.making &&
+		pixel.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID && !xgpu_spirv_vertex_light(program, &sheet_normal))
+	{
+		entry->lt_light = entry->lt_sheet = 1;
+		options.lt_lit_sheet = TRUE;
+		/* (its point, the world's, for the face the eye sees: the level's
+		vertices as they are, else the point its program projects) */
+		if (!options.world_position_input)
+			options.world_position_projected = TRUE;
 	}
 	/* (checking, HALO_LT_GRID_LOG=1: a draw with the pass on whose program
 	adds a lightmap to its vertex light, as glass's diffuse pass does, left
@@ -2598,7 +2617,7 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 		pixel.dynamic_lights = 0;
 		pixel.hdr = 0;
 	}
-	if (entry->lt_light)
+	if (entry->lt_light && !options.lt_lit_sheet)
 	{
 		if (!options.lt_lit_colour)
 			pixel.dynamic_lights = XGPU_DYNAMIC_LIGHTS_GRID;
@@ -2909,8 +2928,9 @@ static int uniforms_update(const struct stream_pipeline *entry)
 	int effect = entry->effect;
 	/* (display.soft_particles: a flat screen's effect, of no views) */
 	int effect_flat = effect && stream.definition && stream.definition->key.views == XGPU_MULTIVIEW_NONE;
-	/* (the water's refraction: the window's view, refraction_uniforms) */
-	int refracted = !effect && refraction_drawn(entry);
+	/* (the water's refraction, and a lit sheet's mirror: the window's view,
+	refraction_uniforms) */
+	int refracted = !effect && (refraction_drawn(entry) || entry->lt_sheet);
 	/* (the constant depth bias, reversed depth's: the pipeline's and the
 	dynamic state's) */
 	float depth_bias = XGPU_VULKAN_REVERSED_DEPTH && stream.definition ?
