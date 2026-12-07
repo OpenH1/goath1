@@ -1365,7 +1365,10 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 		float luminance = 0.2126f * glow->power[0] + 0.7152f * glow->power[1] + 0.0722f * glow->power[2];
 		int group;
 
-		if (!glow->owner || !(luminance > 0.0f) || !(luminance < 1.0e6f) || !(glow->weight > 0.0f) || !(glow->area > 0.0f) ||
+		/* (owner 0 with no instance of its own: no object's; a lightmapped
+		placement's, owner 0 as the structure's, has its instance and is
+		a light apart, lt2d_glows_read) */
+		if ((!glow->owner && glow->instance == LT2_GLOW_UNMET) || !(luminance > 0.0f) || !(luminance < 1.0e6f) || !(glow->weight > 0.0f) || !(glow->area > 0.0f) ||
 			!(glow->area < 1.0e6f) || !(glow->weight < 1.0e12f))
 			continue;
 		for (k = 0; k < 3 && glow->middle[k] == glow->middle[k] && fabsf(glow->middle[k]) < 1.0e6f; k++)
@@ -1527,7 +1530,10 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 		}
 		lt2_set(light->t[7], 0.0f, (float)(((groups[chosen[index]].owner ^ groups[chosen[index]].mesh *
 			0x85ebca6bu) * 0x9e3779b9u & 0xFFFFFu)), 0.0f, 0.0f);
-		light->id[0] = groups[chosen[index]].owner;
+		/* (a lightmapped placement's, owner 0: by its instance, placements of
+		one mesh apart) */
+		light->id[0] = groups[chosen[index]].owner ? groups[chosen[index]].owner :
+			0x80000000u | groups[chosen[index]].instance;
 		light->id[1] = 0x4c414d50u ^ groups[chosen[index]].mesh;
 		light->identified = 1;
 		light->slot = -1;
