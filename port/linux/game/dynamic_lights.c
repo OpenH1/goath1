@@ -38,7 +38,11 @@ MAXIMUM_LIGHTS_PER_WINDOW (128) of them, the enhanced dynamic lights' grid
 too (XGPU_DYNAMIC_LIGHTS_MAXIMUM), and the game gave them to the first it
 found, in the clusters' order. Past 128, the lights are put in the order of
 what they show first, so that the 128 drawn are those that matter most to
-the view, classic or enhanced.
+the view, classic or enhanced. The ray-traced lighting's list (lt_lights.c)
+is not held to the window: with its pass on, a light the window has no room
+for is kept past it (dynamic_lights_beyond), with its copies, the own
+lights and the fixtures, so every light found lights in ray tracing; the
+classic set and its masks take the first 128 alone.
 
 Which clusters a light reaches (dynamic_lights_clusters): the game lights the
 structure with a light only in the clusters its sphere floods into through
@@ -79,6 +83,7 @@ structure's 3D BSP, from which a pixel finds its cluster
 #include "lt_light_colour.h"
 #include "lt_emitter_lights.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -97,29 +102,38 @@ short door_portals_clusters_in_sphere(short cluster_index, real_point3d const *p
 
 static struct
 {
-	/* for each rasterizer light this frame (rasterizer_lights' index) */
-	long flags[MAXIMUM_LIGHTS_PER_WINDOW];
-	real cone_scale[MAXIMUM_LIGHTS_PER_WINDOW];
-	real cone_offset[MAXIMUM_LIGHTS_PER_WINDOW];
+	/* for each light this frame: the rasterizer's (rasterizer_lights'
+	index), then, with the ray-traced lighting's pass on, those past the
+	window's room (dynamic_lights_beyond), the copies, the own lights and
+	the fixtures; room of each (dynamic_lights_room: the arrays grow) */
+	long room;
+	long *flags;
+	real *cone_scale;
+	real *cone_offset;
 	/* its color's scale past the rasterizer's 1 (dynamic_lights_brighten:
 	0 for 1) */
-	real brightness[MAXIMUM_LIGHTS_PER_WINDOW];
+	real *brightness;
 	/* (debug.dynamic_lights_log: where the game placed it, at the tick) */
-	real_point3d tick_position[MAXIMUM_LIGHTS_PER_WINDOW];
+	real_point3d *tick_position;
 	/* display.shadows "ray_traced": its object's owner among the ray-traced
 	scene's instances (its ultimate parent's: a muzzle flash's the unit
 	holding the weapon; dynamic_lights_owner), which its shadows' rays leave
 	out; 0 none */
-	unsigned long owners[MAXIMUM_LIGHTS_PER_WINDOW];
+	unsigned long *owners;
 	/* what it is from frame to frame (DYNAMIC_LIGHTS_KEY_*: its light's
 	handle, a copy's, an own light's; 0 not known), and the object it is
 	on (NONE none) */
-	unsigned long long keys[MAXIMUM_LIGHTS_PER_WINDOW];
-	long objects[MAXIMUM_LIGHTS_PER_WINDOW];
+	unsigned long long *keys;
+	long *objects;
 	/* a glow standing in for what the lightmap lights (light_sources.c's
 	baked: no shadow) */
-	boolean baked[MAXIMUM_LIGHTS_PER_WINDOW];
-	struct halo_dynamic_light lights[MAXIMUM_LIGHTS_PER_WINDOW];
+	unsigned char *baked;
+	struct halo_dynamic_light *lights;
+	/* a light past the window's room: as the game would have drawn it
+	(dynamic_lights_beyond), from MAXIMUM_LIGHTS_PER_WINDOW, beyond_count
+	of them */
+	struct rasterizer_light_submit_parameters *drawn;
+	long beyond_count;
 	unsigned long frame;
 	/* each light whose clusters were noted (dynamic_lights_clusters; one
 	not noted reaches every cluster), and each cluster's mask of the lights
@@ -129,20 +143,78 @@ static struct
 	/* the frame's copies of the game's lights on their other markers
 	(dynamic_lights_copy): whose copy (its rasterizer light), which of its
 	light's copies (its marker's number), where */
-	struct
+	struct dynamic_lights_copy
 	{
 		long rasterizer_light_index;
 		short number;
 		real_point3d position;
 		real_vector3d axis;
-	} copies[MAXIMUM_LIGHTS_PER_WINDOW];
-	short copy_count;
+	} *copies;
+	long copy_count, copies_room;
 	/* the structure whose BSP the renderer has (dynamic_lights_world) */
 	void const *world_nodes;
 	long world_node_count;
 	void const *world_leaves;
 	long world_leaf_count;
 } dynamic_lights;
+
+/* how many lights a frame may have: the window's, or, with the ray-traced
+lighting's pass on, as many as there are (its list is not held to it) */
+static long dynamic_lights_most(void)
+{
+	return lt_lights_pass_on() ? LONG_MAX : MAXIMUM_LIGHTS_PER_WINDOW;
+}
+
+/* room for count lights in every array (doubling; each new light as the
+frame's end leaves one): FALSE where memory is out */
+static boolean dynamic_lights_room(long count)
+{
+	long room = dynamic_lights.room ? dynamic_lights.room : MAXIMUM_LIGHTS_PER_WINDOW, index;
+	void *grown;
+
+	if (count <= dynamic_lights.room)
+		return TRUE;
+	while (room < count)
+		room *= 2;
+#define DYNAMIC_LIGHTS_GROW(field) \
+	if (!(grown = realloc(dynamic_lights.field, (size_t)room * sizeof(*dynamic_lights.field)))) \
+		return FALSE; \
+	dynamic_lights.field = grown;
+	DYNAMIC_LIGHTS_GROW(flags)
+	DYNAMIC_LIGHTS_GROW(cone_scale)
+	DYNAMIC_LIGHTS_GROW(cone_offset)
+	DYNAMIC_LIGHTS_GROW(brightness)
+	DYNAMIC_LIGHTS_GROW(tick_position)
+	DYNAMIC_LIGHTS_GROW(owners)
+	DYNAMIC_LIGHTS_GROW(keys)
+	DYNAMIC_LIGHTS_GROW(objects)
+	DYNAMIC_LIGHTS_GROW(baked)
+	DYNAMIC_LIGHTS_GROW(lights)
+	DYNAMIC_LIGHTS_GROW(drawn)
+#undef DYNAMIC_LIGHTS_GROW
+	for (index = dynamic_lights.room; index < room; index++)
+	{
+		dynamic_lights.flags[index] = 0;
+		dynamic_lights.cone_scale[index] = 0.0f;
+		dynamic_lights.cone_offset[index] = 1.0f;
+		dynamic_lights.brightness[index] = 0.0f;
+		memset(&dynamic_lights.tick_position[index], 0, sizeof(dynamic_lights.tick_position[index]));
+		dynamic_lights.owners[index] = 0;
+		dynamic_lights.keys[index] = 0;
+		dynamic_lights.objects[index] = NONE;
+		dynamic_lights.baked[index] = FALSE;
+		memset(&dynamic_lights.lights[index], 0, sizeof(dynamic_lights.lights[index]));
+		memset(&dynamic_lights.drawn[index], 0, sizeof(dynamic_lights.drawn[index]));
+	}
+	dynamic_lights.room = room;
+	return TRUE;
+}
+
+/* whether a light of index has its place this frame (made where it may) */
+static boolean dynamic_lights_place(long index)
+{
+	return index >= 0 && index < dynamic_lights_most() && dynamic_lights_room(index + 1);
+}
 
 /* a light's key (dynamic_lights.keys): the game's (its light's handle), a
 copy of one on another marker (its light's handle and the copy's number
@@ -174,7 +246,7 @@ void dynamic_lights_note(
 	real cone_offset,
 	real_point3d const *tick_position)
 {
-	if (rasterizer_light_index < 0 || rasterizer_light_index >= MAXIMUM_LIGHTS_PER_WINDOW)
+	if (!dynamic_lights_place(rasterizer_light_index))
 		return;
 	dynamic_lights.flags[rasterizer_light_index] = flags;
 	dynamic_lights.cone_scale[rasterizer_light_index] = cone_scale;
@@ -198,7 +270,7 @@ void dynamic_lights_owner(
 	long rasterizer_light_index,
 	long object_index)
 {
-	if (rasterizer_light_index < 0 || rasterizer_light_index >= MAXIMUM_LIGHTS_PER_WINDOW)
+	if (!dynamic_lights_place(rasterizer_light_index))
 		return;
 	/* (an object freed before its light: no owner, none climbed to) */
 	if (object_index != NONE && !object_try_and_get(object_index))
@@ -214,7 +286,7 @@ void dynamic_lights_identify(
 	long rasterizer_light_index,
 	long light_handle)
 {
-	if (rasterizer_light_index < 0 || rasterizer_light_index >= MAXIMUM_LIGHTS_PER_WINDOW)
+	if (!dynamic_lights_place(rasterizer_light_index))
 		return;
 	dynamic_lights.keys[rasterizer_light_index] = DYNAMIC_LIGHTS_KEY_GAME |
 		((unsigned long long)(unsigned long)light_handle & 0xffffffffull);
@@ -226,7 +298,7 @@ void dynamic_lights_brighten(
 	long rasterizer_light_index,
 	real scale)
 {
-	if (rasterizer_light_index < 0 || rasterizer_light_index >= MAXIMUM_LIGHTS_PER_WINDOW)
+	if (!dynamic_lights_place(rasterizer_light_index))
 		return;
 	dynamic_lights.brightness[rasterizer_light_index] = scale;
 }
@@ -255,10 +327,17 @@ void dynamic_lights_copy(
 	real_point3d const *position,
 	real_vector3d const *axis)
 {
-	if (rasterizer_light_index < 0 || rasterizer_light_index >= MAXIMUM_LIGHTS_PER_WINDOW ||
-		dynamic_lights.copy_count >= MAXIMUM_LIGHTS_PER_WINDOW)
-	{
+	if (!dynamic_lights_place(rasterizer_light_index) || dynamic_lights.copy_count >= dynamic_lights_most())
 		return;
+	if (dynamic_lights.copy_count >= dynamic_lights.copies_room)
+	{
+		long room = dynamic_lights.copies_room ? dynamic_lights.copies_room * 2 : MAXIMUM_LIGHTS_PER_WINDOW;
+		struct dynamic_lights_copy *copies = realloc(dynamic_lights.copies, (size_t)room * sizeof(*copies));
+
+		if (!copies)
+			return;
+		dynamic_lights.copies = copies;
+		dynamic_lights.copies_room = room;
 	}
 	dynamic_lights.copies[dynamic_lights.copy_count].rasterizer_light_index = rasterizer_light_index;
 	dynamic_lights.copies[dynamic_lights.copy_count].number = number;
@@ -268,14 +347,15 @@ void dynamic_lights_copy(
 }
 
 /* the frame's copies (dynamic_lights_copy) after the game's count of
-lights, in the room they leave; the count of all */
+lights (the window's and those past it), in the room they leave; the
+count of all */
 static long dynamic_lights_copies(
 	long count)
 {
 	long game_count = count;
-	short copy_index;
+	long copy_index;
 
-	for (copy_index = 0; copy_index < dynamic_lights.copy_count && count < MAXIMUM_LIGHTS_PER_WINDOW; copy_index++)
+	for (copy_index = 0; copy_index < dynamic_lights.copy_count && dynamic_lights_place(count); copy_index++)
 	{
 		struct halo_dynamic_light *out = &dynamic_lights.lights[count];
 		real_point3d const *position = &dynamic_lights.copies[copy_index].position;
@@ -448,10 +528,10 @@ static long dynamic_lights_sources(
 	boolean logging = config_boolean("debug.dynamic_lights_log") != 0;
 	unsigned long long start = logging ? platform_shared_clock_microseconds() : 0;
 	struct light_source const *sources;
-	short source_count = light_sources_gather(&sources, (short)(MAXIMUM_LIGHTS_PER_WINDOW - count));
+	short source_count = light_sources_gather(&sources, (short)MAX(0, MIN(dynamic_lights_most() - count, SHRT_MAX)));
 	short source_index;
 
-	for (source_index = 0; source_index < source_count && count < MAXIMUM_LIGHTS_PER_WINDOW; source_index++)
+	for (source_index = 0; source_index < source_count && dynamic_lights_place(count); source_index++)
 	{
 		struct light_source const *source = &sources[source_index];
 		struct halo_dynamic_light *out = &dynamic_lights.lights[count];
@@ -559,7 +639,6 @@ reach's bounds (world units) */
 #define DYNAMIC_LIGHTS_BAKED_REACH_MOST 60.0f
 /* drawn while its reach comes this near the camera */
 #define DYNAMIC_LIGHTS_BAKED_RANGE 40.0f
-#define DYNAMIC_LIGHTS_BAKED_OBJECTS MAXIMUM_LIGHTS_PER_WINDOW
 
 /* (object_lights.c's light_datum, as far as its intensity scale) */
 struct dynamic_lights_light_datum
@@ -587,9 +666,9 @@ struct dynamic_lights_light_datum
 #define DYNAMIC_LIGHTS_LIGHT_TAG 0x6C696768 /* 'ligh' */
 extern struct data_array *light_data;
 
-/* the objects the frame's baked lights are on */
-static long dynamic_lights_baked_objects[DYNAMIC_LIGHTS_BAKED_OBJECTS];
-static int dynamic_lights_baked_object_count;
+/* the objects the frame's baked lights are on (room of them: it grows) */
+static long *dynamic_lights_baked_objects;
+static int dynamic_lights_baked_object_count, dynamic_lights_baked_object_room;
 
 /* whether the baked lights are lit live this frame (lt_lights_real_sky):
 not where the BSP's lamps are the per-BSP solve (lt_emitters_fitted, the
@@ -712,7 +791,7 @@ static long dynamic_lights_power_add(long count, real_point3d const *position, r
 	float strongest, reach;
 	int channel;
 
-	if (count >= MAXIMUM_LIGHTS_PER_WINDOW && !dynamic_lights_survey.lights)
+	if (!dynamic_lights_survey.lights && !dynamic_lights_place(count))
 		return count;
 	strongest = MAX(power[0], MAX(power[1], power[2]));
 	if (!(strongest > 0.0f))
@@ -764,7 +843,18 @@ static long dynamic_lights_power_add(long count, real_point3d const *position, r
 	dynamic_lights_clusters(count, MIN(cluster_count, MAXIMUM_CLUSTERS_PER_STRUCTURE), clusters);
 	/* (the object it is on: its lamps, its lens's glow, are this light now;
 	one out of range keeps its lamps) */
-	if (object_index != NONE && dynamic_lights_baked_object_count < DYNAMIC_LIGHTS_BAKED_OBJECTS)
+	if (object_index != NONE && dynamic_lights_baked_object_count == dynamic_lights_baked_object_room)
+	{
+		int room = dynamic_lights_baked_object_room ? dynamic_lights_baked_object_room * 2 : MAXIMUM_LIGHTS_PER_WINDOW;
+		long *objects = realloc(dynamic_lights_baked_objects, (size_t)room * sizeof(*objects));
+
+		if (objects)
+		{
+			dynamic_lights_baked_objects = objects;
+			dynamic_lights_baked_object_room = room;
+		}
+	}
+	if (object_index != NONE && dynamic_lights_baked_object_count < dynamic_lights_baked_object_room)
 		dynamic_lights_baked_objects[dynamic_lights_baked_object_count++] = object_index;
 	return count + 1;
 }
@@ -993,23 +1083,80 @@ static void dynamic_lights_shadowed(long count);
 static void dynamic_lights_flashlights(long count);
 long dynamic_lights_bounce(struct halo_dynamic_light *lights, long count);
 
+/* a light the window had no room for (rasterizer_light_submit's NONE, its
+MAXIMUM_LIGHTS_PER_WINDOW drawn), as the game would have drawn it: with the
+ray-traced lighting's pass on, kept past the window for its list, its index
+there (from MAXIMUM_LIGHTS_PER_WINDOW: dynamic_lights_note and the rest
+take it as a rasterizer light's), else NONE. Classic's window is left as
+it is: its lights, masks and set are the first 128 alone */
+long dynamic_lights_beyond(
+	struct rasterizer_light_submit_parameters const *parameters)
+{
+	long index = MAXIMUM_LIGHTS_PER_WINDOW + dynamic_lights.beyond_count;
+
+	/* (a light the window refused for its numbers, not its room: none) */
+	if (!lt_lights_pass_on() || rasterizer_lights.light_count < MAXIMUM_LIGHTS_PER_WINDOW ||
+		!valid_real(parameters->radius) || !valid_real(parameters->position.x) ||
+		!valid_real(parameters->position.y) || !valid_real(parameters->position.z) ||
+		!valid_real(parameters->forward.i) || !valid_real(parameters->forward.j) ||
+		!valid_real(parameters->forward.k) || !valid_real(parameters->up.i) || !valid_real(parameters->up.j) ||
+		!valid_real(parameters->up.k) || !valid_real(parameters->color.red) ||
+		!valid_real(parameters->color.green) || !valid_real(parameters->color.blue) ||
+		!dynamic_lights_place(index))
+	{
+		return NONE;
+	}
+	dynamic_lights.drawn[index] = *parameters;
+	dynamic_lights.beyond_count++;
+	return index;
+}
+
+/* the frame's lights begun (lights_preprocess_scene, as it begins the
+rasterizer's): none past the window yet */
+void dynamic_lights_begin(
+	void)
+{
+	dynamic_lights.beyond_count = 0;
+}
+
+/* a light's parameters as drawn: the window's (rasterizer_lights') or one
+kept past it (dynamic_lights_beyond); NULL none (a copy, an own light) */
+struct rasterizer_light_submit_parameters const *dynamic_lights_drawn_parameters(
+	long index)
+{
+	if (index >= 0 && index < MIN(rasterizer_lights.light_count, MAXIMUM_LIGHTS_PER_WINDOW))
+		return &rasterizer_lights.lights[index];
+	if (index >= MAXIMUM_LIGHTS_PER_WINDOW && index < MAXIMUM_LIGHTS_PER_WINDOW + dynamic_lights.beyond_count)
+		return &dynamic_lights.drawn[index];
+	return NULL;
+}
+
 /* the frame's lights (rasterizer_lights, as lights_preprocess_scene
-submitted them) to the renderer */
+submitted them, and those past the window: dynamic_lights_beyond) to the
+renderer: the classic set the first MAXIMUM_LIGHTS_PER_WINDOW, the
+ray-traced lighting's list all */
 void dynamic_lights_submit(
 	void)
 {
 	long light_index;
 	long count = MIN(rasterizer_lights.light_count, MAXIMUM_LIGHTS_PER_WINDOW);
-	long total;
+	/* (the game's lights: the window's and those past it, which follow it,
+	the window being full where there are any) */
+	long game_count = count + (count == MAXIMUM_LIGHTS_PER_WINDOW ? dynamic_lights.beyond_count : 0);
+	long total, classic;
 	real_vector3d right;
 	float camera[3], right_axis[3], up_axis[3];
 	long logged = 0;
 	boolean unlit;
 
 	dynamic_lights.frame++;
-	for (light_index = 0; light_index < count; light_index++)
+	if (!dynamic_lights_room(MAXIMUM_LIGHTS_PER_WINDOW))
+		return;
+	if (game_count > count && !dynamic_lights_room(game_count))
+		game_count = count;
+	for (light_index = 0; light_index < game_count; light_index++)
 	{
-		struct rasterizer_light_submit_parameters const *light = &rasterizer_lights.lights[light_index];
+		struct rasterizer_light_submit_parameters const *light = dynamic_lights_drawn_parameters(light_index);
 		struct halo_dynamic_light *out = &dynamic_lights.lights[light_index];
 
 		out->position[0] = light->position.x;
@@ -1095,10 +1242,13 @@ void dynamic_lights_submit(
 	those of play no light reaches, the models' and the structure's drawn
 	without the lights' loop: render_enumerate_unlit) */
 	unlit = render_enumerate_unlit();
-	total = dynamic_lights_copies(count);
+	total = dynamic_lights_copies(game_count);
 	if (!unlit)
 		total = dynamic_lights_fixtures(dynamic_lights_sources(total));
-	dynamic_lights_shadowed(total);
+	/* (classic's: the first of them, as many as its window holds; the
+	ray-traced lighting's list takes all) */
+	classic = MIN(total, MAXIMUM_LIGHTS_PER_WINDOW);
+	dynamic_lights_shadowed(classic);
 	if (lt_lights_pass_on())
 		dynamic_lights_flashlights(count);
 	/* (every light's falloff on the structure: the game's distance
@@ -1113,17 +1263,17 @@ void dynamic_lights_submit(
 	}
 	/* (the light-transport pass's list: every light as drawn, by its key, lt_lights.c) */
 	lt_lights_frame(dynamic_lights.lights, dynamic_lights.keys, dynamic_lights.objects, dynamic_lights.owners,
-		dynamic_lights.baked, count, total);
-	memset(dynamic_lights.keys, 0, sizeof(dynamic_lights.keys));
-	memset(dynamic_lights.baked, 0, sizeof(dynamic_lights.baked));
+		dynamic_lights.baked, game_count, total);
+	memset(dynamic_lights.keys, 0, (size_t)total * sizeof(dynamic_lights.keys[0]));
+	memset(dynamic_lights.baked, 0, (size_t)total * sizeof(dynamic_lights.baked[0]));
 	if (!unlit)
-		total = dynamic_lights_bounce(dynamic_lights.lights, total); /* (dynamic_lights_bounce.c) */
-	halo_dynamic_lights_set(dynamic_lights.lights, (int)total, camera, right_axis, up_axis,
+		classic = dynamic_lights_bounce(dynamic_lights.lights, classic); /* (dynamic_lights_bounce.c) */
+	halo_dynamic_lights_set(dynamic_lights.lights, (int)classic, camera, right_axis, up_axis,
 		(unsigned int const (*)[4])dynamic_lights.cluster_masks);
 	memset(dynamic_lights.cluster_masks, 0, sizeof(dynamic_lights.cluster_masks));
 	memset(dynamic_lights.clusters_noted, 0, sizeof(dynamic_lights.clusters_noted));
 	/* (each submit notes its own again; one not noted is omni) */
-	for (light_index = 0; light_index < count; light_index++)
+	for (light_index = 0; light_index < game_count; light_index++)
 	{
 		dynamic_lights.flags[light_index] = 0;
 		dynamic_lights.cone_scale[light_index] = 0.0f;
@@ -1131,8 +1281,9 @@ void dynamic_lights_submit(
 		dynamic_lights.brightness[light_index] = 0.0f;
 		dynamic_lights.owners[light_index] = 0;
 		dynamic_lights.objects[light_index] = NONE;
-		dynamic_lights.tick_position[light_index] = rasterizer_lights.lights[light_index].position;
+		dynamic_lights.tick_position[light_index] = dynamic_lights_drawn_parameters(light_index)->position;
 	}
+	dynamic_lights.beyond_count = 0;
 }
 
 /* ---------- which lights are drawn */

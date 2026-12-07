@@ -113,7 +113,8 @@ struct lt_input_lamp
 struct lt_inputs
 {
 	unsigned int version, bytes;
-	/* the frame's lights: count, and the first game_count the rasterizer's;
+	/* the frame's lights: count, and the first game_count the game's (the
+	rasterizer's window's, then those past it: dynamic_lights_beyond);
 	the window */
 	int light_count, game_count, window;
 	/* the sky (the one the most BSP clusters name): there, its index, lit

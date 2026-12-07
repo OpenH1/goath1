@@ -909,6 +909,10 @@ static void lt_gather_one(struct lt_input_light *out, struct halo_dynamic_light 
 	out->still = lt_light_still(source, key, drawn ? (void const *)drawn->definition : NULL);
 }
 
+/* (dynamic_lights.c) a light's parameters as drawn: the window's or one past
+it; NULL none */
+struct rasterizer_light_submit_parameters const *dynamic_lights_drawn_parameters(long index);
+
 /* the lights' part: each light as drawn and what its rasterizer light, its
 tag, its datum, the gel pass and its object say of it */
 static void lt_gather_lights(struct lt_inputs *in, struct lt_input_light *out_lights,
@@ -928,7 +932,7 @@ static void lt_gather_lights(struct lt_inputs *in, struct lt_input_light *out_li
 	for (index = 0; index < count; index++)
 	{
 		lt_gather_one(&out_lights[index], &lights[index], keys[index], objects[index], owners[index], baked[index],
-			index < rasterizer_lights.light_count ? &rasterizer_lights.lights[index] : NULL);
+			dynamic_lights_drawn_parameters(index));
 	}
 	lt_gather_visible(out_lights, count);
 }
@@ -2006,7 +2010,7 @@ not each frame); none past its own sphere, no light.
 
 No budget: every glow that lights is sent, and lane D's grid samples them
 as it does every light (none is left out by a count; the table holds
-LT_GLOWS_KEPT, the light list XGPU_STREAM_LT_LIGHTS_MAXIMUM). An effect
+the table grows to as many as glow, and the light list's room with it). An effect
 is known by the parts it made (lt_effect_made): an explosion's effect ends
 in the tick it makes its parts, which glow on, so its light is theirs, at
 the place it made them. A
@@ -2019,7 +2023,10 @@ does not light its far side.
 
 HALO_LT_GLOWS=0 sends none; HALO_LT_GLOWS_LOG=1 logs each second the
 lights sent and the strongest. Render-only: nothing the game reads. */
-#define LT_GLOWS_KEPT 512
+/* (the table's room to start: it doubles as more glow at once; a glow
+fading on past its effect's end holds its slot, so no count of effects or
+contrails bounds it) */
+#define LT_GLOWS_FIRST 512
 #define LT_GLOW_PIECES 4
 #define LT_GLOW_PIECE 8.0f
 #define LT_GLOW_EMISSION 48.0f
@@ -2056,7 +2063,14 @@ struct lt_glow
 
 static struct
 {
-	struct lt_glow glows[LT_GLOWS_KEPT];
+	/* the glows (top of them used, capacity room), the free slots below
+	top, and the slots by handle and kind (hash_size of them, a power of
+	two, -1 none: lt_glow_slot) */
+	struct lt_glow *glows;
+	int top, capacity;
+	int *free_slots, free_count;
+	int *hash, hash_size;
+	int *chosen;
 	double seconds, said;
 	int started, sent, strongest_kind;
 	float strongest;
@@ -2077,29 +2091,114 @@ static float lt_glow_luminance(float const power[3])
 	return 0.2126f * power[0] + 0.7152f * power[1] + 0.0722f * power[2];
 }
 
-/* the slot of (handle, kind), made where make and there is room: NULL none */
-static struct lt_glow *lt_glow_slot(long handle, unsigned int kind, boolean make)
+static unsigned int lt_glow_hash(long handle, unsigned int kind)
 {
-	struct lt_glow *free_slot = NULL;
+	return ((unsigned int)handle * 0x9e3779b1u) ^ (kind * 0x85ebca77u);
+}
+
+static void lt_glow_hash_put(int index)
+{
+	unsigned int mask = (unsigned int)lt_glows.hash_size - 1u;
+	unsigned int at = lt_glow_hash(lt_glows.glows[index].handle, lt_glows.glows[index].kind) & mask;
+
+	while (lt_glows.hash[at] >= 0)
+		at = (at + 1u) & mask;
+	lt_glows.hash[at] = index;
+}
+
+/* the slots by handle and kind made again from the glows, and the free
+slots: a slot freed since (its glow gone) is no longer found. Each moment
+of the clock, before the glows are summed */
+static void lt_glows_index(void)
+{
 	int index;
 
-	for (index = 0; index < LT_GLOWS_KEPT; index++)
+	for (index = 0; index < lt_glows.hash_size; index++)
+		lt_glows.hash[index] = -1;
+	lt_glows.free_count = 0;
+	for (index = lt_glows.top - 1; index >= 0; index--)
 	{
-		struct lt_glow *glow = &lt_glows.glows[index];
+		if (lt_glows.glows[index].handle == NONE)
+			lt_glows.free_slots[lt_glows.free_count++] = index;
+		else
+			lt_glow_hash_put(index);
+	}
+}
+
+/* room for capacity glows (and the hash twice that): FALSE where memory
+is out */
+static boolean lt_glows_room(int capacity)
+{
+	struct lt_glow *glows;
+	int *free_slots, *hash, *chosen, index;
+
+	if (capacity <= lt_glows.capacity)
+		return TRUE;
+	glows = realloc(lt_glows.glows, (size_t)capacity * sizeof(*glows));
+	if (glows)
+		lt_glows.glows = glows;
+	free_slots = realloc(lt_glows.free_slots, (size_t)capacity * sizeof(*free_slots));
+	if (free_slots)
+		lt_glows.free_slots = free_slots;
+	chosen = realloc(lt_glows.chosen, (size_t)capacity * sizeof(*chosen));
+	if (chosen)
+		lt_glows.chosen = chosen;
+	hash = realloc(lt_glows.hash, (size_t)capacity * 2u * sizeof(*hash));
+	if (hash)
+		lt_glows.hash = hash;
+	if (!glows || !free_slots || !chosen || !hash)
+		return FALSE;
+	for (index = lt_glows.capacity; index < capacity; index++)
+		lt_glows.glows[index].handle = NONE;
+	lt_glows.capacity = capacity;
+	lt_glows.hash_size = capacity * 2;
+	lt_glows_index();
+	return TRUE;
+}
+
+/* the slot of (handle, kind), made where make (the table grows: none is
+refused for room): NULL none */
+static struct lt_glow *lt_glow_slot(long handle, unsigned int kind, boolean make)
+{
+	struct lt_glow *free_slot;
+	unsigned int mask, at;
+	int index;
+
+	if (!lt_glows.hash_size && !lt_glows_room(LT_GLOWS_FIRST))
+		return NULL;
+	mask = (unsigned int)lt_glows.hash_size - 1u;
+	for (at = lt_glow_hash(handle, kind) & mask; lt_glows.hash[at] >= 0; at = (at + 1u) & mask)
+	{
+		struct lt_glow *glow = &lt_glows.glows[lt_glows.hash[at]];
 
 		if (glow->handle == handle && glow->kind == kind)
 			return glow;
-		if (glow->handle == NONE && !free_slot)
-			free_slot = glow;
 	}
-	if (!make || !free_slot)
+	if (!make)
 		return NULL;
+	if (lt_glows.free_count > 0)
+		index = lt_glows.free_slots[--lt_glows.free_count];
+	else
+	{
+		if (lt_glows.top == lt_glows.capacity && !lt_glows_room(lt_glows.capacity * 2))
+			return NULL;
+		index = lt_glows.top++;
+	}
+	free_slot = &lt_glows.glows[index];
 	memset(free_slot, 0, sizeof(*free_slot));
 	free_slot->handle = handle;
 	free_slot->kind = kind;
 	free_slot->object = 0xffffffffu;
 	free_slot->definition = NONE;
+	lt_glow_hash_put(index);
 	return free_slot;
+}
+
+static int lt_long_order(void const *a, void const *b)
+{
+	long x = *(long const *)a, y = *(long const *)b;
+
+	return x < y ? -1 : x > y;
 }
 
 /* an effect's slot for a sprite of it: its own, else made where the effect
@@ -2109,13 +2208,12 @@ static struct lt_glow *lt_glow_effect(long effect)
 {
 	struct lt_glow *glow;
 	long absolute = DATUM_INDEX_TO_ABSOLUTE_INDEX(effect);
-	int index;
 
 	if (effect == NONE || absolute >= HALO_PORT_MAXIMUM_EFFECTS)
 		return NULL;
-	for (index = 0; index < lt_glows.lit_count; index++)
-		if (lt_glows.lit[index] == effect)
-			return NULL;
+	if (lt_glows.lit_count && bsearch(&effect, lt_glows.lit, (size_t)lt_glows.lit_count, sizeof(lt_glows.lit[0]),
+		lt_long_order))
+		return NULL;
 	if ((glow = lt_glow_slot(effect, 0, FALSE)) != NULL)
 		return glow;
 	if (lt_effects.made[absolute].handle != effect || !lt_effects.made[absolute].one_time ||
@@ -2340,7 +2438,7 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 	static int on = -1, log = -1;
 	double seconds = ((double)game_time_get() + (double)game_time_get_tick_fraction()) / (double)TICKS_PER_SECOND;
 	float dt = 0.0f, a;
-	int index, k, taken[2] = { 0, 0 }, chosen[LT_GLOWS_KEPT], chosen_count = 0;
+	int index, k, taken[2] = { 0, 0 }, *chosen, chosen_count = 0;
 	unsigned int sky = lt_lights_real_sky() ? XGPU_LT_LIGHT_REAL_SKY : 0u;
 
 	if (on < 0)
@@ -2348,13 +2446,13 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 		on = lt_switch("HALO_LT_GLOWS") != 0;
 		log = lt_switch("HALO_LT_GLOWS_LOG") > 0;
 	}
-	if (!on)
+	if (!on || !lt_glows_room(LT_GLOWS_FIRST))
 		return count;
 	/* (a new map, a jump back or far ahead of the clock: none kept) */
 	if (!lt_glows.started || seconds < lt_glows.seconds || seconds - lt_glows.seconds > 1.0)
 	{
-		for (index = 0; index < LT_GLOWS_KEPT; index++)
-			lt_glows.glows[index].handle = NONE;
+		lt_glows.top = 0;
+		lt_glows_index();
 		lt_glows.started = TRUE;
 		lt_glows.seconds = lt_glows.said = seconds;
 	}
@@ -2373,7 +2471,9 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 			if (effect != NONE)
 				lt_glows.lit[lt_glows.lit_count++] = effect;
 		}
-		for (index = 0; index < LT_GLOWS_KEPT; index++)
+		qsort(lt_glows.lit, (size_t)lt_glows.lit_count, sizeof(lt_glows.lit[0]), lt_long_order);
+		lt_glows_index();
+		for (index = 0; index < lt_glows.top; index++)
 		{
 			struct lt_glow *glow = &lt_glows.glows[index];
 
@@ -2385,7 +2485,7 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 		lt_glows_effects();
 		lt_glows_contrails();
 		a = 1.0f - expf(-dt / LT_GLOW_SMOOTH);
-		for (index = 0; index < LT_GLOWS_KEPT; index++)
+		for (index = 0; index < lt_glows.top; index++)
 		{
 			struct lt_glow *glow = &lt_glows.glows[index];
 			real radius = glow->now_radius;
@@ -2421,7 +2521,8 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 	/* (every one that lights: lane D's grid samples them as it does every
 	light, none left out by a count; a projectile's trail only past a
 	beam's light a world unit) */
-	for (index = 0; index < LT_GLOWS_KEPT; index++)
+	chosen = lt_glows.chosen;
+	for (index = 0; index < lt_glows.top; index++)
 	{
 		struct lt_glow const *glow = &lt_glows.glows[index];
 		float p = glow->handle == NONE ? 0.0f : lt_glow_luminance(glow->power);
@@ -2468,7 +2569,7 @@ static int lt_glows_append(struct xgpu_stream_lt_light *records, int count, int 
 	{
 		int kept = 0;
 
-		for (index = 0; index < LT_GLOWS_KEPT; index++)
+		for (index = 0; index < lt_glows.top; index++)
 			kept += lt_glows.glows[index].handle != NONE;
 		platform_log("lt lights: glows: %d kept (%d effects, %d one-time, %d with lights of their own), %d effects and %d contrail pieces sent "
 			"now, %d this second; the strongest %.3g (%s)", kept, lt_glows.effect_count, lt_glows.alive_count, lt_glows.lit_count, taken[0], taken[1],
