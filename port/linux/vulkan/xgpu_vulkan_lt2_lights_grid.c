@@ -28,6 +28,7 @@ Classified:
 #include "xgpu_vulkan_lt2_lights_grid.h"
 #include "lt/scene_records.glsl"
 #include "../game/lt_sky_fill.h"
+#include "../game/lt_light_colour.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -294,7 +295,7 @@ static float lt2_classic_scale(const struct xgpu_stream_lt_light *light)
 /* a point, spot or panel record's texels (gel: its gel cube's entry plus 1,
 0 none; cookie_width: the flashlight's cookie's half width, the dynamic
 lights' cells', 0 none); as lt_table's row */
-static void lt2_from_record(const struct xgpu_stream_lt_light *light, int gel, float cookie_width, uint32_t extra,
+static void lt2_from_record(const struct xgpu_stream_lt_light *light, int gel, float cookie_width, int path_traced, uint32_t extra,
 	float t[8][4])
 {
 	int shape = light->kind == XGPU_LT_LIGHT_SPOT ? LT2_SHAPE_SPOT : light->kind == XGPU_LT_LIGHT_PANEL ?
@@ -320,6 +321,13 @@ static void lt2_from_record(const struct xgpu_stream_lt_light *light, int gel, f
 	memset(t, 0, sizeof(float) * 8 * 4);
 	lt2_set(t[0], light->emitter[0], light->emitter[1], light->emitter[2], light->range > 0.0f ? light->range : 0.0f);
 	lt2_set(t[1], light->power[0], light->power[1], light->power[2], shape == LT2_SHAPE_SPOT ? light->cone_outer : -1.0f);
+	if (path_traced && (light->flags & XGPU_LT_LIGHT_FIXTURE_PLACEMENT))
+	{
+		float r = light->fixture_power_r, g = light->fixture_power_g, b = light->fixture_power_b;
+
+		lt2_set(t[1], r * light->power_scale, g * light->power_scale, b * light->power_scale, t[1][3]);
+		t[0][3] = lt_fixture_reach(fmaxf(r, fmaxf(g, b)));
+	}
 	lt2_set(t[2], light->forward[0], light->forward[1], light->forward[2], (float)shape);
 	lt2_set(t[3], light->emitter_radius, gel_code, gel_width, shape == LT2_SHAPE_SPOT ? light->cone_inner : -1.0f);
 	lt2_set(t[4], light->up[0], light->up[1], light->up[2], lt2_bits_float(lt2_flags(light) | extra));
@@ -884,7 +892,7 @@ static void lt2_still_add(struct lt2_lights *lights, const struct lt2_lights_inp
 			lights->still_waiting++;
 		return;
 	}
-	lt2_from_record(light, gel, input->cookie_width, LT2_LIGHT_STILL, t);
+	lt2_from_record(light, gel, input->cookie_width, input->path_traced, LT2_LIGHT_STILL, t);
 	memcpy(lights->rows[LT2_LIGHT_ROW_STILL + lights->still_count], t, sizeof(t));
 	memcpy(lights->still_ids[lights->still_count], light->id, sizeof(light->id));
 	lights->still_count++;
@@ -1146,7 +1154,7 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 				gel = 0;
 			if (gel < 0)
 				continue;
-			lt2_from_record(r, gel, input->cookie_width,
+			lt2_from_record(r, gel, input->cookie_width, input->path_traced,
 				lt2_lightmap_fixture(r) && lt2_still_find(lights, r->id) >= 0 ? LT2_LIGHT_STILL_COPY : 0u, light->t);
 			light->identified = !(r->flags & XGPU_LT_LIGHT_UNSTABLE_ID);
 			memcpy(light->id, r->id, sizeof(light->id));
@@ -1166,7 +1174,7 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 						continue;
 					light->slot = -1;
 					light = &out[++count];
-					lt2_from_record(c, gel, input->cookie_width, 0u, light->t);
+					lt2_from_record(c, gel, input->cookie_width, input->path_traced, 0u, light->t);
 					light->identified = !(c->flags & XGPU_LT_LIGHT_UNSTABLE_ID);
 					memcpy(light->id, c->id, sizeof(light->id));
 				}
@@ -1582,7 +1590,7 @@ static int lt2_list_only(const struct lt2_lights_input *input, struct lt2_frame_
 
 		if ((r->id[1] >> 24) != XGPU_LT_LIGHT_SOURCE_EFFECT || r->kind != XGPU_LT_LIGHT_POINT)
 			continue;
-		lt2_from_record(r, 0, 0.0f, 0u, out[count].t);
+		lt2_from_record(r, 0, 0.0f, input->path_traced, 0u, out[count].t);
 		out[count].identified = 1;
 		memcpy(out[count].id, r->id, sizeof(out[count].id));
 		out[count].slot = -1;
@@ -1684,6 +1692,13 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 	lights->light_rows[0] = lights->rows_capacity;
 	lights->light_rows[1] = 0;
 
+	if (lights->path_traced != input->path_traced)
+	{
+		lt2_lights_forget(lights);
+		lights->list_seen = 0;
+		lights->still_set_version = -1;
+		lights->path_traced = input->path_traced;
+	}
 	/* (the suns; the still set once a list) */
 	lt2_suns(lights, input);
 	if (input->list && (!lights->list_seen || input->list_frame != lights->list_frame))

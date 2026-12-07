@@ -679,6 +679,7 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 			lt2d.glow_count = 0;
 	}
 	memset(&input, 0, sizeof(input));
+	input.path_traced = xgpu_vulkan_pt_on();
 	input.effect_glows_off = lt2d.effect_glows_off;
 	input.copies = lt2d.copies;
 	input.list = window >= 0 ? xgpu_vulkan_lt_lights(window, &input.listed, &input.list_frame) : NULL;

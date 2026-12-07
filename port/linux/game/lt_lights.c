@@ -70,6 +70,7 @@ against the truth export's lights.json at the same tick.
 #include "rasterizer/rasterizer_environment.h"
 #include "interface/first_person_weapons.h"
 #include "scenario/scenario.h"
+#include "devices/device_light_fixtures.h"
 #include "scenario/scenario_definitions.h"
 #include "structures/structures.h"
 #include "structures/structure_bsp_definitions.h"
@@ -1016,6 +1017,19 @@ static void lt_gather_one(struct lt_input_light *out, struct halo_dynamic_light 
 	{
 		struct object_datum const *object = (struct object_datum const *)object_try_and_get(carrier);
 
+		/* A datumless baked attachment on a placed light fixture. light_fixture_place
+		copies the scenario-instance radiosity into its datum. Ordinary scenery,
+		vehicles, dynamic lights and objects spawned without a placement keep their tag. */
+		if (source == XGPU_LT_LIGHT_SOURCE_FIXTURE && ((key >> 40) & 0xffffu) && object &&
+			object->object.type == _object_type_light_fixture)
+		{
+			struct _light_fixture_datum const *fixture = &((struct light_fixture_datum const *)object)->light_fixture;
+
+			out->fixture.color[0] = fixture->color.red;
+			out->fixture.color[1] = fixture->color.green;
+			out->fixture.color[2] = fixture->color.blue;
+			out->fixture.intensity = fixture->intensity;
+		}
 		out->carrier_exists = object != NULL;
 		out->carrier_projectile = object && object->object.type == _object_type_projectile;
 		out->carrier_vehicle = object && object->object.type == _object_type_vehicle;
@@ -1331,7 +1345,8 @@ static void lt_dump_vector(FILE *file, char const *name, float const *v)
 static void lt_dump(int count, int window)
 {
 	static char const *const kinds[] = { "point", "spot", "panel", "directional" };
-	static char const *const sources[] = { "frame", "own", "own", "own", "game", "copy", "sun", "frame" };
+	static char const *const sources[] = { "frame", "own", "own", "own", "game", "copy", "sun", "frame",
+		"emitter", "fixture", "still_set", "effect" };
 	int index;
 
 	if (!lt.dump_path[0])
@@ -1352,9 +1367,12 @@ static void lt_dump(int count, int window)
 	{
 		struct xgpu_stream_lt_light const *light = &lt.lights[index];
 		char const *tag = light->gel_tag != -1 ? tag_get_name(light->gel_tag) : NULL;
+		unsigned int source = light->id[1] >> 24;
+		int placed = (light->flags & XGPU_LT_LIGHT_FIXTURE_PLACEMENT) != 0;
 
 		fprintf(lt.dump, "%s{\"id\":\"%08x%08x\",\"source\":\"%s\",\"kind\":\"%s\",\"flags\":%u,\"object\":%d,"
-			"\"owner\":%u", index ? "," : "", light->id[1], light->id[0], sources[(light->id[1] >> 24) & 7],
+			"\"owner\":%u", index ? "," : "", light->id[1], light->id[0],
+			source < sizeof(sources) / sizeof(sources[0]) ? sources[source] : "?",
 			light->kind < 4 ? kinds[light->kind] : "?", light->flags, (int)light->object, light->owner);
 		lt_dump_vector(lt.dump, "position", light->position);
 		lt_dump_vector(lt.dump, "emitter", light->emitter);
@@ -1363,10 +1381,22 @@ static void lt_dump(int count, int window)
 		lt_dump_vector(lt.dump, "left", light->left);
 		lt_dump_vector(lt.dump, "color", light->color);
 		lt_dump_vector(lt.dump, "power", light->power);
+		if (placed)
+		{
+			float raw[3] = { light->fixture_power_r, light->fixture_power_g, light->fixture_power_b };
+			float power[3];
+			int k;
+
+			for (k = 0; k < 3; k++)
+				power[k] = raw[k] * light->power_scale;
+			lt_dump_vector(lt.dump, "placement_power", power);
+			fprintf(lt.dump, ",\"placement_range\":%.6g", (double)lt_fixture_reach(MAX(raw[0], MAX(raw[1], raw[2]))));
+		}
 		fprintf(lt.dump, ",\"power_scale\":%.6g,\"emitter_radius\":%.6g,\"radius\":%.6g,\"cone_cosines\":[%.6g,%.6g],"
 			"\"angular_diameter\":%.6g,\"spot_specular_radius\":%.6g,\"gel_slot\":%d,\"gel_tag\":%d,\"gel\":\"",
 			(double)light->power_scale, (double)light->emitter_radius, (double)light->range, (double)light->cone_inner,
-			(double)light->cone_outer, (double)light->angular_diameter, (double)light->spot_specular_radius,
+			(double)light->cone_outer, placed ? 0.0 : (double)light->angular_diameter,
+			placed ? 0.0 : (double)light->spot_specular_radius,
 			light->gel_slot, light->gel_tag);
 		for (; tag && *tag; tag++)
 			fprintf(lt.dump, *tag == '\\' || *tag == '"' ? "\\%c" : "%c", *tag);

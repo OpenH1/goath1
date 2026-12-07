@@ -229,6 +229,7 @@ struct lt2_lights_input
 	objects' glows no pixel can show are left out: lt2_lamps) */
 	float view[3][3];
 	int view_on;
+	int path_traced; /* use a fixture's scenario placement power where present */
 	/* the effects' and contrails' glows (XGPU_LT_LIGHT_SOURCE_EFFECT records)
 	left out (HALO_LT2_EFFECT_GLOWS=0: checking) */
 	int effect_glows_off;
@@ -306,7 +307,7 @@ struct lt2_lights
 	uint32_t stamps[LT2_GRID_ROWS * LT2_GRID_X];
 	int origin[3], origin_set;
 	uint32_t serial, list_frame;
-	int list_seen;
+	int list_seen, path_traced;
 	/* the BSP's still set's number the still set was last made from */
 	int still_set_version;
 	/* the last list's still lights not in the set yet for want of their gel

@@ -29,6 +29,13 @@ and water still use the existing renderer. The sky lighting uses the authored am
 The static source table still uses lt2's map preparation. Levels can require work to recover the sources that
 produced the original baked lighting.
 
+The Silent Cartographer's south gate illustrates this. The two lamps flanking its center door share a generic
+white light tag with intensity 0.1. Their scenario placements give them a warm color and intensity 0.5. The
+guest records both the tag power and the available placement power. PT uses the placement for nongelled point
+and spot fixtures when positive color and intensity are present. A fresh recording carries these fields. Older
+recordings and empty placements use the tag power. The light dump exposes `placement_power` and `placement_range`
+alongside the tag values.
+
 | Launch option | Effect |
 | --- | --- |
 | `HALO_PT_SPP` | Independent paths per lighting pixel and frame, 1 through 16, default 1. |

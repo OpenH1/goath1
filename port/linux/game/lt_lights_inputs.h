@@ -81,7 +81,13 @@ struct lt_input_light
 	its light is shared among (lt_lights_build.c); lamp_count 0 none, its
 	light from where the game puts it */
 	unsigned int lamp_count;
-	float lamps[LT_HEADLIGHT_LAMPS_MOST][3];
+	union
+	{
+		float lamps[LT_HEADLIGHT_LAMPS_MOST][3];
+		/* A fixture cannot be a vehicle headlight. Its placement occupies these
+		previously zero words. A version 8 recording without it still reads as zero. */
+		struct { float color[3], intensity; } fixture;
+	};
 	/* the radius of what is seen to glow where it is (world units; 0
 	nothing seen: a point): a projectile's, its object's bounding sphere;
 	an effect's light (the game's from the effect's light part, an own

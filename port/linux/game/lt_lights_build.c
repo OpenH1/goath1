@@ -612,6 +612,26 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 		lt_light_colour_drawn(light->color, out->power);
 		for (channel = 0; channel < 3; channel++)
 			out->power[channel] *= out->power_scale;
+		/* Use the same radiosity units as the source light tag. B30 has coloured
+		placements on a shared white lamp. A50 and C10 leave these fields zero. */
+		if (source == XGPU_LT_LIGHT_SOURCE_FIXTURE && (out->kind == XGPU_LT_LIGHT_POINT ||
+			out->kind == XGPU_LT_LIGHT_SPOT) && !(out->flags & XGPU_LT_LIGHT_GEL) &&
+			light->fixture.intensity > 0.0f && light->fixture.intensity < 1.0e6f)
+		{
+			float const *colour = light->fixture.color;
+
+			if (colour[0] >= 0.0f && colour[0] <= 1.0f && colour[1] >= 0.0f && colour[1] <= 1.0f &&
+				colour[2] >= 0.0f && colour[2] <= 1.0f && lt_light_luminance(colour) > 0.0f)
+			{
+				float linear[3], scale = light->fixture.intensity * LT_TOOL_K;
+
+				lt_light_colour_tool(colour, linear);
+				out->flags |= XGPU_LT_LIGHT_FIXTURE_PLACEMENT;
+				out->fixture_power_r = linear[0] * scale;
+				out->fixture_power_g = linear[1] * scale;
+				out->fixture_power_b = linear[2] * scale;
+			}
+		}
 		/* (a level lit live, every record says so (xgpu_stream.h's
 		XGPU_LT_LIGHT_REAL_SKY): the backend drops the lightmap by it, a level
 		with no sky lights too) */

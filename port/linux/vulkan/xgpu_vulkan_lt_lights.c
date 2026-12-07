@@ -302,6 +302,12 @@ static void lt_demote(const uint32_t id[2])
 how much it emits, and where and how it is aimed) */
 static int lt_power_differs(const struct xgpu_stream_lt_light *a, const struct xgpu_stream_lt_light *b)
 {
+	if ((a->flags ^ b->flags) & XGPU_LT_LIGHT_FIXTURE_PLACEMENT)
+		return 1;
+	if ((a->flags & XGPU_LT_LIGHT_FIXTURE_PLACEMENT) && (a->fixture_power_g != b->fixture_power_g ||
+		a->fixture_power_b != b->fixture_power_b))
+		return 1;
+	/* angular_diameter holds fixture_power_r on a placement record. */
 	return memcmp(a->power, b->power, sizeof(a->power)) || memcmp(a->color, b->color, sizeof(a->color)) ||
 		a->power_scale != b->power_scale || a->angular_diameter != b->angular_diameter || a->kind != b->kind ||
 		a->gel_slot != b->gel_slot || a->gel_tag != b->gel_tag;
@@ -313,7 +319,8 @@ static int lt_place_differs(const struct xgpu_stream_lt_light *a, const struct x
 		memcmp(a->up, b->up, sizeof(a->up)) || memcmp(a->left, b->left, sizeof(a->left)) ||
 		memcmp(a->emitter, b->emitter, sizeof(a->emitter)) || a->emitter_radius != b->emitter_radius ||
 		a->range != b->range || a->cone_inner != b->cone_inner || a->cone_outer != b->cone_outer ||
-		a->gel_width != b->gel_width;
+		((a->flags & XGPU_LT_LIGHT_FIXTURE_PLACEMENT) ? 0.0f : a->gel_width) !=
+		((b->flags & XGPU_LT_LIGHT_FIXTURE_PLACEMENT) ? 0.0f : b->gel_width);
 }
 
 /* a window's new list (its kept lights, count) against the last (last_count

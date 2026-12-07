@@ -1946,6 +1946,9 @@ enum
 	LT2_HEADLIGHT_GAIN). Added without raising the version: a stream before
 	it has none, and plays as it did */
 	XGPU_LT_LIGHT_HEADLIGHT = 1 << 21,
+	/* A nongelled fixture also carries its scenario placement's linear power. The
+	three fields are otherwise unused for these lights. The tag power stays in power[]. */
+	XGPU_LT_LIGHT_FIXTURE_PLACEMENT = 1 << 22,
 };
 enum
 {
@@ -1978,9 +1981,11 @@ struct xgpu_stream_lt_light
 	float up[3], cone_inner;
 	float left[3], cone_outer;
 	float emitter[3], power_scale;
-	float power[3], angular_diameter;
-	float color[3], gel_width;
-	float spot_specular_radius;
+	float power[3];
+	union { float angular_diameter, fixture_power_r; };
+	float color[3];
+	union { float gel_width, fixture_power_g; };
+	union { float spot_specular_radius, fixture_power_b; };
 };
 struct xgpu_stream_lt_lights
 {

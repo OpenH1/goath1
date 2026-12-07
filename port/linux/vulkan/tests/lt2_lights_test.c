@@ -12,6 +12,7 @@ forgetting.
 
 #include "../xgpu_vulkan_lt2_lights_grid.h"
 #include "../lt/scene_records.glsl"
+#include "../../game/lt_lights_inputs.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -159,6 +160,69 @@ static void check_reach(const char *what)
 	if (missing)
 		printf("%s: %d lights missing from their points' lists\n", what, missing);
 	CHECK(missing == 0);
+}
+
+/* The two lamps around b30's south-gate panel are instances of the same generic
+light. Exercise the guest's actual record builder and both Vulkan source tables. */
+static void gate_fixtures(void)
+{
+	struct lt_inputs game = { 0 };
+	struct lt_input_light placed[3] = { 0 };
+	struct lt2_lights_input input;
+	const float expected[3] = { 0.12238134f, 0.12654023f, 0.07406721f };
+	const float tag = 0.03183099f; /* 0.1 white / pi */
+	int i, channel, mode;
+
+	game.light_count = 3;
+	for (i = 0; i < 3; i++)
+	{
+		struct lt_input_light *p = &placed[i];
+		p->key[0] = 30u + (unsigned)i;
+		p->key[1] = ((unsigned)XGPU_LT_LIGHT_SOURCE_FIXTURE << 24) | (1u << 8);
+		p->position[0] = 13.1383f;
+		p->position[1] = i == 0 ? -22.8815f : i == 1 ? -21.0643f : -12.0f;
+		p->position[2] = 11.0f;
+		p->axis[0] = 1.0f;
+		p->radius = sqrtf(tag / 0.0005f);
+		p->color[0] = p->color[1] = p->color[2] = powf(tag, 1.0f / 2.2f);
+		if (i < 2)
+		{
+			p->fixture.color[0] = 196.0f / 255.0f;
+			p->fixture.color[1] = 199.0f / 255.0f;
+			p->fixture.color[2] = 156.0f / 255.0f;
+			p->fixture.intensity = 0.5f;
+		}
+	}
+	CHECK(lt_lights_build_list(&game, placed, list, 3) == 3);
+	lt2_lights_reset(&lights);
+	for (i = 0; i < 3; i++)
+	{
+		CHECK(((list[i].flags & XGPU_LT_LIGHT_FIXTURE_PLACEMENT) != 0) == (i < 2));
+		for (channel = 0; channel < 3; channel++)
+			CHECK(fabsf(list[i].power[channel] - tag) < 1e-6f);
+		bits[i] = SCENE_LIGHT_NEW;
+		row_of(i, &list[i]);
+	}
+	input_make(&input, 3, 3, 1);
+	for (mode = 0; mode < 3; mode++)
+	{
+		input.path_traced = mode == 1;
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.still_count == 3 && lights.changing == 3);
+		for (i = 0; i < 3; i++)
+		{
+			int placed_power = input.path_traced && i < 2;
+			float reach = placed_power ? 15.9085f : placed[i].radius;
+			CHECK(fabsf(lights.rows[LT2_LIGHT_ROW_STILL + i][0][3] - reach) < 1e-4f);
+			for (channel = 0; channel < 3; channel++)
+			{
+				float value = placed_power ? expected[channel] : tag;
+				CHECK(fabsf(lights.rows[LT2_LIGHT_ROW_STILL + i][1][channel] - value) < 1e-6f);
+				CHECK(fabsf(lights.rows[lights.changing_row + i][1][channel] - value) < 1e-6f);
+			}
+		}
+	}
+	lt2_lights_free(&lights);
 }
 
 int main(void)
@@ -805,6 +869,7 @@ int main(void)
 		lt2_lights_free(&lights);
 	}
 
+	gate_fixtures();
 	if (failures)
 		printf("%d failures\n", failures);
 	else
