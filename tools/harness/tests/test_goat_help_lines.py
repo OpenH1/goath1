@@ -23,4 +23,4 @@ def test_five_lines():
 
 def test_negative_control():
     # (four lines, tip's before: the test must see it)
-    assert touch_lines(mutated(read(SCREEN), 'lines="8" touch-lines="5"', 'lines="8" touch-lines="4"')) != 5
+    assert touch_lines(mutated(read(SCREEN), 'touch-lines="5"', 'touch-lines="4"')) != 5
