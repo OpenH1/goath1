@@ -12,8 +12,8 @@
 // eye in front of it, S (the light grid's fog layout, the old light pass's indirect_grid, read at the pixel's place and view
 // distance as the transparents read the grid; with lt2, plus lane V's first sun along the lighting texels' own rays
 // where the grid's cells are too coarse for its shadow's edge, lt/lt2_volume_sun.comp, upsampled with the light):
-//   g' = T g(linear) + (1 - T) g(S / (1 - T)),  g(x) = x^(1 / 2.2)
-// (Halo's fog pass's blend, in its framebuffer's gamma, the medium's colour its light over its coverage: fogged)
+//   linear' = T linear + S
+// (in linear light, as light adds: fogged; not Halo's fog pass's lerp in its framebuffer's gamma, the Xbox's limit)
 // written as the window's colour in Halo's gamma (its framebuffer's 1 / 2.2: what the passes it replaces wrote, the
 // structure's lightmap, diffuse texture, dynamic lights, specular lightmap, reflection mask and reflection passes and
 // a model's one pass, which the backend then draws without colour: xgpu_vulkan_stream.c's compose; and the
@@ -24,7 +24,7 @@
 // and seen through Halo's fog screen where the eye is inside the planar fog (lt/fog.glsl's fog_screen_ramp: its
 // layers' noise N at the pixel, fog_screen_noise, as its draws had it the frame before; its depth ramp R at the
 // pixel's view distance; its in-scattered light S_R, the grid's fourth quarter's g, b, a, by N), in front of the fog:
-//   g'' = (1 - N R) g' + N R g(S_R / R)
+//   linear'' = (1 - N R) linear' + N R S_R / R
 // With lt2 (sizes.y 1) the light is read at the lighting's resolution, each half at the pixel's own surface
 // (lt/lt2_light_read.glsl's lt2_light_both, the upsample at one pixel): there is no light image at the output's.
 // The level's decals (deferred: xgpu_vulkan_stream.c's decal_draw) are drawn into the material pass's targets by their
@@ -165,24 +165,27 @@ vec3 fog_medium(vec3 scattered, float coverage)
 }
 
 // the pixel seen through the fog, in Halo's gamma (linear: its light; air: lt2's sun in the fog at the pixel,
-// lt2_light_both's). Blended as Halo's fog pass blends, in its framebuffer's gamma: the point's colour by T, the
-// medium's own colour (fog_medium) by its coverage 1 - T, as the transparents are. Blended in linear light instead,
-// a fog of coverage f over a dark surface showed f^(1 / 2.2) of its colour where Halo shows f (a tenth's coverage 35%,
-// a quarter's 53%): every fog thicker and more opaque than Halo's, most where what is behind it is dark (c10's night
-// swamp, interiors), its colour reaching full a slice of view distance nearer
+// lt2_light_both's). Composited in linear light, as light adds: the point's light by T plus the light the medium
+// scatters toward the eye, S. Halo's fog pass lerps in its framebuffer's gamma instead (an era's limit, as its
+// passes added there); with that lerp (#1860) a fog of coverage f over a surface showed f of the fog's colour in
+// gamma, which over a surface darker than the medium is less than the medium's light makes it: Blood Gulch's
+// aerial haze over its cliffs was gone (the 2026-12-06 playtest's 17.06.11). How bright the medium is where it
+// stands in shadow is its lighting's (lane V), and a level whose mist the eye stands in under cover is given its
+// share of Classic's flat brightness in port/linux/game/lt_fog_levels.c
 vec3 fogged(ivec2 pixel, uvec4 words, vec3 linear, vec3 air)
 {
-    vec3 seen = pow(max(linear, vec3(0.0)), vec3(1.0 / 2.2));
+    vec3 seen = max(linear, vec3(0.0));
+    vec3 gamma = vec3(1.0 / 2.2);
     // (no grid this frame, the stand-in: the indirect light off, which draws no grid)
     if (textureSize(lt_grid, 0).x < 3 * GRID_WIDTH)
-        return seen;
+        return pow(seen, gamma);
     int last = GRID_HEIGHT * GRID_DEPTH;
     Fog fog = Fog(texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL, last), 0), texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 1,
         last), 0), texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 2, last), 0));
     vec4 screen_ramp = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 4, last), 0);
     bool screened = screen_ramp.z > 0.0 && pass.fog_screen_count.x > 0.5;
     if (!fog_present(fog) && !screened)
-        return seen;
+        return pow(seen, gamma);
     vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
     float t = (words.w & 0xFFFFu) == RECEIVER_FIRST_PERSON && pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
@@ -207,15 +210,16 @@ vec3 fogged(ivec2 pixel, uvec4 words, vec3 linear, vec3 air)
         // cells do not agree on it, the difference from their blend: lt/lt2_volume_sun.comp, lt2_light_both's air)
         if (pass.sizes.y == 1 && (lt2_read_parameters().flags & LT2_READ_AIR) != 0u)
             scattered = max(scattered + air, vec3(0.0));
-        seen = transmittance * seen + (1.0 - transmittance) * fog_medium(scattered, 1.0 - transmittance);
+        seen = transmittance * seen + max(scattered, vec3(0.0));
     }
     if (!screened)
-        return seen;
-    // (the fog screen over it, as Halo draws it over the fogged picture: its coverage N R, its light N S_R)
-    // (its colour, as the fog's, the cells' light over the cells' own share, lane V's in the quarter's r)
+        return pow(seen, gamma);
+    // (the fog screen over it, as Halo draws it over the fogged picture: its coverage N R, its light N R times its
+    // colour, as the fog's: the cells' light over the cells' own share, lane V's in the quarter's r)
     float noise = fog_screen_noise(screen, size), ramp = fog_screen_ramp(screen_ramp, z);
     vec4 screen_cells = fog_cells(z, 3);
-    return (1.0 - noise * ramp) * seen + noise * ramp * fog_medium(screen_cells.gba, screen_cells.r);
+    return pow((1.0 - noise * ramp) * seen + noise * ramp * max(screen_cells.gba, vec3(0.0)) /
+        max(screen_cells.r, 1.0e-6), gamma);
 }
 
 // a pixel the compose does not light (no surface of the material pass's) as (its colour by its coverage, its

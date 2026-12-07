@@ -267,19 +267,25 @@ void main()
         }
         e0 += still;
     }
-    // (the changing lights, unshadowed, from each one's middle)
+    // (the changing lights, unshadowed, from each one's middle; the view's flashlight from where the game projects it,
+    // its gel's origin behind the eye (lt2_light_centre's, as at the weapon in hand's pixels): its cone is that
+    // projector's, and from its lamp on the barrel the air beside the lamp, inside that wide cone a hand's breadth from
+    // the lamp, took its 1 / d^2 there, hundreds of times the light a pace ahead. Every ray from the eye passed by it:
+    // in c10's swamp the mist within two units of the gun lit into an opaque white-lavender wall over half the view,
+    // the ground behind it gone. From the projector the light along any ray from the eye is at most what it is at the
+    // eye, and a pace ahead, where the beam lights the ground, the same)
     uvec2 range = lt2_lights_at(p);
     for (uint i = range.x; i < range.x + min(range.y, AIR_LIGHTS); i++)
     {
         uint light_row = lt2_light_row(i);
         Lt2Light l = lt2_light_record(light_row);
         Lt2LightMore m = lt2_light_more(light_row);
-        vec3 to = l.position.xyz - p;
+        vec3 from = lt2_light_centre(l, m, true), to = from - p;
         float d2 = dot(to, to);
         if (!(d2 > 1.0e-8))
             continue;
         vec3 d = to * inversesqrt(d2);
-        vec3 power = lt2_light_unshadowed(l, m, l.position.xyz, p, d, d);
+        vec3 power = lt2_light_unshadowed(l, m, from, p, d, d);
         air_add(e0, e1, power, d);
         lamps += 0.25 * lt2_luminance(max(power, vec3(0.0)));
     }
