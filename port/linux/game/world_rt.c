@@ -95,7 +95,7 @@ enum
 	/* the ray-traced glass's fragments: the most at once, and the pieces a
 	pane breaks into (world_rt_fragments_add) */
 	WORLD_RT_FRAGMENTS = 1024,
-	WORLD_RT_PANE_FRAGMENTS = 40,
+	WORLD_RT_PANE_FRAGMENTS = 96,
 	/* an object that casts no shadow and is of the sky's size (its bounding
 	sphere's radius past this: b30's ring overhead), whose glows light
 	nothing (world_rt_frame) */
@@ -1350,6 +1350,7 @@ drawn where the panes are traced (world_rt_particle_traced) */
 #define WORLD_RT_FRAGMENT_REST 8.0f
 #define WORLD_RT_FRAGMENT_FALL 3.0f
 #define WORLD_RT_FRAGMENT_REACH 40.0f
+#define WORLD_RT_FRAGMENT_AREA 0.05f
 
 struct world_rt_fragment
 {
@@ -1528,7 +1529,9 @@ static void world_rt_fragments_break(short bsp_index, short pane, double now)
 				largest = at;
 			}
 		}
-		if (!(most > 1.0e-6f))
+		/* (pieces of about a third of a unit across at most: none smaller
+		split again) */
+		if (!(most > WORLD_RT_FRAGMENT_AREA))
 			break;
 		for (e = 0; e < 3; e++)
 		{
