@@ -2038,7 +2038,17 @@ static long world_rt_definition_render(long definition, struct world_rt_definiti
 	if (expected > WORLD_RT_MESH_TRIANGLES)
 		world_rt.render_why = "its render mesh has too many triangles";
 	if (expected <= 0 || expected > WORLD_RT_MESH_TRIANGLES || !world_rt_source_mesh_make(&mesh))
+	{
+		/* (a model drawn by its additive parts alone, no surface of its own
+		to trace: its glows all the same, on its nodes. a30's beam emitter
+		is its beam and nothing else, and lit nothing) */
+		if (expected == 0 && (inverses = malloc(sizeof(*inverses) * WORLD_RT_NODES)) != NULL)
+		{
+			world_rt_source_model_mesh(definition, entry->detail, &mesh, inverses);
+			world_rt_definition_glows(definition, entry, inverses);
+		}
 		goto done;
+	}
 	world_rt.render_why = "its render mesh not read whole";
 	inverses = malloc(sizeof(*inverses) * WORLD_RT_NODES);
 	count = inverses ? world_rt_source_model_mesh(definition, entry->detail, &mesh, inverses) : 0;
