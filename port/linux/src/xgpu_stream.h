@@ -1846,7 +1846,7 @@ struct xgpu_stream_rt_bounce
 /* LT_LIGHTS: a window's light list for the light-transport pass
 (~/dev/rt2-realtime-design.md's contract C4; port/linux/game/lt_lights.c,
 whose lt_lights.h has the game's copy of the light, the same: change both):
-count lights (144 bytes each; as many as the frame has: the list is no
+count lights (148 bytes each; as many as the frame has: the list is no
 fixed size, XGPU_STREAM_LT_LIGHTS_MAXIMUM only a stream's sanity, far past
 any frame's, a longer one broken) inline at
 lights (none: 0), the window (0 to 3) and the game's count of lists sent.
