@@ -319,18 +319,21 @@ MOMENTS = {
     "b40_glass": (
         "levels\\b40\\b40", 50, 57,
         [(46, "ai_erase_all"), (47, "switch_bsp 8"),
-         (49, cam(261.6, -584.0, 23.35, 285, -10)),
+         (49, cam(261.6, -584.0, 23.35, 285, -10)), (49.5, "cheat_teleport_to_camera"),
          (53, "breakable_surface_break 2 261.6 -584.0 23.35")],
         "",
         "b40's BSP 8: a breakable glass window at the base of the room's south wall, shot and breaking"),
-    # (the same window, close: the camera 4 units into the room from b40 BSP 8's pane 2 (its middle at (265.45, -587.34,
-    # 23.02), facing north, a 7 unit slanted pane over the trough), looking south and down at it; the shot from beside
-    # the camera, so Halo's big shards fly from it and fall)
+    # (the same window, aimed at: from beside b40_glass's camera, a little higher, looking straight at BSP 8's pane 2
+    # (its middle at (265.45, -587.34, 23.02), a 7 unit slanted pane over the trough at the south wall's base; the
+    # room's lit column stands just north of it, at about (265.5, -584)); the shot from the camera, so Halo's big shards
+    # fly from it and fall. The player is put at the camera (cheat_teleport_to_camera) in both glass moments: Halo makes
+    # a particle only in a cluster its local players' units can see (particles.c's new_particle_is_visible), so with
+    # the player left in another BSP no shard was ever made)
     "b40_glass_near": (
         "levels\\b40\\b40", 50, 57,
         [(46, "ai_erase_all"), (47, "switch_bsp 8"),
-         (49, cam(265.45, -583.3, 25.2, 270, -24)),
-         (53, "breakable_surface_break 2 265.45 -583.6 24.6")],
+         (49, cam(261.0, -583.6, 24.8, 318, -22)), (49.5, "cheat_teleport_to_camera"),
+         (53, "breakable_surface_break 2 261.0 -583.6 24.8")],
         "",
         "b40's BSP 8 south window seen close and straight on from the room, shot and breaking into Halo's shards"),
     # (b40's frozen pools, BSP 0 (levels\\b40\\shaders\\b40_cliff_ice at about (136, -62.6, -1) and (137, -38, -1)): the
