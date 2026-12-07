@@ -224,8 +224,11 @@ static struct
 	before's; whether any frame's end came (the stream gives them) */
 	float effects_next[LT2_AIR_BOXES][2][3], effects[LT2_AIR_BOXES][2][3];
 	int effects_next_count, effects_count, effects_given;
-	struct xgpu_vulkan_lt2_light still[LT2_LIGHTS_SUNS + LT2_LIGHTS_STILL_MOST];
-	int still_count, cookie;
+	struct xgpu_vulkan_lt2_light *still;
+	int still_count, still_capacity, cookie;
+	/* the window's object lamps as lt2 takes them (lamps_capacity of room) */
+	struct lt2_lamp_in *lamps;
+	int lamps_capacity;
 	float said_at;
 	int said_gels, said_range;
 	/* the objects' glows: the buffers in turn, the last summaries read,
@@ -683,11 +686,14 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 	/* (the objects' glows: the window's object lamps, xgpu_vulkan_lt_object_lamps) */
 	if (window >= 0)
 	{
-		static struct lt2_lamp_in lamps[XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM];
 		int lamp_count = 0, k;
 		const struct xgpu_vulkan_lt_object_lamp *given = xgpu_vulkan_lt_object_lamps(window, &lamp_count);
+		struct lt2_lamp_in *lamps;
 
-		for (k = 0; given && k < lamp_count && k < XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM; k++)
+		if (given && !lt2d_grow((void **)&lt2d.lamps, &lt2d.lamps_capacity, lamp_count, sizeof(lt2d.lamps[0]), 512))
+			given = NULL;
+		lamps = lt2d.lamps;
+		for (k = 0; given && k < lamp_count; k++)
 		{
 			memcpy(lamps[k].corners, given[k].corners, sizeof(lamps[k].corners));
 			memcpy(lamps[k].radiance, given[k].radiance, sizeof(lamps[k].radiance));
@@ -720,15 +726,21 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 
 	/* (the still lights for the bake: the suns, then the lights) */
 	lt2d.still_count = 0;
-	for (index = 0; index < lt2_lights.suns; index++)
-		memcpy(&lt2d.still[lt2d.still_count++], lt2_lights.rows[index], sizeof(lt2d.still[0]));
-	for (index = 0; index < lt2_lights.still_count; index++)
-		memcpy(&lt2d.still[lt2d.still_count++], lt2_lights.rows[LT2_LIGHT_ROW_STILL + index], sizeof(lt2d.still[0]));
+	if (lt2d_grow((void **)&lt2d.still, &lt2d.still_capacity, lt2_lights.suns + lt2_lights.still_count,
+		sizeof(lt2d.still[0]), LT2_LIGHTS_SUNS + LT2_LIGHTS_STILL_FIRST))
+	{
+		for (index = 0; index < lt2_lights.suns; index++)
+			memcpy(&lt2d.still[lt2d.still_count++], lt2_lights.rows[index], sizeof(lt2d.still[0]));
+		for (index = 0; index < lt2_lights.still_count; index++)
+			memcpy(&lt2d.still[lt2d.still_count++], lt2_lights.rows[LT2_LIGHT_ROW_STILL + index], sizeof(lt2d.still[0]));
+	}
 
 	lane[0] = (uint32_t)lt2_lights.suns;
 	lane[1] = (uint32_t)lt2_lights.top;
 	lane[2] = (uint32_t)lt2_lights.still_count;
-	lane[3] = (uint32_t)lt2d.cookie;
+	/* (w: the changing lights' first row over 1 bit, the cookie's:
+	lt/lt2_lights.glsl's LT2_LIGHT_ROW_CHANGING, LT2_LIGHTS_COOKIE_ON) */
+	lane[3] = (uint32_t)lt2_lights.changing_row << 1 | (uint32_t)(lt2d.cookie != 0);
 
 	if (lt2_lights.gels_full_said && !lt2d.said_gels)
 	{

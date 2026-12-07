@@ -40,10 +40,10 @@ float lt2_light_classic_scale(uint row)
 }
 
 // whether the frame has the falloff (the dynamic lights' cells came, the cookie and the falloff with them: the lane's
-// w) and the light its colour as drawn
+// w's low bit) and the light its colour as drawn
 bool lt2_light_classic_on(float scale)
 {
-    return scale != 0.0 && pass.lane[LT2_LANE_LIGHTS].w != 0u;
+    return scale != 0.0 && LT2_LIGHTS_COOKIE_ON;
 }
 
 // the game's distance attenuation at x = d / r (0 to 1; gamma), its 32 values linear between them (xgpu_spirv.c's

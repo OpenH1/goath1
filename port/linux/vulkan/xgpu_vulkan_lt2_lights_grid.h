@@ -44,9 +44,11 @@ Lt2Light), the rest lt2_lights.glsl's Lt2LightMore:
      radius of the spot specular pass the game draws it with, where z is a
      scale (the record's spot_specular_radius: its highlight that pass's
      term, lt/lt2_direct_classic.glsl's lt2_light_spot_shine), 0 none
-The rows: the suns (LT2_LIGHTS_SUNS), then the still lights
-(LT2_LIGHTS_STILL_MOST: the bake's, for lane C's kernels), then the changing
-lights' slots (a light keeps its slot while it is listed, by its id), as many
+The rows: the suns (LT2_LIGHTS_SUNS), then the still lights (the bake's,
+for lane C's kernels: every one the BSP has, their room still_capacity,
+doubling from LT2_LIGHTS_STILL_FIRST, the changing lights' rows moved up
+after it when it grows), then from changing_row (the lane's w over 2,
+lt/lt2_lights.glsl) the changing lights' slots (a light keeps its slot while it is listed, by its id), as many
 as the frame has: the rows and the slots grow (doubling, from
 LT2_LIGHTS_FIRST) when a frame's lights need more, and the image with them
 (rows_capacity). No light is left out for want of a slot.
@@ -89,10 +91,10 @@ lt/lt2_direct_classic.glsl).
 #include "xgpu_stream.h"
 
 #define LT2_LIGHTS_SUNS 8
-#define LT2_LIGHTS_STILL_MOST 512
+/* the still lights' room at first (more as the BSP has them) */
+#define LT2_LIGHTS_STILL_FIRST 512
 #define LT2_LIGHT_TEXELS 8
 #define LT2_LIGHT_ROW_STILL LT2_LIGHTS_SUNS
-#define LT2_LIGHT_ROW_CHANGING (LT2_LIGHT_ROW_STILL + LT2_LIGHTS_STILL_MOST)
 /* the changing lights' slots at first (more as a frame needs them) */
 #define LT2_LIGHTS_FIRST 256
 /* a cell's list's least room (words), and the lists' buffer's first size */
@@ -275,20 +277,19 @@ struct lt2_frame_light;
 struct lt2_lights
 {
 	/* the lights' image as the GPU has it after this frame's uploads: its
-	rows (rows_capacity of them: the suns', the still lights', then
-	slot_capacity changing lights') */
+	rows (rows_capacity of them: the suns', still_capacity still lights',
+	then from changing_row slot_capacity changing lights') */
 	float (*rows)[LT2_LIGHT_TEXELS][4];
-	int rows_capacity, slot_capacity;
+	int rows_capacity, slot_capacity, still_capacity, changing_row;
 	int suns, top, still_count;
 	struct lt2_lights_slot *slots;
-	/* the still lights: their ids and their records (the suns' first, then the
-	lights': xgpu_vulkan_lt2_lights_still's) */
-	uint32_t still_ids[LT2_LIGHTS_STILL_MOST][2];
-	float still_records[LT2_LIGHTS_SUNS + LT2_LIGHTS_STILL_MOST][4][4];
-	int still_records_count;
-	/* ids seen demoted this map (a power of two, open addressing; id[1] 0 empty) */
-	uint32_t demoted[1024][2];
-	int demoted_count;
+	/* the still lights' ids (still_capacity of room) */
+	uint32_t (*still_ids)[2];
+	/* ids seen demoted this map (demoted_capacity, a power of two, open
+	addressing, no more than three quarters full: it doubles; id[1] 0
+	empty) */
+	uint32_t (*demoted)[2];
+	int demoted_count, demoted_capacity;
 	/* this frame's changes for the bake */
 	float changed[LT2_CHANGED_MOST][2][3];
 	int changed_count, changed_read;

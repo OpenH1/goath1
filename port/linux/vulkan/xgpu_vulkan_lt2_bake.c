@@ -270,10 +270,9 @@ direction, the suns', the gather, its moment), and its step that joins a
 layer from its copy (own.work's w) */
 #define LT2_BAKE_STITCH_LAYERS 5
 #define LT2_BAKE_STITCH_JOIN 16u
-/* the most lamps: the level's emitters, the structure's self-illuminated
-triangles, lane D's still lights */
-#define LT2_BAKE_SELF_LIT_MOST 8192
-#define LT2_BAKE_STILL_LIGHTS_MOST 1024
+/* the structure's self-illuminated lamp triangles' room at first (it
+doubles to their count) */
+#define LT2_BAKE_SELF_LIT_FIRST 8192
 /* the structure's self-illuminated triangles measured for the glows
 (lt2_bake_glows: the lamps among them and the glows), and the glows lit.
 The Covenant BSPs have up to 12,766 (d20's BSP 3; a50's 10,548): 8192
@@ -543,7 +542,8 @@ static struct
 } bake;
 
 static uint32_t lamp_words[LT2_BAKE_LAMP_WORDS];
-static float self_lit[LT2_BAKE_SELF_LIT_MOST][16];
+static float (*self_lit)[16];
+static int self_lit_room;
 /* the glows' list (xgpu_vulkan_rt_store_glows' records) and each one's
 measure: its drawn emission (rgb, linear), area, and what it shows (rgb,
 its lightmap's light in) */
@@ -561,7 +561,10 @@ static unsigned char glow_lit[LT2_BAKE_GLOWS_MOST];
 lamp's light, so the anchor's ratio counts the glow's light so scaled as the lightmap's (lt/lt2_bake_power.comp) */
 static float glow_replaced[LT2_BAKE_GLOWS_MOST];
 static float lamp_replaced[LT2_BAKE_GLOWS_MOST * 2];
-static unsigned char emitter_outshone[XGPU_VULKAN_LT_EMITTERS_MAXIMUM];
+/* (each of the level's light sources' triangles: emitter_room of them, the
+set's count) */
+static unsigned char *emitter_outshone;
+static int emitter_room;
 /* the still objects' glowing triangles (xgpu_vulkan_rt_store_object_glows'
 records) and each one's drawn emission (rgb, linear; w 1 measured) */
 /* (as many as are listed: object_glow_room) */
@@ -782,8 +785,6 @@ static void lt2_bake_still_lights(void)
 	const struct xgpu_vulkan_lt2_light *lights = NULL;
 	int count = xgpu_vulkan_lt2_lights_still(&lights), index;
 
-	if (count > LT2_BAKE_STILL_LIGHTS_MOST)
-		count = LT2_BAKE_STILL_LIGHTS_MOST;
 	for (index = 0; lights && index < count && bake.lamp_count < LT2_BAKE_LAMPS_MOST; index++)
 	{
 		uint32_t at = LT2_BAKE_LAMPS_AT + bake.lamp_count * 16u;
@@ -1222,17 +1223,44 @@ static int lt2_bake_middle_order(const void *a, const void *b)
 
 static void lt2_bake_glows_decide(const struct xgpu_vulkan_lt_emitter *emitters, int count)
 {
-	static struct lt2_bake_middle order[XGPU_VULKAN_LT_EMITTERS_MAXIMUM];
-	static float middle[XGPU_VULKAN_LT_EMITTERS_MAXIMUM][3], facing[XGPU_VULKAN_LT_EMITTERS_MAXIMUM][3];
+	static struct lt2_bake_middle *order;
+	static float (*middle)[3], (*facing)[3];
 	int index, lit = 0, outshone_lamps = 0, outshone_files = 0, k;
 	double power = 0.0, taken = 0.0;
 
 	memset(glow_lit, 0, sizeof(glow_lit));
-	memset(emitter_outshone, 0, sizeof(emitter_outshone));
+	count = emitters && count > 0 ? count : 0;
+	/* (room for every triangle of the set) */
+	if (count > emitter_room)
+	{
+		int room = emitter_room ? emitter_room : 1024;
+		unsigned char *outshone;
+		struct lt2_bake_middle *orders;
+		float (*middles)[3], (*facings)[3];
+
+		while (room < count)
+			room *= 2;
+		outshone = realloc(emitter_outshone, (size_t)room);
+		if (outshone)
+			emitter_outshone = outshone;
+		orders = realloc(order, sizeof(*orders) * (size_t)room);
+		if (orders)
+			order = orders;
+		middles = realloc(middle, sizeof(*middles) * (size_t)room);
+		if (middles)
+			middle = middles;
+		facings = realloc(facing, sizeof(*facings) * (size_t)room);
+		if (facings)
+			facing = facings;
+		if (outshone && orders && middles && facings)
+			emitter_room = room;
+	}
+	if (emitter_outshone)
+		memset(emitter_outshone, 0, (size_t)emitter_room);
 	if (!bake.remaster || !bake.glows_measured)
 		return;
-	count = emitters && count > 0 ? (count < XGPU_VULKAN_LT_EMITTERS_MAXIMUM ? count :
-		XGPU_VULKAN_LT_EMITTERS_MAXIMUM) : 0;
+	if (count > emitter_room)
+		count = emitter_room;
 	for (index = 0; index < count; index++)
 	{
 		const float *c = emitters[index].corners;
@@ -1749,7 +1777,7 @@ static void lt2_bake_lamps_make(void)
 		int k;
 
 		/* (a structure glow outshines it: the glow's light in its place) */
-		if (index < XGPU_VULKAN_LT_EMITTERS_MAXIMUM && emitter_outshone[index])
+		if (index < emitter_room && emitter_outshone[index])
 			continue;
 
 		for (k = 0; k < 3; k++)
@@ -1771,15 +1799,26 @@ static void lt2_bake_lamps_make(void)
 		lit_count = 0;
 	}
 	else
-		lit_count = xgpu_vulkan_rt_store_emitters(self_lit, LT2_BAKE_SELF_LIT_MOST);
-	if (lit_count > LT2_BAKE_SELF_LIT_MOST)
 	{
-		static int said;
+		/* (every one: the room grown to the count and they are taken again) */
+		lit_count = xgpu_vulkan_rt_store_emitters(self_lit, self_lit ? self_lit_room : 0);
+		if (lit_count > self_lit_room)
+		{
+			int room = self_lit_room ? self_lit_room : LT2_BAKE_SELF_LIT_FIRST;
+			float (*grown)[16];
 
-		if (!said++)
-			host_logf(HOST_LOG_WARN, "vulkan: lt2 bake: %d self-illuminated lamp triangles, room for %d "
-				"(LT2_BAKE_SELF_LIT_MOST): the rest give no light", lit_count, LT2_BAKE_SELF_LIT_MOST);
-		lit_count = LT2_BAKE_SELF_LIT_MOST;
+			while (room < lit_count)
+				room *= 2;
+			grown = realloc(self_lit, sizeof(*grown) * (size_t)room);
+			if (grown)
+			{
+				self_lit = grown;
+				self_lit_room = room;
+			}
+			lit_count = self_lit ? xgpu_vulkan_rt_store_emitters(self_lit, self_lit_room) : 0;
+			if (lit_count > self_lit_room)
+				lit_count = self_lit_room;
+		}
 	}
 	for (index = 0; index < lit_count; index++)
 		(void)lt2_bake_triangle(self_lit[index], self_lit[index] + 4, self_lit[index] + 8, self_lit[index] + 12);
@@ -1876,8 +1915,7 @@ static uint64_t lt2_bake_inputs(void)
 	lt2_bake_hash(hash, &count, sizeof(count));
 	count = xgpu_vulkan_lt2_lights_still(&lights);
 	if (lights && count > 0)
-		lt2_bake_hash(hash, lights, sizeof(*lights) * (size_t)(count < LT2_BAKE_STILL_LIGHTS_MOST ? count :
-			LT2_BAKE_STILL_LIGHTS_MOST));
+		lt2_bake_hash(hash, lights, sizeof(*lights) * (size_t)count);
 	list = xgpu_vulkan_lt_lights(xgpu_vulkan_lt_lights_window(), &listed, NULL);
 	for (index = 0; list && index < listed; index++)
 	{

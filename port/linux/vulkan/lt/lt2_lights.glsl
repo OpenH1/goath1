@@ -73,10 +73,13 @@ struct Lt2LightMore
 // owner, is lit by it and shadows it, a vehicle's legs about its glowing ring shadow it. Its rays end at its middle)
 #define LT2_LIGHT_FLAG_INSTANCES 1024u
 
-// (xgpu_vulkan_lt2_lights_grid.h's: the still lights' rows after the suns', the changing lights' after them, as many
-// as there are; a cell's entry one texel; the cells' lists in lane D's third buffer, a word a light)
+// (xgpu_vulkan_lt2_lights_grid.h's: the still lights' rows after the suns', as many as there are, the changing
+// lights' after them (their first row the lane's w over 2, its room grown with the still set), as many as there are;
+// a cell's entry one texel; the cells' lists in lane D's third buffer, a word a light)
 #define LT2_LIGHT_ROW_STILL 8u
-#define LT2_LIGHT_ROW_CHANGING 520u
+#define LT2_LIGHT_ROW_CHANGING (pass.lane[LT2_LANE_LIGHTS].w >> 1u)
+// (the lane's w's low bit: the frame has the cookie and the falloff)
+#define LT2_LIGHTS_COOKIE_ON ((pass.lane[LT2_LANE_LIGHTS].w & 1u) != 0u)
 #define LT2_CELL 4.0
 #define LT2_GRID_WIDTH 64
 #define LT2_COOKIE_ROW 2048
@@ -243,7 +246,7 @@ float lt2_cookie_byte(int x, int y)
 
 float lt2_cookie(float a, float b)
 {
-    if (pass.lane[LT2_LANE_LIGHTS].w == 0u)
+    if (!LT2_LIGHTS_COOKIE_ON)
         return 1.0;
     vec2 xy = (vec2(sign(a) * sqrt(abs(a)), sign(b) * sqrt(abs(b))) * 0.5 + 0.5) * float(LT2_COOKIE_SIZE) - 0.5;
     vec2 f = floor(xy), t = xy - f;
