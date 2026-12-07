@@ -1292,7 +1292,7 @@ static void world_rt_panes_render(short bsp_index)
 			made++;
 		}
 		/* (its glass: its shards' meshes', world_rt_shards_add) */
-		world_rt.bsps[bsp_index].pane_shaders[pane] = id && mesh.material_count > 0 ? mesh.materials[0].shader : NONE;
+		world_rt.bsps[bsp_index].pane_shaders[pane] = id && mesh.material_count > 0 ? mesh.materials[0].shader : -1;
 		world_rt_source_mesh_free(&mesh);
 	}
 	world_rt.bsps[bsp_index].pane_count = count < WORLD_RT_PANES ? count : WORLD_RT_PANES;

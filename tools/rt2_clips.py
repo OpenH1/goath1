@@ -323,6 +323,16 @@ MOMENTS = {
          (53, "breakable_surface_break 2 261.6 -584.0 23.35")],
         "",
         "b40's BSP 8: a breakable glass window at the base of the room's south wall, shot and breaking"),
+    # (the same window, close: the camera 4 units into the room from b40 BSP 8's pane 2 (its middle at (265.45, -587.34,
+    # 23.02), facing north, a 7 unit slanted pane over the trough), looking south and down at it; the shot from beside
+    # the camera, so Halo's big shards fly from it and fall)
+    "b40_glass_near": (
+        "levels\\b40\\b40", 50, 57,
+        [(46, "ai_erase_all"), (47, "switch_bsp 8"),
+         (49, cam(265.45, -583.3, 25.2, 270, -24)),
+         (53, "breakable_surface_break 2 265.45 -583.6 24.6")],
+        "",
+        "b40's BSP 8 south window seen close and straight on from the room, shot and breaking into Halo's shards"),
     # (b40's frozen pools, BSP 0 (levels\\b40\\shaders\\b40_cliff_ice at about (136, -62.6, -1) and (137, -38, -1)): the
     # script's camera a unit over the ice, looking along it at a low angle, moved slowly sideways past it (lt2's
     # reflections: the ice's Fresnel, its motion and stability)
