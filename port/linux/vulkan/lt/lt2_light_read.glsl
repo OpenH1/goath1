@@ -116,6 +116,8 @@ struct Lt2Read
     int width, scale, view;
     uint flags;
     float preview;
+    // the eye's exposure (lt/lt2_final.comp's): 1 none, less where a hot spot stopped the view down
+    float exposure;
     vec4 camera[4];
 };
 
@@ -133,7 +135,9 @@ Lt2Read lt2_read_parameters()
     r.full_corners = ivec4(texelFetch(lt2_read_light, ivec2(3, row), 0));
     for (int k = 0; k < 4; k++)
         r.camera[k] = texelFetch(lt2_read_light, ivec2(4 + k, row), 0);
-    r.preview = texelFetch(lt2_read_light, ivec2(8, row), 0).x;
+    vec4 preview = texelFetch(lt2_read_light, ivec2(8, row), 0);
+    r.preview = preview.x;
+    r.exposure = preview.y > 0.0 ? min(preview.y, 1.0) : 1.0;
     return r;
 }
 

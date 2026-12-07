@@ -916,10 +916,10 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 				reader_problem(reader, "<%s> has no text", name);
 			text_attribute_check(reader, text->label);
 			if (!reader->failed && values[1])
-				text->lines = number_read(reader, values[1], "a text's lines", 1, 8);
+				text->lines = number_read(reader, values[1], "a text's lines", 1, 12);
 			text->touch_lines = text->lines;
 			if (!reader->failed && values[2])
-				text->touch_lines = number_read(reader, values[2], "a text's touch-lines", 1, 8);
+				text->touch_lines = number_read(reader, values[2], "a text's touch-lines", 1, 12);
 			shown_check(reader, text->condition, text->when);
 		}
 	}

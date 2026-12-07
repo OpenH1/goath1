@@ -372,7 +372,7 @@ bool lt2_clear_skipping(vec3 origin, vec3 d, float t_max, uint mask, vec2 cone, 
 // instance owner: the scene's custom index, 0 the structure), E / pi: the lights lane D lists at p (strongest first),
 // the first LT2_REFLECT_LIGHTS_MOST that light it (as lane F's cap), each unshadowed (lt2_light_unshadowed, its gel
 // in) at its emitter's middle, and where shadows is set, the first LT2_REFLECT_LIGHTS_SHADOWED a shadow ray to it (its
-// owner and carrier, and the hit's own object, left out); a light's unlit instance gets none of it
+// owner and carrier left out; the hit's own object shadows it, as lane F's); a light's unlit instance gets none of it
 vec3 lt2_changing_at(vec3 p, vec3 n, vec3 shaded, uint owner, float wide, bool shadows)
 {
     vec3 e = vec3(0.0);
@@ -396,7 +396,7 @@ vec3 lt2_changing_at(vec3 p, vec3 n, vec3 shaded, uint owner, float wide, bool s
             vec3 to = q - origin;
             float d = length(to), t_max = d - max(l.extent.x, 0.0);
             if (t_max > 0.0 && !lt2_clear_skipping(origin, to / d, t_max, LT2_MASK_SUN, vec2(wide, 0.0),
-                uvec3(m.owner, m.carrier, owner)))
+                uvec3(m.owner, m.carrier, 0u)))
                 continue;
         }
         e += light;

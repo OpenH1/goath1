@@ -134,7 +134,8 @@ bool lt2_walk_final(rayQueryEXT q, uint walk, uvec3 skip)
 #define LT2_BUFFER_OWN_MOVERS 12
 #define LT2_BUFFER_OWN_REFLECT 14
 #define LT2_BUFFER_OWN_EFFECTS 16
-#define LT2_BUFFERS 20
+#define LT2_BUFFER_EXPOSURE 20
+#define LT2_BUFFERS 21
 
 // (xgpu_vulkan_lt2.h's LT2_VIEW_*, LT2_VIS_*, LT2_LANE_*)
 #define LT2_VIEW_NONE 0

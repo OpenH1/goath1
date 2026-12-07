@@ -349,4 +349,21 @@ void main()
         linear += max(texelFetch(light, pixel + ivec2(half_width, 0), 0).rgb, vec3(0.0)) *
             texelFetch(specular_albedo, pixel, 0).rgb;
     result = vec4(max(fogged(pixel, words, linear, air), vec3(0.0)), 1.0);
+    // (lt2: the eye's adaptation, lt/lt2_final.comp's exposure, and with it a shoulder: past LT2_SHOULDER_KNEE of
+    // white the light rolls off as a log, its slope 1 at the knee, white at LT2_SHOULDER_WHITE, the hue kept, so a hot
+    // spot keeps its texture where it clipped flat. The shoulder by how far the eye stopped down (none at 1): a
+    // picture with nothing past white is the one it was)
+    if (pass.sizes.y == 1)
+    {
+        float exposure = lt2_read_parameters().exposure;
+        if (exposure < 1.0)
+        {
+            const float knee = 0.6, white = 16.0, c = 13.3;
+            vec3 shown = result.rgb * exposure;
+            float m = max(max(shown.r, shown.g), shown.b);
+            vec3 rolled = m > knee ? shown * ((knee + (1.0 - knee) * log(1.0 + c * (m - knee)) /
+                log(1.0 + c * (white - knee))) / m) : shown;
+            result.rgb = mix(shown, rolled, clamp((1.0 - exposure) * 4.0, 0.0, 1.0));
+        }
+    }
 }

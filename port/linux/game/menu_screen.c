@@ -135,6 +135,7 @@ extern struct menu_table_source const pc_menu_goat_source;
 extern struct menu_table_source const pc_menu_goat_changes_source;
 extern struct menu_table_source const pc_menu_goat_choices_source;
 int pc_menu_goat_value(char const *name, char *value, unsigned long size);
+void pc_menu_goat_search_set(char const *text);
 int pc_menu_goat_action(struct widget_instance *widget, struct event_record *event, char const *name, short row,
 	int *deleted);
 int pc_menu_goat_takes(void);
@@ -712,7 +713,7 @@ static char const *const screen_binding_names[] =
 	"checkpoints.play",
 	"licenses.detail", "licenses.heading", "licenses.kind", "licenses.about", "licenses.title", "licenses.empty",
 	"goat.edited", "goat.tab_edited",
-	"goat.pins", "goat.vr", "goat.menu.wheel",
+	"goat.pins", "goat.vr", "goat.menu.wheel", "goat.search", "goat.pin_note",
 };
 
 /* the row sources a table may name (menu_table.h), and their names */
@@ -852,6 +853,9 @@ static void screen_value_set(char const *name, char const *text)
 	/* (the server browser's searches: menu_functions.c's) */
 	if (name && !strncmp(name, "browser.search.", 15))
 		pc_menu_browser_search_set(name, text);
+	/* (GOAT Settings' search: goat_settings.inc's) */
+	else if (name && !strcmp(name, "goat.search"))
+		pc_menu_goat_search_set(text);
 }
 
 static struct menu_screen_names const screen_names =
@@ -3530,6 +3534,7 @@ boolean menu_screen_back(struct widget_instance *widget, struct event_record *ev
 		return TRUE;
 	}
 	/* (a tall screen's keys: its buttons' and its tabs') */
+	if (open && tall_of(open) && event->type == SCREEN_EVENT_BUTTON) platform_log("GMSDEBUG back button %d value %d", (int)event->data.button.index, (int)event->data.button.value);
 	if (open && tall_of(open) && tall_key(open, widget, event, deleted))
 		return TRUE;
 	if (!open || !open->back[0] || event->type != SCREEN_EVENT_BUTTON || event->data.button.value != 1 ||
