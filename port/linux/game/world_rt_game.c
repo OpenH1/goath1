@@ -883,23 +883,32 @@ long world_rt_source_structure(short bsp_index, float *triangles, long maximum)
 	return count;
 }
 
-static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, boolean traced);
+enum { STRUCTURE_MESH_TRACED, STRUCTURE_MESH_ALL, STRUCTURE_MESH_LEFT_OUT };
+static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, int mode);
 
 long world_rt_source_structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh)
 {
-	return structure_mesh(bsp_index, mesh, TRUE);
+	return structure_mesh(bsp_index, mesh, STRUCTURE_MESH_TRACED);
 }
 
 long world_rt_source_structure_mesh_all(short bsp_index, struct world_rt_source_mesh *mesh)
 {
-	return structure_mesh(bsp_index, mesh, FALSE);
+	return structure_mesh(bsp_index, mesh, STRUCTURE_MESH_ALL);
+}
+
+long world_rt_source_structure_glows(short bsp_index, struct world_rt_source_mesh *mesh)
+{
+	return structure_mesh(bsp_index, mesh, STRUCTURE_MESH_LEFT_OUT);
 }
 
 /* (the structure's render surfaces: the opaque, then the alpha-tested, then
-the transparent; traced, the scene's, those that block nothing left out,
-else every one: lt_emitters.c's glowing surfaces) */
-static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, boolean traced)
+the transparent; traced, the scene's, those that block nothing left out;
+all, every one: lt_emitters.c's glowing surfaces; left out, only the
+transparent ones the scene leaves out, those that let all light through:
+world_rt.c's structure glows) */
+static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, int mode)
 {
+	boolean traced = mode != STRUCTURE_MESH_ALL;
 	struct structure_bsp const *structure_bsp;
 	long vertex_size = rasterizer_geometry_get_vertex_size(_rasterizer_vertex_type_environment_compressed);
 	long lightmap_index;
@@ -941,6 +950,9 @@ static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, b
 
 				if (left_out && surfaces == WORLD_RT_SURFACES_OPAQUE)
 					mesh->left_out += MAX(material->surface_count, 0);
+				/* (left out: those alone, once) */
+				if (mode == STRUCTURE_MESH_LEFT_OUT)
+					kind = left_out && surfaces == WORLD_RT_SURFACES_OPAQUE ? surfaces : -1;
 				/* (its compressed vertices there to read and its surfaces among
 				the BSP's: mod_lightmaps.c's material_readable) */
 				if (kind != surfaces || !vertices || vertex_count <= 0 ||
@@ -2299,8 +2311,26 @@ short rasterizer_transparent_glow(struct shader *shader, struct render_animation
 	struct pixel_shader_definition *program, long maps[4], unsigned long *map_flags, real transforms[4][2][4],
 	real *fade);
 
+static int source_glow(long shader_index, struct world_rt_source_shading const *shading, real game_time,
+	struct world_rt_glow *glow, struct world_rt_source_map maps[4]);
+
 int world_rt_source_glow(long shader_index, struct world_rt_source_shading const *shading, struct world_rt_glow *glow,
 	struct world_rt_source_map maps[4])
+{
+	return source_glow(shader_index, shading, (real)world_rt_source_game_time(), glow, maps);
+}
+
+/* (still: at game time 0; shading an object's functions and change
+colours, NULL the structure's, which its draw gives none of: no animation,
+so each stage's colour its own function's, its fade 1) */
+int world_rt_source_glow_still(long shader_index, struct world_rt_source_shading const *shading,
+	struct world_rt_glow *glow, struct world_rt_source_map maps[4])
+{
+	return source_glow(shader_index, shading, 0.0f, glow, maps);
+}
+
+static int source_glow(long shader_index, struct world_rt_source_shading const *shading, real game_time,
+	struct world_rt_glow *glow, struct world_rt_source_map maps[4])
 {
 	struct shader *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
 		shader_definition_get(shader_index) : NULL;
@@ -2326,7 +2356,12 @@ int world_rt_source_glow(long shader_index, struct world_rt_source_shading const
 	}
 	animation.values = values;
 	animation.colors = colours;
-	map_count = rasterizer_transparent_glow(shader, &animation, (real)world_rt_source_game_time(), &program, bitmaps,
+	/* (no shading: drawn as the structure's draws are, with no animation, so
+	that a stage its object's function would drive takes its own function's
+	colour and a faded draw its whole light, not an object's of functions 0
+	and change colours white, which took the light of a fade-sourced glow
+	and the colour of a change-coloured one) */
+	map_count = rasterizer_transparent_glow(shader, shading ? &animation : NULL, game_time, &program, bitmaps,
 		&map_flags, transforms, &fade);
 	if (map_count <= 0 || map_count > 4)
 		return FALSE;

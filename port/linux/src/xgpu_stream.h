@@ -2608,6 +2608,11 @@ fixture lit live (dynamic_lights.c's dynamic_lights_fixture_lit: its light
 is its spot, its lens's glow that light seen): the light tree leaves its
 glow out, as the object lamps did */
 #define XGPU_WORLD_AO_INSTANCE_OWN_LIGHT (1u << 31)
+/* (a GLOW instance's pad) the structure's own additive surfaces (b40's
+energy column), still, at the identity, owner 0: lt2's bake lights them
+(xgpu_vulkan_lt2_bake.c's lt2_bake_glows), so the objects' glow lights
+(xgpu_vulkan_rt_glowing) leave them out */
+#define XGPU_WORLD_AO_INSTANCE_STILL_GLOW (1u << 30)
 struct xgpu_world_ao_instance
 {
 	float transform[3][4];

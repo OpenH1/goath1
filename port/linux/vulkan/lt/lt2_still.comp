@@ -95,9 +95,12 @@ void main()
                     float own = flat_held ? dot(flat_e, vec3(0.2126, 0.7152, 0.0722)) : 0.0;
                     // (the lamps apart's light: the glows', lt/lt2_still.glsl's "the lamps apart")
                     float own_lamps = flat_held ? s.shown * dot(flat_lamps, vec3(0.2126, 0.7152, 0.0722)) : 0.0;
+                    // (the anchor's measure of them less the share of their light the lightmap holds: the lamps
+                    // they took the place of lit it, so the ratio is the lightmap's over the rest and those lamps)
+                    float own_held = flat_held ? s.held * dot(flat_lamps, vec3(0.2126, 0.7152, 0.0722)) : 0.0;
                     vec3 centre = flat_held ? vec3(own + dot(lt2_still_sun_part(s.seen, n, n, false),
                         vec3(0.2126, 0.7152, 0.0722)), dot(lt2_still_sun_part(s.seen, n, n, true),
-                        vec3(0.2126, 0.7152, 0.0722)), own_lamps) : vec3(0.0);
+                        vec3(0.2126, 0.7152, 0.0722)), own_lamps - own_held) : vec3(0.0);
                     vec3 parts = lt2_still_low_pass(vis.triangle, vis.bary, n, centre, size, uv);
                     float low = parts.x + parts.y, light = dot(lightmap, vec3(0.2126, 0.7152, 0.0722));
                     float alpha, alpha_lo;

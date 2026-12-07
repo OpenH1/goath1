@@ -2768,6 +2768,97 @@ int xgpu_vulkan_rt_store_glow_maps_found(uint32_t at, uint32_t count)
 	return 1;
 }
 
+/* the structure's glows (GLOW instances whose pad has XGPU_WORLD_AO_
+INSTANCE_STILL_GLOW: world_rt.c's structure glows, the additive surfaces the
+traced mesh leaves out, at the identity), each triangle as the glows'
+records above (its first corner, edges wound so that their cross is its
+vertex normals' side, area; word 3 its triangle, word 11 its material, its
+radiance 0 and word 15 -1: no material evaluation, its glow's draw) and its
+job (lt/lt2_bake_glow_draw.comp's four words): its mesh, its triangle, its
+glows' first word in the hit table this frame and their count. The count of
+them all: past most, only the first most are written */
+int xgpu_vulkan_rt_store_still_glows(float (*out)[16], uint32_t (*jobs)[4], int most)
+{
+	uint32_t index;
+	int found = 0;
+
+	if (!rt.ready || !rt.hit_words)
+		return 0;
+	for (index = 0; index < rt.given_count; index++)
+	{
+		const struct xgpu_world_ao_instance *given = &rt.given[index];
+		const uint32_t *record;
+		uint32_t count, corners, attributes, materials, positions, t;
+
+		if (given->kind != XGPU_WORLD_AO_INSTANCE_GLOW || !(given->pad & XGPU_WORLD_AO_INSTANCE_STILL_GLOW) ||
+			given->mesh >= XGPU_STREAM_WORLD_AO_MESHES || !rt.meshes[given->mesh] || !rt.meshes[given->mesh]->indexed ||
+			!rt.glow_count[index])
+			continue;
+		record = rt.hit_words + RT_HIT_MESH + given->mesh * 4u;
+		count = rt.meshes[given->mesh]->count;
+		corners = record[0];
+		attributes = record[1];
+		materials = record[2];
+		if (!attributes)
+			continue;
+		positions = materials + (count + 1u) / 2u;
+		for (t = 0; t < count; t++)
+		{
+			uint32_t material = (rt.hit_words[materials + t / 2u] >> ((t & 1u) * 16u)) & 0xFFFFu, c;
+			float p[3][3], e1[3], e2[3], cross[3], normal[3] = { 0.0f, 0.0f, 0.0f }, area;
+			int k;
+
+			for (c = 0; c < 3; c++)
+			{
+				uint32_t v = rt.hit_words[corners + t * 3u + c];
+				float n[3];
+
+				memcpy(p[c], rt.hit_words + positions + v * 3u, sizeof(p[c]));
+				rt_store_unfold(rt.hit_words[attributes + v * 6u + 2u], n);
+				for (k = 0; k < 3; k++)
+					normal[k] += n[k];
+			}
+			for (k = 0; k < 3; k++)
+			{
+				e1[k] = p[1][k] - p[0][k];
+				e2[k] = p[2][k] - p[0][k];
+			}
+			cross[0] = e1[1] * e2[2] - e1[2] * e2[1];
+			cross[1] = e1[2] * e2[0] - e1[0] * e2[2];
+			cross[2] = e1[0] * e2[1] - e1[1] * e2[0];
+			area = 0.5f * sqrtf(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]);
+			if (!(area > 0.0f) || !isfinite(area))
+				continue;
+			if (cross[0] * normal[0] + cross[1] * normal[1] + cross[2] * normal[2] < 0.0f)
+			{
+				float swap[3];
+
+				memcpy(swap, e1, sizeof(swap));
+				memcpy(e1, e2, sizeof(e1));
+				memcpy(e2, swap, sizeof(e2));
+			}
+			if (found < most)
+			{
+				memset(out[found], 0, sizeof(out[found]));
+				memcpy(out[found], p[0], sizeof(p[0]));
+				memcpy(out[found] + 3, &t, sizeof(t));
+				memcpy(out[found] + 4, e1, sizeof(e1));
+				out[found][7] = area;
+				memcpy(out[found] + 8, e2, sizeof(e2));
+				memcpy(out[found] + 11, &material, sizeof(material));
+				out[found][15] = -1.0f;
+				jobs[found][0] = given->mesh;
+				jobs[found][1] = t;
+				jobs[found][2] = RT_HIT_GLOWS + rt.glow_copy * RT_GLOW_COPY +
+					(uint32_t)rt.glow_first[index] * XGPU_WORLD_RT_GLOW_WORDS;
+				jobs[found][3] = rt.glow_count[index];
+			}
+			found++;
+		}
+	}
+	return found;
+}
+
 static int rt_store_self_lit(float (*out)[16], int most, int glows)
 {
 	const uint32_t *record;
@@ -4584,6 +4675,9 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 			mesh->skinned || rt.built_of[index] == RT_NOT_BUILT)
 			continue;
 		if (given->kind != XGPU_WORLD_AO_INSTANCE_GLOW && (given->pad & XGPU_WORLD_AO_INSTANCE_OWN_LIGHT))
+			continue;
+		/* (not the structure's own glows: lt2's bake lights them, still) */
+		if (given->kind == XGPU_WORLD_AO_INSTANCE_GLOW && (given->pad & XGPU_WORLD_AO_INSTANCE_STILL_GLOW))
 			continue;
 		/* (a still object's whose glow the bake holds: the bake's light,
 		xgpu_vulkan_rt_store_object_glows; one demoted is lane D's at once) */
