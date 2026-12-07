@@ -76,8 +76,8 @@ struct Lt2LightMore
 #define LT2_LIGHT_ROW_CHANGING 8u
 #define LT2_LIGHT_ROW_STILL 264u
 #define LT2_CELL 4.0
-#define LT2_CELL_CAP 24u
-#define LT2_GRID_WIDTH 128
+#define LT2_CELL_CAP 56u
+#define LT2_GRID_WIDTH 256
 #define LT2_COOKIE_ROW 2048
 #define LT2_COOKIE_SIZE 80
 
@@ -178,7 +178,7 @@ uvec2 lt2_lights_at(vec3 p)
     ivec3 c = clamp(ivec3(floor(p / LT2_CELL)), ivec3(-1023, -1023, -511), ivec3(1022, 1022, 510));
     uint key = uint(c.x + 1024) | uint(c.y + 1024) << 11 | uint(c.z + 512) << 22;
     ivec3 m = c & ivec3(63, 63, 31);
-    ivec2 texel = ivec2(m.x * 2, m.z * 64 + m.y);
+    ivec2 texel = ivec2(m.x * 4, m.z * 64 + m.y);
     uvec4 head = texelFetch(lt2_uint[LT2_IMAGE_OWN_LIGHTS], texel, 0);
     if (head.x != key)
         return uvec2(0u);
