@@ -71,10 +71,12 @@
 //   under it (a pit beside a catwalk), drew blotches a probe wide on the pistons. The probes hold no sun's direct light (a ray
 //   that leaves the scene takes the sky tag's light, lt2_sky_tag.glsl's, not the narrow suns': the lightmap's sunlit
 //   ground they meet is their bounce), and the objects take the suns from rays;
-// - each narrow sun's light, a quarter of its power (the mean of a surface's cosine to it over every way it faces),
-//   where its ray reaches: from the pixel, past everything (the structure, the objects, the ones classed still, the
+// - each narrow sun's light on the receiver, its power times the pixel's normal's cosine to it (v0's directional
+//   term is cosine shaped, and R scales that term alone: lt/compose.frag), where its ray reaches: from the pixel, past
+//   everything (the structure, the objects, the ones classed still, the
 //   model's own body as the caller says); from the game's points, past the still world (the structure and the
-//   objects classed still, which the lightmap holds), the lightmap the game reads there holding no moving object.
+//   objects classed still, which the lightmap holds), the lightmap the game reads there holding no moving object:
+//   there, the share of the suns' light from every side that reached the points, times the suns' light at n.
 // Where nothing that moves blocks a sun, R is about 1 and the model is classic's; in a moving object's shadow, its
 // share of the light from every side that is not the sun's. R once took the blocked sun's light off the still light,
 // which holds none: on b30's beach 17 times the light left, R 0, the player in a landed Pelican's shadow a black
@@ -122,20 +124,30 @@ float lt2_owner_still_at(vec4 h, vec3 n)
     return max(LT2_PROBES_Y0 * h.x + (2.0 / 3.0) * LT2_PROBES_Y1 * dot(h.yzw, n), 0.0);
 }
 
-// a quarter of each narrow sun's power where the sun's ray from p + lift reaches it past mask (skip let through whole,
-// own nearer than own_least): its light on a surface from every side
-float lt2_owner_suns(vec3 p, vec3 lift, uint mask, uint skip, uint own, float own_least)
+// a narrow sun's light on a receiver: n zero, a quarter of its power (the mean of a surface's cosine to it over every
+// way it faces: its light from every side); else its power times the receiver of normal n's cosine to it, 0 facing away
+float lt2_owner_sun_weight(Lt2Light sun, vec3 n)
+{
+    float power = dot(max(sun.colour.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+    if (!(power > 0.0) || sun.extent.x > LT2_LIGHT_SUN_WIDEST)
+        return 0.0;
+    return dot(n, n) > 0.0 ? power * max(dot(n, normalize(sun.axis.xyz)), 0.0) : 0.25 * power;
+}
+
+// each narrow sun's light (lt2_owner_sun_weight's, for n) where the sun's ray from p + lift reaches it past mask (skip
+// let through whole, own nearer than own_least); no ray for a sun the receiver faces away from
+float lt2_owner_suns(vec3 p, vec3 lift, vec3 n, uint mask, uint skip, uint own, float own_least)
 {
     float light = 0.0;
     int suns = lt2_sun_count();
     for (int s = 0; s < suns; s++)
     {
         Lt2Light sun = lt2_sun(s);
-        float quarter = 0.25 * dot(max(sun.colour.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
-        if (!(quarter > 0.0) || sun.extent.x > LT2_LIGHT_SUN_WIDEST)
+        float weight = lt2_owner_sun_weight(sun, n);
+        if (!(weight > 0.0))
             continue;
         if (lt2_light_sun_clear(p + lift, normalize(sun.axis.xyz), lt2_sun_reach(sun), mask, skip, own, own_least))
-            light += quarter;
+            light += weight;
     }
     return light;
 }
@@ -161,7 +173,19 @@ float lt2_owner_light(int slot, vec3 n)
     uint at = LT2_OWNER_LIGHT_AT + uint(slot) * LT2_OWNER_LIGHT_WORDS;
     if (!(uintBitsToFloat(lt2_buffers[LT2_MOVERS_PROXIES].words[at + 5u]) > 0.0))
         return 0.0;
-    return lt2_owner_still_light(slot, n) + uintBitsToFloat(lt2_buffers[LT2_MOVERS_PROXIES].words[at + 4u]);
+    // (the points' suns as the share of the narrow suns' light from every side that reached them (word 4 over the
+    // whole), on a receiver of normal n: that share of the suns' light at n's cosine, as the pixel's suns are taken)
+    float every = 0.0, facing = 0.0;
+    int suns = lt2_sun_count();
+    for (int s = 0; s < suns; s++)
+    {
+        Lt2Light sun = lt2_sun(s);
+        every += lt2_owner_sun_weight(sun, vec3(0.0));
+        facing += lt2_owner_sun_weight(sun, n);
+    }
+    float seen = every > 0.0 ?
+        clamp(uintBitsToFloat(lt2_buffers[LT2_MOVERS_PROXIES].words[at + 4u]) / every, 0.0, 1.0) : 0.0;
+    return lt2_owner_still_light(slot, n) + seen * facing;
 }
 
 // R where the owner's light is known: the pixel's over it, clamped to 4 (a model in the sun over a shaded point);
