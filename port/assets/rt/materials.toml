@@ -104,8 +104,8 @@ reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant
 # they draw (1/48 of x48). At x48 each Jackal's shield lit 15 world units
 # about it and a50's night 1.8 times Classic's, teal and purple. Weapons,
 # vehicles and devices (a needler's crystals) keep x48; a Shade's ring
-# lights at what it draws too (its shots are the effect glows'); a field
-# generator's shield at a tenth of x48: a faint pool at its foot.
+# at 0.15 of it (a soft glow at the turret; its shots are the effect
+# glows'), a field generator's shield at a quarter (a soft pool at its foot).
 
 ["characters/jackal/shaders/jackal shield"]
 emission_scale = 0.0208
@@ -124,12 +124,12 @@ emission_scale = 0.0208
 reason = "a Grunt's armor lights are no lamp: they light at what they draw, as a Jackal's shield"
 
 ["vehicles/c gun turret/shaders/beam tendril"]
-emission_scale = 0.0208
-reason = "a Shade's ring is a coil's glow, not a lamp: at x48 an empty Shade's ring, hidden under its pod, lit a50's whole clearing teal over the moon; its shots still light"
+emission_scale = 0.15
+reason = "a Shade's ring is a coil's glow, not a lamp: at x48 it lit a50's clearing and the cliff behind it teal; at 0.15 a soft glow on the turret and the ground at its feet"
 
 ["scenery/c_field_generator/shaders/generator shield"]
-emission_scale = 0.1
-reason = "a field generator's shield is a wide energy dome, not a lamp: at x48 (still ones in the bake x48 too) its area lit a50's whole canyon wall purple, 3 to 5 times Classic, over the floodlights' pools; at 0.1 a faint pool at its foot"
+emission_scale = 0.25
+reason = "a field generator's shield is a wide energy dome, not a lamp: at x48 its area lit a50's whole cliff wall purple, 3 to 5 times Classic; at a quarter a soft pool at its foot, the wall near Classic"
 
 # ---------- Reflections (lane H): surfaces whose reflection is the real material's
 # (reflectance: F0, the share reflected head-on, Schlick's Fresnel toward 1 at grazing angles; the reflection is then
