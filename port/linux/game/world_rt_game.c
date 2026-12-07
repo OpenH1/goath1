@@ -987,8 +987,10 @@ its tint and reflection) with the sprite its shape: its map the sprite's
 bitmap, clear where the texel's alpha is at most WORLD_RT_SHARD_CUTOFF
 (WORLD_RT_TRANSMISSION_SHAPE), the glass's tint colour elsewhere, seen from
 both sides, no lightmap (a shard flies off the page its pane had); its
-counts, then its data (0: none) */
-#define WORLD_RT_SHARD_CUTOFF 0.5f
+counts, then its data (0: none). The cutoff half the shards' alpha: b40's
+sprites (effects\particles\solid\bitmaps\glass breakable large, DXT3)
+are 0 around each piece and 0.2 over it, which the game blends by */
+#define WORLD_RT_SHARD_CUTOFF 0.1f
 
 long world_rt_source_shard_mesh(short bsp_index, short pane, struct world_rt_shard_sprite const *sprite,
 	struct world_rt_source_mesh *mesh)
