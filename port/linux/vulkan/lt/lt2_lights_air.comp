@@ -17,6 +17,8 @@
 //   drawn at its own pixel moved onto that surface, in front;
 // - the still light: lane G's probe grid (its harmonics, the bake's still lights and every bounce); past it the open
 //   air's, the sky tag's mean radiance (own.sky: the sky the probes and the bake are lit by);
+// - the still lamps near the eye: their direct light summed at the cell's points (lt/lt2_air_lamps.glsl), the
+//   probes' own direct light of them taken out there;
 // - the changing lights: the cell's list (lt2_lights_at), its strongest AIR_LIGHTS, unshadowed.
 // Each as E(n) = e0 + e1 . n over a plane's normal n: e0 the mean over every n, e1 three times the first moment of
 // its luminance, the old grid's terms (a light of irradiance P / pi head on from d: e0 += P / 4, e1 += lum(P) d / 2;
