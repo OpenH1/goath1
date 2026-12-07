@@ -1312,6 +1312,7 @@ void xgpu_vulkan_lt2_prepare(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_final.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air_mark.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air_near.comp");
 	xgpu_vulkan_lt2_lights_prepare();
 	xgpu_vulkan_lt2_volume_prepare();
 	xgpu_vulkan_lt2_effects_prepare();

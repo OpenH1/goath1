@@ -1,0 +1,214 @@
+// LT2_LIGHTS_AIR_NEAR.COMP
+//
+// lt2, lane D: the near lamps of the air's box about the eye (lt/lt2_air_lamps.glsl), a thread a slot. A slot whose
+// key names the cell it holds now and the lamps now is left as it is (a still eye makes none; a moving one the cells
+// it brings into the box); else its list is made: every lamp's most light in the cell (air_near_bound), the
+// AIR_NEAR_CUT largest, then each one's share the cell sees (AIR_NEAR_RAYS rays through the still world), and the
+// AIR_NEAR_LAMPS whose light by that share is largest kept with their shares, the lamps the air sums there.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// x 1 where the image is new (every slot made, whatever its texels hold)
+#define LT2_OWN uvec4 near;
+#include "lt2_common.glsl"
+#include "lt2_lights.glsl"
+#include "lt2_lamps.glsl"
+#include "lt2_air_lamps.glsl"
+
+layout(local_size_x = 64) in;
+
+// a point's distance to a box
+float air_near_box_distance(vec3 p, vec3 low, vec3 high)
+{
+    return length(max(max(low - p, p - high), vec3(0.0)));
+}
+
+// lamp k's most light at any point of the box (low, high), E / pi's luminance head on, 0 where it can light none of it:
+// a triangle lamp's radiance times the solid angle it can fill (its area over pi d^2, at most the hemisphere) times
+// its own cosine as far as the box lets it be (the box's height off its plane over d), d the nearest the lamp comes
+// to the box; lane D's still light its colour over max(d^2, r^2), none past its range (lt/lt2_bake_near.comp's
+// lt2_bake_near_bound, for a point of the air: no receiver's cosine)
+float air_near_bound(uint lamp, vec3 low, vec3 high)
+{
+    uint word = LT2_BAKE_LAMPS_AT + lamp * 16u;
+    if (lt2_bake_word(word + 3u) != LT2_BAKE_LAMP_STILL)
+    {
+        vec4 w0 = lt2_bake_vec4(word), w1 = lt2_bake_vec4(word + 4u), w2 = lt2_bake_vec4(word + 8u),
+            w3 = lt2_bake_vec4(word + 12u);
+        vec3 lit = cross(w1.xyz, w2.xyz);
+        if (!(dot(lit, lit) > 0.0))
+            return 0.0;
+        lit = normalize(lit);
+        vec3 middle_box = 0.5 * (low + high), half_box = 0.5 * (high - low);
+        float ahead = dot(middle_box - w0.xyz, lit) + dot(half_box, abs(lit));
+        if (ahead <= 0.0)
+            return 0.0;
+        vec3 q1 = w0.xyz + w1.xyz, q2 = w0.xyz + w2.xyz, middle = (w0.xyz + q1 + q2) / 3.0;
+        float reach = sqrt(max(max(dot(w0.xyz - middle, w0.xyz - middle), dot(q1 - middle, q1 - middle)),
+            dot(q2 - middle, q2 - middle)));
+        float d = max(air_near_box_distance(middle, low, high) - reach, 0.0);
+        float d2 = max(d * d, 1.0e-8), far = max(d, 1.0e-4);
+        return lt2_lamps_luminance(w3.rgb) * min(1.0, w1.w / (LT2_BAKE_PI * d2)) * min(1.0, ahead / far);
+    }
+    uint which = lt2_bake_word(word + 4u);
+    if (which >= lt2_still_count())
+        return 0.0;
+    Lt2Light l = lt2_light_record(lt2_still_row(which));
+    float radius = max(l.extent.x, 0.0);
+    float d = max(air_near_box_distance(l.position.xyz, low, high) - radius, 0.0);
+    if (l.position.w > 0.0 && d >= l.position.w)
+        return 0.0;
+    return lt2_lamps_luminance(l.colour.rgb) / max(d * d, max(radius * radius, LT2_BAKE_LAMP_NEAREST2));
+}
+
+// the first cut's size, and the rays a kept lamp's share seen takes
+#define AIR_NEAR_CUT 64
+#define AIR_NEAR_RAYS 8u
+
+// a point of lamp k for a visibility ray (u in [0, 1)^2): a triangle lamp's, lifted off its lit side; lane D's
+// light's middle (lt/lt2_bake_near.comp's lt2_bake_near_point)
+vec3 air_near_point(uint lamp, vec2 u)
+{
+    uint word = LT2_BAKE_LAMPS_AT + lamp * 16u;
+    if (lt2_bake_word(word + 3u) != LT2_BAKE_LAMP_STILL)
+    {
+        vec3 c0 = lt2_bake_vec4(word).xyz, e1 = lt2_bake_vec4(word + 4u).xyz, e2 = lt2_bake_vec4(word + 8u).xyz;
+        if (u.x + u.y > 1.0)
+            u = 1.0 - u;
+        vec3 normal = cross(e1, e2);
+        return lt2_bake_offset(c0 + u.x * e1 + u.y * e2, dot(normal, normal) > 0.0 ? normalize(normal) : vec3(0.0));
+    }
+    uint which = lt2_bake_word(word + 4u);
+    return which < lt2_still_count() ? lt2_light_record(lt2_still_row(which)).position.xyz : vec3(0.0);
+}
+
+// nothing of the still world's opaque triangles between o and o + d t (the lists' weights alone: an alpha-tested
+// card taken as whole)
+bool air_near_open(vec3 o, vec3 d, float t)
+{
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT, 0x41u, o, 0.0, d,
+        max(t - 0.01, 0.0));
+    while (rayQueryProceedEXT(q))
+    {
+    }
+    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+void main()
+{
+    uint slot = gl_GlobalInvocationID.x;
+    if (slot >= uint(AIR_NEAR_SIDE.x * AIR_NEAR_SIDE.y * AIR_NEAR_SIDE.z))
+        return;
+    ivec3 m = ivec3(int(slot) % AIR_NEAR_SIDE.x, (int(slot) / AIR_NEAR_SIDE.x) % AIR_NEAR_SIDE.y,
+        int(slot) / (AIR_NEAR_SIDE.x * AIR_NEAR_SIDE.y));
+    // (the box's cell this slot holds now: the one in the box congruent to it)
+    ivec3 origin = air_near_origin(), cell = origin + ((m - origin) & (AIR_NEAR_SIDE - 1));
+    uint count = lt2_bake_word(0u), generation = air_near_generation(), key = air_near_cell_key(cell);
+    uvec4 had = texelFetch(lt2_uint[AIR_NEAR_IMAGE], air_near_texel(cell, 0), 0);
+    if (own.near.x == 0u && had.z == 1u && had.x == key && had.y == generation)
+        return;
+    // (the first cut: the AIR_NEAR_CUT largest bounds)
+    uint cut_index[AIR_NEAR_CUT];
+    float cut_most[AIR_NEAR_CUT];
+    for (int k = 0; k < AIR_NEAR_CUT; k++)
+    {
+        cut_index[k] = AIR_NEAR_NONE;
+        cut_most[k] = 0.0;
+    }
+    vec3 low = vec3(cell) * AIR_NEAR_CELL, high = low + AIR_NEAR_CELL;
+    if (count > 0u && lt2_bake_float(2u) > 0.0)
+        for (uint lamp = 0u; lamp < min(count, AIR_NEAR_NONE); lamp++)
+        {
+            float b = air_near_bound(lamp, low, high);
+            if (!(b > cut_most[AIR_NEAR_CUT - 1]) || isinf(b))
+                continue;
+            int at = AIR_NEAR_CUT - 1;
+            while (at > 0 && cut_most[at - 1] < b)
+            {
+                cut_most[at] = cut_most[at - 1];
+                cut_index[at] = cut_index[at - 1];
+                at--;
+            }
+            cut_most[at] = b;
+            cut_index[at] = lamp;
+        }
+    // (then the share of each the cell sees: AIR_NEAR_RAYS rays from points spread through the cell to points of the
+    // lamp, through the still world; the AIR_NEAR_LAMPS whose bound by it is largest kept, a lamp none of them reach
+    // left out. By its bound alone a cell's list filled with the lamps of the rooms about it, behind their walls)
+    uint index[AIR_NEAR_LAMPS];
+    float most[AIR_NEAR_LAMPS], shares[AIR_NEAR_LAMPS];
+    for (int k = 0; k < AIR_NEAR_LAMPS; k++)
+    {
+        index[k] = AIR_NEAR_NONE;
+        most[k] = shares[k] = 0.0;
+    }
+    for (int c = 0; c < AIR_NEAR_CUT; c++)
+    {
+        if (cut_index[c] == AIR_NEAR_NONE)
+            break;
+        uint seen = 0u;
+        for (uint r = 0u; r < AIR_NEAR_RAYS; r++)
+        {
+            vec3 u = fract(vec3(0.5) + float(r) * vec3(0.8191725, 0.6710436, 0.5497005));
+            vec3 from = low + AIR_NEAR_CELL * (0.1 + 0.8 * u);
+            vec3 to = air_near_point(cut_index[c], fract(u.yz + 0.5)) - from;
+            float t = length(to);
+            if (!(t > 1.0e-4) || air_near_open(from, to / t, t))
+                seen++;
+        }
+        float share = float(seen) / float(AIR_NEAR_RAYS), b = cut_most[c] * share;
+        if (!(b > most[AIR_NEAR_LAMPS - 1]))
+            continue;
+        int at = AIR_NEAR_LAMPS - 1;
+        while (at > 0 && most[at - 1] < b)
+        {
+            most[at] = most[at - 1];
+            index[at] = index[at - 1];
+            shares[at] = shares[at - 1];
+            at--;
+        }
+        most[at] = b;
+        index[at] = cut_index[c];
+        shares[at] = share;
+    }
+    uint listed_count = 0u, words[AIR_NEAR_LAMPS];
+    for (int k = 0; k < AIR_NEAR_LAMPS; k++)
+    {
+        bool kept = index[k] != AIR_NEAR_NONE;
+        listed_count += kept ? 1u : 0u;
+        words[k] = kept ? (index[k] & 0xFFFFu) | uint(round(clamp(shares[k], 0.0, 1.0) * 65535.0)) << 16 :
+            AIR_NEAR_NONE;
+    }
+    for (int t = 0; t < AIR_NEAR_LAMPS / 4; t++)
+        imageStore(lt2_uint_out[AIR_NEAR_IMAGE], air_near_texel(cell, 1 + t),
+            uvec4(words[4 * t], words[4 * t + 1], words[4 * t + 2], words[4 * t + 3]));
+    // (the rest: every other lamp's light at the cell's middle, a ray to its point through the still world each, as
+    // one light (its power and its luminance's direction, lt/lt2_lights_air.comp's terms), which the air reads between
+    // the cells' middles. Each of them gives the cell less than the least listed; together, in c10's lamp-lit
+    // facility, a third of the lamps' light in its air)
+    vec3 middle = low + 0.5 * AIR_NEAR_CELL, rest = vec3(0.0), rest_toward = vec3(0.0);
+    if (count > 0u && lt2_bake_float(2u) > 0.0)
+        for (uint lamp = 0u; lamp < min(count, AIR_NEAR_NONE); lamp++)
+        {
+            bool listed = false;
+            for (int k = 0; k < AIR_NEAR_LAMPS; k++)
+                listed = listed || index[k] == lamp;
+            if (listed)
+                continue;
+            vec3 d;
+            vec3 power = air_lamp_light(lamp, middle, d);
+            if (!(dot(power, vec3(1.0)) > 0.0) || any(isinf(power)) || any(isnan(power)))
+                continue;
+            vec3 to = air_near_point(lamp, vec2(1.0 / 3.0)) - middle;
+            float t = length(to);
+            if (t > 1.0e-4 && !air_near_open(middle, to / t, t))
+                continue;
+            rest += power;
+            rest_toward += lt2_lamps_luminance(power) * d;
+        }
+    imageStore(lt2_uint_out[AIR_NEAR_IMAGE], air_near_texel(cell, AIR_NEAR_REST),
+        floatBitsToUint(vec4(rest, rest_toward.x)));
+    imageStore(lt2_uint_out[AIR_NEAR_IMAGE], air_near_texel(cell, AIR_NEAR_REST + 1),
+        floatBitsToUint(vec4(rest_toward.yz, 0.0, 0.0)));
+    imageStore(lt2_uint_out[AIR_NEAR_IMAGE], air_near_texel(cell, 0), uvec4(key, generation, 1u, listed_count));
+}

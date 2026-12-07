@@ -44,38 +44,49 @@ bool lt2_probe_harmonics(vec3 p, vec3 n, out Lt2Harmonics h)
 // the probes' harmonics at p as filled (not held), and the luminance of the lamps' part of their L0 (lt2_probes.glsl's
 // lt2_probes_cascade_lamps), the cascades blended as lt2_probe_harmonics_as blends them (the air's light: lane D's
 // lt2_lights_air.comp)
-bool lt2_probe_harmonics_lamps(vec3 p, vec3 n, out Lt2Harmonics h, out float lamps)
+bool lt2_probe_harmonics_parts(vec3 p, vec3 n, out Lt2Harmonics h, out float lamps, out Lt2Harmonics direct)
 {
     h = Lt2Harmonics(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
+    direct = h;
     lamps = 0.0;
     if (!lt2_probes_live())
         return false;
-    Lt2Harmonics fine, coarse;
+    Lt2Harmonics fine, coarse, fine_direct, coarse_direct;
     float fine_weight, coarse_weight, fine_lamps, coarse_lamps;
-    bool has_fine = lt2_probes_cascade_lamps(0, p, n, false, fine, fine_weight, fine_lamps);
+    bool has_fine = lt2_probes_cascade_parts(0, p, n, false, fine, fine_weight, fine_lamps, fine_direct);
     if (has_fine && fine_weight >= 1.0)
     {
         h = fine;
         lamps = fine_lamps;
+        direct = fine_direct;
         return true;
     }
-    bool has_coarse = lt2_probes_cascade_lamps(1, p, n, false, coarse, coarse_weight, coarse_lamps);
+    bool has_coarse = lt2_probes_cascade_parts(1, p, n, false, coarse, coarse_weight, coarse_lamps, coarse_direct);
     if (has_fine && has_coarse)
     {
         h = lt2_harmonics_mix(coarse, fine, fine_weight);
         lamps = mix(coarse_lamps, fine_lamps, fine_weight);
+        direct = lt2_harmonics_mix(coarse_direct, fine_direct, fine_weight);
     }
     else if (has_fine)
     {
         h = fine;
         lamps = fine_lamps;
+        direct = fine_direct;
     }
     else if (has_coarse)
     {
         h = coarse;
         lamps = coarse_lamps;
+        direct = coarse_direct;
     }
     return has_fine || has_coarse;
+}
+
+bool lt2_probe_harmonics_lamps(vec3 p, vec3 n, out Lt2Harmonics h, out float lamps)
+{
+    Lt2Harmonics direct;
+    return lt2_probe_harmonics_parts(p, n, h, lamps, direct);
 }
 
 // the still light at the point p for a receiver of normal n, E / pi, from the probe grid into e; false where the grid

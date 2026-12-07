@@ -16,7 +16,9 @@
 // gain's r, g, b: lt2_probes_fill.comp's lt2_probes_floor, 1 none), 4 to 6 (x, y, z: the mean
 // and mean square toward + then -), 7 its rays' record (the bake's mean light at its hits, the lamps' share of its
 // light (lt2_probes_fill.comp's lt2_probes_lamp_share: the air's light reads it), the sky's mean radiance, the share
-// the bake lit plus 64 times the share not a number). A slot's stamp (the state buffer) names the cell and generation
+// the bake lit plus 64 times the share not a number), 8 and 9 the lamps' direct light at the probe apart (the glowing
+// surfaces its rays meet and the still lights' rays: L0 rgb, then its L1's luminance x, y, z), which lane D's air takes
+// out where it lights its cells from the lamps itself (lt/lt2_lights_air.comp). A slot's stamp (the state buffer) names the cell and generation
 // it holds; a slot read for another cell is none.
 
 #ifndef LT2_PROBES_GLSL
@@ -25,7 +27,7 @@
 #define LT2_PROBES_SIDE ivec3(64, 64, 32)
 #define LT2_PROBES_CASCADES 2
 #define LT2_PROBES_PER_CASCADE 131072u
-#define LT2_PROBES_TEXELS 8
+#define LT2_PROBES_TEXELS 10
 #define LT2_PROBES_HEADER_WORDS 64u
 #define LT2_PROBES_STAMPS_AT LT2_PROBES_HEADER_WORDS
 #define LT2_PROBES_FILL_AT (LT2_PROBES_STAMPS_AT + 2u * uint(LT2_PROBES_CASCADES) * LT2_PROBES_PER_CASCADE)
@@ -192,11 +194,13 @@ float lt2_probes_inside(int cascade, vec3 p, vec3 n)
 // weight: the cascades' blend (1 well inside the box, falling to 0 over its last cells); false where p is outside
 // the box or no probe about it counts. held: each probe's harmonics times its floor's gain (an object's light, held to
 // the lightmap under it as the game's object lighting is), else as filled (the air's, the reflections')
-// (lamps: the luminance of the lamps' part of h's L0, each probe's by its share, texel 7's g)
-bool lt2_probes_cascade_lamps(int cascade, vec3 p, vec3 n, bool held, out Lt2Harmonics h, out float weight,
-    out float lamps)
+// (lamps: the luminance of the lamps' part of h's L0, each probe's by its share, texel 7's g; direct: the lamps' direct
+// light at the probes apart, texels 8 and 9 (its L1 their luminance's, the same in r, g and b), as filled)
+bool lt2_probes_cascade_parts(int cascade, vec3 p, vec3 n, bool held, out Lt2Harmonics h, out float weight,
+    out float lamps, out Lt2Harmonics direct)
 {
     h = Lt2Harmonics(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
+    direct = h;
     weight = 0.0;
     lamps = 0.0;
     float s = lt2_probes_spacing(cascade);
@@ -212,7 +216,7 @@ bool lt2_probes_cascade_lamps(int cascade, vec3 p, vec3 n, bool held, out Lt2Har
     vec3 f = q - vec3(base);
     weight = lt2_probes_inside(cascade, p, n);
     uint generation = lt2_probes_generation();
-    Lt2Harmonics sum = h;
+    Lt2Harmonics sum = h, direct_sum = h;
     float total = 0.0, lamp_sum = 0.0;
     for (int corner = 0; corner < 8; corner++)
     {
@@ -273,6 +277,12 @@ bool lt2_probes_cascade_lamps(int cascade, vec3 p, vec3 n, bool held, out Lt2Har
         sum.lx += w * lx;
         sum.ly += w * ly;
         sum.lz += w * lz;
+        vec4 d0 = lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(cascade, slot, 8));
+        vec4 d1 = lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(cascade, slot, 9));
+        direct_sum.l0 += w * d0.rgb;
+        direct_sum.lx += w * vec3(d0.a);
+        direct_sum.ly += w * vec3(d1.r);
+        direct_sum.lz += w * vec3(d1.g);
         total += w;
     }
     if (!(total > 1.0e-6))
@@ -282,7 +292,15 @@ bool lt2_probes_cascade_lamps(int cascade, vec3 p, vec3 n, bool held, out Lt2Har
     }
     h = Lt2Harmonics(sum.l0 / total, sum.lx / total, sum.ly / total, sum.lz / total);
     lamps = lamp_sum / total;
+    direct = Lt2Harmonics(direct_sum.l0 / total, direct_sum.lx / total, direct_sum.ly / total, direct_sum.lz / total);
     return true;
+}
+
+bool lt2_probes_cascade_lamps(int cascade, vec3 p, vec3 n, bool held, out Lt2Harmonics h, out float weight,
+    out float lamps)
+{
+    Lt2Harmonics direct;
+    return lt2_probes_cascade_parts(cascade, p, n, held, h, weight, lamps, direct);
 }
 
 bool lt2_probes_cascade_as(int cascade, vec3 p, vec3 n, bool held, out Lt2Harmonics h, out float weight)

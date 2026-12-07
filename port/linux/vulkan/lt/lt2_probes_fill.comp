@@ -81,7 +81,9 @@ layout(local_size_x = 64) in;
 // (the first light of the probe's rays, the lamps' and the sky's and the suns': lt2_probes_lamp_share)
 #define SUM_LAMP 36
 #define SUM_SKYWARD 37
-#define SUMS 38
+// (the lamps' direct light at the probe, apart (lt2_probes_direct_lamps): L0 rgb, L1's luminance x, y, z)
+#define SUM_DIRECT 38
+#define SUMS 44
 // (xgpu_stream.h's XGPU_WORLD_RT_MATERIAL_ALPHA_TESTED | _TWO_SIDED: a material seen from both sides)
 #define LT2_PROBES_MATERIAL_SIDES 3u
 // (lt/lt2_bake.glsl's LT2_BAKE_MASK_STILL's structure bit: the BSP and its static placements)
@@ -288,17 +290,19 @@ vec3 lt2_probes_gathered(vec3 o, vec3 d)
 // (first: the luminance of its first light, x the lamps' (their direct light there by its albedo, and its own
 // light), y the suns' (their direct light there by its albedo): lt2_probes_lamp_share)
 vec3 lt2_probes_hit(rayQueryEXT q, vec3 d, float t, uint seed, out bool back, out bool baked, out vec2 record,
-    out vec2 first)
+    out vec2 first, out vec3 glow)
 {
     baked = false;
     record = vec2(0.0);
     first = vec2(0.0);
+    glow = vec3(0.0);
     Lt2ProbesSurface s;
     bool known = lt2_probes_surface(q, d, lt2_probes_cone().y * t, s);
     back = s.back;
     if (!known || s.back)
         return vec3(0.0);
     baked = s.baked;
+    glow = s.glow;
     first.x = dot(s.glow, vec3(0.2126, 0.7152, 0.0722));
     if (s.baked)
     {
@@ -417,11 +421,12 @@ void main()
     bool back = false, baked = false;
     vec2 record = vec2(0.0);
     vec2 first = vec2(0.0);
+    vec3 glow = vec3(0.0);
     bool hit = rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
     if (hit)
     {
         t = rayQueryGetIntersectionTEXT(q, true);
-        light = lt2_probes_hit(q, d, t, h.w ^ (i * 0x9E3779B9u), back, baked, record, first);
+        light = lt2_probes_hit(q, d, t, h.w ^ (i * 0x9E3779B9u), back, baked, record, first, glow);
     }
     else
         light = lt2_probes_sky(d);
@@ -436,6 +441,13 @@ void main()
         local[3 + k] = light[k] * basis.x * share;
         local[6 + k] = light[k] * basis.y * share;
         local[9 + k] = light[k] * basis.z * share;
+    }
+    // (the lamps' direct light apart: a glowing surface's own light where the ray meets it)
+    glow = number && !any(isnan(glow)) && !any(isinf(glow)) ? max(glow, vec3(0.0)) : vec3(0.0);
+    for (int k = 0; k < 3; k++)
+    {
+        local[SUM_DIRECT + k] = glow[k] * LT2_PROBES_Y0 * share;
+        local[SUM_DIRECT + 3 + k] = dot(glow, vec3(0.2126, 0.7152, 0.0722)) * basis[k] * share;
     }
     // (its free distance in cells, toward each side it faces; a back face's shortened, so the probe's view ends
     // before it)
@@ -489,6 +501,8 @@ void main()
         local[SUM_LAMP] += dot(e, vec3(0.2126, 0.7152, 0.0722)) * LT2_PROBES_Y0;
         for (int c = 0; c < 3; c++)
         {
+            local[SUM_DIRECT + c] += e[c] * LT2_PROBES_Y0;
+            local[SUM_DIRECT + 3 + c] += dot(e, vec3(0.2126, 0.7152, 0.0722)) * lb[c];
             local[c] += e[c] * LT2_PROBES_Y0;
             local[3 + c] += e[c] * lb.x;
             local[6 + c] += e[c] * lb.y;
@@ -516,6 +530,14 @@ void main()
     }
     barrier();
 
+    if (i == 9u)
+    {
+        // (the lamps' direct light apart, texels 8 and 9: lt2_probes.glsl)
+        imageStore(lt2_float_out[LT2_IMAGE_PROBES], lt2_probes_texel(cascade, slot, 8),
+            vec4(totals[SUM_DIRECT], totals[SUM_DIRECT + 1], totals[SUM_DIRECT + 2], totals[SUM_DIRECT + 3]));
+        imageStore(lt2_float_out[LT2_IMAGE_PROBES], lt2_probes_texel(cascade, slot, 9),
+            vec4(totals[SUM_DIRECT + 4], totals[SUM_DIRECT + 5], 0.0, 0.0));
+    }
     if (i < 7u)
     {
         vec4 texel;

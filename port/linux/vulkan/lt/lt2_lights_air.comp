@@ -36,6 +36,8 @@
 #include "lt2_lights.glsl"
 #include "lt2_direct.glsl"
 #include "lt2_movers.glsl"
+#include "lt2_lamps.glsl"
+#include "lt2_air_lamps.glsl"
 
 layout(local_size_x = 64) in;
 
@@ -105,6 +107,9 @@ bool air_sun_before(vec3 p, out vec3 through)
     through = sum / total;
     return true;
 }
+
+// the still lamps' points a cell takes (air_sun_point's every other one)
+#define AIR_LAMP_POINTS 4
 
 // a light of E / pi = power head on from the unit d into the cell's terms
 void air_add(inout vec3 e0, inout vec3 e1, vec3 power, vec3 d)
@@ -248,12 +253,41 @@ void main()
     // (lamps: the luminance of the lamps' part of e0, the lamps' share of the probes' light (lane G's
     // lt2_probe_harmonics_lamps) and the changing lights'; the sky's and the suns' are the rest. Lane V keeps Halo's
     // fog colour in the lamps' light and the light's own hue in the sky's and the suns': lt/lt2_volume.glsl)
-    float lamps = 0.0;
+    // (near the eye, the still lamps' direct light the cell's own (lt2_air_lamps.glsl), near by the box's share: the
+    // probes' direct light of the lamps, which they hold apart, out by the same share)
+    float lamps = 0.0, boxed = lt2_bake_word(0u) > 0u ? air_near_inside(p) : 0.0;
+    vec3 rest, rest_toward;
+    if (boxed > 0.0 && air_near_rest(p, rest, rest_toward) && !any(isnan(rest)) && !any(isinf(rest)))
     {
-        Lt2Harmonics h;
+        e0 += 0.25 * boxed * max(rest, vec3(0.0));
+        e1 += 0.5 * boxed * rest_toward;
+        lamps += 0.25 * boxed * lt2_luminance(max(rest, vec3(0.0)));
+    }
+    if (boxed > 0.0)
+        for (int k = 0; k < AIR_LAMP_POINTS; k++)
+        {
+            vec3 q = air_sun_point(k * (AIR_SUN_POINTS / AIR_LAMP_POINTS), eye, axis, screen, float(slice), near, far);
+            ivec3 cell;
+            uint listed;
+            if (!air_near_list(q, cell, listed))
+                continue;
+            for (uint m = 0u; m < listed; m++)
+            {
+                uint word = air_near_word(cell, m);
+                vec3 toward;
+                vec3 power = air_lamp_light(word & 0xFFFFu, q, toward) *
+                    (float(word >> 16) * (1.0 / 65535.0) * boxed / float(AIR_LAMP_POINTS));
+                if (any(isnan(power)) || any(isinf(power)) || !(dot(power, vec3(1.0)) > 0.0))
+                    continue;
+                air_add(e0, e1, power, toward);
+                lamps += 0.25 * lt2_luminance(power);
+            }
+        }
+    {
+        Lt2Harmonics h, direct;
         float probe_lamps;
         vec3 still = max(own.sky.rgb, vec3(0.0));
-        if (lt2_probe_harmonics_lamps(p, -unit, h, probe_lamps))
+        if (lt2_probe_harmonics_parts(p, -unit, h, probe_lamps, direct))
         {
             vec3 px = lt2_harmonics_light(h, vec3(1.0, 0.0, 0.0)), nx = lt2_harmonics_light(h, vec3(-1.0, 0.0, 0.0));
             vec3 py = lt2_harmonics_light(h, vec3(0.0, 1.0, 0.0)), ny = lt2_harmonics_light(h, vec3(0.0, -1.0, 0.0));
@@ -261,9 +295,27 @@ void main()
             float w = lt2_probes_inside(1, p, -unit);
             vec3 probed = max((px + nx + py + ny + pz + nz) / 6.0, vec3(0.0));
             float l0 = lt2_luminance(max(h.l0, vec3(0.0)));
+            float probed_lamps = lt2_luminance(probed) * (l0 > 0.0 ? clamp(probe_lamps / l0, 0.0, 1.0) : 0.0);
+            vec3 probed_e1 = 0.5 * vec3(lt2_luminance(px - nx), lt2_luminance(py - ny), lt2_luminance(pz - nz));
+            if (boxed > 0.0)
+            {
+                // (the probes' light less their lamps' direct light, never under none)
+                vec3 dx = lt2_harmonics_light(direct, vec3(1.0, 0.0, 0.0));
+                vec3 dnx = lt2_harmonics_light(direct, vec3(-1.0, 0.0, 0.0));
+                vec3 dy = lt2_harmonics_light(direct, vec3(0.0, 1.0, 0.0));
+                vec3 dny = lt2_harmonics_light(direct, vec3(0.0, -1.0, 0.0));
+                vec3 dz = lt2_harmonics_light(direct, vec3(0.0, 0.0, 1.0));
+                vec3 dnz = lt2_harmonics_light(direct, vec3(0.0, 0.0, -1.0));
+                vec3 lit = boxed * max((dx + dnx + dy + dny + dz + dnz) / 6.0, vec3(0.0));
+                lit = min(lit, probed);
+                probed -= lit;
+                probed_lamps = max(probed_lamps - lt2_luminance(lit), 0.0);
+                probed_e1 -= boxed * 0.5 * vec3(lt2_luminance(dx - dnx), lt2_luminance(dy - dny),
+                    lt2_luminance(dz - dnz));
+            }
             still = mix(still, probed, w);
-            lamps += w * lt2_luminance(probed) * (l0 > 0.0 ? clamp(probe_lamps / l0, 0.0, 1.0) : 0.0);
-            e1 += w * 0.5 * vec3(lt2_luminance(px - nx), lt2_luminance(py - ny), lt2_luminance(pz - nz));
+            lamps += w * probed_lamps;
+            e1 += w * probed_e1;
         }
         e0 += still;
     }

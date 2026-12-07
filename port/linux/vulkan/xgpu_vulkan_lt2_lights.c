@@ -133,6 +133,15 @@ AIR_SUN_NOW, _BEFORE): this frame's written, the frame before's read, the
 two images in turn */
 #define LT2_AIR_SUN_NOW (LT2_IMAGE_OWN_LIGHTS + 3)
 #define LT2_AIR_SUN_BEFORE (LT2_IMAGE_OWN_LIGHTS + 4)
+/* the still lamps' near lists in the box about the eye (lt/lt2_air_lamps.glsl:
+AIR_NEAR_IMAGE, its sides and texels), made by lt/lt2_lights_air_near.comp
+for the cells the eye brings into the box, read by the lit kernel */
+#define LT2_AIR_NEAR (LT2_IMAGE_OWN_LIGHTS + 6)
+#define LT2_AIR_NEAR_KERNEL "lt2_lights_air_near.comp"
+#define LT2_AIR_NEAR_SIDE_X 32
+#define LT2_AIR_NEAR_SIDE_Y 32
+#define LT2_AIR_NEAR_SIDE_Z 16
+#define LT2_AIR_NEAR_TEXELS 11
 struct lt2_air_mark_own
 {
 	float plane[4], atmospheric[4], planar[4], screen[4], mode[4];
@@ -199,7 +208,7 @@ static struct lt2_lights lt2_lights;
 static struct
 {
 	int made, log_read, log;
-	struct xgpu_vulkan_image *lights, *grid, *air, *air_rects, *air_sun[2];
+	struct xgpu_vulkan_image *lights, *grid, *air, *air_rects, *air_sun[2], *air_near;
 	uint32_t air_frames;
 	/* the stamp the air's kernel wrote the first sun's visibility with
 	this frame (lt/lt2_lights_air.comp's AIR_SUN_NOW: its a); 0 none */
@@ -839,7 +848,7 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 	struct xgpu_vulkan_image *was;
 	float fog[4][4];
 	uint32_t groups[3];
-	int written[2], count, fresh;
+	int written[2], count, fresh, near_fresh;
 	static unsigned air_seen;
 
 	lt2d.air_stamp = 0;
@@ -882,7 +891,14 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 	}
 	if (!lt2d.air_rects)
 		lt2d.air_rects = lt2d_image(XGPU_VULKAN_FORMAT_RGBA32_UINT, LT2_AIR_BOXES, 1);
-	if (!lt2d.air || !lt2d.air_buffer || !lt2d.air_rects)
+	{
+		struct xgpu_vulkan_image *had = lt2d.air_near;
+
+		lt2d.air_near = xgpu_vulkan_lt2_image(lt2d.air_near, XGPU_VULKAN_FORMAT_RGBA32_UINT,
+			LT2_AIR_NEAR_SIDE_X * LT2_AIR_NEAR_TEXELS, LT2_AIR_NEAR_SIDE_Y * LT2_AIR_NEAR_SIDE_Z);
+		near_fresh = lt2d.air_near != had;
+	}
+	if (!lt2d.air || !lt2d.air_buffer || !lt2d.air_rects || !lt2d.air_near)
 	{
 		xgpu_vulkan_lt_grid_set(NULL);
 		return;
@@ -943,6 +959,22 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 	{
 		xgpu_vulkan_lt_grid_set(NULL);
 		return;
+	}
+	/* (the still lamps' near lists: the cells new in the box made, every one
+	in a new image) */
+	{
+		uint32_t near_own[4] = {near_fresh ? 1u : 0u, 0u, 0u, 0u};
+		int near_written = LT2_AIR_NEAR;
+
+		xgpu_vulkan_lt2_set_image(frame, LT2_AIR_NEAR, lt2d.air_near);
+		groups[0] = (LT2_AIR_NEAR_SIDE_X * LT2_AIR_NEAR_SIDE_Y * LT2_AIR_NEAR_SIDE_Z + 63) / 64;
+		groups[1] = groups[2] = 1;
+		if (!xgpu_vulkan_lt2_dispatch(frame, LT2_AIR_NEAR_KERNEL, groups, near_own, sizeof(near_own), &near_written,
+			1))
+		{
+			xgpu_vulkan_lt_grid_set(NULL);
+			return;
+		}
 	}
 	memset(&own, 0, sizeof(own));
 	/* (the frame's number, from 1: the stamp a cell's history was written

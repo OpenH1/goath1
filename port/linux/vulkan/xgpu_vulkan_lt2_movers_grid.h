@@ -36,7 +36,7 @@ key is not their cell's: those are filled, a bounded number a frame.
 #define LT2_PROBES_SPACING_1 2.0f
 /* the atlas (LT2_IMAGE_PROBES, RGBA16F): a probe's 8 texels in a row, x
 fastest: (slot's x * 8 + k, slot's y + side_y * (slot's z + side_z * cascade)) */
-#define LT2_PROBES_TEXELS 8
+#define LT2_PROBES_TEXELS 10
 #define LT2_PROBES_ATLAS_WIDTH (LT2_PROBES_SIDE_X * LT2_PROBES_TEXELS)
 #define LT2_PROBES_ATLAS_HEIGHT (LT2_PROBES_SIDE_Y * LT2_PROBES_SIDE_Z * LT2_PROBES_CASCADES)
 /* the most probes filled a frame, and the first cascade's most of them */
