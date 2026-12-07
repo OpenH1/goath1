@@ -619,13 +619,14 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 			out->flags |= XGPU_LT_LIGHT_REAL_SKY;
 		written++;
 		/* (a vehicle's headlight from its lamps, its light shared among them
-		(lt_lights.c's lt_headlight_lamps): each lamp its emitter, the light's
-		1 / d^2 and its shadows' origin, through the gel from where the game
-		projects it, as the flashlight's (its position): the gel's pools are
-		its lamps' beams as seen from there, so each lamp lights the beam it
-		stands in and the ground's pattern is the tags'. The first lamp this
-		record, the rest its copies, numbered among its copies as the game's
-		lights' are) */
+		(lt_lights.c's lt_headlight_lamps): each lamp the light's place, its
+		gel projected from there, in the gel's frame. From the projector the
+		gel's pools (the Warthog's four, two by two) lie a few degrees about
+		its axis, and its lamps forty degrees below it, a hand's breadth
+		ahead: a lamp lit only the air beside it, the beam not leaving it.
+		The lamps a few inches apart, their pools on the ground the tags' all
+		but exactly. The first lamp this record, the rest its copies,
+		numbered among its copies as the game's lights' are) */
 		if ((out->flags & XGPU_LT_LIGHT_HEADLIGHT) && light->lamp_count > 0)
 		{
 			unsigned int lamp, lamps = light->lamp_count;
@@ -638,6 +639,7 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 			for (channel = 0; channel < 3; channel++)
 				out->power[channel] /= (float)lamps;
 			out->power_scale *= powf((float)lamps, 1.2f);
+			lt_copy3(out->position, light->lamps[0][0], light->lamps[0][1], light->lamps[0][2]);
 			lt_copy3(out->emitter, light->lamps[0][0], light->lamps[0][1], light->lamps[0][2]);
 			for (lamp = 1; lamp < lamps && written < maximum; lamp++)
 			{
@@ -646,6 +648,7 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 				int other;
 
 				*copy = *out;
+				lt_copy3(copy->position, light->lamps[lamp][0], light->lamps[lamp][1], light->lamps[lamp][2]);
 				lt_copy3(copy->emitter, light->lamps[lamp][0], light->lamps[lamp][1], light->lamps[lamp][2]);
 				for (other = 0; other < written; other++)
 				{
