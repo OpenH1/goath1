@@ -36,10 +36,10 @@ and a transparent the game lights by its model lighting take the scene's
 light where they are (the suns through their shadows, lane G's probes'
 still light, the changing lights near them) in place of the game's vertex
 light; the draws' code is xgpu_spirv.c's as the old pass had it. Made each
-frame after the lights, only at the cells someone reads
-(lt/lt2_lights_air_mark.comp: the surfaces' shell, the effects of the frame
-before, xgpu_vulkan_lt2_lights_effects, and the fog's steps lane V lights);
-the rest not live (the draws' classic light there). Where it is not made (no
+frame after the lights, at every cell in front of the surfaces
+(lt/lt2_lights_air_mark.comp: its readers are drawn after it, anywhere
+before the surface behind them); the cells behind them not live (the
+draws' classic light there). Where it is not made (no
 pipeline yet), none is bound and the draws keep the classic light.
 HALO_LT2_AIR=0 (checking): none made.
 
@@ -121,16 +121,10 @@ lt2_direct.glsl declares) and the marking kernel's (its LT2_OWN); the
 buffer (LT2_BUFFER_OWN_LIGHTS: the dispatch and count, each column's mask,
 the list of cells) */
 #define LT2_AIR_IMAGE (LT2_IMAGE_OWN_LIGHTS + 1)
-#define LT2_AIR_RECTS (LT2_IMAGE_OWN_LIGHTS + 2)
 #define LT2_AIR_KERNEL "lt2_lights_air.comp"
 #define LT2_AIR_MARK_KERNEL "lt2_lights_air_mark.comp"
 #define LT2_AIR_BUFFER_BYTES \
 	(4u * (4u + 2u * XGPU_LT_GRID_WIDTH * XGPU_LT_GRID_HEIGHT + XGPU_LT_GRID_WIDTH * XGPU_LT_GRID_HEIGHT * XGPU_LT_GRID_DEPTH))
-/* the effect groups' boxes a frame (more: the last grows), and how far an
-effect may move in a frame (world units, and a share of its box's size) */
-#define LT2_AIR_BOXES 512
-#define LT2_AIR_MOTION 0.5f
-#define LT2_AIR_MOTION_SHARE 0.25f
 struct lt2_air_own
 {
 	uint32_t tiles[4], lists[4];
@@ -148,7 +142,7 @@ two images in turn */
 #define LT2_AIR_SUN_BEFORE (LT2_IMAGE_OWN_LIGHTS + 4)
 struct lt2_air_mark_own
 {
-	float plane[4], atmospheric[4], planar[4], screen[4], mode[4];
+	float mode[4];
 	int32_t corners[4];
 };
 
@@ -207,17 +201,13 @@ static struct lt2_lights lt2_lights;
 static struct
 {
 	int made, log_read, log;
-	struct xgpu_vulkan_image *lights, *grid, *air, *air_rects, *air_sun[2];
+	struct xgpu_vulkan_image *lights, *grid, *air, *air_sun[2];
 	uint32_t air_frames;
 	/* the stamp the air's kernel wrote the first sun's visibility with
 	this frame (lt/lt2_lights_air.comp's AIR_SUN_NOW: its a); 0 none */
 	uint32_t air_stamp;
 	struct xgpu_vulkan_buffer *air_buffer;
 	int air_read, air_on, air_said;
-	/* the effect groups' boxes: the frame's being given, and the frame
-	before's; whether any frame's end came (the stream gives them) */
-	float effects_next[LT2_AIR_BOXES][2][3], effects[LT2_AIR_BOXES][2][3];
-	int effects_next_count, effects_count, effects_given;
 	struct xgpu_vulkan_lt2_light *still;
 	int still_count, still_capacity, cookie;
 	/* the window's object lamps as lt2 takes them (lamps_capacity of room) */
@@ -793,148 +783,6 @@ static struct xgpu_vulkan_image *lt2d_image(uint8_t format, uint32_t width, uint
 	return xgpu_vulkan_image_create(&description);
 }
 
-/* ---------- the effects' boxes (the frame before's: an effect group's
-quads come with its draw, after lt2's frame) */
-
-void xgpu_vulkan_lt2_lights_effects(const struct xgpu_lt_effect *quads, uint32_t count)
-{
-	float low[3] = { 1.0e30f, 1.0e30f, 1.0e30f }, high[3] = { -1.0e30f, -1.0e30f, -1.0e30f };
-	float (*box)[3];
-	uint32_t index;
-	int axis;
-
-	if (!quads || !count)
-		return;
-	for (index = 0; index < count; index++)
-	{
-		const struct xgpu_lt_effect *quad = &quads[index];
-		float widen = 1.0f + fabsf(quad->taper);
-
-		for (axis = 0; axis < 3; axis++)
-		{
-			float reach = fabsf(quad->along[axis]) + fabsf(quad->across[axis]) * widen;
-
-			if (!(quad->middle[axis] == quad->middle[axis]) || !(reach == reach))
-				return;
-			low[axis] = fminf(low[axis], quad->middle[axis] - reach);
-			high[axis] = fmaxf(high[axis], quad->middle[axis] + reach);
-		}
-	}
-	/* (past the most: the last box grows to hold them all) */
-	if (lt2d.effects_next_count < LT2_AIR_BOXES)
-	{
-		box = lt2d.effects_next[lt2d.effects_next_count++];
-		memcpy(box[0], low, sizeof(low));
-		memcpy(box[1], high, sizeof(high));
-		return;
-	}
-	box = lt2d.effects_next[LT2_AIR_BOXES - 1];
-	for (axis = 0; axis < 3; axis++)
-	{
-		box[0][axis] = fminf(box[0][axis], low[axis]);
-		box[1][axis] = fmaxf(box[1][axis], high[axis]);
-	}
-}
-
-void xgpu_vulkan_lt2_lights_effects_end(void)
-{
-	memcpy(lt2d.effects, lt2d.effects_next, (size_t)lt2d.effects_next_count * sizeof(lt2d.effects[0]));
-	lt2d.effects_count = lt2d.effects_next_count;
-	lt2d.effects_next_count = 0;
-	lt2d.effects_given = 1;
-}
-
-/* (the draws' slice coordinate of view distance z, lt/lt2_lights_air_mark.comp's air_slice) */
-static float lt2d_slice(float z, float near, float far)
-{
-	return log2f(fmaxf(z, near) / near) / log2f(far / near) * (float)XGPU_LT_GRID_DEPTH;
-}
-
-static uint32_t lt2d_clamp(int value, int high)
-{
-	return (uint32_t)(value < 0 ? 0 : value > high ? high : value);
-}
-
-/* the effects' boxes as rectangles of the grid's columns and masks of its
-slices, grown by their motion over a frame and by the draws' trilinear
-read (a cell each way); count of them */
-static int lt2d_rects(const struct xgpu_world_ao_pass *pass, uint32_t rects[LT2_AIR_BOXES][4])
-{
-	const float *eye = pass->camera[0], *middle = pass->camera[1], *right = pass->camera[2], *down = pass->camera[3];
-	float near = fmaxf(pass->camera[0][3], 1.0e-4f), far = fmaxf(pass->camera[1][3], 2.0f * near);
-	float rr = right[0] * right[0] + right[1] * right[1] + right[2] * right[2];
-	float dd = down[0] * down[0] + down[1] * down[1] + down[2] * down[2];
-	float off[2], axis[3], aa;
-	int index, count = 0, k;
-
-	if (!(rr > 0.0f) || !(dd > 0.0f))
-		return 0;
-	off[0] = (middle[0] * right[0] + middle[1] * right[1] + middle[2] * right[2]) / rr;
-	off[1] = (middle[0] * down[0] + middle[1] * down[1] + middle[2] * down[2]) / dd;
-	for (k = 0; k < 3; k++)
-		axis[k] = middle[k] - right[k] * off[0] - down[k] * off[1];
-	aa = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
-	if (!(aa > 0.0f))
-		return 0;
-	for (index = 0; index < lt2d.effects_count; index++)
-	{
-		const float (*box)[3] = (const float (*)[3])lt2d.effects[index];
-		float grow = LT2_AIR_MOTION, along_low = 1.0e30f, along_high = 0.0f, x_low = 1.0e30f, x_high = -1.0e30f;
-		float y_low = 1.0e30f, y_high = -1.0e30f;
-		int corner, whole = 0, s_low, s_high, bit;
-		uint32_t mask[2] = { 0, 0 };
-
-		for (k = 0; k < 3; k++)
-			grow = fmaxf(grow, LT2_AIR_MOTION_SHARE * (box[1][k] - box[0][k]));
-		for (corner = 0; corner < 8; corner++)
-		{
-			float w[3], along, at[2];
-
-			for (k = 0; k < 3; k++)
-				w[k] = ((corner >> k) & 1 ? box[1][k] + grow : box[0][k] - grow) - eye[k];
-			along = (w[0] * axis[0] + w[1] * axis[1] + w[2] * axis[2]) / aa;
-			along_high = fmaxf(along_high, along);
-			along_low = fminf(along_low, along);
-			if (along <= near)
-			{
-				whole = 1;
-				continue;
-			}
-			at[0] = (w[0] * right[0] + w[1] * right[1] + w[2] * right[2]) / rr / along - off[0];
-			at[1] = (w[0] * down[0] + w[1] * down[1] + w[2] * down[2]) / dd / along - off[1];
-			x_low = fminf(x_low, at[0]);
-			x_high = fmaxf(x_high, at[0]);
-			y_low = fminf(y_low, at[1]);
-			y_high = fmaxf(y_high, at[1]);
-		}
-		if (along_high <= near)
-			continue;
-		if (whole)
-		{
-			x_low = y_low = -1.0f;
-			x_high = y_high = 1.0f;
-			along_low = near;
-		}
-		if (x_high < -1.0f || x_low > 1.0f || y_high < -1.0f || y_low > 1.0f || along_low >= far)
-			continue;
-		s_low = (int)floorf(lt2d_slice(along_low, near, far) - 0.5f);
-		s_high = (int)floorf(lt2d_slice(fminf(along_high, far), near, far) - 0.5f) + 1;
-		for (bit = s_low < 0 ? 0 : s_low; bit <= s_high && bit < XGPU_LT_GRID_DEPTH; bit++)
-			mask[bit >> 5] |= 1u << (bit & 31);
-		/* (the columns: the draws read the one about floor(c - 0.5) and the next) */
-		rects[count][0] = lt2d_clamp((int)floorf((x_low + 1.0f) * 0.5f * XGPU_LT_GRID_WIDTH - 0.5f),
-			XGPU_LT_GRID_WIDTH - 1) | lt2d_clamp((int)floorf((x_high + 1.0f) * 0.5f * XGPU_LT_GRID_WIDTH - 0.5f) + 1,
-			XGPU_LT_GRID_WIDTH - 1) << 16;
-		rects[count][1] = lt2d_clamp((int)floorf((y_low + 1.0f) * 0.5f * XGPU_LT_GRID_HEIGHT - 0.5f),
-			XGPU_LT_GRID_HEIGHT - 1) | lt2d_clamp((int)floorf((y_high + 1.0f) * 0.5f * XGPU_LT_GRID_HEIGHT - 0.5f) + 1,
-			XGPU_LT_GRID_HEIGHT - 1) << 16;
-		rects[count][2] = mask[0];
-		rects[count][3] = mask[1];
-		count++;
-	}
-	return count;
-}
-
 /* the sky's lights as the bake lists them (xgpu_vulkan_lt2_bake.c's
 lt2_bake_sky_light, lt2_bake_list_suns: the dome, the wide fills), their
 radiance by the share of the sphere each fills */
@@ -979,13 +827,11 @@ and lit (lt/lt2_lights_air.comp), bound for the draws as the light grid;
 none bound where it is not made */
 static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 {
-	static uint32_t rects[LT2_AIR_BOXES][4];
 	struct lt2_air_mark_own mark;
 	struct lt2_air_own own;
 	struct xgpu_vulkan_image *was;
-	float fog[4][4];
 	uint32_t groups[3];
-	int written[2], count, fresh;
+	int written[2], fresh;
 	static unsigned air_seen;
 
 	lt2d.air_stamp = 0;
@@ -1026,15 +872,12 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 		lt2d.air_buffer = xgpu_vulkan_lt2_buffer(LT2_AIR_BUFFER_BYTES);
 		fresh = 1;
 	}
-	if (!lt2d.air_rects)
-		lt2d.air_rects = lt2d_image(XGPU_VULKAN_FORMAT_RGBA32_UINT, LT2_AIR_BOXES, 1);
-	if (!lt2d.air || !lt2d.air_buffer || !lt2d.air_rects)
+	if (!lt2d.air || !lt2d.air_buffer)
 	{
 		xgpu_vulkan_lt_grid_set(NULL);
 		return;
 	}
 	xgpu_vulkan_lt2_set_image(frame, LT2_AIR_IMAGE, lt2d.air);
-	xgpu_vulkan_lt2_set_image(frame, LT2_AIR_RECTS, lt2d.air_rects);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_LIGHTS, lt2d.air_buffer);
 	/* (the sun's history: the two images in turn, the one written the
 	frame before read now; none, the kernel keeps none) */
@@ -1056,25 +899,8 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 		}
 	}
 
-	/* (what is read: the effects' rectangles, the fog lane V draws) */
 	memset(&mark, 0, sizeof(mark));
-	count = lt2d.effects_given ? lt2d_rects(frame->pass, rects) : 0;
-	if (count)
-		xgpu_vulkan_image_upload(lt2d.air_rects, 0, 0, 0, 0, 0, (uint32_t)count, 1, 1, rects, sizeof(rects),
-			sizeof(rects));
-	if (xgpu_vulkan_lt_fog_now(frame->pass->camera[0], fog))
-	{
-		memcpy(mark.plane, fog[0], sizeof(mark.plane));
-		memcpy(mark.atmospheric, fog[1], sizeof(mark.atmospheric));
-		memcpy(mark.planar, fog[2], sizeof(mark.planar));
-		mark.mode[0] = 1.0f;
-	}
-	xgpu_vulkan_lt_fog_screen_now(mark.screen);
-	if (mark.screen[2] > 0.0f)
-		mark.mode[0] = 1.0f;
 	mark.mode[1] = fresh ? 1.0f : 0.0f;
-	mark.mode[2] = lt2d.effects_given ? 1.0f : 0.0f;
-	mark.mode[3] = (float)count;
 	memcpy(mark.corners, frame->pass->corners, sizeof(mark.corners));
 
 	/* (the list's count and the lit kernel's dispatch: 0, 1, 1) */
@@ -1106,9 +932,8 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 	lt2d.air_stamp = own.air[0] ? own.air[0] % 1024u + 1u : 0u;
 	xgpu_vulkan_lt_grid_set(lt2d.air);
 	if (!lt2d.air_said)
-		host_logf(HOST_LOG_INFO, "vulkan: lt2: the light in the air (%dx%dx%d cells, those read) lights the "
-			"transparents%s", XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_HEIGHT, XGPU_LT_GRID_DEPTH, lt2d.effects_given ? "" :
-			" (no effects given yet: every cell)");
+		host_logf(HOST_LOG_INFO, "vulkan: lt2: the light in the air (%dx%dx%d cells, those before the surfaces) "
+			"lights the transparents", XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_HEIGHT, XGPU_LT_GRID_DEPTH);
 	lt2d.air_said = 1;
 }
 

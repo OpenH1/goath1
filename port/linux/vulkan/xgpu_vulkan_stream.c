@@ -8761,8 +8761,6 @@ static void stream_lt_effects(void *context, const struct xgpu_stream_lt_effects
 {
 	(void)context;
 	xgpu_vulkan_lt2_effects_capture(record, host_pointer(record->data));
-	/* (lane D's air grid: the cells lit effects can reach, the next frame's) */
-	xgpu_vulkan_lt2_lights_effects(host_pointer(record->data), record->count);
 }
 
 /* the loading screen's hold for lt2's bake (xgpu_vulkan_lt2_bake.c) */
@@ -8790,7 +8788,6 @@ static void stream_frame_end(void *context)
 		targets_bind();
 	/* (lt2's effects: this frame's are the next one's) */
 	xgpu_vulkan_lt2_effects_frame_end();
-	xgpu_vulkan_lt2_lights_effects_end();
 	material.walk_depth = 0;
 	decal_run_end();
 	world_make_some();
