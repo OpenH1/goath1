@@ -2599,6 +2599,8 @@ static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, u
 static unsigned int lt_light_combiners(struct module *m, struct pixel_state *state, BOOL affine);
 static unsigned int lt_sheet_light(struct module *m, struct pixel_state *state, unsigned int colour);
 static void lt_glass_declare(struct module *m, struct pixel_state *state);
+static void lt_sheet_rays(struct module *m, struct pixel_state *state, unsigned int *normal, unsigned int *cosine,
+	unsigned int *mirror);
 static int lt_grid_view(void);
 static unsigned int lt_grid_view_colour(struct module *m, unsigned int light, unsigned int live);
 static unsigned int lt_forward_light(struct module *m, struct pixel_state *state, unsigned int p, unsigned int n,
