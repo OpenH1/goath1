@@ -498,6 +498,11 @@ display_white and display_white_reported: any thread, at any time, before
 or while a stream is open) */
 void host_render_stream_display_hdr(int hdr, float headroom, float white_nits, int white_reported);
 uint64_t host_render_stream_frame_input(void);
+/* (the render thread, while it plays a frame) the frames' own clock at the
+last frame ended, microseconds plus one (its FRAME_END's; 0 unknown: a
+stream before it): the sum of the frames' times as the game ran them, which
+a recording carries */
+uint64_t host_render_stream_frame_clock(void);
 void host_render_stream_frame_taken(void);
 /* the display has latched a refresh's frame (taken one or not) at latch;
 its refreshes are period apart: the game then starts each frame its

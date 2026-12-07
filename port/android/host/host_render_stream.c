@@ -60,6 +60,7 @@ then to the frame on screen.
 
 #include <errno.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -409,8 +410,9 @@ struct host_render_decoder
 
 	/* the records played reached a frame's end */
 	int frame_ended;
-	/* the frame being ended's input time (FRAME_END's; 0 unknown) */
-	uint64_t frame_input;
+	/* the frame being ended's input time and the frames' own clock at it
+	(FRAME_END's; 0 unknown) */
+	uint64_t frame_input, frame_clock;
 	int trace_preparing;
 	struct { uint64_t count; double seconds, maximum; } trace_operations[XGPU_STREAM_RECORD_TYPES];
 };
@@ -1557,11 +1559,14 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		break;
 	case XGPU_STREAM_FRAME_END:
 		decoder->frame_input = 0;
-		if (size >= sizeof(struct xgpu_stream_frame_end))
+		decoder->frame_clock = 0;
+		if (size >= offsetof(struct xgpu_stream_frame_end, clock_low))
 		{
 			const struct xgpu_stream_frame_end *end = (const void *)start;
 
 			decoder->frame_input = (uint64_t)end->input_high << 32 | end->input_low;
+			if (size >= sizeof(struct xgpu_stream_frame_end))
+				decoder->frame_clock = (uint64_t)end->clock_high << 32 | end->clock_low;
 		}
 		CALL0(frame_end);
 		decoder->frame_ended = 1;
@@ -2480,6 +2485,11 @@ void host_render_stream_display_paced(int paced)
 uint64_t host_render_stream_frame_input(void)
 {
 	return render.decoder ? render.decoder->frame_input : 0;
+}
+
+uint64_t host_render_stream_frame_clock(void)
+{
+	return render.decoder ? render.decoder->frame_clock : 0;
 }
 
 void host_render_stream_variable_latency(int least)

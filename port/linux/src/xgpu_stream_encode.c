@@ -2938,16 +2938,19 @@ int xgpu_backend_frame_step_wait(void)
 void xgpu_backend_frame_end(void)
 {
 	struct xgpu_stream_frame_end *record_body;
-	uint64_t input = 0;
+	uint64_t input = 0, clock = 0;
 
 	if (!stream.open)
 		return;
 #ifndef XGPU_STREAM_TEST
 	input = d3d_frame_input_time();
+	clock = (uint64_t)main_frames_clock_microseconds() + 1u;
 #endif
 	record_body = record(XGPU_STREAM_FRAME_END, sizeof(*record_body));
 	record_body->input_low = (uint32_t)input;
 	record_body->input_high = (uint32_t)(input >> 32);
+	record_body->clock_low = (uint32_t)clock;
+	record_body->clock_high = (uint32_t)(clock >> 32);
 #ifndef XGPU_STREAM_TEST
 	/* (from here to the frame cap's sleep's end the game's thread waits for
 	the host and the display and touches nothing of the game: a host of a

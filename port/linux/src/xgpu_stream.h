@@ -468,11 +468,18 @@ struct xgpu_stream_record
 
 /* FRAME_END: when the game read the frame's input, nanoseconds of its
 monotonic clock (0 unknown; a recording's older FRAME_END is its header
-alone), for the time from it to the frame on screen (frame_pacing.h) */
+alone), for the time from it to the frame on screen (frame_pacing.h); and
+the frames' own clock at the frame, microseconds plus one (0 unknown: a
+stream before it ends at input_high): the sum of the frames' times as the
+game ran them (main.c's main_frames_clock_microseconds: debug.frame_time's,
+a movie's, the computer's), the ray-traced lighting's clock
+(xgpu_vulkan_lt2.c's lt2_seconds). Added in 31 without raising the version:
+a reader takes it only where the record is long enough */
 struct xgpu_stream_frame_end
 {
 	uint32_t header;
 	uint32_t input_low, input_high;
+	uint32_t clock_low, clock_high;
 };
 
 /* a record of one value: ANTI_ALIASING_PREPARE (smaa), TARGET_DELETE,
@@ -2654,7 +2661,7 @@ struct xgpu_stream_world_ao_instances
 
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_ring, 120);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_gpu_frames, 128);
-XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_frame_end, 12);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_frame_end, 20);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_capabilities, 128);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_gpus, 8 + 2 * XGPU_STREAM_GPUS_MOST * XGPU_STREAM_GPU_NAME);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_hdr, 24);

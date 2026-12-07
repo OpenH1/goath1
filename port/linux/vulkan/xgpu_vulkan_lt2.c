@@ -1397,26 +1397,31 @@ int xgpu_vulkan_lt2_clock_stepped(void)
 }
 
 /* lt2's frame clock, and whether it is the game's: with
-HALO_LT2_FRAME_SECONDS its steps; else the game's own clock, when it read
-the input of the last frame it ended (the stream's FRAME_END, nanoseconds
-of CLOCK_MONOTONIC: host_render_stream_frame_input), which a recording
-carries, so that a replay draws the frames the game drew whatever its own
-speed, and the eye's adaptation and the bake's waits go by the time the
-game's frames showed, not by when this thread got to them; the wall clock
-only before the game has ended a frame. (The frame drawn's own input comes
-in its FRAME_END, after its draws: its time is the last frame's, a frame
-behind, as every frame's is) */
+HALO_LT2_FRAME_SECONDS its steps; else the frames' own clock (the stream's
+FRAME_END: the sum of the frames' times as the game ran them, debug.frame
+_time's where it is fixed, the computer's in play), which a recording
+carries, so that the eye's adaptation and the bake's waits go by the time
+the frames show, not by when this thread got to them (a picture saved, a
+hitch of the renderer's), and a replay draws the frames the game drew,
+whatever its own speed; a stream before it, the game's input times
+(FRAME_END's too); the wall clock only before the game has ended a frame.
+(A frame's own FRAME_END comes after its draws: its time is the last
+frame's, a frame behind, as every frame's is) */
 static double lt2_seconds(int *game)
 {
-	uint64_t input;
+	uint64_t clock, input;
 
-	*game = 1;
+	*game = 2;
 	/* (a step a frame drawn, from one step past nothing) */
 	if (xgpu_vulkan_lt2_clock_stepped())
 	{
 		lt2_stepped += lt2_step;
 		return xgpu_vulkan_lt2_clock();
 	}
+	clock = host_render_stream_frame_clock();
+	if (clock)
+		return (double)(clock - 1u) * 1.0e-6;
+	*game = 1;
 	input = host_render_stream_frame_input();
 	if (input)
 		return (double)input * 1.0e-9;
