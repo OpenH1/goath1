@@ -340,6 +340,8 @@ from in front of it), by the assault rifle's bullet as a hit's damage is
 dealt (breakable_surface_damage: its shards fly as a shot's do). A dev
 command for the workbench's moments (tools/rt2_clips.py), as a weapon
 would; TRUE where the line was this command */
+void platform_log(char const *format, ...);
+
 boolean breakable_surface_port_command(
 	char const *expression)
 {
@@ -365,7 +367,7 @@ boolean breakable_surface_port_command(
 	if (end == expression || !globals || !structure_bsp || !collision_bsp || index < 0 ||
 		index >= structure_bsp->breakable_surfaces.count || !breakable_surface_indices_valid((short)index))
 	{
-		error(_error_silent, "breakable_surface_break: no breakable surface %ld here", index);
+		platform_log("breakable_surface_break: no breakable surface %ld here", index);
 		return TRUE;
 	}
 	breakable_surface = TAG_BLOCK_GET_ELEMENT(&structure_bsp->breakable_surfaces, index, struct structure_breakable_surface);
@@ -407,10 +409,14 @@ boolean breakable_surface_port_command(
 	if (damage.definition_index == NONE || material_type == NONE)
 	{
 		breakable_surface_port_break((short)index, &damage.epicenter);
+		platform_log("breakable_surface_break: surface %ld broken (no bullet's damage: material type %d)", index,
+			(int)material_type);
 		return TRUE;
 	}
 	for (shot = 0; shot < 256 && breakable_surface_extant((short)index); shot++)
 		breakable_surface_damage((short)index, &damage, breakable_surface->collision_surface_index);
+	platform_log("breakable_surface_break: surface %ld (material type %d) %s after %ld shots", index,
+		(int)material_type, breakable_surface_extant((short)index) ? "still whole" : "broken", shot);
 	return TRUE;
 }
 
