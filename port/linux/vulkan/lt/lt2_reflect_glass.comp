@@ -47,11 +47,9 @@ void main()
     float met;
     vec3 radiance = lt2_reflect_ray(p + l * lt2_ray_lift(wide), l, LT2_MASK_REFLECTIONS,
         vec2(wide, lt2_pixel_angle(width)), pass.lane[LT2_LANE_REFLECT].z, met);
-    // (the level's scale, lifting no higher than a glass's cube map's white: lt2_reflect_scale_ceiling's 1)
-    radiance = lt2_reflect_scaled(radiance, lt2_reflect_scale_default(), 1.0);
     // (block w nonzero, glass's own reflection (shader_transparent_glass): the light glass reflects, its Fresnel at the
-    // view times the ray's radiance, rgb, and that Fresnel in a, which lt2_reflect_glass_add.comp adds to the window
-    // in its place before the draw, the draw's own reflection then none: lt2_glass.comp's Fresnel, a pane's two faces
+    // view times the ray's radiance as traced (no level's scale: that scale matches a cube map's art, not light), rgb,
+    // and that Fresnel in a, which lt2_reflect_glass_add.comp adds to the window in its place before the draw, the draw's own reflection then none: lt2_glass.comp's Fresnel, a pane's two faces
     // from glass's 4% head-on, never the glass shader's reflection art, whose cube map stood for the world about it,
     // not for what the pane sees. The surface's normal is the one the mirror vector was turned by (its bump's in it):
     // l = v - 2 (v.n) n, so n lies along l - v)
@@ -64,6 +62,9 @@ void main()
         imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], pixel, vec4(max(radiance, vec3(0.0)) * strength, strength));
         return;
     }
+    // (else the light the draw's reflection stage takes in its cube map's texel's place: the level's scale, lifting no
+    // higher than a glass's cube map's white (lt2_reflect_scale_ceiling's 1), as the cube map's art is scaled)
+    radiance = lt2_reflect_scaled(radiance, lt2_reflect_scale_default(), 1.0);
     imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], pixel, vec4(max(radiance, vec3(0.0)),
         own.block.z != 0 ? 0.5 + 0.5 * met : met));
 }
