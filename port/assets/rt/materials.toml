@@ -97,6 +97,40 @@ reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant
 emission_scale = 0.3
 reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
 
+# ---------- the Covenant soldiers' worn glows (lane D's objects' glows,
+# xgpu_vulkan_lt2_lights.c's LT2_GLOW_EMISSION): an object's glow lights at
+# what it draws times x48, the level lamps' radiance over what they draw.
+# A soldier's energy shield and armor lights are no lamp: they light at what
+# they draw (1/48 of x48). At x48 each Jackal's shield lit 15 world units
+# about it and a50's night 1.8 times Classic's, teal and purple. Weapons,
+# vehicles and devices (a needler's crystals) keep x48; a Shade's ring
+# at 0.15 of it (a soft glow at the turret; its shots are the effect
+# glows'), a field generator's shield at a quarter (a soft pool at its foot).
+
+["characters/jackal/shaders/jackal shield"]
+emission_scale = 0.0208
+reason = "a Jackal's energy shield is no lamp: it lights at what it draws; at x48 it lit a50's night teal 15 units about it"
+
+["characters/elite/shaders/elite inset lights"]
+emission_scale = 0.0208
+reason = "an Elite's armor lights are no lamp: they light at what they draw, as a Jackal's shield"
+
+["characters/elite/elite_special/shaders/elite special inset lights"]
+emission_scale = 0.0208
+reason = "an Elite's armor lights are no lamp: they light at what they draw, as a Jackal's shield"
+
+["characters/grunt/shaders/grunt inset lights"]
+emission_scale = 0.0208
+reason = "a Grunt's armor lights are no lamp: they light at what they draw, as a Jackal's shield"
+
+["vehicles/c gun turret/shaders/beam tendril"]
+emission_scale = 0.15
+reason = "a Shade's ring is a coil's glow, not a lamp: at x48 it lit a50's clearing and the cliff behind it teal; at 0.15 a soft glow on the turret and the ground at its feet"
+
+["scenery/c_field_generator/shaders/generator shield"]
+emission_scale = 0.25
+reason = "a field generator's shield is a wide energy dome, not a lamp: at x48 its area lit a50's whole cliff wall purple, 3 to 5 times Classic; at a quarter a soft pool at its foot, the wall near Classic"
+
 # ---------- Reflections (lane H): surfaces whose reflection is the real material's
 # (reflectance: F0, the share reflected head-on, Schlick's Fresnel toward 1 at grazing angles; the reflection is then
 # traced, unanchored, in the place of classic's cube map. roughness: GGX, perceptual, in the place of classic's
