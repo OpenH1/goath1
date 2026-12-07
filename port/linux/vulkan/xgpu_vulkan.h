@@ -1099,7 +1099,8 @@ index), its built id this frame, the material (XGPU_VULKAN_RT_GLOW_ALL: a
 GLOW instance's every triangle), a GLOW instance's glows' first word in the
 hit table and their count (0 0 another's), and a GLOW instance's carrier's
 built id (its object's instance a ray meets on the node it rides: the same
-owner's at the same transform; 0xFFFFFFFF none, or another's); count of
+owner's at the same transform; 0xFFFFFFFF none, or another's), and a GLOW
+instance's first glow's material (its logs' name); count of
 them. Nothing is kept
 in the hit table */
 #define XGPU_VULKAN_RT_GLOW_JOB_WORDS 20u

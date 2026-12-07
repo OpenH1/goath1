@@ -281,10 +281,6 @@ light and lamps from the ratio. Room for 2.5 times that; with the rest
 the lamps stay under lt/lt2_bake.glsl's 16 bits (LT2_BAKE_NEAR_NONE), and
 a BSP past it is logged (lt2_bake_glows) */
 #define LT2_BAKE_GLOWS_MOST 32768
-/* their emitted radiance over what they draw: lane D's (xgpu_vulkan_lt2_
-lights.c's LT2_GLOW_EMISSION), so a still object's glow lights as the same
-object's would moving */
-#define LT2_BAKE_OBJECT_GLOW_EMISSION 48.0f
 /* (the lamps' room: what a near list's 16-bit index can name, 0xFFFF
 none; the still objects' glowing triangles (lt2_bake_object_glows) as many
 as there are, a two-sided one two lamps, within it: c10's BSP 1 has 16563) */
@@ -1528,7 +1524,7 @@ static void lt2_bake_object_glows(struct xgpu_vulkan_lt2_frame *frame)
 
 			memcpy(&handle, one + 15, sizeof(handle));
 			memcpy(&word, one + 14, sizeof(word));
-			lit = lt2_bake_luminance(object_glow_drawn[index]) * LT2_BAKE_OBJECT_GLOW_EMISSION *
+			lit = lt2_bake_luminance(object_glow_drawn[index]) * xgpu_vulkan_lt2_material_glow_light(word & 0xFFFFu) *
 				xgpu_vulkan_lt2_material_emission_scale(word & 0xFFFFu) * one[7] * ((word >> 31) ? 0.5f : 0.25f) /
 				3.14159265f;
 			if (!(lit > 0.0f) || !(object_glow_drawn[index][3] > 0.0f))
@@ -1849,7 +1845,7 @@ static void lt2_bake_lamps_make(void)
 		if (!(object_glow_drawn[index][3] > 0.0f))
 			continue;
 		memcpy(&word, one + 14, sizeof(word));
-		scale = LT2_BAKE_OBJECT_GLOW_EMISSION * xgpu_vulkan_lt2_material_emission_scale(word & 0xFFFFu);
+		scale = xgpu_vulkan_lt2_material_glow_light(word & 0xFFFFu) * xgpu_vulkan_lt2_material_emission_scale(word & 0xFFFFu);
 		for (channel = 0; channel < 3; channel++)
 			radiance[channel] = object_glow_drawn[index][channel] * scale;
 		(void)lt2_bake_triangle(one, one + 4, one + 8, radiance);
