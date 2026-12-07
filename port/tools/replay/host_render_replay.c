@@ -1764,7 +1764,9 @@ play is written to the ring as the recording has it, then changed here:
   ray-traced pass turns its noise by (the occlusion's rays, the lights'
   shadows, the bounce's pixel a tile), is the recorded one plus the play's;
 - with reset, the first play's histories begin again (the pre-pass's
-  history[0] 0, MOTION's motion[3] 0, the temporal technique's reset 1).
+  history[0] 0, MOTION's motion[3] 0, the temporal technique's reset 1);
+- time goes on: FRAME_END's input time (lt2's clock, xgpu_vulkan_lt2.c's
+  lt2_seconds) a sixtieth of a second later each play.
 The jitter stays the frame's (it is in its projection). */
 static struct
 {
@@ -1804,6 +1806,18 @@ static void hold_patch(unsigned char *bytes, const struct record *record)
 			struct xgpu_temporal_pass *temporal = (void *)&motion->pass;
 
 			temporal->reset = hold.reset && hold.play == 1;
+		}
+	}
+	else if (record->type == XGPU_STREAM_FRAME_END && record->bytes >= sizeof(struct xgpu_stream_frame_end))
+	{
+		struct xgpu_stream_frame_end *end = (void *)bytes;
+		uint64_t input = (uint64_t)end->input_high << 32 | end->input_low;
+
+		if (input)
+		{
+			input += (uint64_t)hold.play * (1000000000u / 60u);
+			end->input_low = (uint32_t)input;
+			end->input_high = (uint32_t)(input >> 32);
 		}
 	}
 	else if (record->type == XGPU_STREAM_WORLD_AO_PREPASS && record->bytes >= sizeof(struct xgpu_stream_world_ao_prepass))

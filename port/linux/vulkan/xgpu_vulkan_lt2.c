@@ -12,6 +12,7 @@ the counts of a sparse pass's launch the GPU's own (an indirect dispatch).
 #include "xgpu_vulkan_exposure.h"
 #include "xgpu_vulkan_lt.h"
 #include "host.h"
+#include "host_render_stream.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1395,11 +1396,31 @@ int xgpu_vulkan_lt2_clock_stepped(void)
 	return lt2_step > 0.0;
 }
 
-static double lt2_seconds(void)
+/* lt2's frame clock, and whether it is the game's: with
+HALO_LT2_FRAME_SECONDS its steps; else the game's own clock, when it read
+the input of the last frame it ended (the stream's FRAME_END, nanoseconds
+of CLOCK_MONOTONIC: host_render_stream_frame_input), which a recording
+carries, so that a replay draws the frames the game drew whatever its own
+speed, and the eye's adaptation and the bake's waits go by the time the
+game's frames showed, not by when this thread got to them; the wall clock
+only before the game has ended a frame. (The frame drawn's own input comes
+in its FRAME_END, after its draws: its time is the last frame's, a frame
+behind, as every frame's is) */
+static double lt2_seconds(int *game)
 {
+	uint64_t input;
+
+	*game = 1;
 	/* (a step a frame drawn, from one step past nothing) */
 	if (xgpu_vulkan_lt2_clock_stepped())
+	{
 		lt2_stepped += lt2_step;
+		return xgpu_vulkan_lt2_clock();
+	}
+	input = host_render_stream_frame_input();
+	if (input)
+		return (double)input * 1.0e-9;
+	*game = 0;
 	return xgpu_vulkan_lt2_clock();
 }
 
@@ -1409,6 +1430,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	static struct lt2_internal internal;
 	static struct xgpu_vulkan_lt2_common common;
 	static double start, before;
+	static int before_game = -1;
+	int game;
 	struct xgpu_vulkan_lt2_frame frame;
 	struct xgpu_vulkan_image *materials[3];
 	const struct xgpu_vulkan_image_description *size;
@@ -1457,10 +1480,19 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	frame.width = (frame.full_width + (uint32_t)frame.scale - 1) / (uint32_t)frame.scale;
 	frame.height = (frame.full_height + (uint32_t)frame.scale - 1) / (uint32_t)frame.scale;
 	lt2_scale_corners(frame.full_rectangle, frame.scale, frame.width, frame.height, frame.rectangle);
-	now = lt2_seconds();
-	/* (the clock never goes back: from lt2's first frame, not each cut's) */
+	now = lt2_seconds(&game);
+	/* (the clock never goes back: from lt2's first frame, not each cut's.
+	Where it changes clocks (the wall's to the game's once the game has
+	ended a frame, or a replay's recording begun again) no time passes:
+	its seconds go on from where they were) */
 	if (!start)
 		start = before = now;
+	else if (game != before_game || now < before)
+	{
+		start += now - before;
+		before = now;
+	}
+	before_game = game;
 	frame.seconds = (float)(now - start);
 	frame.delta = (float)(now - before);
 	before = now;
