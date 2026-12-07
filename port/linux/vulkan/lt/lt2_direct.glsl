@@ -892,8 +892,8 @@ bool lt2_suns_any()
 // whether a light's range reaches the box (low, high); a light with no range (0) reaches everywhere
 bool lt2_light_reaches(Lt2Light light, vec3 low, vec3 high, out float d2)
 {
-    vec3 nearest = clamp(light.position.xyz, low, high), v = light.position.xyz - nearest;
-    d2 = dot(v, v);
+    // (from its emitter: a line's segment, any other's middle)
+    d2 = lt2_light_box_d2(light, low, high);
     return !(light.position.w > 0.0) || d2 < light.position.w * light.position.w;
 }
 
@@ -901,7 +901,8 @@ bool lt2_light_reaches(Lt2Light light, vec3 low, vec3 high, out float d2)
 // middle as the receiver sees it, lt2_light_centre) and how far short of it the ray stops (its emitter's body)
 vec3 lt2_light_at(Lt2Light light, Lt2LightMore more, Lt2Receiver r, out vec3 to, out float short_by)
 {
-    to = lt2_light_point(light, more, lt2_light_centre(light, more, r.weapon), r.p, vec2(0.5));
+    to = int(light.axis.w + 0.5) == LT2_LIGHT_LINE ? lt2_line_peak(light, r.p, r.n) :
+        lt2_light_point(light, more, lt2_light_centre(light, more, r.weapon), r.p, vec2(0.5));
     // (short of the emitter's body, its rays not to end inside it; an object's glow named by its emitter passes its
     // emitter, and its rays end at its middle: whatever else lies near it, a vehicle's legs about its glowing ring,
     // shadows it. A glow whose emitter no ray meets (a GLOW instance with no rigid carrier: one riding a skinned body,
@@ -927,8 +928,13 @@ bool lt2_light_misses(Lt2Light light, Lt2Receiver r)
         return true;
     if (r.weapon)
         return false;
-    vec3 to = light.position.xyz - r.p;
+    // (a line's from its segment's nearest point, and behind only where both its ends are)
+    vec3 to = lt2_light_nearest(light, r.p) - r.p;
     float d2 = dot(to, to);
+    if (shape == LT2_LIGHT_LINE)
+        return (light.position.w > 0.0 && d2 >= light.position.w * light.position.w) ||
+            max(dot(r.n, light.position.xyz + light.axis.xyz * light.extent.z - r.p),
+                dot(r.n, light.position.xyz - light.axis.xyz * light.extent.z - r.p)) <= -max(light.extent.x, 0.0);
     // (wholly behind the surface: its emitter's sphere below the horizon, lt/lt2_direct_classic.glsl's sphere lights)
     return (light.position.w > 0.0 && d2 >= light.position.w * light.position.w) ||
         dot(r.n, to) <= -max(light.extent.x, 0.0) ||

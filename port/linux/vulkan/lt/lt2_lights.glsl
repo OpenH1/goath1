@@ -31,15 +31,20 @@ struct Lt2Light
     vec4 position;   // xyz the emitter's middle; w the range (0 none: no window). A sun: xyz its direction toward it, w
                      // its rays' reach (lt2_sun_reach)
     vec4 colour;     // linear rgb power; w the cone's outer cosine (-1 none; a sun: its disk's half angle's cosine)
-    vec4 axis;       // a spot's or panel's axis (forward; a sun's direction); w the shape (LT2_LIGHT_*)
-    vec4 extent;     // x the emitter's radius (a sun: its angular diameter, radians), y the gel: 0 none, -1 the
-                     // flashlight's cookie, k > 0 the hit set's gel cube k - 1, z the gel's half width (tan), w the
-                     // cone's inner cosine (-1 none; a hard edge where it is no more than the outer)
+    vec4 axis;       // a spot's or panel's axis (forward; a sun's direction; a line's along it); w the shape
+                     // (LT2_LIGHT_*)
+    vec4 extent;     // x the emitter's radius (a sun: its angular diameter, radians; a line: its body's, across it), y
+                     // the gel: 0 none, -1 the flashlight's cookie, k > 0 the hit set's gel cube k - 1, z the gel's half
+                     // width (tan; a line: its half length), w the cone's inner cosine (-1 none; a hard edge where it is
+                     // no more than the outer)
 };
 #define LT2_LIGHT_POINT 0
 #define LT2_LIGHT_SPOT 1
 #define LT2_LIGHT_PANEL 2
 #define LT2_LIGHT_SUN 3
+// a long glow (a beam, a column: xgpu_vulkan_lt2_lights_grid.c's lt2_lamps): its power spread evenly along a segment,
+// its middle +- extent.z along axis, no gel. Its range (position.w) from the segment, as every distance of it is
+#define LT2_LIGHT_LINE 4
 
 // the rest of a light's row (texels 4 to 7)
 struct Lt2LightMore
@@ -257,6 +262,85 @@ float lt2_cookie(float a, float b)
         mix(lt2_cookie_byte(i0.x, i1.y), lt2_cookie_byte(i1.x, i1.y), t.x), t.y);
 }
 
+// the emitter's point nearest p: a line light's on its segment, any other light's its middle
+vec3 lt2_light_nearest(Lt2Light l, vec3 p)
+{
+    if (int(l.axis.w + 0.5) != LT2_LIGHT_LINE)
+        return l.position.xyz;
+    return l.position.xyz + l.axis.xyz * clamp(dot(p - l.position.xyz, l.axis.xyz), -l.extent.z, l.extent.z);
+}
+
+// the distance squared from the emitter (a line's segment, any other's middle) to the box low..high: the two nearest
+// points by turns (each convex: a middle's exact at once, a segment's within a hair after three)
+float lt2_light_box_d2(Lt2Light l, vec3 low, vec3 high)
+{
+    vec3 q = lt2_light_nearest(l, 0.5 * (low + high)), b = clamp(q, low, high);
+    for (int k = 0; k < 3; k++)
+    {
+        q = lt2_light_nearest(l, b);
+        b = clamp(q, low, high);
+    }
+    return dot(q - b, q - b);
+}
+
+// a line light's light at p as E / pi, unshadowed and before its window: its emission along it P / 2h (1 + k s / h), s
+// from its middle, k its ramp (extent.w, -1 to 1: a beam hottest at its foot and thinning as it rises; its power P
+// whatever k is), each piece a point, cos / d^2 integrated exactly over it, the cosine toward shaded, the part behind
+// the geometric normal's plane cut off (the segment's points relative to p, v + t u: v from p square to the axis, t
+// along it, s = t - along; n.(v + t u) > 0 the part in front). The axis's distance floored by the emitter's body
+// (extent.x) as a sphere's is. Its limit as h goes to 0 is a point's cos / d^2: the same light, made long
+float lt2_line_light(Lt2Light l, vec3 p, vec3 n, vec3 shaded)
+{
+    vec3 u = l.axis.xyz, c = l.position.xyz - p;
+    float h = max(l.extent.z, 1.0e-4), along = dot(c, u);
+    vec3 v = c - along * u;
+    float t0 = along - h, t1 = along + h, nv = dot(n, v), nu = dot(n, u);
+    if (abs(nu) > 1.0e-6)
+    {
+        float cut = -nv / nu;
+        if (nu > 0.0)
+            t0 = max(t0, cut);
+        else
+            t1 = min(t1, cut);
+    }
+    else if (nv <= 0.0)
+        return 0.0;
+    if (!(t1 > t0))
+        return 0.0;
+    float d2 = max(dot(v, v), max(l.extent.x * l.extent.x, 1.0e-8)), d = sqrt(d2);
+    float r0 = sqrt(d2 + t0 * t0), r1 = sqrt(d2 + t1 * t1), a = dot(shaded, v), b = dot(shaded, u);
+    float k = clamp(l.extent.w, -1.0, 1.0);
+    // (of (a + b t) / (d2 + t^2)^(3/2) from t0 to t1, by t^0, t^1, t^2: i0 = t / (d2 r), i1 = -1 / r,
+    // i2 = asinh(t / d) - t / r)
+    float i0 = t1 / (d2 * r1) - t0 / (d2 * r0), i1 = 1.0 / r0 - 1.0 / r1;
+    float i2 = asinh(t1 / d) - asinh(t0 / d) - t1 / r1 + t0 / r0;
+    float e = (1.0 - k * along / h) * (a * i0 + b * i1) + (k / h) * (a * i1 + b * i2);
+    return max(e, 0.0) / (2.0 * h);
+}
+
+// a line light's point that gives p the most light, for p's shadow ray (n the receiver's normal): its integrand's
+// peak, (a + b t) / (d2 + t^2)^(3/2) at t = 2 b d2 / (3 a + sqrt(9 a^2 + 8 b^2 d2)) (a = n.v, b = n.u), kept on the
+// segment's part in front of p. Its nearest point is that for a wall beside it (b = 0); for the ground under a column
+// the peak is up it, where the light comes from, not at its foot behind a ledge
+vec3 lt2_line_peak(Lt2Light l, vec3 p, vec3 n)
+{
+    vec3 u = l.axis.xyz, c = l.position.xyz - p;
+    float h = max(l.extent.z, 1.0e-4), along = dot(c, u);
+    vec3 v = c - along * u;
+    float d2 = max(dot(v, v), max(l.extent.x * l.extent.x, 1.0e-8)), a = dot(n, v), b = dot(n, u);
+    float t = 2.0 * b * d2 / max(3.0 * a + sqrt(9.0 * a * a + 8.0 * b * b * d2), 1.0e-8);
+    float t0 = along - h, t1 = along + h;
+    if (abs(b) > 1.0e-6)
+    {
+        float cut = -a / b;
+        if (b > 0.0)
+            t0 = max(t0, cut);
+        else
+            t1 = min(t1, cut);
+    }
+    return p + v + u * clamp(t, t0, max(t0, t1));
+}
+
 // the light's gel at p (linear: the old pass's pow(gel, 2.2)): 1 none; the cookie's from the gel's origin (0 outside
 // its frame), a gel cube's from the emitter's middle (lt/e1.frag's gel_cube), the flashlight's cube from the gel's
 // origin (its texels whole: the cookie's 80 squared, warped, lost the gel's rings)
@@ -297,7 +381,10 @@ vec3 lt2_light_centre(Lt2Light l, Lt2LightMore m, bool first_person)
 vec3 lt2_light_point(Lt2Light l, Lt2LightMore m, vec3 centre, vec3 p, vec2 xi)
 {
     vec2 disk = lt2_concentric(xi) * l.extent.x;
-    if (int(l.axis.w) == LT2_LIGHT_POINT)
+    // (a line's: its disk about its segment's point nearest p)
+    if (int(l.axis.w + 0.5) == LT2_LIGHT_LINE)
+        centre += l.axis.xyz * clamp(dot(p - centre, l.axis.xyz), -l.extent.z, l.extent.z);
+    if (int(l.axis.w) == LT2_LIGHT_POINT || int(l.axis.w + 0.5) == LT2_LIGHT_LINE)
     {
         vec3 w = normalize(p - centre);
         vec3 a = normalize(abs(w.z) < 0.9 ? cross(w, vec3(0.0, 0.0, 1.0)) : cross(w, vec3(1.0, 0.0, 0.0)));
@@ -311,6 +398,13 @@ vec3 lt2_light_point(Lt2Light l, Lt2LightMore m, vec3 centre, vec3 p, vec2 xi)
 // outside its cone (the old pass's di_light; the window and the profile's floor by the emitter's radius as there)
 vec3 lt2_light_unshadowed(Lt2Light l, Lt2LightMore m, vec3 q, vec3 p, vec3 n, vec3 shaded)
 {
+    // (a line's: its segment's whole, whatever point of it q is; its window from its nearest point)
+    if (int(l.axis.w + 0.5) == LT2_LIGHT_LINE)
+    {
+        float lit = lt2_line_light(l, p, n, shaded) * lt2_range_window(length(lt2_light_nearest(l, p) - p),
+            l.position.w);
+        return lit > 0.0 ? l.colour.rgb * lit : vec3(0.0);
+    }
     vec3 to = q - p;
     float d2 = max(dot(to, to), 1.0e-8), d = sqrt(d2);
     vec3 dir = to / d;
