@@ -213,16 +213,16 @@ glow_light = 48
 reason = "b30's display walls behind the hologram consoles are their dark rooms' light: at x1 they lit nothing past their own face"
 
 ["levels/test/bloodgulch/shaders/bloodgulch light red"]
-glow_light = 8
-reason = "Blood Gulch's base emblems are lit signs, not lamps: at x1 no glow, at the lamps' x48 and over a red wash across the floor; at x8 a soft pool just before the sign"
+glow_light = 24
+reason = "Blood Gulch's base emblems are lit signs, not lamps: at x1 no glow, at the lamps' x48 and over a red wash across the floor; at x8 nothing seen; at x24 a soft pool just before the sign"
 
 ["levels/test/bloodgulch/shaders/bloodgulch light blue"]
-glow_light = 8
-reason = "Blood Gulch's base emblems are lit signs, not lamps: at x1 no glow, at the lamps' x48 and over a red wash across the floor; at x8 a soft pool just before the sign"
+glow_light = 24
+reason = "Blood Gulch's base emblems are lit signs, not lamps: at x1 no glow, at the lamps' x48 and over a red wash across the floor; at x8 nothing seen; at x24 a soft pool just before the sign"
 
 ["levels/test/bloodgulch/shaders/bloodgulch light yellow"]
-glow_light = 8
-reason = "Blood Gulch's base emblems are lit signs, not lamps: at x1 no glow, at the lamps' x48 and over a red wash across the floor; at x8 a soft pool just before the sign"
+glow_light = 24
+reason = "Blood Gulch's base emblems are lit signs, not lamps: at x1 no glow, at the lamps' x48 and over a red wash across the floor; at x8 nothing seen; at x24 a soft pool just before the sign"
 
 ["levels/b30/devices/interior tech objects/holo control/shaders/holo control"]
 glow_light = 48
