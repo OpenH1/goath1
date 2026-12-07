@@ -318,16 +318,21 @@ vec3 model_mapped_normal(vec3 n, vec2 uv)
 // it). Not its point lights: lane F draws each changing light at a model's pixel with the game's own model term
 // (lt/lt2_direct_classic.glsl) times its shadow ray, which classic leaves out, in Halo's gamma as classic's oD0 sums
 // it. Clamped as the program's output is
+// (and in a, the mark less the share of it that is not the lightmap's light along the radiosity normal: the ambient's
+// and the light from below, which lt2's light from every side scales, where the compose scales the directional term
+// by the light along it: lt/compose.frag)
 #define MODEL_STILL_MARK -2.0
-vec3 model_still_light()
+vec4 model_still_light()
 {
     vec3 normal = world_normal.xyz;
     vec3 n = normal * (world_normal.w * inversesqrt(max(dot(normal, normal), 1.0e-24)));
     float facing = dot(n, -draw.model_lights[7].xyz);
-    vec3 light = draw.model_lights[11].xyz +
-        max(max(facing, -facing * draw.model_lights[0].z), 0.0) * draw.model_lights[8].xyz +
-        max(dot(n, -draw.model_lights[9].xyz), 0.0) * draw.model_lights[10].xyz;
-    return clamp(light, 0.0, 1.0);
+    vec3 around = draw.model_lights[11].xyz + max(dot(n, -draw.model_lights[9].xyz), 0.0) * draw.model_lights[10].xyz;
+    vec3 light = around + max(max(facing, -facing * draw.model_lights[0].z), 0.0) * draw.model_lights[8].xyz;
+    vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+    float whole = dot(max(light, vec3(0.0)), luma);
+    float share = whole > 0.0 ? clamp(dot(max(around, vec3(0.0)), luma) / whole, 0.0, 1.0) : 1.0;
+    return vec4(clamp(light, 0.0, 1.0), MODEL_STILL_MARK - share);
 }
 
 // a model's draw (M2): its own textures at its own coordinates, its colours its uniforms' (models.c's constants)
@@ -402,7 +407,7 @@ void main()
     // (with lt2, a model's still light as classic lights it, in the fog's place, which lt2 reads not as fog: the
     // compose's, lt/compose.frag, with lt2_final's share the other objects leave)
     if ((flags & MATERIAL_FLAG_INPUTS) != 0u && index < GUIDES_MATERIAL_AUTHORED)
-        fog = vec4(model_still_light(), MODEL_STILL_MARK);
+        fog = model_still_light();
     check = classic;
     // (HALO_LT_MATERIAL_CHECK: the reflection's tint and strength a ray's hit derives from the record, material_model's
     // v1, lerp(parallel, perpendicular, f) with f = N.V by the eye's direction, against the draw's own v1 (its
