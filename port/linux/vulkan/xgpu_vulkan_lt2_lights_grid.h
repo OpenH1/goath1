@@ -181,6 +181,9 @@ struct lt2_glow_in
 	/* its mesh's id, the same from frame to frame (an instance's id is
 	this frame's): its light's identity with its owner */
 	uint32_t mesh;
+	/* its material (its logs' name), XGPU_VULKAN_RT_GLOW_ALL a GLOW
+	instance's every triangle (first_material its first glow's) */
+	uint32_t material, first_material;
 };
 /* the objects' glows (their emitters): every one is taken as a changing
 light, the strongest at the view first; and the least light (E / pi) a glow's reach goes

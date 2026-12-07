@@ -19,7 +19,7 @@ TABLE = ROOT / "port/assets/rt/materials.toml"
 OUTPUT = ROOT / "port/linux/vulkan/xgpu_vulkan_lt2_materials_table.inc"
 # (xgpu_vulkan_lt2_materials.c's fields and their ranges)
 FIELDS = {"roughness": (0.0, 1.0), "reflection_scale": (0.0, None), "highlight_scale": (0.0, None),
-          "emission_scale": (0.0, None), "reflectance": (0.0, 1.0),
+          "emission_scale": (0.0, None), "glow_light": (0.0, None), "reflectance": (0.0, 1.0),
           "body": (0.0, 1.0), "bump_scale": (0.0, 1.0)}
 
 

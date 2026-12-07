@@ -23,6 +23,9 @@
 #                     self-illuminated shader with no radiosity power lights
 #                     at its drawn radiance times its BSP's lamp ratio,
 #                     xgpu_vulkan_lt2_bake.c's lt2_bake_glows; 0 none)
+#   glow_light        0 or more: an object's glow's light over what it
+#                     draws (lane D's and the bake's still objects'; 1 when
+#                     left out: a lamp's is 48), emission_scale on top
 #   reason            a string: why the entry is there (read past)
 #
 # For example:
@@ -97,39 +100,50 @@ reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant
 emission_scale = 0.3
 reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
 
-# ---------- the Covenant soldiers' worn glows (lane D's objects' glows,
-# xgpu_vulkan_lt2_lights.c's LT2_GLOW_EMISSION): an object's glow lights at
-# what it draws times x48, the level lamps' radiance over what they draw.
-# A soldier's energy shield and armor lights are no lamp: they light at what
-# they draw (1/48 of x48). At x48 each Jackal's shield lit 15 world units
-# about it and a50's night 1.8 times Classic's, teal and purple. Weapons,
-# vehicles and devices (a needler's crystals) keep x48; a Shade's ring
-# at 0.15 of it (a soft glow at the turret; its shots are the effect
-# glows'), a field generator's shield at a quarter (a soft pool at its foot).
+# ---------- the objects' glows' light (glow_light: lane D's moving glows and
+# the bake's still objects'; xgpu_vulkan_lt2_materials.c's
+# XGPU_VULKAN_LT2_OBJECT_GLOW_LIGHT): an object's glow lights at what it
+# draws, x1, as it is seen: armor lights, a Jackal's shield, trims, screens,
+# powerups, nav lights. A glow that is a lamp (clipped white on screen: a
+# light fixture, an engine's flame, a plasma crystal) lights at the
+# campaign lamps' x48; an energy field between the two, by eye. Each with
+# its reason.
 
-["characters/jackal/shaders/jackal shield"]
-emission_scale = 0.0208
-reason = "a Jackal's energy shield is no lamp: it lights at what it draws; at x48 it lit a50's night teal 15 units about it"
+["weapons/needler/shaders/needler luminous 3p"]
+glow_light = 48
+reason = "a needler's crystals are plasma, clipped white-pink on screen: a lamp, they light the ground and the bodies about them as the level's lamps do"
 
-["characters/elite/shaders/elite inset lights"]
-emission_scale = 0.0208
-reason = "an Elite's armor lights are no lamp: they light at what they draw, as a Jackal's shield"
+["levels/a50/shaders/covenant light dim blue"]
+glow_light = 48
+reason = "a50's Covenant light fixtures (devices' lamps): light sources, at the campaign lamps' x48"
 
-["characters/elite/elite_special/shaders/elite special inset lights"]
-emission_scale = 0.0208
-reason = "an Elite's armor lights are no lamp: they light at what they draw, as a Jackal's shield"
+["levels/a50/shaders/covenant light bright white"]
+glow_light = 48
+reason = "a50's Covenant light fixtures (devices' lamps): light sources, at the campaign lamps' x48"
 
-["characters/grunt/shaders/grunt inset lights"]
-emission_scale = 0.0208
-reason = "a Grunt's armor lights are no lamp: they light at what they draw, as a Jackal's shield"
+["levels/b40/shaders/b40_light_blue"]
+glow_light = 48
+reason = "b40's blue light discs (objects on the walls, the shaft's among them): light sources, at the campaign lamps' x48"
+
+["levels/c10/shaders/c10light dim blue"]
+glow_light = 48
+reason = "c10's Covenant light fixtures as objects: light sources, at the campaign lamps' x48"
+
+["levels/b30/devices/light fixtures/shaders/area lights"]
+glow_light = 48
+reason = "b30's light fixture devices' lamps: light sources, at the campaign lamps' x48 (their haze cones, light fixture vol, are lit air: x1)"
+
+["levels/a10/shaders/light siren"]
+glow_light = 48
+reason = "a10's alarm sirens: a lamp turning, light sources, at the campaign lamps' x48"
 
 ["vehicles/c gun turret/shaders/beam tendril"]
-emission_scale = 0.15
-reason = "a Shade's ring is a coil's glow, not a lamp: at x48 it lit a50's clearing and the cliff behind it teal; at 0.15 a soft glow on the turret and the ground at its feet"
+glow_light = 7
+reason = "a Shade's ring is a coil's glow, not a lamp: at x48 it lit a50's clearing and the cliff behind it teal; at x7 a soft glow on the turret and the ground at its feet"
 
 ["scenery/c_field_generator/shaders/generator shield"]
-emission_scale = 0.25
-reason = "a field generator's shield is a wide energy dome, not a lamp: at x48 its area lit a50's whole cliff wall purple, 3 to 5 times Classic; at a quarter a soft pool at its foot, the wall near Classic"
+glow_light = 12
+reason = "a field generator's shield is a wide energy dome, not a lamp: at x48 its area lit a50's whole cliff wall purple, 3 to 5 times Classic; at x12 a soft pool at its foot, the wall near Classic"
 
 # ---------- Reflections (lane H): surfaces whose reflection is the real material's
 # (reflectance: F0, the share reflected head-on, Schlick's Fresnel toward 1 at grazing angles; the reflection is then

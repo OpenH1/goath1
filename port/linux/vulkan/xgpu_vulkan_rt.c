@@ -515,6 +515,8 @@ static struct
 	first and count, xgpu_vulkan_rt_glows) */
 	uint32_t glow_copy;
 	uint16_t glow_first[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM], glow_count[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM];
+	/* (each GLOW instance's first glow's material: lt2's glows' logs name it) */
+	uint16_t glow_material[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM];
 	struct xgpu_stream_texture_stage textures[RT_TEXTURE_SLOTS];
 	/* (each evaluated material's maps' slots, as its record holds them:
 	xgpu_vulkan_rt_material_map) */
@@ -1755,7 +1757,10 @@ void xgpu_vulkan_rt_glows(const struct xgpu_world_rt_glow *glows, uint32_t count
 		if (!good)
 			break;
 		if (!rt.glow_count[glow->instance])
+		{
 			rt.glow_first[glow->instance] = (uint16_t)kept;
+			rt.glow_material[glow->instance] = (uint16_t)glow->material;
+		}
 		rt.glow_count[glow->instance]++;
 		rt_hit_write(at + kept * XGPU_WORLD_RT_GLOW_WORDS, glow, XGPU_WORLD_RT_GLOW_WORDS);
 		last = glow->instance;
@@ -4746,6 +4751,7 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 			}
 			job[16] = RT_HIT_GLOWS + rt.glow_copy * RT_GLOW_COPY + (uint32_t)rt.glow_first[index] * XGPU_WORLD_RT_GLOW_WORDS;
 			job[17] = rt.glow_count[index];
+			job[19] = rt.glow_material[index];
 			first = number = 0;
 		}
 		else

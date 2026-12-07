@@ -55,8 +55,8 @@ by the lights' list as a light of its own (lt2_lamps: the strongest 8 at
 the eye, a point at the glow's light-weighted middle, its owner unlit by
 it). Said once a map: how many were taken and the strongest's power.
 Its power scene-referred: what the triangles draw (display-referred, at
-most white) times LT2_GLOW_EMISSION, the campaign's lamps' radiance over
-what they draw, so a needler's crystals, a plasma grenade or a Covenant
+most white) times its material's glow light (xgpu_vulkan_lt2_material_glow_light:
+x1 but for lamps, port/assets/rt/materials.toml; emission_scale on top), so a needler's crystals, a plasma grenade or a Covenant
 lamp carried about light the ground and the bodies near them as the
 level's own lamps do, with their traced shadows. Its reach ends where its
 light falls under LT2_LAMP_LEAST (xgpu_vulkan_lt2_lights_grid.h): a
@@ -95,6 +95,7 @@ lights (none may be lost: the stress check of no caps).
 
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_lights_grid.h"
+#include "xgpu_vulkan_lt2_materials.h"
 #include "xgpu_vulkan_lt_lights.h"
 #include "xgpu_vulkan_lt.h"
 #include "../game/lt_sky_fill.h"
@@ -164,16 +165,9 @@ LT2_GLOW_BUFFER_JOBS) */
 #define LT2_GLOW_SUMMARY_WORDS 12u
 #define LT2_GLOW_BYTES(jobs) (4u * (uint32_t)(jobs) * (XGPU_VULKAN_RT_GLOW_JOB_WORDS + LT2_GLOW_SUMMARY_WORDS))
 #define LT2_GLOW_TURNS 4
-/* a glow's emitted radiance over what it draws (scene-referred over
-display-referred): a self-illuminated surface draws at most white, the
-light it gives off is far more. Bungie's lightmap tool shows by how much:
-its lamps' radiance over what they draw, the BSPs' lamp ratios the bake
-measures (xgpu_vulkan_lt2_bake.c's lt2_bake_glows), x23 to x66 on the
-campaign BSPs with three or more lamp shaders (a10 x23 twice and x48, a50
-x66, b40 x66), x48 their median. One value for every object: a needler
-gives the same light in every BSP it is carried through. Its material's
-emission_scale (port/assets/rt/materials.toml) on top, in the kernel */
-#define LT2_GLOW_EMISSION 48.0f
+/* (a glow's emitted radiance over what it draws: its material's
+xgpu_vulkan_lt2_material_glow_light, the still objects' glows' in the bake
+too; a GLOW instance's its first glow's material's) */
 /* the glows' summaries kept (each glowing instance's mesh and material, of
 its owner: its glow's power, middle, weight and area in its mesh's space,
 which its instance's transform places each frame; the room grown as the
@@ -321,7 +315,8 @@ static int lt2d_glow_kept_of(const uint32_t key[3])
 
 /* the newest summaries the GPU is done with, if newer than those read:
 each into its kept entry (where it is still that entry's key), in its
-mesh's space, its power scene-referred (LT2_GLOW_EMISSION) */
+mesh's space, its power as drawn (made scene-referred as it is placed:
+its material's glow light) */
 static void lt2d_glows_read(void)
 {
 	uint64_t done = xgpu_vulkan_completed(), newest = 0;
@@ -367,7 +362,7 @@ static void lt2d_glows_read(void)
 		keep = kept->has ? LT2_GLOW_SMOOTHING : 0.0f;
 		for (axis = 0; axis < 3; axis++)
 		{
-			kept->power[axis] = keep * kept->power[axis] + (1.0f - keep) * v[axis] * LT2_GLOW_EMISSION;
+			kept->power[axis] = keep * kept->power[axis] + (1.0f - keep) * v[axis];
 			kept->middle[axis] = v[4 + axis] / v[7];
 		}
 		kept->weight = v[7];
@@ -421,7 +416,7 @@ static void lt2d_glows_place(const float eye[3])
 		const uint32_t *job = lt2d.jobs[j];
 		struct lt2_glow_kept *kept;
 		struct lt2_glow_in *glow;
-		float t[3][4], scale2 = 0.0f;
+		float t[3][4], scale2 = 0.0f, light;
 		uint32_t key[3];
 		int k;
 
@@ -447,9 +442,12 @@ static void lt2d_glows_place(const float eye[3])
 		glow->instance = job[15] != XGPU_VULKAN_RT_GLOW_ALL ? job[14] : job[18] != 0xFFFFFFFFu ? job[18] :
 			LT2_GLOW_UNMET;
 		glow->mesh = job[12];
+		glow->material = job[15];
+		glow->first_material = job[19];
+		light = xgpu_vulkan_lt2_material_glow_light(job[15] == XGPU_VULKAN_RT_GLOW_ALL ? job[19] : job[15]);
 		for (axis = 0; axis < 3; axis++)
 		{
-			glow->power[axis] = kept->power[axis] * scale2;
+			glow->power[axis] = kept->power[axis] * scale2 * light;
 			glow->middle[axis] = t[axis][0] * kept->middle[0] + t[axis][1] * kept->middle[1] +
 				t[axis][2] * kept->middle[2] + t[axis][3];
 		}
@@ -769,9 +767,12 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 				taken |= lt2_lights.lamp_owners[k] == glow->owner &&
 					(lt2_lights.lamp_meshes[k] == glow->mesh || lt2_lights.lamp_meshes[k] == LT2_GLOW_UNMET);
 			host_logf(HOST_LOG_INFO, "vulkan: lt2: glow %d: owner %u instance %u at (%.2f %.2f %.2f) power (%.3g %.3g "
-				"%.3g) area %.3g%s", index, glow->owner, glow->instance, (double)glow->middle[0],
+				"%.3g) area %.3g%s %s %s", index, glow->owner, glow->instance, (double)glow->middle[0],
 				(double)glow->middle[1], (double)glow->middle[2], (double)glow->power[0], (double)glow->power[1],
-				(double)glow->power[2], (double)glow->area, taken ? " (a light)" : "");
+				(double)glow->power[2], (double)glow->area, taken ? " (a light)" : "",
+				glow->material == XGPU_VULKAN_RT_GLOW_ALL ? "(additive parts)" : "",
+				xgpu_vulkan_lt2_material_name(glow->material == XGPU_VULKAN_RT_GLOW_ALL ? glow->first_material :
+				glow->material));
 		}
 		lt2d.said_at = frame->seconds;
 	}
