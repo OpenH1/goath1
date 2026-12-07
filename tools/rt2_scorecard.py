@@ -202,10 +202,13 @@ class Service(rt2_stability.Service):
     """the replay's service (--serve) on a rig over ssh, under the GPU lock"""
 
     def __init__(self, host, replay, recording, env, lock):
+        # (RT2_BENCH_LOG=<file>: the replay's log, verbose (its bake's and lights' lines), kept there; else thrown
+        # away)
+        kept = os.environ.get("RT2_BENCH_LOG")
         command = " ".join(["env", *[shlex.quote(e) for e in env], shlex.quote(replay), shlex.quote(recording),
-                            "--serve"])
+                            "--serve", *(["--verbose"] if kept else [])])
         self.host = host
-        self.errors = tempfile.TemporaryFile()
+        self.errors = open(kept, "w+b") if kept else tempfile.TemporaryFile()
         self.process = subprocess.Popen(ssh(host, remote_script(command, lock, replay)), stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=self.errors, text=True, bufsize=1)
 
