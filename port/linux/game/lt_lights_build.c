@@ -618,6 +618,44 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 		if (in->live)
 			out->flags |= XGPU_LT_LIGHT_REAL_SKY;
 		written++;
+		/* (a vehicle's headlight from its lamps, its light shared among them
+		(lt_lights.c's lt_headlight_lamps): each lamp its emitter, the light's
+		1 / d^2 and its shadows' origin, through the gel from where the game
+		projects it, as the flashlight's (its position): the gel's pools are
+		its lamps' beams as seen from there, so each lamp lights the beam it
+		stands in and the ground's pattern is the tags'. The first lamp this
+		record, the rest its copies, numbered among its copies as the game's
+		lights' are) */
+		if ((out->flags & XGPU_LT_LIGHT_HEADLIGHT) && light->lamp_count > 0)
+		{
+			unsigned int lamp, lamps = light->lamp_count;
+
+			/* (and its classic term shared too: the game's draws its lights
+			added in its gamma, so each lamp's colour as drawn a lamps'th of
+			the light's, its power a lamps'th of the power: the scale back to
+			that colour (xgpu_vulkan_lt2_lights_grid.c's lt2_classic_scale, 1
+			over power_scale) lamps^-1.2 of the light's) */
+			for (channel = 0; channel < 3; channel++)
+				out->power[channel] /= (float)lamps;
+			out->power_scale *= powf((float)lamps, 1.2f);
+			lt_copy3(out->emitter, light->lamps[0][0], light->lamps[0][1], light->lamps[0][2]);
+			for (lamp = 1; lamp < lamps && written < maximum; lamp++)
+			{
+				struct xgpu_stream_lt_light *copy = &records[written];
+				unsigned int number = 1;
+				int other;
+
+				*copy = *out;
+				lt_copy3(copy->emitter, light->lamps[lamp][0], light->lamps[lamp][1], light->lamps[lamp][2]);
+				for (other = 0; other < written; other++)
+				{
+					if (records[other].id[0] == copy->id[0] && (records[other].id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_COPY)
+						number++;
+				}
+				copy->id[1] = ((unsigned int)XGPU_LT_LIGHT_SOURCE_COPY << 24) | number;
+				written++;
+			}
+		}
 	}
 	written = lt_suns(in, records, written, maximum);
 	/* (the BSP's default lighting, as the tag stores it: lt_lights.h's

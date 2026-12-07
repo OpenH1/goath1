@@ -280,6 +280,11 @@ void main()
         uint light_row = lt2_light_row(i);
         Lt2Light l = lt2_light_record(light_row);
         Lt2LightMore m = lt2_light_more(light_row);
+        // (a spot's beam is lt2_volume_sun.comp's, per pixel and shadowed, in the clear air and the fog alike: from
+        // here, unshadowed over a cell's breadth, a headlight lit the whole fog in front of it, a haze over half the
+        // view in b30's shade. The view's own flashlight stays here)
+        if (int(l.axis.w + 0.5) == LT2_LIGHT_SPOT && l.extent.y != 0.0 && (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) == 0u)
+            continue;
         vec3 from = lt2_light_centre(l, m, true), to = from - p;
         float d2 = dot(to, to);
         if (!(d2 > 1.0e-8))

@@ -1,3 +1,7 @@
+/* the most lamps a vehicle's headlight is read from (the markers of its
+vehicle's lens flares in front of it: a Warthog's four on its grille) */
+#define LT_HEADLIGHT_LAMPS_MOST 16
+
 /*
 LT_LIGHTS_INPUTS.H
 
@@ -72,6 +76,12 @@ struct lt_input_light
 	a vehicle, and its ray-traced owner (world_rt_owner of its
 	world_proxies_source_rays_object: a held weapon's holder's) */
 	unsigned int carrier_exists, carrier_projectile, carrier_owner, carrier_vehicle;
+	/* a vehicle's headlight's lamps (lt_lights.c's lt_headlight_lamps): the
+	markers its vehicle's lens flares stand on in front of it, each a lamp
+	its light is shared among (lt_lights_build.c); lamp_count 0 none, its
+	light from where the game puts it */
+	unsigned int lamp_count;
+	float lamps[LT_HEADLIGHT_LAMPS_MOST][3];
 	/* the radius of what is seen to glow where it is (world units; 0
 	nothing seen: a point): a projectile's, its object's bounding sphere;
 	an effect's light (the game's from the effect's light part, an own

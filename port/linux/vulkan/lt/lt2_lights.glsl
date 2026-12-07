@@ -286,8 +286,10 @@ vec3 lt2_light_gel(Lt2Light l, Lt2LightMore m, vec3 p)
             return vec3(0.0);
         return vec3(pow(max(lt2_cookie(a, b), 0.0), 2.2));
     }
-    // (the flashlight's gel from where the game projects it, behind the eye, as the cookie is: its lamp is its emitter)
-    vec3 v = p - ((m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? m.gel_origin : l.position.xyz);
+    // (the flashlight's gel from where the game projects it, behind the eye, as the cookie is: its lamp is its emitter;
+    // a vehicle's headlight's from its projector on the hood, its lamps on the grille its emitters)
+    vec3 v = p - ((m.flags & (LT2_LIGHT_FLAG_FLASHLIGHT | LT2_LIGHT_FLAG_HEADLIGHT)) != 0u ? m.gel_origin :
+        l.position.xyz);
     vec3 c = textureLod(lt2_gel_cubes[nonuniformEXT(int(l.extent.y) - 1)], vec3(dot(v, f), dot(v, m.left),
         dot(v, m.up)), 0.0).rgb;
     return pow(max(c, vec3(0.0)), vec3(2.2));

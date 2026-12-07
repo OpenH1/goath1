@@ -212,27 +212,41 @@ vec3 volume_sun(ivec2 pixel, float seen)
 //
 // A spot light through a gel (a vehicle's headlights, a turning alarm's beams, a soldier's flashlight: every game
 // spot that projects a gel, the view's own flashlight aside) lights the air it passes through, and the beam shows
-// from the lamp to where it lands, shaped by its gel as the spot it lights is. The air scatters LT2_BEAM_AIR of the
-// light a world unit, by lane V's phase function (Henyey-Greenstein's first order, own.mode.z's g): the radiance
-// toward the eye along the pixel's ray, to its surface,
-//   L = integral of sigma (E(x) / pi) (1 + 3 g cos) / 4 V(x) dt
-// (E / pi the light's at x head on, lane D's lt2_light_unshadowed: its power, cone, range window, gel; V its shadow
-// ray from x to the lamp, through what shadows the light on the surfaces; cos between the light's way at x and the
-// eye's ray, toward the eye). Taken where the ray is inside the light's reach and in front of its lamp, by BEAM_STEPS
-// points placed by the angle they make at the lamp (equiangular sampling, Kulla and Fajardo 2012: their density
-// 1 / d^2 as the light's, so a beam passing close by the eye is as smooth as one far off), each a shadow ray, their
-// places in their strata a pixel's own (interleaved gradient noise, the same every frame: no history, no flicker).
-// In clear air as in fog, by the fog's transmittance in front of the beam where there is fog; Halo's fog itself lit
-// by the lamps is lane V's grid's, as before.
+// from its lamp, shaped by its gel as the spot it lights is. The radiance the air scatters toward the eye along the
+// pixel's ray, to its surface:
+//   L = integral of sigma(x) T(x) (E(x) / pi) (1 + 3 g cos) / 4 V(x) dt
+// E / pi the light's at x head on (lane D's lt2_light_unshadowed: its power, cone, range window, gel), V its shadow ray
+// from x to the lamp, cos between the light's way at x and the eye's ray (lane V's phase function, Henyey-Greenstein's
+// first order, own.mode.z's g), T the fog's transmittance from the eye to x. sigma the air's scattering at x: clear
+// air's, LT2_BEAM_AIR, and where the window has fog, the fog's own, its extinction there (the fall of its
+// transmittance along the ray, -d ln T / dt): a beam in b30's open air is the faint shaft real haze shows, brightest
+// at the lamp, where the light is densest, and in the fog it is as thick as the fog is. A clear air as thick as fog
+// (the first form's, a twentieth of a unit's scattering at full) lit everything in front of a headlight looking into
+// it, a wall of haze over half the view in the shade of b30's structure. Taken where the ray is inside the light's
+// reach and in front of its lamp, by BEAM_STEPS points placed by the angle they make at the lamp (equiangular
+// sampling, Kulla and Fajardo 2012: their density 1 / d^2 as the light's, so a beam passing close by the eye is as
+// smooth as one far off), each a shadow ray, their places in their strata a pixel's own (interleaved gradient noise,
+// the same every frame: no history, no flicker). Halo's fog lit by the lamps is lane V's grid's, as before.
 #ifndef LT2_BEAM_AIR
-// the air's scattering for the beams, a world unit (about 3 m): a light haze's, with a vehicle's headlights' gain
-// (lt2_lights.glsl's LT2_HEADLIGHT_GAIN) a beam that shows against b30's day and more in shade, not a white wall
-#define LT2_BEAM_AIR 0.0125
+// clear air's scattering a world unit (about 3 m): a light haze's, about 5 km of visibility (Koschmieder's 3.9 /
+// sigma: 2.5e-3 a world unit)
+#define LT2_BEAM_AIR 0.0025
 #endif
 #define BEAM_STEPS 12
 // (a light listed with no range reaches as far as the lights' lists take it: xgpu_vulkan_lt2_lights_grid.h's
 // LT2_RANGE_MOST)
 #define BEAM_RANGE_MOST 48.0
+// the step either side of a point over which the fog's extinction there is taken (world units)
+#define BEAM_FOG_STEP 0.25
+
+// the fog's transmittance from the eye to its ray's point at t
+float beam_fog_transmittance(Fog fog, vec3 eye, vec3 unit, float t)
+{
+    vec3 x = eye + unit * max(t, 0.0);
+    float z;
+    camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, x - eye, 1.0, z);
+    return fog_transmittance(fog, eye, x, max(z, 0.0));
+}
 
 vec3 volume_beams(ivec2 pixel, float seen)
 {
@@ -295,22 +309,23 @@ vec3 volume_beams(ivec2 pixel, float seen)
             vec3 e = lt2_light_unshadowed(l, m, lamp, x, dir, dir);
             if (!(lt2_luminance(e) > 0.0))
                 continue;
+            // (the air's scattering at x and the fog's transmittance to it)
+            float sigma = LT2_BEAM_AIR, transmittance = 1.0;
+            if (fogged)
+            {
+                float before = max(t - BEAM_FOG_STEP, 0.0), after = t + BEAM_FOG_STEP;
+                float t_before = beam_fog_transmittance(fog, eye, unit, before);
+                float t_after = beam_fog_transmittance(fog, eye, unit, after);
+                transmittance = beam_fog_transmittance(fog, eye, unit, t);
+                sigma += max(log(max(t_before, 1.0e-6)) - log(max(t_after, 1.0e-6)), 0.0) / (after - before);
+            }
             float phase = max(1.0 + 3.0 * own.mode.z * dot(dir, unit), 0.0);
             vec3 through = lt2_through(x, dir, d - max(l.extent.x, 0.0), LT2_MASK_SHADOW,
                 uvec3(m.owner, m.carrier, LT2_SKIP_NONE), m.emitter);
             // (over the density h / ((a1 - a0) (h^2 + (t - tc)^2)): times (a1 - a0) (1 + along^2) h)
-            light_sum += e * through * (phase * h * (1.0 + along * along));
+            light_sum += e * through * (sigma * transmittance * phase * h * (1.0 + along * along));
         }
-        vec3 beam = LT2_BEAM_AIR * 0.25 * light_sum * ((a1 - a0) / float(BEAM_STEPS));
-        // (the fog in front of the beam's middle)
-        if (fogged)
-        {
-            vec3 middle = eye + unit * (0.5 * (t0 + t1));
-            float z;
-            camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, middle - eye, 1.0, z);
-            beam *= fog_transmittance(fog, eye, middle, z);
-        }
-        sum += beam;
+        sum += 0.25 * light_sum * ((a1 - a0) / float(BEAM_STEPS));
     }
     return sum;
 }
