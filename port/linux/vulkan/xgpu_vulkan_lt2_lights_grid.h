@@ -167,14 +167,14 @@ struct lt2_lamp_in
 /* an object's glow summed on the GPU (lt/lt2_lights_glow.comp, a frame or
 two late): its owner, its power (sum of L A k / pi), the light-weighted
 middle of its glowing triangles and that weight (sum of luminance(L) A),
-its glowing area, and the light-weighted spread of its glowing area about
-its middle (the covariance: xx, yy, zz, xy, xz, yz; all 0 none known),
-whose long axis makes a long glow a line light (lt2_lamps) */
+its glowing area, that area's own middle (its shape's, by area alone) and
+its spread about it (the covariance: xx, yy, zz, xy, xz, yz; all 0 none
+known), whose long axis makes a long glow a line light (lt2_lamps) */
 #define LT2_GLOW_UNMET 0xfffffffeu
 struct lt2_glow_in
 {
 	uint32_t owner;
-	float power[3], middle[3], weight, area, spread[6];
+	float power[3], middle[3], weight, area, shape[3], spread[6];
 	/* its instance's id in the frame's ray-traced scene (as a ray query
 	names it: xgpu_vulkan_rt.c's built id), a GLOW instance's (which no ray
 	meets) its carrier's, the part it rides, whose body holds its light's

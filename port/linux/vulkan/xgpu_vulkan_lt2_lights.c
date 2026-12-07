@@ -200,9 +200,10 @@ struct lt2_glow_kept
 	has a summary */
 	uint32_t key[3], seen, asked;
 	int has;
-	/* (spread: its glowing area's covariance about its middle in its mesh's
-	space, xx, yy, zz, xy, xz, yz) */
-	float power[3], middle[3], weight, area, spread[6];
+	/* (shape: its glowing area's middle, by area alone; spread: that
+	area's covariance about it, xx, yy, zz, xy, xz, yz; in its mesh's
+	space) */
+	float power[3], middle[3], weight, area, shape[3], spread[6];
 };
 
 static struct lt2_lights lt2_lights;
@@ -370,16 +371,19 @@ static void lt2d_glows_read(void)
 		}
 		kept->weight = v[7];
 		kept->area = v[3];
-		/* (the second moments over the weight, less the middle's: words 12
-		to 14 xx yy zz, 16 to 18 xy xz yz; in double, the two near alike) */
+		/* (its shape's middle, words 9 to 11 over its area; the second
+		moments over the area less that middle's: words 12 to 14 xx yy zz,
+		16 to 18 xy xz yz; in double, the two near alike) */
 		{
 			static const int pairs[6][2] = { { 0, 0 }, { 1, 1 }, { 2, 2 }, { 0, 1 }, { 0, 2 }, { 1, 2 } };
 			int e;
 
+			for (axis = 0; axis < 3; axis++)
+				kept->shape[axis] = v[9 + axis] / v[3];
 			for (e = 0; e < 6; e++)
 			{
-				double c = (double)v[e < 3 ? 12 + e : 13 + e] / (double)v[7] -
-					(double)kept->middle[pairs[e][0]] * (double)kept->middle[pairs[e][1]];
+				double c = (double)v[e < 3 ? 12 + e : 13 + e] / (double)v[3] -
+					(double)kept->shape[pairs[e][0]] * (double)kept->shape[pairs[e][1]];
 
 				kept->spread[e] = isfinite(c) ? (float)c : 0.0f;
 			}
@@ -470,7 +474,11 @@ static void lt2d_glows_place(const float eye[3])
 		}
 		glow->weight = kept->weight * scale2;
 		glow->area = kept->area * scale2;
-		/* (its spread in the world: A C A^T, A the transform's linear part) */
+		/* (its shape's middle and spread in the world: A C A^T, A the
+		transform's linear part) */
+		for (axis = 0; axis < 3; axis++)
+			glow->shape[axis] = t[axis][0] * kept->shape[0] + t[axis][1] * kept->shape[1] + t[axis][2] * kept->shape[2] +
+				t[axis][3];
 		{
 			static const int pairs[6][2] = { { 0, 0 }, { 1, 1 }, { 2, 2 }, { 0, 1 }, { 0, 2 }, { 1, 2 } };
 			float c[3][3];

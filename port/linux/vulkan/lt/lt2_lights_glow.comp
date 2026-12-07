@@ -15,10 +15,10 @@
 // buffer has, times GLOW_JOB_WORDS: as many jobs as the frame asks), each job's summary (GLOW_SUMMARY_WORDS): its
 // power rgb (sum of L A k / pi, k 1/4 a one-sided triangle's, 1/2 a two-sided or additive one's: E / pi units, as a
 // point light's power), its glowing area, the light-weighted sum of its triangles' middles (xyz) and the weight (sum of
-// luminance(L) A), and its glowing triangles' count; then the light-weighted second moments of its glowing area about
-// the mesh's origin (sum of luminance(L) A E[x x^T] over each triangle, uniform over it: xx, yy, zz, then xy, xz, yz),
-// which give its long axis and how long it is (xgpu_vulkan_lt2_lights.c's lt2d_glow_line: a beam or a column is a
-// line light, not a point at its middle).
+// luminance(L) A), its glowing triangles' count and the sum of their middles by their area (its shape's middle); then
+// its glowing area's second moments about the mesh's origin (sum of A E[x x^T] over each triangle, uniform over it: xx,
+// yy, zz, then xy, xz, yz), which give its long axis and how long it is: a beam or a column is a line light, its
+// emission along it as its light's middle lies off its shape's (xgpu_vulkan_lt2_lights_grid.c's lt2_lamp_line).
 
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -234,7 +234,7 @@ shared vec4 sums[64][5];
 void main()
 {
     uint job = gl_WorkGroupID.x, thread = gl_LocalInvocationID.x;
-    vec3 power = vec3(0.0), middle = vec3(0.0), square = vec3(0.0), cross_ = vec3(0.0);
+    vec3 power = vec3(0.0), middle = vec3(0.0), shape = vec3(0.0), square = vec3(0.0), cross_ = vec3(0.0);
     float area = 0.0, weight = 0.0, glowing = 0.0;
     if (job < own.jobs.x)
     {
@@ -327,9 +327,10 @@ void main()
             weight += glow * a;
             // (a uniform triangle's E[x x^T]: (sum of its corners' v v^T + (sum of v)(sum of v)^T) / 12)
             vec3 s3 = position[0] + position[1] + position[2];
-            square += glow * a * (position[0] * position[0] + position[1] * position[1] + position[2] * position[2] +
+            shape += a * s3 / 3.0;
+            square += a * (position[0] * position[0] + position[1] * position[1] + position[2] * position[2] +
                 s3 * s3) / 12.0;
-            cross_ += glow * a * (vec3(position[0].x * position[0].y, position[0].x * position[0].z,
+            cross_ += a * (vec3(position[0].x * position[0].y, position[0].x * position[0].z,
                 position[0].y * position[0].z) + vec3(position[1].x * position[1].y, position[1].x * position[1].z,
                 position[1].y * position[1].z) + vec3(position[2].x * position[2].y, position[2].x * position[2].z,
                 position[2].y * position[2].z) + vec3(s3.x * s3.y, s3.x * s3.z, s3.y * s3.z)) / 12.0;
@@ -339,7 +340,7 @@ void main()
     }
     sums[thread][0] = vec4(power, area);
     sums[thread][1] = vec4(middle, weight);
-    sums[thread][2] = vec4(glowing, 0.0, 0.0, 0.0);
+    sums[thread][2] = vec4(glowing, shape);
     sums[thread][3] = vec4(square, 0.0);
     sums[thread][4] = vec4(cross_, 0.0);
     barrier();

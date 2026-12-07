@@ -1223,10 +1223,10 @@ struct lt2_lamp_group
 {
 	uint32_t owner;
 	float power[3], middle[3], weight, area;
-	/* its glowing area's light-weighted second moments about the world's
-	origin (xx, yy, zz, xy, xz, yz: sum of weight E[x x^T]), for its long
-	axis (lt2_lamp_line) */
-	double moment[6];
+	/* its glowing area's sums by area alone, for its shape (lt2_lamp_line):
+	of its middles (sum of A x) and its second moments about the world's
+	origin (xx, yy, zz, xy, xz, yz: sum of A E[x x^T]) */
+	double shape[3], moment[6];
 	/* its emitter: the glowing instance it is (LT2_GLOW_UNMET its
 	owner's GLOW instances, which no ray meets; 0xffffffff its owner's
 	whole, a lamp's or a glow whose instance is not known) */
@@ -1236,23 +1236,32 @@ struct lt2_lamp_group
 /* (a covariance's six: xx, yy, zz, xy, xz, yz) */
 static const int lt2_pairs[6][2] = { { 0, 0 }, { 1, 1 }, { 2, 2 }, { 0, 1 }, { 0, 2 }, { 1, 2 } };
 
-/* a group's glowing area as a line (its middle already divided out): its
-long axis (the spread's first eigenvector), its half length past its
-thickness, sqrt(3 (l1 - l2)) (a uniform segment's spread along it is
-h^2 / 3; what of it its width also has, l2, is no length), and its
-thickness, sqrt(l2 + l3) (a tube's radius). FALSE where it has no spread */
-static int lt2_lamp_line(const struct lt2_lamp_group *g, float axis[3], float *half_length, float *across)
+/* a group's glowing area as a line (its light's middle already divided
+out): its shape's middle (by area alone), its long axis (the area's
+spread's first eigenvector), its half length past its thickness,
+sqrt(3 (l1 - l2)) (a uniform segment's spread along it is h^2 / 3; what of
+it its width also has, l2, is no length), its thickness, sqrt(l2 + l3) (a
+tube's radius), and its emission's ramp along it: its emission per length
+as 1 + ramp s / h (s from the shape's middle), the ramp 3 d / h where its
+light's middle lies d along the axis from its shape's (a linear density's
+middle lies a third of the ramp off), within -1 to 1. A beam whose foot
+glows hottest and thins as it rises puts its light low, so does its light.
+FALSE where it has no spread */
+static int lt2_lamp_line(const struct lt2_lamp_group *g, float middle[3], float axis[3], float *half_length,
+	float *across, float *ramp)
 {
-	double c[3][3], v[3] = { 0.0, 0.0, 0.0 }, w[3], l1 = 0.0, trace, minors, rest, product, l2, root;
+	double c[3][3], v[3] = { 0.0, 0.0, 0.0 }, w[3], l1 = 0.0, trace, minors, rest, product, l2, root, shape[3], off = 0.0;
 	int k, i, step;
 
-	if (!(g->weight > 0.0f))
+	if (!(g->area > 0.0f) || !(g->weight > 0.0f))
 		return 0;
+	for (k = 0; k < 3; k++)
+		shape[k] = g->shape[k] / (double)g->area;
 	for (k = 0; k < 6; k++)
 	{
 		int a = lt2_pairs[k][0], b = lt2_pairs[k][1];
 
-		c[a][b] = c[b][a] = g->moment[k] / (double)g->weight - (double)g->middle[a] * (double)g->middle[b];
+		c[a][b] = c[b][a] = g->moment[k] / (double)g->area - shape[a] * shape[b];
 	}
 	trace = c[0][0] + c[1][1] + c[2][2];
 	if (!(trace > 0.0) || !isfinite(trace))
@@ -1285,19 +1294,30 @@ static int lt2_lamp_line(const struct lt2_lamp_group *g, float axis[3], float *h
 	root = rest * rest - 4.0 * product;
 	l2 = 0.5 * (rest + sqrt(root > 0.0 ? root : 0.0));
 	for (i = 0; i < 3; i++)
+	{
 		axis[i] = (float)v[i];
+		middle[i] = (float)shape[i];
+		off += ((double)g->middle[i] - shape[i]) * v[i];
+	}
 	*half_length = (float)sqrt(3.0 * (l1 - l2 > 0.0 ? l1 - l2 : 0.0));
 	*across = (float)sqrt(rest > 0.0 ? rest : 0.0);
-	return isfinite(*half_length) && isfinite(*across);
+	*ramp = *half_length > 0.0f ? (float)(3.0 * off / *half_length) : 0.0f;
+	*ramp = *ramp < -1.0f ? -1.0f : *ramp > 1.0f ? 1.0f : *ramp;
+	return isfinite(*half_length) && isfinite(*across) && isfinite(*ramp);
 }
 
-/* a group's half length as a line (0 none), for its reach's sphere about
-its middle */
+/* how far a group's segment as a line reaches from its light's middle (0
+none: a point), for its reach's sphere about that middle */
 static float lt2_lamp_half_length(const struct lt2_lamp_group *g)
 {
-	float axis[3], half_length, across;
+	float middle[3], axis[3], half_length, across, ramp, d2 = 0.0f;
+	int k;
 
-	return lt2_lamp_line(g, axis, &half_length, &across) ? half_length : 0.0f;
+	if (!lt2_lamp_line(g, middle, axis, &half_length, &across, &ramp))
+		return 0.0f;
+	for (k = 0; k < 3; k++)
+		d2 += (middle[k] - g->middle[k]) * (middle[k] - g->middle[k]);
+	return sqrtf(d2) + half_length;
 }
 
 /* the most groups the glows and lamps can make (each one at most) */
@@ -1372,9 +1392,11 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 			groups[group].power[k] += glow->power[k];
 			groups[group].middle[k] += glow->weight * glow->middle[k];
 		}
+		for (k = 0; k < 3; k++)
+			groups[group].shape[k] += (double)glow->area * glow->shape[k];
 		for (k = 0; k < 6; k++)
-			groups[group].moment[k] += (double)glow->weight * ((double)glow->spread[k] +
-				(double)glow->middle[lt2_pairs[k][0]] * (double)glow->middle[lt2_pairs[k][1]]);
+			groups[group].moment[k] += (double)glow->area * ((double)glow->spread[k] +
+				(double)glow->shape[lt2_pairs[k][0]] * (double)glow->shape[lt2_pairs[k][1]]);
 		groups[group].weight += glow->weight;
 		groups[group].area += glow->area;
 	}
@@ -1413,14 +1435,16 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 			groups[group].power[k] += lamp->radiance[k] * share;
 			groups[group].middle[k] += glow * area * (c[k] + c[3 + k] + c[6 + k]) / 3.0f;
 		}
-		/* (a uniform triangle's E[x x^T]: its corners' v v^T and their sum's
-		S S^T, over 12) */
+		/* (its middle, and a uniform triangle's E[x x^T]: its corners' v v^T
+		and their sum's S S^T, over 12) */
+		for (k = 0; k < 3; k++)
+			groups[group].shape[k] += (double)area * ((double)c[k] + c[3 + k] + c[6 + k]) / 3.0;
 		for (k = 0; k < 6; k++)
 		{
 			int i = lt2_pairs[k][0], j = lt2_pairs[k][1];
 			double sum_i = (double)c[i] + c[3 + i] + c[6 + i], sum_j = (double)c[j] + c[3 + j] + c[6 + j];
 
-			groups[group].moment[k] += (double)glow * area * ((double)c[i] * c[j] + (double)c[3 + i] * c[3 + j] +
+			groups[group].moment[k] += (double)area * ((double)c[i] * c[j] + (double)c[3 + i] * c[3 + j] +
 				(double)c[6 + i] * c[6 + j] + sum_i * sum_j) / 12.0;
 		}
 		groups[group].weight += glow * area;
@@ -1463,7 +1487,7 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 		float luminance = 0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2];
 		float reach = sqrtf(luminance / LT2_LAMP_LEAST), owner = (float)groups[chosen[index]].owner;
 
-		float axis[3], half_length, across, disk = sqrtf(groups[chosen[index]].area / 3.14159265f);
+		float shape[3], axis[3], half_length, across, ramp, disk = sqrtf(groups[chosen[index]].area / 3.14159265f);
 
 		memset(light->t, 0, sizeof(light->t));
 		lt2_set(light->t[0], m[0], m[1], m[2], reach);
@@ -1471,10 +1495,11 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 		/* (a glow longer than its disk is wide, a beam's, a column's: a line
 		light along its long axis, its body as thick as the glow is; else a
 		point with its disk, as before) */
-		if (lt2_lamp_line(&groups[chosen[index]], axis, &half_length, &across) && half_length > disk)
+		if (lt2_lamp_line(&groups[chosen[index]], shape, axis, &half_length, &across, &ramp) && half_length > disk)
 		{
+			lt2_set(light->t[0], shape[0], shape[1], shape[2], reach);
 			lt2_set(light->t[2], axis[0], axis[1], axis[2], (float)LT2_SHAPE_LINE);
-			lt2_set(light->t[3], across, 0.0f, half_length, -1.0f);
+			lt2_set(light->t[3], across, 0.0f, half_length, ramp);
 		}
 		else
 		{

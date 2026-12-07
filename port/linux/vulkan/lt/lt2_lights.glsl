@@ -283,11 +283,12 @@ float lt2_light_box_d2(Lt2Light l, vec3 low, vec3 high)
     return dot(q - b, q - b);
 }
 
-// a line light's light at p as E / pi, unshadowed and before its window: each piece of the segment a point of P / 2h
-// of its power, P / 2h cos / d^2 dt integrated exactly over it, the cosine toward shaded, the part behind the
-// geometric normal's plane cut off (the segment's points relative to p, v + t u: v from p square to the axis, t along
-// it; n.(v + t u) > 0 the part in front). The axis's distance floored by the emitter's body (extent.x) as a sphere's
-// is. Its limit as h goes to 0 is a point's cos / d^2: the same light, made long
+// a line light's light at p as E / pi, unshadowed and before its window: its emission along it P / 2h (1 + k s / h), s
+// from its middle, k its ramp (extent.w, -1 to 1: a beam hottest at its foot and thinning as it rises; its power P
+// whatever k is), each piece a point, cos / d^2 integrated exactly over it, the cosine toward shaded, the part behind
+// the geometric normal's plane cut off (the segment's points relative to p, v + t u: v from p square to the axis, t
+// along it, s = t - along; n.(v + t u) > 0 the part in front). The axis's distance floored by the emitter's body
+// (extent.x) as a sphere's is. Its limit as h goes to 0 is a point's cos / d^2: the same light, made long
 float lt2_line_light(Lt2Light l, vec3 p, vec3 n, vec3 shaded)
 {
     vec3 u = l.axis.xyz, c = l.position.xyz - p;
@@ -306,10 +307,14 @@ float lt2_line_light(Lt2Light l, vec3 p, vec3 n, vec3 shaded)
         return 0.0;
     if (!(t1 > t0))
         return 0.0;
-    float d2 = max(dot(v, v), max(l.extent.x * l.extent.x, 1.0e-8));
-    float r0 = sqrt(d2 + t0 * t0), r1 = sqrt(d2 + t1 * t1);
-    // (the integral of (shaded.v + t shaded.u) / (d2 + t^2)^(3/2) from t0 to t1)
-    float e = dot(shaded, v) * (t1 / r1 - t0 / r0) / d2 - dot(shaded, u) * (1.0 / r1 - 1.0 / r0);
+    float d2 = max(dot(v, v), max(l.extent.x * l.extent.x, 1.0e-8)), d = sqrt(d2);
+    float r0 = sqrt(d2 + t0 * t0), r1 = sqrt(d2 + t1 * t1), a = dot(shaded, v), b = dot(shaded, u);
+    float k = clamp(l.extent.w, -1.0, 1.0);
+    // (of (a + b t) / (d2 + t^2)^(3/2) from t0 to t1, by t^0, t^1, t^2: i0 = t / (d2 r), i1 = -1 / r,
+    // i2 = asinh(t / d) - t / r)
+    float i0 = t1 / (d2 * r1) - t0 / (d2 * r0), i1 = 1.0 / r0 - 1.0 / r1;
+    float i2 = asinh(t1 / d) - asinh(t0 / d) - t1 / r1 + t0 / r0;
+    float e = (1.0 - k * along / h) * (a * i0 + b * i1) + (k / h) * (a * i1 + b * i2);
     return max(e, 0.0) / (2.0 * h);
 }
 
