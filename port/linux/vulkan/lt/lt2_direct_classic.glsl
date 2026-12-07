@@ -190,6 +190,10 @@ vec3 lt2_light_classic(Lt2Light l, Lt2LightMore m, float scale, vec3 p, vec3 n, 
     float d = sqrt(d2), x = d / range, radius = lt2_light_sphere(l, m), s2 = radius * radius / d2;
     vec3 dir = to / d;
     vec3 colour = scale > 0.0 ? pow(max(l.colour.rgb * scale, vec3(0.0)), vec3(1.0 / 2.2)) : l.colour.rgb;
+    // (a vehicle's headlight LT2_HEADLIGHT_GAIN times the game's light, linear, as its physical light is in
+    // lt2_light_unshadowed: its colour in gamma by the gain's)
+    if ((m.flags & LT2_LIGHT_FLAG_HEADLIGHT) != 0u)
+        colour *= pow(LT2_HEADLIGHT_GAIN, 1.0 / 2.2);
     if (structure)
         return colour * (lt2_falloff(x) * lt2_sphere_cosine(dot(shaded, dir), s2) *
             clamp(8.0 * lt2_sphere_cosine(dot(n, dir), s2), 0.0, 1.0)) *

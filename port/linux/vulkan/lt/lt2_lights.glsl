@@ -75,12 +75,12 @@ struct Lt2LightMore
 // (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_HEADLIGHT: a vehicle's lamp, a spot with a gel on a vehicle, the list's
 // XGPU_LT_LIGHT_HEADLIGHT)
 #define LT2_LIGHT_FLAG_HEADLIGHT 2048u
-// a vehicle's headlight over its derived power (lt2_light_unshadowed): the game's lamp, energy-matched to classic, is
-// a fortieth of b30's sun on the ground ahead, as real headlights are by day, and its beam and the spot it lights did
-// not read at all where the eye is adapted to the sun; this many times it they read by day, and more in shade and at
-// night, where the eye opens up
+// a vehicle's headlight over its derived power (lt2_light_unshadowed) and over the game's term (lt/lt2_direct_classic.
+// glsl's lt2_light_classic): the game's lamp, classic's, is a fortieth of b30's sun on the ground ahead, as real
+// headlights are by day, and its beam and the spot it lights did not read at all where the eye is adapted to the sun;
+// this many times it they read by day, and more in shade and at night, where the eye opens up
 #ifndef LT2_HEADLIGHT_GAIN
-#define LT2_HEADLIGHT_GAIN 8.0
+#define LT2_HEADLIGHT_GAIN 16.0
 #endif
 
 // (xgpu_vulkan_lt2_lights_grid.h's: the still lights' rows after the suns', as many as there are, the changing

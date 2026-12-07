@@ -225,9 +225,9 @@ vec3 volume_sun(ivec2 pixel, float seen)
 // In clear air as in fog, by the fog's transmittance in front of the beam where there is fog; Halo's fog itself lit
 // by the lamps is lane V's grid's, as before.
 #ifndef LT2_BEAM_AIR
-// the air's scattering for the beams, a world unit (about 3 m): hazy air's, a beam that shows against the day, which
-// a clear day's (a fiftieth of it) would not
-#define LT2_BEAM_AIR 0.05
+// the air's scattering for the beams, a world unit (about 3 m): a light haze's, with a vehicle's headlights' gain
+// (lt2_lights.glsl's LT2_HEADLIGHT_GAIN) a beam that shows against b30's day and more in shade, not a white wall
+#define LT2_BEAM_AIR 0.0125
 #endif
 #define BEAM_STEPS 12
 // (a light listed with no range reaches as far as the lights' lists take it: xgpu_vulkan_lt2_lights_grid.h's
