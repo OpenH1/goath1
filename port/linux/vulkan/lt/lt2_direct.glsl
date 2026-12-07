@@ -307,11 +307,19 @@ bool lt2_candidate_taken(rayQueryEXT q, vec3 d, float wide, out vec3 through)
 // unseen; any one ends it, so another may lie before it) is it walked again with every triangle a candidate
 // (gl_RayFlagsNoOpaqueEXT), the left-out instances' passed over (lt/e1.frag's visible_through). The first surface
 // taken ends a walk
-// whether a ray passes a candidate: its owner among skip (custom indices, 0 none), or its instance the emitter's (its
-// id plus one: an object's glow's own glowing instance, lt2_lights.glsl's LT2_LIGHT_FLAG_INSTANCES; 0 none)
+// whether a ray passes a candidate: its owner among skip (custom indices, 0 none), or its instance the emitter's:
+// its id plus one (an object's glow's own glowing instance, lt2_lights.glsl's LT2_LIGHT_FLAG_INSTANCES), or with
+// LT2_EMITTER_OBJECT any instance made for that object (the rest its index plus one, as a light's carrier: the
+// scene record's SCENE_INSTANCE_OBJECT, a held weapon's its own, not its holder's); 0 none
+#define LT2_EMITTER_OBJECT 0x80000000u
 bool lt2_passed(uint custom, uint instance, uvec3 skip, uint emitter)
 {
-    return (custom != 0u && any(equal(uvec3(custom), skip))) || instance + 1u == emitter;
+    if (custom != 0u && any(equal(uvec3(custom), skip)))
+        return true;
+    if ((emitter & LT2_EMITTER_OBJECT) == 0u)
+        return instance + 1u == emitter;
+    uint object = table.words[lt2_vis_instance_at(instance) + SCENE_INSTANCE_OBJECT];
+    return object != 0xffffffffu && (object & 0xFFFFu) + 1u == (emitter & ~LT2_EMITTER_OBJECT);
 }
 
 vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip, uint emitter)
@@ -884,8 +892,8 @@ bool lt2_suns_any()
 // whether a light's range reaches the box (low, high); a light with no range (0) reaches everywhere
 bool lt2_light_reaches(Lt2Light light, vec3 low, vec3 high, out float d2)
 {
-    vec3 nearest = clamp(light.position.xyz, low, high), v = light.position.xyz - nearest;
-    d2 = dot(v, v);
+    // (from its emitter: a line's segment, any other's middle)
+    d2 = lt2_light_box_d2(light, low, high);
     return !(light.position.w > 0.0) || d2 < light.position.w * light.position.w;
 }
 
@@ -893,7 +901,8 @@ bool lt2_light_reaches(Lt2Light light, vec3 low, vec3 high, out float d2)
 // middle as the receiver sees it, lt2_light_centre) and how far short of it the ray stops (its emitter's body)
 vec3 lt2_light_at(Lt2Light light, Lt2LightMore more, Lt2Receiver r, out vec3 to, out float short_by)
 {
-    to = lt2_light_point(light, more, lt2_light_centre(light, more, r.weapon), r.p, vec2(0.5));
+    to = int(light.axis.w + 0.5) == LT2_LIGHT_LINE ? lt2_line_peak(light, r.p, r.n) :
+        lt2_light_point(light, more, lt2_light_centre(light, more, r.weapon), r.p, vec2(0.5));
     // (short of the emitter's body, its rays not to end inside it; an object's glow named by its emitter passes its
     // emitter, and its rays end at its middle: whatever else lies near it, a vehicle's legs about its glowing ring,
     // shadows it. A glow whose emitter no ray meets (a GLOW instance with no rigid carrier: one riding a skinned body,
@@ -919,8 +928,13 @@ bool lt2_light_misses(Lt2Light light, Lt2Receiver r)
         return true;
     if (r.weapon)
         return false;
-    vec3 to = light.position.xyz - r.p;
+    // (a line's from its segment's nearest point, and behind only where both its ends are)
+    vec3 to = lt2_light_nearest(light, r.p) - r.p;
     float d2 = dot(to, to);
+    if (shape == LT2_LIGHT_LINE)
+        return (light.position.w > 0.0 && d2 >= light.position.w * light.position.w) ||
+            max(dot(r.n, light.position.xyz + light.axis.xyz * light.extent.z - r.p),
+                dot(r.n, light.position.xyz - light.axis.xyz * light.extent.z - r.p)) <= -max(light.extent.x, 0.0);
     // (wholly behind the surface: its emitter's sphere below the horizon, lt/lt2_direct_classic.glsl's sphere lights)
     return (light.position.w > 0.0 && d2 >= light.position.w * light.position.w) ||
         dot(r.n, to) <= -max(light.extent.x, 0.0) ||
@@ -930,10 +944,19 @@ bool lt2_light_misses(Lt2Light light, Lt2Receiver r)
 // (the receiver's own object is not left out: it shadows itself, as from the suns. Left out, every changing light
 // reached all of an object through its own body: an empty Shade's ring, hidden under its lowered pod, lit its legs
 // and the pod's top cyan from inside)
+// A light on an object (its carrier: a held weapon's glow or charge, a bolt in flight, a lamp on a body), not the
+// view's own (the flashlight, the first-person weapon's), passes that object's own triangles alone, not its owner's
+// whole: a held weapon's owner is its holder (the scene's custom index is the holder's on the weapon too), and left
+// out whole, the holder cast no shadow from its own weapon's light (a30 at night, 2026-12-06: the grunts' plasma
+// pistols lit the grass all about them, no grunt's shadow in it). The holder shadows it now as any body does; the
+// ray still passes the emitting object, which holds the light, so it never shuts its own light in
 vec3 lt2_light_shadow(Lt2LightMore more, Lt2Receiver r, vec3 to, float short_by)
 {
+    bool carried = more.carrier != 0u && more.emitter == 0u &&
+        (more.flags & (LT2_LIGHT_FLAG_FLASHLIGHT | LT2_LIGHT_FLAG_FIRST_PERSON)) == 0u;
     return lt2_receiver_through(r, to, short_by, lt2_receiver_mask(r, LT2_MASK_SHADOW),
-        uvec3(more.owner, more.carrier, LT2_SKIP_NONE), more.emitter);
+        carried ? uvec3(LT2_SKIP_NONE) : uvec3(more.owner, more.carrier, LT2_SKIP_NONE),
+        carried ? LT2_EMITTER_OBJECT | more.carrier : more.emitter);
 }
 
 // ---------- the changing lights' highlight (LT2_IMAGE_SHINE: classic's dynamic-light specular pass,

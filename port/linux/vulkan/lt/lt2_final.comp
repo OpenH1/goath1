@@ -363,7 +363,8 @@ void main()
     {
         bool shown = pass.size.z == LT2_VIEW_NONE || pass.size.z == LT2_VIEW_UPSAMPLE ||
             pass.size.z == LT2_VIEW_MOVERS;
-        highlight = shown ? vec3(clamp(movers.r, 0.0, 4.0), clamp(movers.a, 0.0, 1.0), 0.0) : vec3(0.0);
+        highlight = shown ? vec3(clamp(movers.r, 0.0, 4.0), clamp(movers.a, 0.0, 1.0), clamp(movers.b, 0.0, 4.0)) :
+            vec3(0.0);
         // (g: lane G's share, for the R view alone (lt/compose.frag's HALO_LT2_HIGHLIGHT_VIEW 4); the compose does not
         // take it)
         if (pass.size.z == LT2_VIEW_MOVERS)

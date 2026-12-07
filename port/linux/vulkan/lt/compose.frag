@@ -79,6 +79,7 @@ layout(location = 0) out vec4 result;
 
 // (lt/material_draw.frag's MODEL_STILL_MARK, -2, in binding 5's alpha: below this a model's still light)
 #define MODEL_STILL_BELOW -1.5
+#define MODEL_STILL_MARK -2.0
 // (xgpu.h's XGPU_WORLD_AO_INPUT_PRESENT: a pixel the light pass lit, lt/material_draw.frag's input_words)
 #define INPUT_PRESENT 0x400u
 // (xgpu.h's XGPU_LT_GRID_*)
@@ -331,9 +332,19 @@ void main()
         // blocks. R taken to Halo's gamma as v0 is: a light R times brighter, R^(1 / 2.2) there. Lane G's occlusion by
         // the objects' proxies is not taken on top: R holds the objects' sun shadows, and the light from every side
         // was classic's (by it, b30's marines and a10's crewman 0.4 to 0.8 stops under classic; without it 0.1 to 0.4)
+        // The lightmap's light along the radiosity normal by R; the ambient's and the light from below by lt2's light
+        // from every side alone at the pixel over at the points (the highlight's b): a sun's shadow takes the
+        // directional term, never the light from every side, which a surface turned from the sun keeps in classic as
+        // in the shade. One R over both left the faces of a pod's cabin that turn toward the sun, its hull between,
+        // at R near 0 with v0 their ambient and their sun, darker than the faces turned away, facet by facet
+        // (a MODEL_STILL_MARK less that share f, 0 to 1)
         bool model_still = specular_pass.a < MODEL_STILL_BELOW;
         if (model_still)
-            halo += halo_gamma(albedo.rgb) * albedo_s * pow(clamp(highlight.r, 0.0, 4.0), 1.0 / 2.2);
+        {
+            float around = clamp(MODEL_STILL_MARK - specular_pass.a, 0.0, 1.0);
+            halo += halo_gamma(albedo.rgb) * albedo_s * ((1.0 - around) * pow(clamp(highlight.r, 0.0, 4.0), 1.0 / 2.2) +
+                around * pow(clamp(highlight.b, 0.0, 4.0), 1.0 / 2.2));
+        }
         else if (specular_pass.a < 0.0)
             halo += halo_gamma(highlight * albedo_s);
         // (HALO_LT2_HIGHLIGHT_VIEW, sizes.z: 1 the highlight times the specular pass's albedo alone, 2 that albedo

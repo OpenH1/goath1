@@ -59,7 +59,7 @@ void main()
             {
                 vec3 lifted = point.xyz + vec3(0.0, 0.0, 0.05);
                 still += lt2_owner_still(lifted, vec3(0.0, 0.0, 1.0));
-                suns += lt2_owner_suns(lifted, vec3(0.0), LT2_LIGHT_MASK_STILL, 0u, 0u, 0.0);
+                suns += lt2_owner_suns(lifted, vec3(0.0), vec3(0.0), LT2_LIGHT_MASK_STILL, 0u, 0u, 0.0);
                 points += 1.0;
             }
         }

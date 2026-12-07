@@ -530,7 +530,7 @@ struct xgpu_vulkan_lt2_light
 	float axis[4];       /* a spot's or panel's axis; w the shape (LT2_LIGHT_*) */
 	float extent[4];     /* the emitter's size (a disk's radius, a panel's halves) */
 };
-enum { LT2_LIGHT_POINT, LT2_LIGHT_SPOT, LT2_LIGHT_PANEL, LT2_LIGHT_SUN };
+enum { LT2_LIGHT_POINT, LT2_LIGHT_SPOT, LT2_LIGHT_PANEL, LT2_LIGHT_SUN, LT2_LIGHT_LINE };
 int xgpu_vulkan_lt2_lights_still(const struct xgpu_vulkan_lt2_light **lights);
 /* whether the still set is whole: no light of the last list waiting for its
 gel's texture to come into the scene (lane C's bake begins once it is,
@@ -649,6 +649,11 @@ multiplies its cube texel by (xgpu_spirv.c's lt_reflection_texel) */
 int xgpu_vulkan_lt2_reflect_glass_ready(void);
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass(struct xgpu_vulkan_image *layer, const int32_t rectangle[4],
 	int anchored);
+/* glass's own (shader_transparent_glass): its mirror ray's light by glass's
+Fresnel added to screen (the window's colour's copy) in place; the light the
+draw then reads, 0 at its glass; NULL where it cannot be */
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass_own(struct xgpu_vulkan_image *layer,
+	const int32_t rectangle[4], struct xgpu_vulkan_image *screen);
 /* water: the same layer, one reflection ray a block of the lighting's pixel's
 side, the block's ripples' spread as the lobe, no reflection scale (its cube
 map is the game's sky as it is) */

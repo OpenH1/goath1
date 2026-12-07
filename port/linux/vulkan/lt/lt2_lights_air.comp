@@ -8,9 +8,9 @@
 // additive effects never read it.
 //
 // A cell (WIDTH x HEIGHT across the view's window, DEPTH slices of view distance, logarithmic from the near clip to the
-// far one), a thread, at its middle, for the cells someone reads alone (lt/lt2_lights_air_mark.comp's list: the
-// surfaces' shell, the effects' boxes, the fog's steps; this kernel launched by the count it wrote); deterministic, no
-// history, the same every frame for the same scene:
+// far one), a thread, at its middle, for the cells that can be read alone (lt/lt2_lights_air_mark.comp's list: every
+// cell in front of the surfaces; this kernel launched by the count it wrote); deterministic, no history, the same every
+// frame for the same scene:
 // - the suns: the mean of AIR_SUN_POINTS shadow rays to each sun's middle from points spread through the cell
 //   (air_sun_point), through what lane F's suns meet (lt2_direct.glsl's lt2_through, its mask, its transparent
 //   surfaces' tints): what reaches the air of the cell's volume, not its middle alone, each point behind the surface
@@ -285,7 +285,9 @@ void main()
         // view in b30's shade. The view's own flashlight stays here)
         if (int(l.axis.w + 0.5) == LT2_LIGHT_SPOT && l.extent.y != 0.0 && (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) == 0u)
             continue;
-        vec3 from = lt2_light_centre(l, m, true), to = from - p;
+        // (a line's from its segment's point nearest p)
+        vec3 from = int(l.axis.w + 0.5) == LT2_LIGHT_LINE ? lt2_light_nearest(l, p) : lt2_light_centre(l, m, true);
+        vec3 to = from - p;
         float d2 = dot(to, to);
         if (!(d2 > 1.0e-8))
             continue;

@@ -130,7 +130,7 @@ a longer one, is listed to it alone (its light past it not reached) */
 #define LT2_CHANGED_MOST 128
 
 /* the shapes (xgpu_vulkan_lt2.h's LT2_LIGHT_POINT ...) */
-enum { LT2_SHAPE_POINT, LT2_SHAPE_SPOT, LT2_SHAPE_PANEL, LT2_SHAPE_SUN };
+enum { LT2_SHAPE_POINT, LT2_SHAPE_SPOT, LT2_SHAPE_PANEL, LT2_SHAPE_SUN, LT2_SHAPE_LINE };
 /* texel 4's w */
 enum
 {
@@ -169,12 +169,14 @@ struct lt2_lamp_in
 /* an object's glow summed on the GPU (lt/lt2_lights_glow.comp, a frame or
 two late): its owner, its power (sum of L A k / pi), the light-weighted
 middle of its glowing triangles and that weight (sum of luminance(L) A),
-its glowing area */
+its glowing area, that area's own middle (its shape's, by area alone) and
+its spread about it (the covariance: xx, yy, zz, xy, xz, yz; all 0 none
+known), whose long axis makes a long glow a line light (lt2_lamps) */
 #define LT2_GLOW_UNMET 0xfffffffeu
 struct lt2_glow_in
 {
 	uint32_t owner;
-	float power[3], middle[3], weight, area;
+	float power[3], middle[3], weight, area, shape[3], spread[6];
 	/* its instance's id in the frame's ray-traced scene (as a ray query
 	names it: xgpu_vulkan_rt.c's built id), a GLOW instance's (which no ray
 	meets) its carrier's, the part it rides, whose body holds its light's
@@ -377,14 +379,5 @@ int lt2_lights_list_regions(struct lt2_lights *lights, struct lt2_lights_words *
 /* a point's cell's light slots (count; at most most written), as
 lt2_lights.glsl's lt2_lights_at reads them (tests) */
 int lt2_lights_at(const struct lt2_lights *lights, const float p[3], int *slots, int most);
-
-/* (xgpu_vulkan_lt2_lights.c) the stream's effects for the light in the air:
-an effect group's quads as it is drawn (xgpu_stream.h's LT_EFFECTS), and the
-frame's end, after which they are the next lt2 frame's (the cells they can
-touch are lit, lt/lt2_lights_air_mark.comp). Until a frame's end is given,
-every cell in front of the surfaces is lit, as before */
-struct xgpu_lt_effect;
-void xgpu_vulkan_lt2_lights_effects(const struct xgpu_lt_effect *quads, uint32_t count);
-void xgpu_vulkan_lt2_lights_effects_end(void);
 
 #endif

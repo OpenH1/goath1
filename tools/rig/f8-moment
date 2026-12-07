@@ -56,8 +56,16 @@ TICKS_PER_SECOND = 30
 STARTED = time.monotonic()
 
 
+# the moment's own log (build/moments/<name>/f8-moment.log), once its folder is known: each line said goes there too
+LOG = None
+
+
 def say(text):
-    print(f"[{time.monotonic() - STARTED:6.1f} s] {text}", flush=True)
+    line = f"[{time.monotonic() - STARTED:6.1f} s] {text}"
+    print(line, flush=True)
+    if LOG:
+        with open(LOG, "a") as log:
+            log.write(line + "\n")
 
 
 def run(command, **kwargs):
@@ -139,7 +147,8 @@ def report_facts(report, report_path):
         raise SystemExit("f8-moment: the report says no time (report.md's Report line, or its file's name): give "
                          "--demo")
     when = datetime.datetime.strptime(stamp.group(1), "%Y-%m-%d_%H.%M.%S")
-    game = re.search(r"Game: (\S+)", text)
+    # (a network game's line names its game type after a comma: "levels\\test\\chillout\\chillout, slayer")
+    game = re.search(r"Game: ([^,\s]+)", text)
     level = re.split(r"[\\/]", game.group(1))[-1] if game else None
     running = re.search(r"Running for: (\d+) seconds", text)
     return when, level, int(running.group(1)) if running else None
@@ -238,10 +247,40 @@ def replay_gpu(host):
     return ["VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json"] if host == "omarchy" else []
 
 
+# (the plays a moment's frame is held for at most while lt2 bakes: a cold bake on omarchy's iGPU is minutes of plays)
+BAKE_PLAYS = 20000
+
+
+def bake_held(host, ref, recording, frame, env):
+    """lt2's bake made for the moment before its frame is drawn: the replay serving the recording plays to the
+    moment's frame and holds it, the world still, until the bake is whole, settled and written to the bake's folder
+    (HALO_LT2_BAKE_CACHE, rt_frames' until_baked), so that the drawn frame reads it (no frame drawn on a bake under
+    way: the player's, a network game's above all, is seldom the replay's, its key hashing the still world's
+    objects). At once where the folder holds the bake already: it is read, whole. The seconds it took"""
+    started = time.monotonic()
+    replay = rt2_scorecard.replay_path(ref)
+    # (the recording's path from the rig's home, where the service's ssh begins)
+    service = rt2_scorecard.Service(host, replay, recording, replay_gpu(host) + list(env), "shared")
+    try:
+        reply = service.ask({"cmd": "rt_frames", "n": frame, "hold": BAKE_PLAYS, "last": 1, "warm": -1,
+                             "until_baked": True})
+    finally:
+        service.close()
+    if "baked" not in reply:
+        raise SystemExit(f"f8-moment: {ref}'s replay holds no bake (until_baked): a build too old for it")
+    if not reply["baked"]:
+        raise SystemExit(f"f8-moment: lt2's bake not whole after {BAKE_PLAYS} plays of frame {frame}: no frame "
+                         "drawn on a bake under way")
+    return time.monotonic() - started
+
+
 def draw_frame(host, ref, recording, frame, env, into, local):
-    """recording's frame drawn by the replay on the rig into local (a PNG); the replay's seconds"""
+    """recording's frame drawn by the replay on the rig into local (a PNG); the replay's seconds. lt2's (its
+    settings name a bake's folder) once its bake is whole there (bake_held)"""
     replay = rt2_scorecard.replay_path(ref)
     started = time.monotonic()
+    if any(e.startswith("HALO_LT2_BAKE_CACHE=") for e in env):
+        say(f"f8-moment: lt2's bake made for frame {frame} in {bake_held(host, ref, recording, frame, env):.1f} s")
     pin = "; ".join(rt2_scorecard.tree_pin_lines(replay, "shared"))
     script = (f"set -e; mkdir -p ~/goat-rig/locks; {rt2_scorecard.RIG_GPU_LINE}; {pin}; rm -rf ~/{into}; "
               f"mkdir -p ~/{into}; "
@@ -255,8 +294,17 @@ def draw_frame(host, ref, recording, frame, env, into, local):
 
 
 def side_by_side(pictures, labels, out):
-    """the pictures in a row, each labelled, at most 1920 wide each"""
-    from PIL import Image, ImageDraw
+    """the pictures in a row, each labelled, at most 1920 wide each (without PIL: ffmpeg's, unlabelled, their
+    order the labels' as said)"""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        inputs = [item for p in pictures for item in ("-i", str(p))]
+        chain = "".join(f"[{k}:v]scale=1920:-2[s{k}];" for k in range(len(pictures)))
+        chain += "".join(f"[s{k}]" for k in range(len(pictures))) + f"hstack=inputs={len(pictures)}"
+        run(["ffmpeg", "-loglevel", "error", "-y", *inputs, "-filter_complex", chain, str(out)])
+        say(f"f8-moment: {Path(out).name}: " + " | ".join(labels) + " (no PIL here: unlabelled)")
+        return
     images = [Image.open(p).convert("RGB") for p in pictures]
     width = min(1920, images[0].width)
     height = images[0].height * width // images[0].width
@@ -291,6 +339,9 @@ def cmd_make(argv):
     parser.add_argument("--name", help="the moment's name (default f8-<the report's stamp>)")
     parser.add_argument("--bake-from", default=None, help="the machine whose Beta's lt2 bake the lt2 side draws "
                         "with (default the report's machine, else 5900x; none: no bake given)")
+    parser.add_argument("--before", type=float, default=2, help="seconds recorded before the report's tick "
+                        "(default 2; more for a walk or a change that builds up)")
+    parser.add_argument("--after", type=float, default=1, help="seconds recorded after it (default 1)")
     parser.add_argument("--set", action="append", default=[], help="VAR=value for the game, again for more")
     args = parser.parse_args(argv)
 
@@ -299,6 +350,9 @@ def cmd_make(argv):
     folder = MOMENTS / name
     if folder.exists():
         shutil.rmtree(folder)
+    folder.mkdir(parents=True)
+    global LOG
+    LOG = folder / "f8-moment.log"
     say(f"f8-moment: {name}: the report")
     machine, report_path = fetch_report(args.report, folder / "report")
     tick = args.tick or report_tick(folder / "report")
@@ -334,7 +388,7 @@ def cmd_make(argv):
         bake = [f"HALO_LT2_BAKE_CACHE={ssh(args.host, 'echo $HOME').strip()}/{RIG_BAKE}"]
     say(f"f8-moment: recording classic and lt2 on {args.host} (tools/demo_to_recording.py)")
     run([sys.executable, str(ROOT / "tools" / "demo_to_recording.py"), "--host", args.host, "--demo", str(demo),
-         "--report", str(folder / "report"), "--tick", str(tick), "--before", "2", "--after", "1", "--name", name,
+         "--report", str(folder / "report"), "--tick", str(tick), "--before", f"{args.before:g}", "--after", f"{args.after:g}", "--name", name,
          "--build", args.build, "--replay", args.build, "--size", args.size, "--set", "HALO_LT2=1",
          *[item for value in replay_gpu(args.host) for item in ("--replay-set", value)],
          *[item for value in bake + args.set for item in ("--set", value)]])
@@ -402,6 +456,8 @@ def cmd_try(argv):
     folder = Path(args.folder).resolve()
     moment = json.loads((folder / "moment.json").read_text())
     host, name = moment["host"], moment["name"]
+    global LOG
+    LOG = folder / "f8-moment.log"
     tries = folder / "tries"
     tries.mkdir(exist_ok=True)
     number = len(list(tries.glob("*-compare.png"))) + 1

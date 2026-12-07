@@ -241,14 +241,15 @@ scene-referred (lt2_bake_glows), more than any light the lightmap tool gave
 it, is apart from the anchor (lt/lt2_still.glsl's "the lamps apart"): its
 word 11 a float, 1 plus the share of its light the lightmap holds, its
 lamp's that it took the place of; 0 not a glow) */
-/* a glow's light: what it draws (linear) times this, scene-referred, so a
-glow is as bright a light in every BSP, whatever lamps it has. Chosen by
-eye on b40's BSP 3 and 8 (2026-12-06: 48, the median of the campaign BSPs'
-lamp ratios and lane D's LT2_GLOW_EMISSION, lit their rooms barely; 100 and
-150 washed b40's Covenant room; 250 burns the discs out): the glows are
-apart from the anchor, so they need more than the file lamps' own ratio to
-read as the room's lights */
-#define LT2_BAKE_GLOW_EMISSION 75.0f
+/* a structure glow's light over what it draws, on top of its material's
+glow_light and emission_scale (port/assets/rt/materials.toml): 1, as an
+object's glow (#1913's rule): a self-lit surface gives off what it draws,
+and only one authored as a lamp there (glow_light, with its reason) more.
+(Until 2026-12-06 every structure glow was lit x75, chosen by eye on b40
+with the drawn radiance then measured at a blurred mip, several times too
+dim: honestly measured, x75 washed Blood Gulch's floor red from its signs.)
+HALO_LT2_GLOW_EMISSION another, for a look */
+#define LT2_BAKE_GLOW_EMISSION 1.0f
 /* (a structure glow's file lamp: its lifted triangle's middle within this
 of the glow's, world units: lt_emitters.c lifts its triangles 0.01) */
 #define LT2_BAKE_GLOW_MATCH 0.05f
@@ -263,6 +264,10 @@ back onto what it is mounted on, and from how far off it, world units */
 #define LT2_BAKE_LAMPS_AT (LT2_BAKE_SKY_AT + LT2_BAKE_SKY_MOST * 8u)
 #define LT2_BAKE_LAMP_TRIANGLE 0u
 #define LT2_BAKE_LAMP_FIXTURE 1u
+/* (a lamp's kind its word 3's low bits; a fixture's lift above them, in
+1e-4 wu: lt/lt2_bake.glsl's) */
+#define LT2_BAKE_LAMP_KIND_BITS 8u
+#define LT2_BAKE_LAMP_LIFT_UNIT 1.0e-4f
 #define LT2_BAKE_LAMP_STILL 3u
 #define LT2_BAKE_ROW_GROUPS 16384u
 #define LT2_BAKE_FROM_LIST 1u
@@ -568,7 +573,7 @@ static float glow_drawn[LT2_BAKE_GLOWS_MOST][8];
 from glow_list's bake.glow_senv on */
 static uint32_t glow_jobs[LT2_BAKE_GLOWS_MOST][4];
 /* (lt2_bake_glows_decide) each glow's light (its drawn radiance x
-LT2_BAKE_GLOW_EMISSION x its emission_scale), whether it is lit (it
+LT2_BAKE_GLOW_EMISSION x its glow_light x its emission_scale), whether it is lit (it
 outshines its lamp's), and the file lamps a glow outshines */
 static float glow_light[LT2_BAKE_GLOWS_MOST][3];
 static unsigned char glow_lit[LT2_BAKE_GLOWS_MOST];
@@ -677,7 +682,7 @@ static void lt2_bake_settings(void)
 	bake.glow_back = given && *given && atof(given) >= 0.0 ? (float)atof(given) : LT2_BAKE_GLOW_BACK;
 	given = getenv("HALO_LT2_GLOW_LIFT");
 	bake.glow_lift = given && atof(given) > 0.0 ? (float)atof(given) : LT2_BAKE_GLOW_LIFT;
-	host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: lit at their drawn radiance x%.3g (HALO_LT2_GLOW_EMISSION), %.3g of "
+	host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: lit at their drawn radiance x%.3g (HALO_LT2_GLOW_EMISSION) x their glow_light, %.3g of "
 		"it thrown back onto their mounts from %.3g wu off (HALO_LT2_GLOW_BACK, HALO_LT2_GLOW_LIFT)",
 		(double)bake.glow_emission, (double)bake.glow_back, (double)bake.glow_lift);
 	given = getenv("HALO_LT2_BAKE_MS");
@@ -1008,7 +1013,7 @@ self-lit structure surface (a self-illuminated environment shader's, and
 the structure's additive surfaces the traced mesh leaves out, world_rt.c's
 structure glows) emits the higher of its lamp's light (the tool's: its
 self-illuminated lamp's, or its file lamp's, lt_emitters.c's) and its drawn
-radiance times LT2_BAKE_GLOW_EMISSION times its material's emission_scale
+radiance times LT2_BAKE_GLOW_EMISSION times its material's glow_light and emission_scale
 (port/assets/rt/materials.toml: a glow that looks wrong set there, with its
 reason); one lit so is a glow, apart from the anchor, its lamp left out
 (lt2_bake_glows_decide). Once a lattice: the triangles listed
@@ -1257,7 +1262,7 @@ static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 }
 
 /* each glow's light and whether it is lit (lt2_bake_glows): its drawn
-radiance x LT2_BAKE_GLOW_EMISSION x its material's emission_scale, lit
+radiance x LT2_BAKE_GLOW_EMISSION x its material's glow_light x emission_scale, lit
 where that is more than its lamp's light (luminance). By kind:
 - a self-illuminated environment surface (panels, strips, screens): its
   own lamp's light (the tool's: power x colour / pi, 0 none);
@@ -1348,7 +1353,8 @@ static void lt2_bake_glows_decide(const struct xgpu_vulkan_lt_emitter *emitters,
 		int match = -1;
 
 		memcpy(&material, &g[11], sizeof(material));
-		scale = bake.glow_emission * xgpu_vulkan_lt2_material_emission_scale(material);
+		scale = bake.glow_emission * xgpu_vulkan_lt2_material_glow_light(material) *
+			xgpu_vulkan_lt2_material_emission_scale(material);
 		for (k = 0; k < 3; k++)
 			glow_light[index][k] = glow_drawn[index][k] > 0.0f && isfinite(glow_drawn[index][k]) ?
 				glow_drawn[index][k] * scale : 0.0f;
@@ -1514,8 +1520,11 @@ static void lt2_bake_glow_fixture(const float g[16], const float light[3])
 		back[k] = light[k] * bake.glow_back;
 	}
 	/* (its edges swapped: lit toward its mount; about the glow alone, lt/lt2_bake.glsl's LT2_BAKE_LAMP_FIXTURE) */
+	/* (its kind's word's high bits its lift, in LT2_BAKE_LAMP_LIFT_UNIT: the
+	glow's own plane that far behind it, which it never lights, lt/lt2_bake.glsl's) */
 	if (lt2_bake_triangle(c0, g + 8, g + 4, back))
-		lamp_words[LT2_BAKE_LAMPS_AT + (bake.lamp_count - 1u) * 16u + 3u] = LT2_BAKE_LAMP_FIXTURE;
+		lamp_words[LT2_BAKE_LAMPS_AT + (bake.lamp_count - 1u) * 16u + 3u] = LT2_BAKE_LAMP_FIXTURE |
+			(uint32_t)(bake.glow_lift / LT2_BAKE_LAMP_LIFT_UNIT + 0.5f) << LT2_BAKE_LAMP_KIND_BITS;
 }
 
 /* the still objects' glows: an object classed still whose glow does not
