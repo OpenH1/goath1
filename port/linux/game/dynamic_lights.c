@@ -678,14 +678,35 @@ static boolean dynamic_lights_baked_live(void)
 	return lt_lights_pass_on() && lt_lights_real_sky() && !lt_emitters_fitted();
 }
 
+/* the objects the last whole still survey found a baked light on, lit live
+wherever the camera is (dynamic_lights_fixtures_survey), sorted */
+static long *dynamic_lights_surveyed_objects;
+static long dynamic_lights_surveyed_count, dynamic_lights_surveyed_room;
+
+static int dynamic_lights_long_order(void const *a, void const *b)
+{
+	long x = *(long const *)a, y = *(long const *)b;
+
+	return x < y ? -1 : x > y;
+}
+
 /* whether an object carries a light the lightmap baked, lit live (world_rt.c:
-its lamps, its lens's glow, are then none: the light is its light) */
+its lamps, its lens's glow, are then none: the light is its light). A still
+fixture's answer is the still survey's, wherever the camera is, as its
+light is the bake's wherever the camera is: not this frame's lights', which
+take the fixtures within some 40 world units of the camera, so that a
+fixture's glow came into the still world's glows as the camera went away
+and left it as it came back, and the bake began again (b40's BSP 8, its
+floor strips' fixtures: the walls and floor stepping as the bake ran again) */
 int dynamic_lights_fixture_lit(long id)
 {
 	int index;
 
 	if (id == NONE || !dynamic_lights_baked_live())
 		return FALSE;
+	if (dynamic_lights_surveyed_count && bsearch(&id, dynamic_lights_surveyed_objects,
+		(size_t)dynamic_lights_surveyed_count, sizeof(long), dynamic_lights_long_order))
+		return TRUE;
 	for (index = 0; index < dynamic_lights_baked_object_count; index++)
 	{
 		if (dynamic_lights_baked_objects[index] == id)
@@ -1084,6 +1105,26 @@ long dynamic_lights_fixtures_survey(struct halo_dynamic_light *lights, unsigned 
 	dynamic_lights_survey.most = most;
 	(void)dynamic_lights_fixtures(0);
 	dynamic_lights_survey.lights = NULL;
+	/* (a whole survey's objects kept, for dynamic_lights_fixture_lit) */
+	if (dynamic_lights_survey.count <= most)
+	{
+		long index, kept = 0;
+
+		if (dynamic_lights_survey.count > dynamic_lights_surveyed_room)
+		{
+			long *grown = realloc(dynamic_lights_surveyed_objects, (size_t)dynamic_lights_survey.count * sizeof(long));
+
+			if (!grown)
+				return dynamic_lights_survey.count;
+			dynamic_lights_surveyed_objects = grown;
+			dynamic_lights_surveyed_room = dynamic_lights_survey.count;
+		}
+		for (index = 0; index < dynamic_lights_survey.count; index++)
+			if (objects[index] != NONE)
+				dynamic_lights_surveyed_objects[kept++] = objects[index];
+		qsort(dynamic_lights_surveyed_objects, (size_t)kept, sizeof(long), dynamic_lights_long_order);
+		dynamic_lights_surveyed_count = kept;
+	}
 	return dynamic_lights_survey.count;
 }
 
