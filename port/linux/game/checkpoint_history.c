@@ -1014,6 +1014,8 @@ void checkpoint_history_solo_players(
 #undef malloc
 #undef realloc
 #undef free
+#undef calloc
+#undef strdup
 
 static void *checkpoint_platform_malloc(
 	size_t size)
