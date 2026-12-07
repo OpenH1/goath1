@@ -111,6 +111,9 @@ enum
 	/* (xgpu_stream.h's: one of the BSP's still lights, after an
 	XGPU_LT_LIGHT_STILL_SET record, not a light of the list) */
 	XGPU_LT_LIGHT_SURVEYED = 1 << 20,
+	/* (xgpu_stream.h's: a vehicle's headlight, a spot with a gel on a
+	vehicle) */
+	XGPU_LT_LIGHT_HEADLIGHT = 1 << 21,
 };
 
 /* an id's source (its high word's top byte; dynamic_lights.c's keys, as

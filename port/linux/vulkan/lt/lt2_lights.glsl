@@ -77,6 +77,16 @@ struct Lt2LightMore
 // glowing instance's id plus one (0 none: its emitter one no ray meets), not its owner: its holder, a held weapon's
 // owner, is lit by it and shadows it, a vehicle's legs about its glowing ring shadow it. Its rays end at its middle)
 #define LT2_LIGHT_FLAG_INSTANCES 1024u
+// (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_HEADLIGHT: a vehicle's lamp, a spot with a gel on a vehicle, the list's
+// XGPU_LT_LIGHT_HEADLIGHT)
+#define LT2_LIGHT_FLAG_HEADLIGHT 2048u
+// a vehicle's headlight over its derived power (lt2_light_unshadowed) and over the game's term (lt/lt2_direct_classic.
+// glsl's lt2_light_classic): the game's lamp, classic's, is a fortieth of b30's sun on the ground ahead, as real
+// headlights are by day, and its beam and the spot it lights did not read at all where the eye is adapted to the sun;
+// this many times it they read by day, and more in shade and at night, where the eye opens up
+#ifndef LT2_HEADLIGHT_GAIN
+#define LT2_HEADLIGHT_GAIN 16.0
+#endif
 
 // (xgpu_vulkan_lt2_lights_grid.h's: the still lights' rows after the suns', as many as there are, the changing
 // lights' after them (their first row the lane's w over 2, its room grown with the still set), as many as there are;
@@ -432,7 +442,8 @@ vec3 lt2_light_unshadowed(Lt2Light l, Lt2LightMore m, vec3 q, vec3 p, vec3 n, ve
         return vec3(0.0);
     // (the flashlight LT2_FLASHLIGHT_GAIN times its derived power: the game's light reads dim beside a torch
     // ray-traced, and the view's eye adaptation (lt2_final.comp's exposure) takes the hot spot close up)
-    float gain = (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? LT2_FLASHLIGHT_GAIN : 1.0;
+    float gain = (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? LT2_FLASHLIGHT_GAIN :
+        (m.flags & LT2_LIGHT_FLAG_HEADLIGHT) != 0u ? LT2_HEADLIGHT_GAIN : 1.0;
     return l.colour.rgb * (lit * gain) * lt2_light_gel(l, m, p);
 }
 

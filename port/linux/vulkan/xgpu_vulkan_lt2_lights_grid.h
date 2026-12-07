@@ -146,6 +146,8 @@ enum
 	                                XGPU_LT_LIGHT_GLOWING_EMITTER (lt/lt2_direct_classic.glsl) */
 	LT2_LIGHT_LIGHTMAP = 256,    /* the lightmap holds its light (a fixture's the tool baked, lit live; a glow
 	                                standing where the lightmap lights): none where the still light is anchored */
+	LT2_LIGHT_HEADLIGHT = 2048,  /* a vehicle's headlight, the list's XGPU_LT_LIGHT_HEADLIGHT (its gain:
+	                                lt/lt2_lights.glsl's LT2_HEADLIGHT_GAIN) */
 	LT2_LIGHT_INSTANCES = 1024   /* an object's glow named by its emitter: texel 5's w its glowing instance's id
 	                                plus one (the ray-traced scene's; 0 none, its emitters a GLOW instance's no
 	                                ray meets), which its shadow rays pass and it leaves unlit, not its owner's

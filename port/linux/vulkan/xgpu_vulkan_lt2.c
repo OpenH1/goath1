@@ -1677,7 +1677,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	{
 		struct xgpu_vulkan_image *suns = frame.scale > 1 ? xgpu_vulkan_lt2_direct_suns_full(&frame) : NULL;
 		struct xgpu_vulkan_image *mirrors = frame.scale > 1 ? internal.images[LT2_IMAGE_OWN_REFLECT + 3] : NULL;
-		struct xgpu_vulkan_image *air = lt2.volume ? xgpu_vulkan_lt2_volume_sun() : NULL;
+		struct xgpu_vulkan_image *air = xgpu_vulkan_lt2_volume_sun();
 		struct
 		{
 			/* x: HALO_LT2_REFLECT_PREVIEW; y: HALO_LT2_STILL_SHINE */

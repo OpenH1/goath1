@@ -145,8 +145,12 @@ struct lt_light_definition
 	real_argb_color color_upper_bound;
 	byte reserved58[0xC];
 	struct tag_reference gel_map;
+	byte reserved74[0x38];
+	struct tag_reference lens_flare;
 };
 typedef char lt_light_definition_gel_assert[offsetof(struct lt_light_definition, gel_map) == 0x64 ? 1 : -1];
+typedef char lt_light_definition_flare_assert[offsetof(struct lt_light_definition, lens_flare) == 0xAC ? 1 : -1];
+#define LT_LIGHT_TAG 0x6C696768 /* 'ligh' */
 enum
 {
 	_lt_definition_no_specular_bit = 1,
@@ -891,6 +895,59 @@ and baked, and the rasterizer's light it is (drawn: the game's lights;
 NULL none), and what its tag, its datum, the gel pass and its object say
 of it. The frame's lights (lt_gather_lights) and the still survey's, of
 lights not drawn this frame (lt_still_survey), alike */
+/* a vehicle's headlight's lamps: the markers of its vehicle's lens flares
+(a light attachment with a lens flare and no gel: the Warthog's
+"headlights", on its grille) in front of the headlight's own place (the
+game's single spot, a projector on the hood: "headlights light"), into
+lamps; their count. The tags give the spot's light from one point behind
+the lamps the eye sees glowing, so its beam began on the hood, apart from
+them (the 2026-12-06 playtest); from the lamps, shared among them, it
+leaves the lamps. The taillights' flares are behind it */
+static unsigned int lt_headlight_lamps(long object_index, float const position[3], float const axis[3],
+	float lamps[LT_HEADLIGHT_LAMPS_MOST][3])
+{
+	struct object_datum const *object = (struct object_datum const *)object_try_and_get(object_index);
+	struct object_definition const *definition;
+	unsigned int count = 0;
+	long attachment_index;
+
+	if (!object)
+		return 0;
+	definition = (struct object_definition const *)tag_get(OBJECT_DEFINITION_TAG, object->definition_index);
+	if (!definition)
+		return 0;
+	for (attachment_index = 0; attachment_index < definition->object.attachments.count &&
+		attachment_index < MAXIMUM_NUMBER_OF_ATTACHMENTS_PER_OBJECT; attachment_index++)
+	{
+		struct object_attachment_definition const *attachment = TAG_BLOCK_GET_ELEMENT(
+			&definition->object.attachments, attachment_index, struct object_attachment_definition);
+		struct lt_light_definition const *flare;
+		struct object_marker markers[LT_HEADLIGHT_LAMPS_MOST];
+		short found, marker;
+
+		if (attachment->type.index == NONE || attachment->type.group_tag != LT_LIGHT_TAG)
+			continue;
+		flare = (struct lt_light_definition const *)tag_get(LT_LIGHT_TAG, attachment->type.index);
+		if (!flare || flare->lens_flare.index == NONE || flare->gel_map.index != NONE)
+			continue;
+		found = object_get_marker_by_name(object_index, attachment->marker_name, markers, LT_HEADLIGHT_LAMPS_MOST);
+		for (marker = 0; marker < found && count < LT_HEADLIGHT_LAMPS_MOST; marker++)
+		{
+			real_point3d const *at = &markers[marker].matrix.position;
+			float ahead = (at->x - position[0]) * axis[0] + (at->y - position[1]) * axis[1] +
+				(at->z - position[2]) * axis[2];
+
+			if (!(ahead > 0.0f))
+				continue;
+			lamps[count][0] = at->x;
+			lamps[count][1] = at->y;
+			lamps[count][2] = at->z;
+			count++;
+		}
+	}
+	return count;
+}
+
 static void lt_gather_one(struct lt_input_light *out, struct halo_dynamic_light const *light, unsigned long long key,
 	long object_index, unsigned long owner, unsigned char baked,
 	struct rasterizer_light_submit_parameters const *drawn)
@@ -961,6 +1018,11 @@ static void lt_gather_one(struct lt_input_light *out, struct halo_dynamic_light 
 
 		out->carrier_exists = object != NULL;
 		out->carrier_projectile = object && object->object.type == _object_type_projectile;
+		out->carrier_vehicle = object && object->object.type == _object_type_vehicle;
+		/* (a vehicle's headlight: a spot through a gel on it, not a
+		flashlight; lt_lights_build.c's XGPU_LT_LIGHT_HEADLIGHT) */
+		if (out->carrier_vehicle && out->has_gel && out->gel_index != NONE && !(light->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT))
+			out->lamp_count = lt_headlight_lamps(carrier, light->position, out->gel_forward, out->lamps);
 		/* (the carrier's own instances, dynamic_lights_owner's) */
 		out->carrier_owner = object ? (unsigned int)world_rt_owner(world_proxies_source_rays_object(carrier)) : 0;
 		/* (a projectile's light: the projectile is what glows, its

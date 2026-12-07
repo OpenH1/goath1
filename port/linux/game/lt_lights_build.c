@@ -588,6 +588,13 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 			out->kind = XGPU_LT_LIGHT_POINT;
 			out->cone_inner = out->cone_outer = -1.0f;
 		}
+		/* (a vehicle's headlight: a spot through a gel on a vehicle, the
+		Warthog's "headlights light", lit while it has a driver; the
+		ray-traced lighting gives it a gain of its own, lt/lt2_lights.glsl's
+		LT2_HEADLIGHT_GAIN) */
+		if (out->kind == XGPU_LT_LIGHT_SPOT && (out->flags & XGPU_LT_LIGHT_GEL) &&
+			!(out->flags & XGPU_LT_LIGHT_FLASHLIGHT) && light->carrier_exists && light->carrier_vehicle)
+			out->flags |= XGPU_LT_LIGHT_HEADLIGHT;
 		/* (the emitter's size: what is seen to glow there, lt_lights_inputs.h's
 		visible_radius; a panel's its own area (light_sources.c: radius
 		squared in its cone offset); nothing seen, a point) */
@@ -611,6 +618,46 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 		if (in->live)
 			out->flags |= XGPU_LT_LIGHT_REAL_SKY;
 		written++;
+		/* (a vehicle's headlight from its lamps, its light shared among them
+		(lt_lights.c's lt_headlight_lamps): each lamp its emitter, where its
+		light and its beam leave from, its gel projected from there in the
+		gel's frame (lt2_lights.glsl's lt2_light_gel), the lamps a few inches
+		apart, their pools on the ground the tags' all but exactly. Its
+		position stays the game's, the projector's on the hood, as the
+		game's light block has it (xgpu_vulkan_lt2_lights_grid.c's
+		lt2_record finds a record by it; its copies are added after it,
+		lt2_changing). The first lamp this record, the rest its copies,
+		numbered among its copies as the game's lights' are) */
+		if ((out->flags & XGPU_LT_LIGHT_HEADLIGHT) && light->lamp_count > 0)
+		{
+			unsigned int lamp, lamps = light->lamp_count;
+
+			/* (and its classic term shared too: the game's draws its lights
+			added in its gamma, so each lamp's colour as drawn a lamps'th of
+			the light's, its power a lamps'th of the power: the scale back to
+			that colour (xgpu_vulkan_lt2_lights_grid.c's lt2_classic_scale, 1
+			over power_scale) lamps^-1.2 of the light's) */
+			for (channel = 0; channel < 3; channel++)
+				out->power[channel] /= (float)lamps;
+			out->power_scale *= powf((float)lamps, 1.2f);
+			lt_copy3(out->emitter, light->lamps[0][0], light->lamps[0][1], light->lamps[0][2]);
+			for (lamp = 1; lamp < lamps && written < maximum; lamp++)
+			{
+				struct xgpu_stream_lt_light *copy = &records[written];
+				unsigned int number = 1;
+				int other;
+
+				*copy = *out;
+				lt_copy3(copy->emitter, light->lamps[lamp][0], light->lamps[lamp][1], light->lamps[lamp][2]);
+				for (other = 0; other < written; other++)
+				{
+					if (records[other].id[0] == copy->id[0] && (records[other].id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_COPY)
+						number++;
+				}
+				copy->id[1] = ((unsigned int)XGPU_LT_LIGHT_SOURCE_COPY << 24) | number;
+				written++;
+			}
+		}
 	}
 	written = lt_suns(in, records, written, maximum);
 	/* (the BSP's default lighting, as the tag stores it: lt_lights.h's

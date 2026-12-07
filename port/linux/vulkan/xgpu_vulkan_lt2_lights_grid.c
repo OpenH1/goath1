@@ -271,6 +271,8 @@ static uint32_t lt2_flags(const struct xgpu_stream_lt_light *light)
 		flags |= LT2_LIGHT_LIGHTMAP;
 	if (light->flags & XGPU_LT_LIGHT_GLOWING_EMITTER)
 		flags |= LT2_LIGHT_GLOWING;
+	if (light->flags & XGPU_LT_LIGHT_HEADLIGHT)
+		flags |= LT2_LIGHT_HEADLIGHT;
 	return flags;
 }
 
@@ -1147,6 +1149,27 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 			lt2_from_record(r, gel, input->cookie_width, 0u, light->t);
 			light->identified = !(r->flags & XGPU_LT_LIGHT_UNSTABLE_ID);
 			memcpy(light->id, r->id, sizeof(light->id));
+			/* (a vehicle's headlight's other lamps: its copies in the list,
+			the game's one row its first lamp's (lt_lights_build.c's), each a
+			changing light of its own, through the same gel) */
+			if (r->flags & XGPU_LT_LIGHT_HEADLIGHT)
+			{
+				int other;
+
+				for (other = 0; other < input->listed; other++)
+				{
+					const struct xgpu_stream_lt_light *c = &input->list[other];
+
+					if (other == record || !(c->flags & XGPU_LT_LIGHT_HEADLIGHT) || c->id[0] != r->id[0] ||
+						(c->id[1] >> 24) != XGPU_LT_LIGHT_SOURCE_COPY)
+						continue;
+					light->slot = -1;
+					light = &out[++count];
+					lt2_from_record(c, gel, input->cookie_width, 0u, light->t);
+					light->identified = !(c->flags & XGPU_LT_LIGHT_UNSTABLE_ID);
+					memcpy(light->id, c->id, sizeof(light->id));
+				}
+			}
 		}
 		else
 		{
