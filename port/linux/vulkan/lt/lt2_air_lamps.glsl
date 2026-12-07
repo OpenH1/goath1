@@ -86,11 +86,6 @@ bool air_near_list(vec3 p, out ivec3 cell, out uint listed_count)
     return true;
 }
 
-uint air_near_word(ivec3 cell, uint m)
-{
-    return texelFetch(lt2_uint[AIR_NEAR_IMAGE], air_near_texel(cell, 1 + int(m >> 2)), 0)[m & 3u];
-}
-
 // the rest's light at p (the lamps past the lists: lt/lt2_lights_air_near.comp), trilinear between the box cells'
 // middles made for it, as power (rgb) and its luminance's direction (xyz) into toward; false where none about p is
 bool air_near_rest(vec3 p, out vec3 power, out vec3 toward)

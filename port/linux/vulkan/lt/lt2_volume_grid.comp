@@ -58,21 +58,28 @@ uvec2 lt2_volume_edges(ivec2 column)
 // taken as not lit and given the open air's light, 1, from the eye to the column's first cell with any light, and
 // that cell's depth stepped a slice from one row of columns to the next: the fog in horizontal bands (the
 // 2026-12-05 playtest's 14.07.57)
-bool lt2_volume_light(vec4 a, vec4 b, vec3 v, vec3 open, out vec3 relative)
+// (n: lane D's listed lamps' part apart, lt/lt2_lights_air.comp's AIR_PHASED: x its luminance toward the eye by each
+// lamp's own phase (Henyey and Greenstein's, haze's g), y as summed, z its first moment along v. Those lamps' light
+// takes their own phase, the rest lane V's first-order one of the rest's moment: one phase of g a third at most over
+// every light of a cell, a room lit by a thousand lamps from every side was an even veil, the fog bright toward no
+// lamp; with each lamp's, the air glows toward the lamps it is seen against)
+bool lt2_volume_light(vec4 a, vec4 b, vec4 n, vec3 v, vec3 open, out vec3 relative)
 {
     relative = vec3(1.0);
     if (!(a.a > 0.5))
         return false;
     vec3 e0 = max(a.rgb, vec3(0.0));
     float lum = dot(e0, vec3(0.2126, 0.7152, 0.0722));
-    float phase = lum > 0.0 ? max(1.0 + 1.5 * own.mode.z * dot(b.rgb, v) / lum, 0.0) : 1.0;
+    float listed = clamp(n.y, 0.0, lum), others = lum - listed;
+    float phase = others > 0.0 ? max(1.0 + 1.5 * own.mode.z * (dot(b.rgb, v) - n.z) / others, 0.0) : 1.0;
     // (the sky's and the suns' part of e0 by channel over the open air's light, which is theirs: the air in the moon's
     // shadow, lit by the sky tag's blue dome, takes its blue; the lamps' part, b's a (lane D's lamps' luminance), by
     // its luminance alone: the fog lit by lamps keeps Halo's colour. By channel, the lamps' light over the sky's gave
     // c10's lamp-lit facility's blue fog the lamps' green)
     float lamps = clamp(b.a, 0.0, lum);
     vec3 sky = lum > 0.0 ? e0 * (1.0 - lamps / lum) : vec3(0.0);
-    relative = (sky / open + vec3(lamps / max(dot(open, vec3(0.2126, 0.7152, 0.0722)), 1.0e-6))) * phase;
+    float toward_eye = max(lamps - listed, 0.0) * phase + max(n.x, 0.0);
+    relative = sky / open * phase + vec3(toward_eye / max(dot(open, vec3(0.2126, 0.7152, 0.0722)), 1.0e-6));
     return true;
 }
 
@@ -123,10 +130,11 @@ void main()
         ivec2 texel = ivec2(column.x, s * LT2_VOLUME_H + column.y);
         vec4 a = air ? texelFetch(lt2_float[LT2_VOLUME_AIR], texel, 0) : vec4(0.0);
         vec4 b = air ? texelFetch(lt2_float[LT2_VOLUME_AIR], texel + ivec2(LT2_VOLUME_W, 0), 0) : vec4(0.0);
+        vec4 n = air ? texelFetch(lt2_float[LT2_VOLUME_AIR_PHASED], texel, 0) : vec4(0.0);
         imageStore(lt2_float_out[LT2_VOLUME_GRID], texel, a);
         imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(LT2_VOLUME_W, 0), b);
         vec3 relative;
-        if (lit && lt2_volume_light(a, b, v, open, relative))
+        if (lit && lt2_volume_light(a, b, n, v, open, relative))
             carried = relative;
         vec3 light = lit ? mix(vec3(1.0), carried, min(own.mode.x, 1.0)) : vec3(1.0);
         vec3 step_light = s == 0 ? light : 0.5 * (light + light_before);

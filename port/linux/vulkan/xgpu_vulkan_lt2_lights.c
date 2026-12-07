@@ -138,6 +138,8 @@ AIR_NEAR_IMAGE, its sides and texels), made by lt/lt2_lights_air_near.comp
 for the cells the eye brings into the box, read by the lit kernel */
 #define LT2_AIR_NEAR (LT2_IMAGE_OWN_LIGHTS + 6)
 #define LT2_AIR_NEAR_KERNEL "lt2_lights_air_near.comp"
+/* the listed lamps' light toward the eye, apart, for lane V (lt/lt2_lights_air.comp's AIR_PHASED: a cell a texel) */
+#define LT2_AIR_PHASED (LT2_IMAGE_OWN_LIGHTS + 7)
 #define LT2_AIR_NEAR_SIDE_X 32
 #define LT2_AIR_NEAR_SIDE_Y 32
 #define LT2_AIR_NEAR_SIDE_Z 16
@@ -208,7 +210,7 @@ static struct lt2_lights lt2_lights;
 static struct
 {
 	int made, log_read, log;
-	struct xgpu_vulkan_image *lights, *grid, *air, *air_rects, *air_sun[2], *air_near;
+	struct xgpu_vulkan_image *lights, *grid, *air, *air_rects, *air_sun[2], *air_near, *air_phased;
 	uint32_t air_frames;
 	/* the stamp the air's kernel wrote the first sun's visibility with
 	this frame (lt/lt2_lights_air.comp's AIR_SUN_NOW: its a); 0 none */
@@ -848,7 +850,7 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 	struct xgpu_vulkan_image *was;
 	float fog[4][4];
 	uint32_t groups[3];
-	int written[2], count, fresh, near_fresh;
+	int written[3], count, fresh, near_fresh;
 	static unsigned air_seen;
 
 	lt2d.air_stamp = 0;
@@ -898,13 +900,16 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 			LT2_AIR_NEAR_SIDE_X * LT2_AIR_NEAR_TEXELS, LT2_AIR_NEAR_SIDE_Y * LT2_AIR_NEAR_SIDE_Z);
 		near_fresh = lt2d.air_near != had;
 	}
-	if (!lt2d.air || !lt2d.air_buffer || !lt2d.air_rects || !lt2d.air_near)
+	lt2d.air_phased = xgpu_vulkan_lt2_image(lt2d.air_phased, XGPU_VULKAN_FORMAT_RGBA16F, XGPU_LT_GRID_WIDTH,
+		XGPU_LT_GRID_HEIGHT * XGPU_LT_GRID_DEPTH);
+	if (!lt2d.air || !lt2d.air_buffer || !lt2d.air_rects || !lt2d.air_near || !lt2d.air_phased)
 	{
 		xgpu_vulkan_lt_grid_set(NULL);
 		return;
 	}
 	xgpu_vulkan_lt2_set_image(frame, LT2_AIR_IMAGE, lt2d.air);
 	xgpu_vulkan_lt2_set_image(frame, LT2_AIR_RECTS, lt2d.air_rects);
+	xgpu_vulkan_lt2_set_image(frame, LT2_AIR_PHASED, lt2d.air_phased);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_LIGHTS, lt2d.air_buffer);
 	/* (the sun's history: the two images in turn, the one written the
 	frame before read now; none, the kernel keeps none) */
@@ -983,8 +988,9 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 		own.air[0] = lt2d.air_frames;
 	xgpu_vulkan_lt2_sky_tag_mean(own.sky);
 	written[1] = LT2_AIR_SUN_NOW;
+	written[2] = LT2_AIR_PHASED;
 	if (!xgpu_vulkan_lt2_dispatch_indirect(frame, LT2_AIR_KERNEL, LT2_BUFFER_OWN_LIGHTS, 0, &own, sizeof(own), written,
-		2))
+		3))
 	{
 		xgpu_vulkan_lt_grid_set(NULL);
 		return;

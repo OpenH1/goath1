@@ -112,6 +112,17 @@ bool air_sun_before(vec3 p, out vec3 through)
 
 // the still lamps' points a cell takes (air_sun_point's every other one)
 #define AIR_LAMP_POINTS 4
+// the listed lamps' light toward the eye (lt2_air_lamps.glsl's AIR_PHASED): Henyey and Greenstein's phase function
+// of g AIR_LAMP_G, haze's (water and dust droplets of a micron or so scatter forward: g 0.6 to 0.8, Mie's), as 4 pi
+// p(cos), 1 its mean over the sphere
+#define AIR_LAMP_G 0.7
+#define AIR_PHASED (LT2_IMAGE_OWN_LIGHTS + 7)
+
+float air_lamp_phase(float c)
+{
+    float g = AIR_LAMP_G, d = max(1.0 + g * g - 2.0 * g * c, 1.0e-4);
+    return (1.0 - g * g) / (d * sqrt(d));
+}
 
 // a light of E / pi = power head on from the unit d into the cell's terms
 void air_add(inout vec3 e0, inout vec3 e1, vec3 power, vec3 d)
@@ -258,6 +269,9 @@ void main()
     // (near the eye, the still lamps' direct light the cell's own (lt2_air_lamps.glsl), near by the box's share: the
     // probes' direct light of the lamps, which they hold apart, out by the same share)
     float lamps = 0.0, boxed = lt2_bake_word(0u) > 0u ? air_near_inside(p) : 0.0;
+    // (the listed lamps' part apart for lane V: its luminance toward the eye by their phase, as summed, and its first
+    // moment along the view, lane V's phase's own term of it)
+    vec3 phased = vec3(0.0);
     vec3 rest, rest_toward;
     if (boxed > 0.0 && air_near_rest(p, rest, rest_toward) && !any(isnan(rest)) && !any(isinf(rest)))
     {
@@ -273,16 +287,22 @@ void main()
             uint listed;
             if (!air_near_list(q, cell, listed))
                 continue;
-            for (uint m = 0u; m < listed; m++)
+            for (uint t = 0u; t * 4u < listed; t++)
             {
-                uint word = air_near_word(cell, m);
-                vec3 toward;
-                vec3 power = air_lamp_light(word & 0xFFFFu, q, toward) *
-                    (float(word >> 16) * (1.0 / 65535.0) * boxed / float(AIR_LAMP_POINTS));
-                if (any(isnan(power)) || any(isinf(power)) || !(dot(power, vec3(1.0)) > 0.0))
-                    continue;
-                air_add(e0, e1, power, toward);
-                lamps += 0.25 * lt2_luminance(power);
+                uvec4 words = texelFetch(lt2_uint[AIR_NEAR_IMAGE], air_near_texel(cell, 1 + int(t)), 0);
+                for (uint m = 0u; m < 4u && t * 4u + m < listed; m++)
+                {
+                    uint word = words[m];
+                    vec3 toward;
+                    vec3 power = air_lamp_light(word & 0xFFFFu, q, toward) *
+                        (float(word >> 16) * (1.0 / 65535.0) * boxed / float(AIR_LAMP_POINTS));
+                    if (any(isnan(power)) || any(isinf(power)) || !(dot(power, vec3(1.0)) > 0.0))
+                        continue;
+                    air_add(e0, e1, power, toward);
+                    float y = 0.25 * lt2_luminance(power), c = dot(toward, unit);
+                    lamps += y;
+                    phased += vec3(y * air_lamp_phase(c), y, 2.0 * y * c);
+                }
             }
         }
     {
@@ -345,4 +365,5 @@ void main()
     }
     imageStore(lt2_float_out[AIR_IMAGE], texel, vec4(max(e0, vec3(0.0)), 1.0));
     imageStore(lt2_float_out[AIR_IMAGE], texel + ivec2(AIR_WIDTH, 0), vec4(e1, max(lamps, 0.0)));
+    imageStore(lt2_float_out[AIR_PHASED], texel, vec4(phased, 0.0));
 }

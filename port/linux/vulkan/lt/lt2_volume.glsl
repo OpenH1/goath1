@@ -51,6 +51,8 @@
 // lane D's light in the air (lt/lt2_lights_air.comp's AIR_IMAGE: 2 WIDTH wide, its e0 and e1; the stand-in where D
 // drew none)
 #define LT2_VOLUME_AIR (LT2_IMAGE_OWN_LIGHTS + 1)
+// (lane D's listed lamps' light toward the eye apart: lt/lt2_lights_air.comp's AIR_PHASED)
+#define LT2_VOLUME_AIR_PHASED (LT2_IMAGE_OWN_LIGHTS + 7)
 
 // the dispatch's own (xgpu_vulkan_lt2_volume.c's struct volume_own), which a kernel declares before it includes
 // lt2_common.glsl, as
