@@ -5997,6 +5997,16 @@ int host_render_replay_main(int argc, char *argv[], const struct host_render_rep
 	double started;
 
 	platform = given;
+	/* (lt2's bake sliced by work, not by the GPU's time: a replay draws the
+	same frames the same, xgpu_vulkan_lt2_bake.c) */
+	if (!getenv("HALO_LT2_BAKE_BY_WORK"))
+	{
+#ifdef _WIN32
+		_putenv_s("HALO_LT2_BAKE_BY_WORK", "1");
+#else
+		setenv("HALO_LT2_BAKE_BY_WORK", "1", 0);
+#endif
+	}
 	if (getenv("HALO_KERNEL_TIMES") && *getenv("HALO_KERNEL_TIMES"))
 		host_kernel_times = atoi(getenv("HALO_KERNEL_TIMES"));
 	if (argc == 4 && !strcmp(argv[1], "--compare"))

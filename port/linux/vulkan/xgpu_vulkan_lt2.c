@@ -28,7 +28,7 @@ _Static_assert(sizeof(struct xgpu_vulkan_lt2_common) == (15 + 6 + LT2_LANES) * 1
 	F(vkCreateDescriptorSetLayout) F(vkCreatePipelineLayout) F(vkCreateComputePipelines) F(vkCreateDescriptorPool) \
 	F(vkResetDescriptorPool) F(vkAllocateDescriptorSets) F(vkUpdateDescriptorSets) F(vkCreateSampler) \
 	F(vkCmdBindPipeline) F(vkCmdBindDescriptorSets) F(vkCmdPushConstants) F(vkCmdDispatch) F(vkCmdDispatchIndirect) \
-	F(vkCmdFillBuffer) F(vkCmdPipelineBarrier) F(vkFreeDescriptorSets) F(vkDestroyPipeline)
+	F(vkCmdFillBuffer) F(vkCmdCopyBuffer) F(vkCmdPipelineBarrier) F(vkFreeDescriptorSets) F(vkDestroyPipeline)
 
 /* the descriptor pools in turn: one a frame in flight and more, each reset
 once the GPU is done with the submission that last used it */
@@ -1293,6 +1293,23 @@ void xgpu_vulkan_lt2_fill(struct xgpu_vulkan_lt2_frame *frame, int buffer_slot, 
 	commands = lt2_section(frame);
 	lt2.section_kernel = "a buffer's fill";
 	lt2.vkCmdFillBuffer(commands, xgpu_vulkan_buffer_handle(buffer), offset, size ? size : VK_WHOLE_SIZE, value);
+}
+
+int xgpu_vulkan_lt2_copy(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_buffer *from,
+	struct xgpu_vulkan_buffer *to, uint32_t size)
+{
+	VkCommandBuffer commands;
+	VkBufferCopy copy;
+
+	if (!from || !to || !size || !lt2_make())
+		return 0;
+	/* (in the frame's piece, its barrier before the work after it) */
+	commands = lt2_section(frame);
+	lt2.section_kernel = "a buffer's copy";
+	memset(&copy, 0, sizeof(copy));
+	copy.size = size;
+	lt2.vkCmdCopyBuffer(commands, xgpu_vulkan_buffer_handle(from), xgpu_vulkan_buffer_handle(to), 1, &copy);
+	return 1;
 }
 
 /* the eye's exposure buffer (lt/lt2_final.comp's LT2_EXPOSURE_BINS: 2

@@ -379,6 +379,10 @@ void xgpu_vulkan_lt2_buffer_free(struct xgpu_vulkan_buffer *buffer);
 /* a lane's image let go of, as a buffer is */
 void xgpu_vulkan_lt2_image_free(struct xgpu_vulkan_image *image);
 /* the buffer cleared (its words zero, or value) before the next dispatch */
+/* size bytes of one buffer copied into another at the frame's work (both
+from their starts): FALSE where it could not be */
+int xgpu_vulkan_lt2_copy(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_buffer *from,
+	struct xgpu_vulkan_buffer *to, uint32_t size);
 void xgpu_vulkan_lt2_fill(struct xgpu_vulkan_lt2_frame *frame, int buffer_slot, uint32_t offset, uint32_t size,
 	uint32_t value);
 
