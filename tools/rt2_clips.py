@@ -313,6 +313,16 @@ MOMENTS = {
          (49, cam(269.48, -577.3, 23.87, 240, -9)), (50, cam(269.48, -577.3, 23.87, 270, -9, 10))],
         "",
         "b40's BSP 8 (cells x1.12): a lamp-lit room, live from its emitter file; a slow pan"),
+    # (b40's BSP 8 again, its room's breakable glass windows (levels\\b30\\shaders\\glass floor, the breakable surfaces
+    # 0-2: 7 wu slanted panes at the base of the room's walls): the script's camera in the ring past the south wall,
+    # looking in through window 2, shot at 53 s (breakable_surface_break, from the camera) and the shards falling)
+    "b40_glass": (
+        "levels\\b40\\b40", 50, 57,
+        [(46, "ai_erase_all"), (47, "switch_bsp 8"),
+         (49, cam(265.45, -590.3, 23.45, 90, -8)),
+         (53, "breakable_surface_break 2 265.45 -590.3 23.45")],
+        "",
+        "b40's BSP 8: a breakable glass window of the room seen from the ring, shot and breaking"),
     # (b40's frozen pools, BSP 0 (levels\\b40\\shaders\\b40_cliff_ice at about (136, -62.6, -1) and (137, -38, -1)): the
     # script's camera a unit over the ice, looking along it at a low angle, moved slowly sideways past it (lt2's
     # reflections: the ice's Fresnel, its motion and stability)

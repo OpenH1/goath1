@@ -89,6 +89,12 @@ enum
 	/* the BSPs whose meshes are kept by index (a scenario's most:
 	scenario_definitions.h's MAXIMUM_STRUCTURE_BSPS_PER_SCENARIO) */
 	WORLD_RT_BSPS = 32,
+	/* a BSP's breakable panes taken (breakable_surfaces.h's
+	MAXIMUM_BREAKABLE_SURFACES_PER_MAP) */
+	WORLD_RT_PANES = 256,
+	/* the most shards of broken panes taken a frame (the instances' room
+	bounds them first) */
+	WORLD_RT_SHARDS = 4096,
 	/* an object that casts no shadow and is of the sky's size (its bounding
 	sphere's radius past this: b30's ring overhead), whose glows light
 	nothing (world_rt_frame) */
@@ -215,6 +221,12 @@ static struct
 	struct
 	{
 		unsigned long collision, render;
+		/* (as drawn) its breakable panes' meshes (0: none), made with its
+		render mesh; an instance each while its pane is whole */
+		unsigned long panes[WORLD_RT_PANES];
+		/* (and each pane's shard's: world_rt_shards_add) */
+		unsigned long shards[WORLD_RT_PANES];
+		short pane_count;
 	} bsps[WORLD_RT_BSPS];
 	/* (as drawn) the map's materials (their keys; how many) and textures'
 	slots (from 1: each its map or image, and the header last sent), the
@@ -1222,6 +1234,181 @@ static void world_rt_source_mesh_free(struct world_rt_source_mesh *mesh)
 	memset(mesh, 0, sizeof(*mesh));
 }
 
+/* (as drawn) a BSP's breakable panes' meshes (the glass a shot breaks), as
+its render mesh is made: each pane's materials a mesh of its own, out of
+the structure's (world_rt_source_structure_mesh leaves them out), so the
+pane is in the scene while it is whole and leaves it the frame it breaks
+(world_rt_panes_add): no ray passes a pane that is gone, nor misses one that
+stands. Each is a placement of the structure to lt2's bake (a structure
+instance not the lattice's): one that breaks is baked again where it stood */
+static void world_rt_panes_render(short bsp_index)
+{
+	short pane, count = world_rt_source_pane_count(bsp_index), made = 0;
+	long triangles = 0;
+
+	world_rt.bsps[bsp_index].pane_count = 0;
+	for (pane = 0; pane < count && pane < WORLD_RT_PANES; pane++)
+	{
+		struct world_rt_source_mesh mesh;
+		long expected, got;
+		unsigned long size, id;
+
+		world_rt.bsps[bsp_index].panes[pane] = 0;
+		memset(&mesh, 0, sizeof(mesh));
+		expected = world_rt_source_pane_mesh(bsp_index, pane, &mesh);
+		if (expected <= 0 || expected > WORLD_RT_MESH_TRIANGLES || !world_rt_source_mesh_make(&mesh) ||
+			!world_rt_render_fits(expected, 0))
+		{
+			world_rt_source_mesh_free(&mesh);
+			continue;
+		}
+		got = world_rt_source_pane_mesh(bsp_index, pane, &mesh);
+		size = got == expected ? world_rt_blob(&mesh) : 0;
+		id = size ? world_rt_id_take() : 0;
+		if (id)
+		{
+			halo_world_rt_mesh(id, world_rt.blob, size);
+			world_rt.count_triangles += got;
+			world_rt.render_bytes += (unsigned long long)got * WORLD_RT_TRIANGLE_BYTES;
+			world_rt.bsps[bsp_index].panes[pane] = id;
+			triangles += got;
+			made++;
+		}
+		world_rt_source_mesh_free(&mesh);
+		/* (its shard's: the glass it breaks into) */
+		world_rt.bsps[bsp_index].shards[pane] = 0;
+		memset(&mesh, 0, sizeof(mesh));
+		if (id && world_rt_source_shard_mesh(bsp_index, pane, &mesh) > 0 && world_rt_source_mesh_make(&mesh) &&
+			world_rt_source_shard_mesh(bsp_index, pane, &mesh) > 0 && (size = world_rt_blob(&mesh)) != 0 &&
+			(id = world_rt_id_take()) != 0)
+		{
+			halo_world_rt_mesh(id, world_rt.blob, size);
+			world_rt.count_triangles += mesh.triangle_count;
+			world_rt.render_bytes += (unsigned long long)mesh.triangle_count * WORLD_RT_TRIANGLE_BYTES;
+			world_rt.bsps[bsp_index].shards[pane] = id;
+		}
+		world_rt_source_mesh_free(&mesh);
+	}
+	world_rt.bsps[bsp_index].pane_count = count < WORLD_RT_PANES ? count : WORLD_RT_PANES;
+	if (count > 0)
+		platform_log("world ao: the ray-traced scene's structure, BSP %d: %d breakable panes, %d traced (%ld triangles)",
+			(int)bsp_index, (int)count, (int)made, triangles);
+}
+
+static struct world_ao_instance *world_rt_instance_add(long *count, unsigned long mesh, unsigned long owner,
+	unsigned int kind);
+
+/* (as drawn) each whole breakable pane of the structure's BSP, an instance
+of its mesh where it stands (world_rt_panes_render) */
+static void world_rt_panes_add(long *count)
+{
+	static const float identity[3][4] = { { 1.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f, 0.0f },
+		{ 0.0f, 0.0f, 1.0f, 0.0f } };
+	short bsp_index = world_rt.bsp_index, pane;
+
+	if (bsp_index < 0 || bsp_index >= WORLD_RT_BSPS || world_rt.structure != world_rt.bsps[bsp_index].render)
+		return;
+	for (pane = 0; pane < world_rt.bsps[bsp_index].pane_count; pane++)
+	{
+		struct world_ao_instance *instance;
+
+		if (!world_rt.bsps[bsp_index].panes[pane] || !world_rt_source_pane_whole(pane))
+			continue;
+		instance = world_rt_instance_add(count, world_rt.bsps[bsp_index].panes[pane], 0, WORLD_RT_STRUCTURE);
+		if (instance)
+			memcpy(instance->transform, identity, sizeof(identity));
+	}
+}
+
+static void world_rt_unit(float vector[3]);
+
+/* (as drawn) the shards of the broken panes flying now (the game's
+particles of a breakable surface's effect: world_rt_source_shards), each an
+instance of its pane's shard (a square of the pane's glass, its side the
+particle's diameter, facing the particle's direction, turned by its spin),
+an object that moves: the rays pass it tinted and see its reflection as
+they do the pane's, through the whole break, until the particle dies. Its
+pane the nearest broken one of the BSP (the shards fly from their own) */
+static void world_rt_shards_add(long *count)
+{
+	static struct world_rt_shard shards[WORLD_RT_SHARDS];
+	short bsp_index = world_rt.bsp_index, pane, broken[WORLD_RT_PANES];
+	float centres[WORLD_RT_PANES][3];
+	long shard_count, index, broken_count = 0;
+
+	if (bsp_index < 0 || bsp_index >= WORLD_RT_BSPS || world_rt.structure != world_rt.bsps[bsp_index].render)
+		return;
+	for (pane = 0; pane < world_rt.bsps[bsp_index].pane_count; pane++)
+	{
+		if (world_rt.bsps[bsp_index].shards[pane] && !world_rt_source_pane_whole(pane) &&
+			world_rt_source_pane_centre(bsp_index, pane, centres[broken_count]))
+			broken[broken_count++] = pane;
+	}
+	if (!broken_count)
+		return;
+	shard_count = world_rt_source_shards(shards, WORLD_RT_SHARDS);
+	for (index = 0; index < shard_count && *count < WORLD_RT_INSTANCES; index++)
+	{
+		struct world_rt_shard const *shard = &shards[index];
+		struct world_ao_instance *instance;
+		float n[3], u[3], v[3], length, side = 2.0f * shard->radius, c = cosf(shard->rotation),
+			s = sinf(shard->rotation), best = -1.0f;
+		long nearest = 0, at;
+		int axis;
+
+		if (!(side > 0.0f) || !isfinite(shard->position[0] + shard->position[1] + shard->position[2]))
+			continue;
+		for (at = 0; at < broken_count; at++)
+		{
+			float d = 0.0f;
+
+			for (axis = 0; axis < 3; axis++)
+				d += (shard->position[axis] - centres[at][axis]) * (shard->position[axis] - centres[at][axis]);
+			if (best < 0.0f || d < best)
+			{
+				best = d;
+				nearest = at;
+			}
+		}
+		/* (its facing; a basis about it, turned by its spin) */
+		memcpy(n, shard->direction, sizeof(n));
+		length = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+		if (!(length > 1.0e-6f))
+		{
+			n[0] = n[1] = 0.0f;
+			n[2] = length = 1.0f;
+		}
+		for (axis = 0; axis < 3; axis++)
+			n[axis] /= length;
+		if (fabsf(n[2]) < 0.9f)
+		{
+			u[0] = -n[1];
+			u[1] = n[0];
+			u[2] = 0.0f;
+		}
+		else
+		{
+			u[0] = 0.0f;
+			u[1] = n[2];
+			u[2] = -n[1];
+		}
+		world_rt_unit(u);
+		v[0] = n[1] * u[2] - n[2] * u[1];
+		v[1] = n[2] * u[0] - n[0] * u[2];
+		v[2] = n[0] * u[1] - n[1] * u[0];
+		instance = world_rt_instance_add(count, world_rt.bsps[bsp_index].shards[broken[nearest]], 0, WORLD_RT_OBJECT);
+		if (!instance)
+			break;
+		for (axis = 0; axis < 3; axis++)
+		{
+			instance->transform[axis][0] = side * (c * u[axis] + s * v[axis]);
+			instance->transform[axis][1] = side * (c * v[axis] - s * u[axis]);
+			instance->transform[axis][2] = side * n[axis];
+			instance->transform[axis][3] = shard->position[axis];
+		}
+	}
+}
+
 /* (as drawn) the structure's render mesh in its collision
 mesh's place, the frame after that was made: its opaque triangles, then its
 alpha-tested ones and the transparent ones that let less than all light
@@ -1264,6 +1451,7 @@ static void world_rt_structure_render(void)
 	if (world_rt.bsps[bsp_index].collision)
 		halo_world_ao_mesh_release(world_rt.bsps[bsp_index].collision);
 	world_rt.bsps[bsp_index].collision = 0;
+	world_rt_panes_render(bsp_index);
 	platform_log("world ao: the ray-traced scene's structure, BSP %d, as drawn: %ld "
 		"triangles (collision %ld), %ld of them alpha-tested or transparent, %ld transparent left out; %ld vertices, %ld materials "
 		"(%ld of the map's), %ld textures; %.0f KB, read in %.2f ms", (int)bsp_index, count, world_rt.collision_count,
@@ -2427,6 +2615,8 @@ void world_rt_frame(unsigned long frame)
 		if (instance)
 			memcpy(instance->transform, identity, sizeof(identity));
 	}
+	world_rt_panes_add(&count);
+	world_rt_shards_add(&count);
 	/* (the objects; the static scenery the field and its pages hold, a
 	tree or a rock, as the structure is: owner 0, so it stops a ray and
 	occludes nothing, its occlusion the field's, not counted twice, yet a

@@ -35,6 +35,9 @@ render-only.
 #include "game/game.h"
 #include "math/periodic_functions.h"
 #include "structures/structure_bsp_definitions.h"
+#include "physics/breakable_surfaces.h"
+#include "effects/particles.h"
+#include "effects/material_effect_definitions.h"
 #include "tag_files/tag_groups.h"
 #include "cache/cache_files.h"
 #include "bitmaps/bitmap_group.h"
@@ -883,22 +886,205 @@ long world_rt_source_structure(short bsp_index, float *triangles, long maximum)
 	return count;
 }
 
-static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, boolean traced);
+/* (structure_mesh's pane: every material but the breakable panes', the
+structure's own; every material, the panes' too) */
+#define STRUCTURE_MESH_NO_PANES (-2)
+#define STRUCTURE_MESH_EVERY (-1)
+
+static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, boolean traced, short pane);
+
+/* a structure material's breakable pane: its breakable surface's index, one
+the game can break (NONE: none, or one past the breakable surfaces' flags,
+which breakable_surface_extant holds whole for good: the structure's own) */
+static short structure_material_pane(struct structure_bsp const *structure_bsp,
+	struct structure_material const *material)
+{
+	short pane = material->breakable_surface_index;
+
+	if (pane < 0 || pane >= structure_bsp->breakable_surfaces.count || pane >= MAXIMUM_BREAKABLE_SURFACES_PER_MAP)
+		return NONE;
+	return pane;
+}
 
 long world_rt_source_structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh)
 {
-	return structure_mesh(bsp_index, mesh, TRUE);
+	return structure_mesh(bsp_index, mesh, TRUE, STRUCTURE_MESH_NO_PANES);
 }
 
 long world_rt_source_structure_mesh_all(short bsp_index, struct world_rt_source_mesh *mesh)
 {
-	return structure_mesh(bsp_index, mesh, FALSE);
+	return structure_mesh(bsp_index, mesh, FALSE, STRUCTURE_MESH_EVERY);
+}
+
+short world_rt_source_pane_count(short bsp_index)
+{
+	struct structure_bsp const *structure_bsp;
+
+	if (bsp_index < 0 || bsp_index != world_rt_source_bsp() || !(structure_bsp = global_structure_bsp_get()))
+		return 0;
+	return (short)MIN(structure_bsp->breakable_surfaces.count, MAXIMUM_BREAKABLE_SURFACES_PER_MAP);
+}
+
+long world_rt_source_pane_mesh(short bsp_index, short pane, struct world_rt_source_mesh *mesh)
+{
+	return pane >= 0 ? structure_mesh(bsp_index, mesh, TRUE, pane) : 0;
+}
+
+int world_rt_source_pane_centre(short bsp_index, short pane, float centre[3])
+{
+	struct structure_bsp const *structure_bsp;
+	struct structure_breakable_surface const *surface;
+
+	if (bsp_index < 0 || bsp_index != world_rt_source_bsp() || !(structure_bsp = global_structure_bsp_get()) ||
+		pane < 0 || pane >= structure_bsp->breakable_surfaces.count || !structure_bsp->breakable_surfaces.address)
+		return 0;
+	surface = TAG_BLOCK_GET_ELEMENT(&structure_bsp->breakable_surfaces, pane, struct structure_breakable_surface);
+	centre[0] = surface->centroid.x;
+	centre[1] = surface->centroid.y;
+	centre[2] = surface->centroid.z;
+	return 1;
+}
+
+/* a pane's shard: a square of side 1 about its middle, in its own plane
+(z 0, facing +z), of the pane's first traced material (the glass it is
+of: world_rt_source_structure_mesh's material, its transmission and
+reflection), seen from both sides; its counts, then its data (0: none) */
+long world_rt_source_shard_mesh(short bsp_index, short pane, struct world_rt_source_mesh *mesh)
+{
+	static float const corners[4][2] = { { -0.5f, -0.5f }, { 0.5f, -0.5f }, { 0.5f, 0.5f }, { -0.5f, 0.5f } };
+	struct world_rt_source_mesh found;
+	long count, corner;
+	int filled = mesh->vertices && mesh->triangles && mesh->triangle_materials && mesh->materials;
+
+	memset(&found, 0, sizeof(found));
+	count = world_rt_source_pane_mesh(bsp_index, pane, &found);
+	mesh->vertex_count = mesh->triangle_count = mesh->opaque_count = mesh->material_count = mesh->left_out = 0;
+	if (count <= 0 || found.material_count <= 0)
+		return 0;
+	/* (the pane's materials described, the first taken) */
+	found.vertices = malloc(sizeof(*found.vertices) * (size_t)found.vertex_count);
+	found.triangles = malloc(sizeof(*found.triangles) * (size_t)found.triangle_count);
+	found.triangle_materials = malloc(sizeof(*found.triangle_materials) * (size_t)found.triangle_count);
+	found.materials = malloc(sizeof(*found.materials) * (size_t)found.material_count);
+	if (!found.vertices || !found.triangles || !found.triangle_materials || !found.materials ||
+		world_rt_source_pane_mesh(bsp_index, pane, &found) != count)
+	{
+		count = 0;
+	}
+	if (count > 0 && filled)
+	{
+		mesh->materials[0] = found.materials[0];
+		mesh->materials[0].flags |= WORLD_RT_MATERIAL_TWO_SIDED;
+		/* (its lightmap none: a shard flies off the page its pane had) */
+		mesh->materials[0].maps[WORLD_RT_MAP_LIGHTMAP].bitmap = NONE;
+		mesh->materials[0].maps[WORLD_RT_MAP_LIGHTMAP].index = NONE;
+		for (corner = 0; corner < 4; corner++)
+		{
+			struct world_rt_source_vertex *out = &mesh->vertices[corner];
+
+			memset(out, 0, sizeof(*out));
+			out->position[0] = corners[corner][0];
+			out->position[1] = corners[corner][1];
+			out->normal[2] = 1.0f;
+			out->tangent[0] = 1.0f;
+			out->binormal[1] = 1.0f;
+			out->uv[0] = corners[corner][0] + 0.5f;
+			out->uv[1] = corners[corner][1] + 0.5f;
+			out->weight = 1.0f;
+		}
+		mesh->triangles[0][0] = 0;
+		mesh->triangles[0][1] = 1;
+		mesh->triangles[0][2] = 2;
+		mesh->triangles[1][0] = 0;
+		mesh->triangles[1][1] = 2;
+		mesh->triangles[1][2] = 3;
+		mesh->triangle_materials[0] = mesh->triangle_materials[1] = 0;
+	}
+	if (count > 0)
+	{
+		mesh->vertex_count = 4;
+		mesh->triangle_count = 2;
+		/* (opaque where its pane's glass is, else past the opaque ones) */
+		mesh->opaque_count = found.opaque_count > 0 ? 2 : 0;
+		mesh->material_count = 1;
+	}
+	free(found.vertices);
+	free(found.triangles);
+	free(found.triangle_materials);
+	free(found.materials);
+	return count > 0 ? 2 : 0;
+}
+
+/* whether a particle definition is a breakable surface's shard: one of the
+game's materials' breakable surface particle effects' particles */
+static boolean shard_definition(long definition_index)
+{
+	struct game_globals *globals = scenario_get_game_globals();
+	long material, effect;
+
+	if (definition_index == NONE || !globals || !globals->materials.address)
+		return FALSE;
+	for (material = 0; material < globals->materials.count; material++)
+	{
+		struct material_definition const *definition = TAG_BLOCK_GET_ELEMENT(&globals->materials, material,
+			struct material_definition);
+
+		for (effect = 0; effect < definition->breakable_surface.particle_effects.count &&
+			definition->breakable_surface.particle_effects.address; effect++)
+		{
+			struct breakable_surface_particle_effect const *particle = TAG_BLOCK_GET_ELEMENT(
+				&definition->breakable_surface.particle_effects, effect, struct breakable_surface_particle_effect);
+
+			if (particle->particle.index == definition_index)
+				return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+long world_rt_source_shards(struct world_rt_shard *shards, long most)
+{
+	long particle_index, count = 0, last_definition = NONE;
+	boolean last_shard = FALSE;
+
+	if (!particle_data)
+		return 0;
+	for (particle_index = data_next_index(particle_data, NONE); particle_index != NONE && count < most;
+		particle_index = data_next_index(particle_data, particle_index))
+	{
+		struct particle_datum const *particle = particle_get(particle_index);
+
+		if (particle->object_index != NONE)
+			continue;
+		if (particle->definition_index != last_definition)
+		{
+			last_definition = particle->definition_index;
+			last_shard = shard_definition(last_definition);
+		}
+		if (!last_shard)
+			continue;
+		shards[count].position[0] = particle->position.x;
+		shards[count].position[1] = particle->position.y;
+		shards[count].position[2] = particle->position.z;
+		shards[count].direction[0] = particle->direction.i;
+		shards[count].direction[1] = particle->direction.j;
+		shards[count].direction[2] = particle->direction.k;
+		shards[count].rotation = particle->rotation;
+		shards[count].radius = particle->radius;
+		count++;
+	}
+	return count;
+}
+
+int world_rt_source_pane_whole(short pane)
+{
+	return breakable_surface_extant(pane) ? 1 : 0;
 }
 
 /* (the structure's render surfaces: the opaque, then the alpha-tested, then
 the transparent; traced, the scene's, those that block nothing left out,
 else every one: lt_emitters.c's glowing surfaces) */
-static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, boolean traced)
+static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, boolean traced, short pane)
 {
 	struct structure_bsp const *structure_bsp;
 	long vertex_size = rasterizer_geometry_get_vertex_size(_rasterizer_vertex_type_environment_compressed);
@@ -939,6 +1125,12 @@ static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, b
 					material->compressed_vertex_data.size >= vertex_count * (vertex_size + 8) ?
 					vertices + vertex_count * vertex_size : NULL;
 
+				/* (a breakable pane's materials its own mesh's, which the scene
+				holds while the pane is whole, not the structure's) */
+				if (pane != STRUCTURE_MESH_EVERY &&
+					(pane == STRUCTURE_MESH_NO_PANES ? structure_material_pane(structure_bsp, material) != NONE :
+						structure_material_pane(structure_bsp, material) != pane))
+					continue;
 				if (left_out && surfaces == WORLD_RT_SURFACES_OPAQUE)
 					mesh->left_out += MAX(material->surface_count, 0);
 				/* (its compressed vertices there to read and its surfaces among

@@ -411,6 +411,26 @@ long world_rt_source_structure_mesh(short bsp_index, struct world_rt_source_mesh
 /* the same with every transparent surface after (their materials and
 triangles last: lt_emitters.c's glowing surfaces) */
 long world_rt_source_structure_mesh_all(short bsp_index, struct world_rt_source_mesh *mesh);
+/* its breakable panes (the glass a shot breaks: structure_bsp's breakable
+surfaces, each one's materials), which world_rt_source_structure_mesh
+leaves out: how many (0 none), a pane's render mesh as that function makes
+the structure's (0: none, or one with nothing traced), and whether a pane
+is whole now (breakable_surface_extant: a broken one leaves the scene) */
+short world_rt_source_pane_count(short bsp_index);
+long world_rt_source_pane_mesh(short bsp_index, short pane, struct world_rt_source_mesh *mesh);
+int world_rt_source_pane_whole(short pane);
+/* a pane's middle (breakable_surfaces' centroid; 0: none), and its shard's
+mesh (a square of side 1 in its plane z 0, of the pane's glass: 0 none) */
+int world_rt_source_pane_centre(short bsp_index, short pane, float centre[3]);
+long world_rt_source_shard_mesh(short bsp_index, short pane, struct world_rt_source_mesh *mesh);
+/* the breakable panes' shards flying now (the game's particles of a
+material's breakable surface effect, not on an object): each one's place,
+facing, spin about it (radians) and radius; how many, at most most */
+struct world_rt_shard
+{
+	float position[3], direction[3], rotation, radius;
+};
+long world_rt_source_shards(struct world_rt_shard *shards, long most);
 /* the detail a definition's model is drawn at (an object's, at its size on
 the screen; object_index -1 a view model's, the first-person weapon's or
 hands'), as render_model chooses it (models.c, display.model_detail's
