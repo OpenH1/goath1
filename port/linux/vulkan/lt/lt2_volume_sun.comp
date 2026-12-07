@@ -208,6 +208,113 @@ vec3 volume_sun(ivec2 pixel, float seen)
     return mix(at_base, at_last, f.z);
 }
 
+// ---------- the projectors' beams
+//
+// A spot light through a gel (a vehicle's headlights, a turning alarm's beams, a soldier's flashlight: every game
+// spot that projects a gel, the view's own flashlight aside) lights the air it passes through, and the beam shows
+// from the lamp to where it lands, shaped by its gel as the spot it lights is. The air scatters LT2_BEAM_AIR of the
+// light a world unit, by lane V's phase function (Henyey-Greenstein's first order, own.mode.z's g): the radiance
+// toward the eye along the pixel's ray, to its surface,
+//   L = integral of sigma (E(x) / pi) (1 + 3 g cos) / 4 V(x) dt
+// (E / pi the light's at x head on, lane D's lt2_light_unshadowed: its power, cone, range window, gel; V its shadow
+// ray from x to the lamp, through what shadows the light on the surfaces; cos between the light's way at x and the
+// eye's ray, toward the eye). Taken where the ray is inside the light's reach and in front of its lamp, by BEAM_STEPS
+// points placed by the angle they make at the lamp (equiangular sampling, Kulla and Fajardo 2012: their density
+// 1 / d^2 as the light's, so a beam passing close by the eye is as smooth as one far off), each a shadow ray, their
+// places in their strata a pixel's own (interleaved gradient noise, the same every frame: no history, no flicker).
+// In clear air as in fog, by the fog's transmittance in front of the beam where there is fog; Halo's fog itself lit
+// by the lamps is lane V's grid's, as before.
+#ifndef LT2_BEAM_AIR
+// the air's scattering for the beams, a world unit (about 3 m): hazy air's, a beam that shows against the day, which
+// a clear day's (a fiftieth of it) would not
+#define LT2_BEAM_AIR 0.05
+#endif
+#define BEAM_STEPS 12
+// (a light listed with no range reaches as far as the lights' lists take it: xgpu_vulkan_lt2_lights_grid.h's
+// LT2_RANGE_MOST)
+#define BEAM_RANGE_MOST 48.0
+
+vec3 volume_beams(ivec2 pixel, float seen)
+{
+    uint count = pass.lane[LT2_LANE_LIGHTS].y;
+    if (count == 0u)
+        return vec3(0.0);
+    vec2 low = vec2(own.corners.xy), size = max(vec2(own.corners.zw) - low, vec2(1.0));
+    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+    vec3 eye = pass.camera[0].xyz;
+    vec3 unit = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
+    float offset = fract(52.9829189 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))));
+    Fog fog = lt2_volume_fog();
+    bool fogged = fog_present(fog);
+    vec3 sum = vec3(0.0);
+    uint first = LT2_LIGHT_ROW_CHANGING;
+    for (uint row = first; row < first + count; row++)
+    {
+        Lt2Light l = lt2_light_record(row);
+        if (int(l.axis.w + 0.5) != LT2_LIGHT_SPOT || l.extent.y == 0.0 || !(lt2_luminance(l.colour.rgb) > 0.0))
+            continue;
+        Lt2LightMore m = lt2_light_more(row);
+        if ((m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u)
+            continue;
+        vec3 lamp = l.position.xyz, axis = l.axis.xyz;
+        float reach = l.position.w > 0.0 ? min(l.position.w, BEAM_RANGE_MOST) : BEAM_RANGE_MOST;
+        // (the ray's part inside the reach's sphere, before the surface)
+        vec3 from_lamp = eye - lamp;
+        float b = dot(from_lamp, unit), c = dot(from_lamp, from_lamp) - reach * reach, disc = b * b - c;
+        if (!(disc > 0.0))
+            continue;
+        float root = sqrt(disc), t0 = max(-b - root, 0.0), t1 = min(-b + root, seen);
+        // (and in front of the lamp, where its spot shines: dot(x - lamp, axis) > 0)
+        float s0 = dot(from_lamp, axis), sd = dot(unit, axis);
+        if (abs(sd) < 1.0e-6)
+        {
+            if (!(s0 > 0.0))
+                continue;
+        }
+        else if (sd > 0.0)
+            t0 = max(t0, -s0 / sd);
+        else
+            t1 = min(t1, -s0 / sd);
+        if (!(t1 > t0))
+            continue;
+        // (equiangular: the angle at the lamp from the ray's nearest point)
+        float tc = -b, h = max(length(from_lamp + unit * tc), 1.0e-3);
+        float a0 = atan((t0 - tc) / h), a1 = atan((t1 - tc) / h);
+        if (!(a1 > a0))
+            continue;
+        vec3 light_sum = vec3(0.0);
+        for (int k = 0; k < BEAM_STEPS; k++)
+        {
+            float angle = mix(a0, a1, (float(k) + fract(offset + 0.618034 * float(k))) / float(BEAM_STEPS));
+            float along = tan(angle), t = tc + h * along;
+            vec3 x = eye + unit * t, to = lamp - x;
+            float d = length(to);
+            if (!(d > 1.0e-4))
+                continue;
+            vec3 dir = to / d;
+            vec3 e = lt2_light_unshadowed(l, m, lamp, x, dir, dir);
+            if (!(lt2_luminance(e) > 0.0))
+                continue;
+            float phase = max(1.0 + 3.0 * own.mode.z * dot(dir, unit), 0.0);
+            vec3 through = lt2_through(x, dir, d - max(l.extent.x, 0.0), LT2_MASK_SHADOW,
+                uvec3(m.owner, m.carrier, LT2_SKIP_NONE), m.emitter);
+            // (over the density h / ((a1 - a0) (h^2 + (t - tc)^2)): times (a1 - a0) (1 + along^2) h)
+            light_sum += e * through * (phase * h * (1.0 + along * along));
+        }
+        vec3 beam = LT2_BEAM_AIR * 0.25 * light_sum * ((a1 - a0) / float(BEAM_STEPS));
+        // (the fog in front of the beam's middle)
+        if (fogged)
+        {
+            vec3 middle = eye + unit * (0.5 * (t0 + t1));
+            float z;
+            camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, middle - eye, 1.0, z);
+            beam *= fog_transmittance(fog, eye, middle, z);
+        }
+        sum += beam;
+    }
+    return sum;
+}
+
 void main()
 {
     ivec2 texel;
@@ -223,5 +330,6 @@ void main()
     uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
     bool present = (words.y & LT2_INPUT_PRESENT) != 0u && !lt2_first_person(words.w);
     float seen = present ? uintBitsToFloat(words.z) : 0.0;
-    imageStore(lt2_float_out[VOLUME_SUN], texel, vec4(present ? volume_sun(pixel, seen) : vec3(0.0), seen));
+    imageStore(lt2_float_out[VOLUME_SUN], texel,
+        vec4(present ? volume_sun(pixel, seen) + volume_beams(pixel, seen) : vec3(0.0), seen));
 }

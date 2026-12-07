@@ -176,16 +176,20 @@ vec3 fogged(ivec2 pixel, uvec4 words, vec3 linear, vec3 air)
 {
     vec3 seen = max(linear, vec3(0.0));
     vec3 gamma = vec3(1.0 / 2.2);
-    // (no grid this frame, the stand-in: the indirect light off, which draws no grid)
+    // (lt2, sizes.y 1: lt2_light_both's air, the light the air scatters toward the eye at the pixel that the grid's fog
+    // does not hold: the projectors' beams (lt/lt2_volume_sun.comp), in clear air as in fog, and where the window has
+    // fog the first sun along the pixel's own ray where the grid's cells do not agree)
+    vec3 air_light = pass.sizes.y == 1 && (lt2_read_parameters().flags & LT2_READ_AIR) != 0u ? air : vec3(0.0);
+    // (no grid this frame, the stand-in: the indirect light off, which draws no grid; or no fog)
     if (textureSize(lt_grid, 0).x < 3 * GRID_WIDTH)
-        return pow(seen, gamma);
+        return pow(max(seen + air_light, vec3(0.0)), gamma);
     int last = GRID_HEIGHT * GRID_DEPTH;
     Fog fog = Fog(texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL, last), 0), texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 1,
         last), 0), texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 2, last), 0));
     vec4 screen_ramp = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 4, last), 0);
     bool screened = screen_ramp.z > 0.0 && pass.fog_screen_count.x > 0.5;
     if (!fog_present(fog) && !screened)
-        return pow(seen, gamma);
+        return pow(max(seen + air_light, vec3(0.0)), gamma);
     vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
     float t = (words.w & 0xFFFFu) == RECEIVER_FIRST_PERSON && pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
@@ -207,11 +211,13 @@ vec3 fogged(ivec2 pixel, uvec4 words, vec3 linear, vec3 air)
         vec3 scattered = (fog_colour(fog.planar.z) * shares.x + fog_colour(fog.planar.w) * shares.y) *
             fog_light_ratio(z);
         // (lt2, sizes.y 1: lane V's first sun along the lighting texels' own rays about the pixel where the grid's
-        // cells do not agree on it, the difference from their blend: lt/lt2_volume_sun.comp, lt2_light_both's air)
-        if (pass.sizes.y == 1 && (lt2_read_parameters().flags & LT2_READ_AIR) != 0u)
-            scattered = max(scattered + air, vec3(0.0));
+        // cells do not agree on it, the difference from their blend, and the beams: lt/lt2_volume_sun.comp,
+        // lt2_light_both's air)
+        scattered = max(scattered + air_light, vec3(0.0));
         seen = transmittance * seen + max(scattered, vec3(0.0));
     }
+    else
+        seen = max(seen + air_light, vec3(0.0));
     if (!screened)
         return pow(seen, gamma);
     // (the fog screen over it, as Halo draws it over the fogged picture: its coverage N R, its light N R times its

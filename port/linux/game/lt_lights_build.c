@@ -588,6 +588,13 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 			out->kind = XGPU_LT_LIGHT_POINT;
 			out->cone_inner = out->cone_outer = -1.0f;
 		}
+		/* (a vehicle's headlight: a spot through a gel on a vehicle, the
+		Warthog's "headlights light", lit while it has a driver; the
+		ray-traced lighting gives it a gain of its own, lt/lt2_lights.glsl's
+		LT2_HEADLIGHT_GAIN) */
+		if (out->kind == XGPU_LT_LIGHT_SPOT && (out->flags & XGPU_LT_LIGHT_GEL) &&
+			!(out->flags & XGPU_LT_LIGHT_FLASHLIGHT) && light->carrier_exists && light->carrier_vehicle)
+			out->flags |= XGPU_LT_LIGHT_HEADLIGHT;
 		/* (the emitter's size: what is seen to glow there, lt_lights_inputs.h's
 		visible_radius; a panel's its own area (light_sources.c: radius
 		squared in its cone offset); nothing seen, a point) */

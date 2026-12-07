@@ -1940,6 +1940,12 @@ enum
 	takes it out into the set), the record it has in a list where it is
 	drawn */
 	XGPU_LT_LIGHT_SURVEYED = 1 << 20,
+	/* a vehicle's headlight: a spot with a gel on a vehicle, not a
+	flashlight (port/linux/game/lt_lights_build.c), which the ray-traced
+	lighting brightens by its own gain (lt/lt2_lights.glsl's
+	LT2_HEADLIGHT_GAIN). Added without raising the version: a stream before
+	it has none, and plays as it did */
+	XGPU_LT_LIGHT_HEADLIGHT = 1 << 21,
 };
 enum
 {

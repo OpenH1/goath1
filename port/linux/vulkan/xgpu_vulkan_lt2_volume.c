@@ -111,6 +111,27 @@ static void volume_settings(void)
 		volume.g = VOLUME_G;
 }
 
+/* the pixel kernel (lt/lt2_volume_sun.comp): the first sun in the fog where
+the grid's cells do not agree, and the projectors' beams in the air (every
+spot light with a gel), whether or not the window has fog; 1 dispatched */
+static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own *own)
+{
+	uint32_t groups[3];
+	int written[1] = { VOLUME_SUN };
+
+	volume.edges = xgpu_vulkan_lt2_image(volume.edges, XGPU_VULKAN_FORMAT_RGBA32_UINT, XGPU_LT_GRID_WIDTH,
+		XGPU_LT_GRID_HEIGHT);
+	volume.sun = xgpu_vulkan_lt2_image(volume.sun, XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
+	if (!volume.edges || !volume.sun)
+		return 0;
+	xgpu_vulkan_lt2_set_image(frame, VOLUME_EDGES, volume.edges);
+	xgpu_vulkan_lt2_set_image(frame, VOLUME_SUN, volume.sun);
+	groups[0] = (uint32_t)(frame->rectangle[2] - frame->rectangle[0] + 7) / 8;
+	groups[1] = (uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8;
+	groups[2] = 1;
+	return xgpu_vulkan_lt2_dispatch(frame, "lt2_volume_sun.comp", groups, own, sizeof(*own), written, 1);
+}
+
 int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 {
 	struct volume_own own;
@@ -126,12 +147,17 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 	memset(&own, 0, sizeof(own));
 	fogged = xgpu_vulkan_lt_fog_now(frame->pass->camera[0], fog);
 	xgpu_vulkan_lt_fog_screen_now(own.screen);
+	own.mode[2] = volume.g;
+	memcpy(own.corners, frame->pass->corners, sizeof(own.corners));
+	xgpu_vulkan_lt2_sky_tag_mean(own.sky);
 	if (!fogged && !(own.screen[2] > 0.0f))
 	{
 		/* (no fog: not this lane's grid left bound from a frame before,
-		where lane D binds none of its own) */
+		where lane D binds none of its own; the beams in the air still
+		drawn, in clear air) */
 		if (xgpu_vulkan_lt_grid_bound(volume.grid))
 			xgpu_vulkan_lt_grid_set(NULL);
+		volume.sun_now = volume_pixels(frame, &own);
 		return 0;
 	}
 	volume.grid = xgpu_vulkan_lt2_image(volume.grid, XGPU_VULKAN_FORMAT_RGBA32F, 4 * XGPU_LT_GRID_WIDTH,
@@ -152,10 +178,7 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 	lit = volume.lit >= 0.0f ? volume.lit : fog[3][1];
 	own.mode[0] = lit;
 	own.mode[1] = fog[3][0];
-	own.mode[2] = volume.g;
-	memcpy(own.corners, frame->pass->corners, sizeof(own.corners));
-	own.sun[0] = lit > 0.0f && volume.sun_on ? (int32_t)xgpu_vulkan_lt2_lights_air_stamp() : 0;
-	xgpu_vulkan_lt2_sky_tag_mean(own.sky);
+	own.sun[0] = fogged && lit > 0.0f && volume.sun_on ? (int32_t)xgpu_vulkan_lt2_lights_air_stamp() : 0;
 	groups[0] = (XGPU_LT_GRID_WIDTH + 7) / 8;
 	groups[1] = (XGPU_LT_GRID_HEIGHT + 1 + 7) / 8;
 	groups[2] = 1;
@@ -166,21 +189,9 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 		return 0;
 	}
 	/* (the first sun at the lighting's resolution where the cells do not
-	agree: only with fog to light and the sun's visibility lane D wrote) */
-	if (fogged && own.sun[0] > 0)
-	{
-		volume.sun = xgpu_vulkan_lt2_image(volume.sun, XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
-		if (volume.sun)
-		{
-			xgpu_vulkan_lt2_set_image(frame, VOLUME_SUN, volume.sun);
-			written[0] = VOLUME_SUN;
-			groups[0] = (uint32_t)(frame->rectangle[2] - frame->rectangle[0] + 7) / 8;
-			groups[1] = (uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8;
-			groups[2] = 1;
-			volume.sun_now = xgpu_vulkan_lt2_dispatch(frame, "lt2_volume_sun.comp", groups, &own, sizeof(own),
-				written, 1);
-		}
-	}
+	agree, with fog to light and the sun's visibility lane D wrote (own.sun's
+	stamp, 0 none), and the beams) */
+	volume.sun_now = volume_pixels(frame, &own);
 	xgpu_vulkan_lt_grid_set(volume.grid);
 	if (!volume.said || lit != volume.said_lit)
 		host_logf(HOST_LOG_INFO, "vulkan: lt2: the lit air drawn (the light grid's fog layers, g %.2f, the fog %.2f "

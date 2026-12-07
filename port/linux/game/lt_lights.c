@@ -961,6 +961,7 @@ static void lt_gather_one(struct lt_input_light *out, struct halo_dynamic_light 
 
 		out->carrier_exists = object != NULL;
 		out->carrier_projectile = object && object->object.type == _object_type_projectile;
+		out->carrier_vehicle = object && object->object.type == _object_type_vehicle;
 		/* (the carrier's own instances, dynamic_lights_owner's) */
 		out->carrier_owner = object ? (unsigned int)world_rt_owner(world_proxies_source_rays_object(carrier)) : 0;
 		/* (a projectile's light: the projectile is what glows, its

@@ -271,6 +271,8 @@ static uint32_t lt2_flags(const struct xgpu_stream_lt_light *light)
 		flags |= LT2_LIGHT_LIGHTMAP;
 	if (light->flags & XGPU_LT_LIGHT_GLOWING_EMITTER)
 		flags |= LT2_LIGHT_GLOWING;
+	if (light->flags & XGPU_LT_LIGHT_HEADLIGHT)
+		flags |= LT2_LIGHT_HEADLIGHT;
 	return flags;
 }
 
