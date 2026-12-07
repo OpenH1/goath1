@@ -307,11 +307,19 @@ bool lt2_candidate_taken(rayQueryEXT q, vec3 d, float wide, out vec3 through)
 // unseen; any one ends it, so another may lie before it) is it walked again with every triangle a candidate
 // (gl_RayFlagsNoOpaqueEXT), the left-out instances' passed over (lt/e1.frag's visible_through). The first surface
 // taken ends a walk
-// whether a ray passes a candidate: its owner among skip (custom indices, 0 none), or its instance the emitter's (its
-// id plus one: an object's glow's own glowing instance, lt2_lights.glsl's LT2_LIGHT_FLAG_INSTANCES; 0 none)
+// whether a ray passes a candidate: its owner among skip (custom indices, 0 none), or its instance the emitter's:
+// its id plus one (an object's glow's own glowing instance, lt2_lights.glsl's LT2_LIGHT_FLAG_INSTANCES), or with
+// LT2_EMITTER_OBJECT any instance made for that object (the rest its index plus one, as a light's carrier: the
+// scene record's SCENE_INSTANCE_OBJECT, a held weapon's its own, not its holder's); 0 none
+#define LT2_EMITTER_OBJECT 0x80000000u
 bool lt2_passed(uint custom, uint instance, uvec3 skip, uint emitter)
 {
-    return (custom != 0u && any(equal(uvec3(custom), skip))) || instance + 1u == emitter;
+    if (custom != 0u && any(equal(uvec3(custom), skip)))
+        return true;
+    if ((emitter & LT2_EMITTER_OBJECT) == 0u)
+        return instance + 1u == emitter;
+    uint object = table.words[lt2_vis_instance_at(instance) + SCENE_INSTANCE_OBJECT];
+    return object != 0xffffffffu && (object & 0xFFFFu) + 1u == (emitter & ~LT2_EMITTER_OBJECT);
 }
 
 vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip, uint emitter)
@@ -930,10 +938,19 @@ bool lt2_light_misses(Lt2Light light, Lt2Receiver r)
 // (the receiver's own object is not left out: it shadows itself, as from the suns. Left out, every changing light
 // reached all of an object through its own body: an empty Shade's ring, hidden under its lowered pod, lit its legs
 // and the pod's top cyan from inside)
+// A light on an object (its carrier: a held weapon's glow or charge, a bolt in flight, a lamp on a body), not the
+// view's own (the flashlight, the first-person weapon's), passes that object's own triangles alone, not its owner's
+// whole: a held weapon's owner is its holder (the scene's custom index is the holder's on the weapon too), and left
+// out whole, the holder cast no shadow from its own weapon's light (a30 at night, 2026-12-06: the grunts' plasma
+// pistols lit the grass all about them, no grunt's shadow in it). The holder shadows it now as any body does; the
+// ray still passes the emitting object, which holds the light, so it never shuts its own light in
 vec3 lt2_light_shadow(Lt2LightMore more, Lt2Receiver r, vec3 to, float short_by)
 {
+    bool carried = more.carrier != 0u && more.emitter == 0u &&
+        (more.flags & (LT2_LIGHT_FLAG_FLASHLIGHT | LT2_LIGHT_FLAG_FIRST_PERSON)) == 0u;
     return lt2_receiver_through(r, to, short_by, lt2_receiver_mask(r, LT2_MASK_SHADOW),
-        uvec3(more.owner, more.carrier, LT2_SKIP_NONE), more.emitter);
+        carried ? uvec3(LT2_SKIP_NONE) : uvec3(more.owner, more.carrier, LT2_SKIP_NONE),
+        carried ? LT2_EMITTER_OBJECT | more.carrier : more.emitter);
 }
 
 // ---------- the changing lights' highlight (LT2_IMAGE_SHINE: classic's dynamic-light specular pass,
