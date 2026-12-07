@@ -140,16 +140,9 @@ vec3 air_lamp_light(uint lamp, vec3 q, out vec3 d)
         vec3 normal = cross(w1.xyz, w2.xyz);
         if (!(dot(normal, q - w0.xyz) > 0.0))
             return vec3(0.0);
-        // (a glow's fixture lights its mount about the glow, never straight in front of its face: lt2_lamps.glsl's
-        // lt2_bake_lamp)
-        if (lt2_bake_word(word + 3u) == LT2_BAKE_LAMP_FIXTURE)
-        {
-            vec3 rel = q - w0.xyz;
-            float f2 = dot(normal, normal);
-            float b1 = dot(cross(rel, w2.xyz), normal) / f2, b2 = dot(cross(w1.xyz, rel), normal) / f2;
-            if (b1 >= 0.0 && b2 >= 0.0 && b1 + b2 <= 1.0)
-                return vec3(0.0);
-        }
+        // (a glow's fixture, lt2_lamps.glsl's LT2_BAKE_LAMP_FIXTURE, as any triangle: the bake leaves out the points
+        // straight in front of its footprint so that it does not light the glow's own face, but the air in front of a
+        // glow is the air it lights most, its halo)
         vec3 a = w0.xyz - q, b = a + w1.xyz, c = a + w2.xyz;
         float la = length(a), lb = length(b), lc = length(c);
         if (!(la > 1.0e-6 && lb > 1.0e-6 && lc > 1.0e-6))
