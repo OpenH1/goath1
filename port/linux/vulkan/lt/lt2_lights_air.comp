@@ -110,7 +110,7 @@ bool air_sun_before(vec3 p, out vec3 through)
     return true;
 }
 
-// the still lamps' points a cell takes (two of air_sun_point's, a quarter of the cell apart along it)
+// the still lamps' points a cell takes (two of air_sun_point's, half the cell apart along it)
 #define AIR_LAMP_POINTS 2
 // the listed lamps' light toward the eye (lt2_air_lamps.glsl's AIR_PHASED): Henyey and Greenstein's phase function
 // of g AIR_LAMP_G, haze's (water and dust droplets of a micron or so scatter forward: g 0.6 to 0.8, Mie's), as 4 pi
