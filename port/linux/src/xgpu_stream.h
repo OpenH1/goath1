@@ -2359,9 +2359,13 @@ blend's factor on what is behind it as the game draws it (world_rt_game.c's
 material_transmission), of its alpha map's texel (the alpha map's slot at
 its scale; slot 0, none: white), gamma as drawn: RGB a colour in bytes of
 1/XGPU_WORLD_RT_TRANSMISSION_SCALE (R low: 0 to 2) times the texel's colour
-(_COLOUR), or 1 less the texel's alpha (_ALPHA), its mode in the top byte) */
+(_COLOUR), or 1 less the texel's alpha (_ALPHA), or a shape's (_SHAPE, a
+breakable pane's flying shard, its map Halo's sprite of it: clear where the
+texel's alpha is at most the alpha cutoff, else the colour alone), its mode
+in the top byte) */
 #define XGPU_WORLD_RT_TRANSMISSION_COLOUR 1u
 #define XGPU_WORLD_RT_TRANSMISSION_ALPHA 2u
+#define XGPU_WORLD_RT_TRANSMISSION_SHAPE 3u
 #define XGPU_WORLD_RT_TRANSMISSION_MODE_SHIFT 24
 #define XGPU_WORLD_RT_TRANSMISSION_SCALE 127.0f
 /* (the light transport's reflections, the old light pass: how much a

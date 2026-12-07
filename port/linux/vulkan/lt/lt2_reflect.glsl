@@ -261,6 +261,9 @@ float lt2_ray_lift(float wide)
 
 #define LT2_MATERIAL_TRANSPARENT 4u
 #define LT2_TRANSMISSION_ALPHA 2u
+// (a shape's: a breakable pane's flying shard, Halo's sprite of it its map: clear where its alpha is at most the
+// cutoff, else the colour alone; world_rt.h's WORLD_RT_TRANSMISSION_SHAPE)
+#define LT2_TRANSMISSION_SHAPE 3u
 #define LT2_TRANSMISSION_MODE_SHIFT 24
 #define LT2_TRANSMISSION_SCALE 127.0
 
@@ -305,9 +308,11 @@ vec4 lt2_candidate_texel(rayQueryEXT q, vec3 d, vec2 cone, uint at)
 // alpha-tested map read at its cone's footprint, as the raster draws it at that size. The walks without tint are a
 // light's visibility (lt2_clear, lt2_clear_skipping): read at the map's finest level where the ray meets it, as
 // lt/lt2_bake.glsl's lt2_bake_candidate says why
-bool lt2_candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, bool tint, out vec3 through)
+// (cut: a shape's candidate (LT2_TRANSMISSION_SHAPE) its map clear there, so no surface at all: lt2_glass.comp's)
+bool lt2_candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, bool tint, out vec3 through, out bool cut)
 {
     through = vec3(1.0);
+    cut = false;
     if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
         return true;
     uint at = lt2_candidate_material(q);
@@ -318,11 +323,23 @@ bool lt2_candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, bool tint, out vec3 t
         vec4(1.0);
     if (!transparent)
         return texel.a > uintBitsToFloat(table.words[at + 3u]);
-    uint word = table.words[at + 15u];
-    vec3 let_through = (word >> LT2_TRANSMISSION_MODE_SHIFT) == LT2_TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
-        unpackUnorm4x8(word).rgb * (255.0 / LT2_TRANSMISSION_SCALE) * texel.rgb;
+    uint word = table.words[at + 15u], mode = word >> LT2_TRANSMISSION_MODE_SHIFT;
+    if (mode == LT2_TRANSMISSION_SHAPE && !(texel.a > uintBitsToFloat(table.words[at + 3u])))
+    {
+        cut = true;
+        return false;
+    }
+    vec3 let_through = mode == LT2_TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
+        unpackUnorm4x8(word).rgb * (255.0 / LT2_TRANSMISSION_SCALE) * (mode == LT2_TRANSMISSION_SHAPE ? vec3(1.0) :
+        texel.rgb);
     through = pow(max(let_through, vec3(0.0)), vec3(2.2));
     return false;
+}
+
+bool lt2_candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, bool tint, out vec3 through)
+{
+    bool cut;
+    return lt2_candidate_taken(q, d, cone, tint, through, cut);
 }
 
 // whether the segment from origin along d (unit) for t_max is clear of what mask takes (the suns' shadow rays: the

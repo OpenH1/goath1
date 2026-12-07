@@ -245,6 +245,9 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 // (lt/e1.frag's: a transparent material's flag and transmission)
 #define LT2_MATERIAL_TRANSPARENT 4u
 #define LT2_TRANSMISSION_ALPHA 2u
+// (a shape's: a breakable pane's flying shard, Halo's sprite of it its map: clear where its alpha is at most the
+// cutoff, else the colour alone; world_rt.h's WORLD_RT_TRANSMISSION_SHAPE)
+#define LT2_TRANSMISSION_SHAPE 3u
 #define LT2_TRANSMISSION_MODE_SHIFT 24
 #define LT2_TRANSMISSION_SCALE 127.0
 
@@ -305,9 +308,12 @@ bool lt2_bake_candidate(rayQueryEXT q, vec3 d, vec2 cone, out vec3 through)
         table.words[at + 4u] != 0u ? lt2_bake_candidate_texel(q, d, cone, at) : vec4(1.0);
     if (!transparent)
         return texel.a > uintBitsToFloat(table.words[at + 3u]);
-    uint word = table.words[at + 15u];
-    vec3 let_through = (word >> LT2_TRANSMISSION_MODE_SHIFT) == LT2_TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
-        unpackUnorm4x8(word).rgb * (255.0 / LT2_TRANSMISSION_SCALE) * texel.rgb;
+    uint word = table.words[at + 15u], mode = word >> LT2_TRANSMISSION_MODE_SHIFT;
+    if (mode == LT2_TRANSMISSION_SHAPE && !(texel.a > uintBitsToFloat(table.words[at + 3u])))
+        return false;
+    vec3 let_through = mode == LT2_TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
+        unpackUnorm4x8(word).rgb * (255.0 / LT2_TRANSMISSION_SCALE) * (mode == LT2_TRANSMISSION_SHAPE ? vec3(1.0) :
+        texel.rgb);
     through = pow(max(let_through, vec3(0.0)), vec3(2.2));
     return false;
 }

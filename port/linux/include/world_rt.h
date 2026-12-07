@@ -116,6 +116,10 @@ enum
 	unused), the mode in the top byte (0: no transmission, not traced) */
 	WORLD_RT_TRANSMISSION_COLOUR = 1,
 	WORLD_RT_TRANSMISSION_ALPHA = 2,
+	/* (a breakable pane's flying shard: its map Halo's sprite of it, clear
+	where the texel's alpha is at most the material's alpha cutoff, else the
+	colour alone, untextured) */
+	WORLD_RT_TRANSMISSION_SHAPE = 3,
 	WORLD_RT_TRANSMISSION_MODE_SHIFT = 24,
 	/* (its reflection: xgpu_stream.h's XGPU_WORLD_RT_MATERIAL_MASK_*,
 	_REFLECTION_*) */
@@ -419,18 +423,37 @@ is whole now (breakable_surface_extant: a broken one leaves the scene) */
 short world_rt_source_pane_count(short bsp_index);
 long world_rt_source_pane_mesh(short bsp_index, short pane, struct world_rt_source_mesh *mesh);
 int world_rt_source_pane_whole(short pane);
-/* a pane's middle (breakable_surfaces' centroid; 0: none), and its shard's
-mesh (a square of side 1 in its plane z 0, of the pane's glass: 0 none) */
-int world_rt_source_pane_centre(short bsp_index, short pane, float centre[3]);
-long world_rt_source_shard_mesh(short bsp_index, short pane, struct world_rt_source_mesh *mesh);
-/* the breakable panes' shards flying now (the game's particles of a
-material's breakable surface effect, not on an object): each one's place,
-facing, spin about it (radians) and radius; how many, at most most */
+/* the breakable panes' shards flying now: the game's particles of a
+material's breakable surface effect, not on an object, each its sprite as
+the game draws it (render_particles.c, render_sprite.c's build_sprite: its
+sequence's frame's sprite on its bitmap, at the particle's place, its
+orientation's basis, spin, mirroring and size): its sprite (its bitmap
+group's tag, the bitmap in it, its bounds in the bitmap's coordinates u0,
+u1, v0, v1 and registration point) and the sprite's corners' place in the
+world (position plus x times axes[0] plus y times axes[1], x and y the
+sprite's own: build_sprite's offset_x, offset_y); how many, at most most */
+struct world_rt_shard_sprite
+{
+	long bitmap;
+	short bitmap_index;
+	float bounds[4], registration[2];
+};
 struct world_rt_shard
 {
-	float position[3], direction[3], rotation, radius;
+	struct world_rt_shard_sprite sprite;
+	float position[3], axes[2][3];
 };
 long world_rt_source_shards(struct world_rt_shard *shards, long most);
+/* a pane's middle (breakable_surfaces' centroid; 0: none), and a shard's
+mesh of it: the sprite's quad (its corners at build_sprite's offsets in the
+plane z 0, its coordinates the sprite's), of the pane's glass with the
+sprite its shape (WORLD_RT_TRANSMISSION_SHAPE: 0 none) */
+int world_rt_source_pane_centre(short bsp_index, short pane, float centre[3]);
+long world_rt_source_shard_mesh(short bsp_index, short pane, struct world_rt_shard_sprite const *sprite,
+	struct world_rt_source_mesh *mesh);
+/* whether a particle definition is a breakable surface's shard (its
+particles world_rt_source_shards') */
+int world_rt_source_shard_particle(long definition_index);
 /* the detail a definition's model is drawn at (an object's, at its size on
 the screen; object_index -1 a view model's, the first-person weapon's or
 hands'), as render_model chooses it (models.c, display.model_detail's

@@ -109,11 +109,19 @@ int world_rt_source_pane_centre(short index, short pane, float centre[3])
 	return 0;
 }
 
-long world_rt_source_shard_mesh(short index, short pane, struct world_rt_source_mesh *mesh)
+long world_rt_source_shard_mesh(short index, short pane, struct world_rt_shard_sprite const *sprite,
+	struct world_rt_source_mesh *mesh)
 {
 	(void)index;
 	(void)pane;
+	(void)sprite;
 	(void)mesh;
+	return 0;
+}
+
+int world_rt_source_shard_particle(long definition_index)
+{
+	(void)definition_index;
 	return 0;
 }
 

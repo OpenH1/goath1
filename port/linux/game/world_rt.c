@@ -95,6 +95,9 @@ enum
 	/* the most shards of broken panes taken a frame (the instances' room
 	bounds them first) */
 	WORLD_RT_SHARDS = 4096,
+	/* the shards' meshes of a BSP at most (its glasses times Halo's shard
+	sprites: b40's one glass and four sprites) */
+	WORLD_RT_SHARD_MESHES = 64,
 	/* an object that casts no shadow and is of the sky's size (its bounding
 	sphere's radius past this: b30's ring overhead), whose glows light
 	nothing (world_rt_frame) */
@@ -228,9 +231,19 @@ static struct
 		/* (as drawn) its breakable panes' meshes (0: none), made with its
 		render mesh; an instance each while its pane is whole */
 		unsigned long panes[WORLD_RT_PANES];
-		/* (and each pane's shard's: world_rt_shards_add) */
-		unsigned long shards[WORLD_RT_PANES];
+		/* (and each one's glass, its first material's shader: NONE none) */
+		long pane_shaders[WORLD_RT_PANES];
 		short pane_count;
+		/* (as drawn) its shards' meshes, each a glass's (a pane's shader)
+		with one of Halo's shard sprites (world_rt_shards_add), made as
+		they first fly and kept with the panes'; how many */
+		struct
+		{
+			long shader;
+			struct world_rt_shard_sprite sprite;
+			unsigned long mesh;
+		} shard_meshes[WORLD_RT_SHARD_MESHES];
+		short shard_mesh_count;
 	} bsps[WORLD_RT_BSPS];
 	/* (as drawn) the map's materials (their keys; how many) and textures'
 	slots (from 1: each its map or image, and the header last sent), the
@@ -1278,19 +1291,8 @@ static void world_rt_panes_render(short bsp_index)
 			triangles += got;
 			made++;
 		}
-		world_rt_source_mesh_free(&mesh);
-		/* (its shard's: the glass it breaks into) */
-		world_rt.bsps[bsp_index].shards[pane] = 0;
-		memset(&mesh, 0, sizeof(mesh));
-		if (id && world_rt_source_shard_mesh(bsp_index, pane, &mesh) > 0 && world_rt_source_mesh_make(&mesh) &&
-			world_rt_source_shard_mesh(bsp_index, pane, &mesh) > 0 && (size = world_rt_blob(&mesh)) != 0 &&
-			(id = world_rt_id_take()) != 0)
-		{
-			halo_world_rt_mesh(id, world_rt.blob, size);
-			world_rt.count_triangles += mesh.triangle_count;
-			world_rt.render_bytes += (unsigned long long)mesh.triangle_count * WORLD_RT_TRIANGLE_BYTES;
-			world_rt.bsps[bsp_index].shards[pane] = id;
-		}
+		/* (its glass: its shards' meshes', world_rt_shards_add) */
+		world_rt.bsps[bsp_index].pane_shaders[pane] = id && mesh.material_count > 0 ? mesh.materials[0].shader : NONE;
 		world_rt_source_mesh_free(&mesh);
 	}
 	world_rt.bsps[bsp_index].pane_count = count < WORLD_RT_PANES ? count : WORLD_RT_PANES;
@@ -1343,13 +1345,59 @@ int world_rt_pane_traced(short pane)
 
 static void world_rt_unit(float vector[3]);
 
-/* (as drawn) the shards of the broken panes flying now (the game's
-particles of a breakable surface's effect: world_rt_source_shards), each an
-instance of its pane's shard (a square of the pane's glass, its side the
-particle's diameter, facing the particle's direction, turned by its spin),
-an object that moves: the rays pass it tinted and see its reflection as
-they do the pane's, through the whole break, until the particle dies. Its
-pane the nearest broken one of the BSP (the shards fly from their own) */
+/* a shard's mesh (world_rt_shards_add): of the pane's glass, with the
+sprite its shape (world_rt_source_shard_mesh), made the first time a shard
+of that glass and sprite flies (0: none, no room) */
+static int world_rt_shard_sprite_same(struct world_rt_shard_sprite const *a, struct world_rt_shard_sprite const *b)
+{
+	return a->bitmap == b->bitmap && a->bitmap_index == b->bitmap_index && a->bounds[0] == b->bounds[0] &&
+		a->bounds[1] == b->bounds[1] && a->bounds[2] == b->bounds[2] && a->bounds[3] == b->bounds[3] &&
+		a->registration[0] == b->registration[0] && a->registration[1] == b->registration[1];
+}
+
+static unsigned long world_rt_shard_mesh(short bsp_index, short pane, struct world_rt_shard_sprite const *sprite)
+{
+	long shader = world_rt.bsps[bsp_index].pane_shaders[pane];
+	short at, count = world_rt.bsps[bsp_index].shard_mesh_count;
+	struct world_rt_source_mesh mesh;
+	unsigned long id = 0, size;
+
+	for (at = 0; at < count; at++)
+	{
+		if (world_rt.bsps[bsp_index].shard_meshes[at].shader == shader &&
+			world_rt_shard_sprite_same(&world_rt.bsps[bsp_index].shard_meshes[at].sprite, sprite))
+			return world_rt.bsps[bsp_index].shard_meshes[at].mesh;
+	}
+	if (count >= WORLD_RT_SHARD_MESHES)
+		return 0;
+	memset(&mesh, 0, sizeof(mesh));
+	if (world_rt_source_shard_mesh(bsp_index, pane, sprite, &mesh) > 0 && world_rt_source_mesh_make(&mesh) &&
+		world_rt_source_shard_mesh(bsp_index, pane, sprite, &mesh) > 0 && (size = world_rt_blob(&mesh)) != 0 &&
+		(id = world_rt_id_take()) != 0)
+	{
+		halo_world_rt_mesh(id, world_rt.blob, size);
+		world_rt.count_triangles += mesh.triangle_count;
+		world_rt.render_bytes += (unsigned long long)mesh.triangle_count * WORLD_RT_TRIANGLE_BYTES;
+	}
+	world_rt_source_mesh_free(&mesh);
+	/* (kept, none or not: one that cannot be made is not tried again) */
+	world_rt.bsps[bsp_index].shard_meshes[count].shader = shader;
+	world_rt.bsps[bsp_index].shard_meshes[count].sprite = *sprite;
+	world_rt.bsps[bsp_index].shard_meshes[count].mesh = id;
+	world_rt.bsps[bsp_index].shard_mesh_count = count + 1;
+	return id;
+}
+
+/* (as drawn) the shards of the broken panes flying now: Halo's own (the
+particles of a breakable surface's effect, world_rt_source_shards: their
+count, sizes, shapes, flight, spin and life the game's), each an instance
+of its glass's mesh of its sprite (world_rt_shard_mesh) placed as the game
+draws the sprite, an object that moves with the glass bit
+(WORLD_RT_INSTANCE_GLASS): lt2's traced glass draws it (its shape the
+sprite's alpha), the shadows and reflections pass through it tinted as
+through the pane, until the particle dies. Its glass the nearest broken
+pane's (the shards fly from their own). The game draws no raster sprite
+for them (world_rt_particle_traced) */
 static void world_rt_shards_add(long *count)
 {
 	static struct world_rt_shard shards[WORLD_RT_SHARDS];
@@ -1361,8 +1409,8 @@ static void world_rt_shards_add(long *count)
 		return;
 	for (pane = 0; pane < world_rt.bsps[bsp_index].pane_count; pane++)
 	{
-		if (world_rt.bsps[bsp_index].shards[pane] && !world_rt_source_pane_whole(pane) &&
-			world_rt_source_pane_centre(bsp_index, pane, centres[broken_count]))
+		if (world_rt.bsps[bsp_index].panes[pane] && world_rt.bsps[bsp_index].pane_shaders[pane] != -1 &&
+			!world_rt_source_pane_whole(pane) && world_rt_source_pane_centre(bsp_index, pane, centres[broken_count]))
 			broken[broken_count++] = pane;
 	}
 	if (!broken_count)
@@ -1372,12 +1420,12 @@ static void world_rt_shards_add(long *count)
 	{
 		struct world_rt_shard const *shard = &shards[index];
 		struct world_ao_instance *instance;
-		float n[3], u[3], v[3], length, side = 2.0f * shard->radius, c = cosf(shard->rotation),
-			s = sinf(shard->rotation), best = -1.0f;
+		float n[3], best = -1.0f;
+		unsigned long mesh;
 		long nearest = 0, at;
 		int axis;
 
-		if (!(side > 0.0f) || !isfinite(shard->position[0] + shard->position[1] + shard->position[2]))
+		if (!isfinite(shard->position[0] + shard->position[1] + shard->position[2]))
 			continue;
 		for (at = 0; at < broken_count; at++)
 		{
@@ -1391,44 +1439,40 @@ static void world_rt_shards_add(long *count)
 				nearest = at;
 			}
 		}
-		/* (its facing; a basis about it, turned by its spin) */
-		memcpy(n, shard->direction, sizeof(n));
-		length = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-		if (!(length > 1.0e-6f))
-		{
-			n[0] = n[1] = 0.0f;
-			n[2] = length = 1.0f;
-		}
-		for (axis = 0; axis < 3; axis++)
-			n[axis] /= length;
-		if (fabsf(n[2]) < 0.9f)
-		{
-			u[0] = -n[1];
-			u[1] = n[0];
-			u[2] = 0.0f;
-		}
-		else
-		{
-			u[0] = 0.0f;
-			u[1] = n[2];
-			u[2] = -n[1];
-		}
-		world_rt_unit(u);
-		v[0] = n[1] * u[2] - n[2] * u[1];
-		v[1] = n[2] * u[0] - n[0] * u[2];
-		v[2] = n[0] * u[1] - n[1] * u[0];
-		instance = world_rt_instance_add(count, world_rt.bsps[bsp_index].shards[broken[nearest]], 0, WORLD_RT_OBJECT);
+		/* (its plane's normal: the sprite's x across its y, unit) */
+		n[0] = shard->axes[0][1] * shard->axes[1][2] - shard->axes[0][2] * shard->axes[1][1];
+		n[1] = shard->axes[0][2] * shard->axes[1][0] - shard->axes[0][0] * shard->axes[1][2];
+		n[2] = shard->axes[0][0] * shard->axes[1][1] - shard->axes[0][1] * shard->axes[1][0];
+		if (!(n[0] * n[0] + n[1] * n[1] + n[2] * n[2] > 1.0e-12f))
+			continue;
+		world_rt_unit(n);
+		mesh = world_rt_shard_mesh(bsp_index, broken[nearest], &shard->sprite);
+		if (!mesh)
+			continue;
+		instance = world_rt_instance_add(count, mesh, 0, WORLD_RT_OBJECT);
 		if (!instance)
 			break;
 		instance->pad = WORLD_RT_INSTANCE_GLASS;
 		for (axis = 0; axis < 3; axis++)
 		{
-			instance->transform[axis][0] = side * (c * u[axis] + s * v[axis]);
-			instance->transform[axis][1] = side * (c * v[axis] - s * u[axis]);
-			instance->transform[axis][2] = side * n[axis];
+			instance->transform[axis][0] = shard->axes[0][axis];
+			instance->transform[axis][1] = shard->axes[1][axis];
+			instance->transform[axis][2] = n[axis];
 			instance->transform[axis][3] = shard->position[axis];
 		}
 	}
+}
+
+/* (render_particles.c) a breakable pane's shard particle, where the loaded
+BSP's panes are the ray-traced glass: not drawn as a sprite (it is traced,
+world_rt_shards_add) */
+int world_rt_particle_traced(long definition_index, long object_index)
+{
+	short bsp_index = world_rt.bsp_index;
+
+	return object_index == -1 && lt_lights_pass_on() && bsp_index >= 0 && bsp_index < WORLD_RT_BSPS &&
+		world_rt.structure == world_rt.bsps[bsp_index].render && world_rt.bsps[bsp_index].pane_count > 0 &&
+		world_rt_source_shard_particle(definition_index);
 }
 
 /* (as drawn) the structure's render mesh in its collision

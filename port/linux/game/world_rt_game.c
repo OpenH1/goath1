@@ -54,6 +54,7 @@ render-only.
 #include "world_scene.h"
 #include "model_detail.h"
 #include "render/render.h"
+#include "render/render_sprite.h"
 #include "rasterizer/rasterizer_console_vars.h"
 #include "lt_light_colour.h"
 #include "../src/xgpu_coverage.h"
@@ -978,19 +979,26 @@ int world_rt_source_pane_centre(short bsp_index, short pane, float centre[3])
 	return 1;
 }
 
-/* a pane's shard: a square of side 1 about its middle, in its own plane
-(z 0, facing +z), of the pane's first traced material (the glass it is
-of: world_rt_source_structure_mesh's material, its transmission and
-reflection), seen from both sides; its counts, then its data (0: none) */
-long world_rt_source_shard_mesh(short bsp_index, short pane, struct world_rt_source_mesh *mesh)
+/* a shard's mesh: Halo's sprite of it (build_sprite's quad: its corners at
+their offsets from the registration point in the plane z 0, facing +z, its
+coordinates the sprite's in its bitmap), of the pane's first traced
+material (the glass it is of: world_rt_source_structure_mesh's material,
+its tint and reflection) with the sprite its shape: its map the sprite's
+bitmap, clear where the texel's alpha is at most WORLD_RT_SHARD_CUTOFF
+(WORLD_RT_TRANSMISSION_SHAPE), the glass's tint colour elsewhere, seen from
+both sides, no lightmap (a shard flies off the page its pane had); its
+counts, then its data (0: none) */
+#define WORLD_RT_SHARD_CUTOFF 0.5f
+
+long world_rt_source_shard_mesh(short bsp_index, short pane, struct world_rt_shard_sprite const *sprite,
+	struct world_rt_source_mesh *mesh)
 {
-	static float const corners[4][2] = { { -0.5f, -0.5f }, { 0.5f, -0.5f }, { 0.5f, 0.5f }, { -0.5f, 0.5f } };
 	struct world_rt_source_mesh found;
 	long count, corner;
 	int filled = mesh->vertices && mesh->triangles && mesh->triangle_materials && mesh->materials;
 
 	memset(&found, 0, sizeof(found));
-	count = world_rt_source_pane_mesh(bsp_index, pane, &found);
+	count = sprite && sprite->bitmap != NONE ? world_rt_source_pane_mesh(bsp_index, pane, &found) : 0;
 	mesh->vertex_count = mesh->triangle_count = mesh->opaque_count = mesh->material_count = mesh->left_out = 0;
 	if (count <= 0 || found.material_count <= 0)
 		return 0;
@@ -1006,23 +1014,37 @@ long world_rt_source_shard_mesh(short bsp_index, short pane, struct world_rt_sou
 	}
 	if (count > 0 && filled)
 	{
-		mesh->materials[0] = found.materials[0];
-		mesh->materials[0].flags |= WORLD_RT_MATERIAL_TWO_SIDED;
-		/* (its lightmap none: a shard flies off the page its pane had) */
-		mesh->materials[0].maps[WORLD_RT_MAP_LIGHTMAP].bitmap = NONE;
-		mesh->materials[0].maps[WORLD_RT_MAP_LIGHTMAP].index = NONE;
+		struct world_rt_source_material *material = &mesh->materials[0];
+		unsigned int tint = found.materials[0].transmission & ((1u << WORLD_RT_TRANSMISSION_MODE_SHIFT) - 1u);
+
+		*material = found.materials[0];
+		material->flags |= WORLD_RT_MATERIAL_TWO_SIDED;
+		material->maps[WORLD_RT_MAP_LIGHTMAP].bitmap = NONE;
+		material->maps[WORLD_RT_MAP_LIGHTMAP].index = NONE;
+		/* (its shape the sprite's alpha, its tint the glass's colour alone) */
+		material->maps[WORLD_RT_MAP_BASE].bitmap = sprite->bitmap;
+		material->maps[WORLD_RT_MAP_BASE].index = sprite->bitmap_index;
+		material->alpha_map = WORLD_RT_MAP_BASE;
+		material->alpha_scale[0] = material->alpha_scale[1] = 1.0f;
+		material->alpha_cutoff = WORLD_RT_SHARD_CUTOFF;
+		material->transmission = (found.materials[0].transmission ? tint : 0x7F7F7Fu) |
+			(unsigned int)WORLD_RT_TRANSMISSION_SHAPE << WORLD_RT_TRANSMISSION_MODE_SHIFT;
 		for (corner = 0; corner < 4; corner++)
 		{
 			struct world_rt_source_vertex *out = &mesh->vertices[corner];
+			/* (build_sprite's corner: its u and v, and their offsets from the
+			registration point) */
+			float u = (((corner >> 1) ^ corner) & 1) ? sprite->bounds[1] : sprite->bounds[0];
+			float v = (corner & 2) ? sprite->bounds[2] : sprite->bounds[3];
 
 			memset(out, 0, sizeof(*out));
-			out->position[0] = corners[corner][0];
-			out->position[1] = corners[corner][1];
+			out->position[0] = u - (sprite->bounds[0] + sprite->registration[0]);
+			out->position[1] = (sprite->registration[1] + sprite->bounds[2]) - v;
 			out->normal[2] = 1.0f;
 			out->tangent[0] = 1.0f;
 			out->binormal[1] = 1.0f;
-			out->uv[0] = corners[corner][0] + 0.5f;
-			out->uv[1] = corners[corner][1] + 0.5f;
+			out->uv[0] = u;
+			out->uv[1] = v;
 			out->weight = 1.0f;
 		}
 		mesh->triangles[0][0] = 0;
@@ -1048,8 +1070,8 @@ long world_rt_source_shard_mesh(short bsp_index, short pane, struct world_rt_sou
 	return count > 0 ? 2 : 0;
 }
 
-/* whether a particle definition is a breakable surface's shard: one of the
-game's materials' breakable surface particle effects' particles */
+/* whether a particle definition is a breakable surface's shard: one of a
+game material's breakable surface particle effects' particles */
 static boolean shard_definition(long definition_index)
 {
 	struct game_globals *globals = scenario_get_game_globals();
@@ -1075,6 +1097,113 @@ static boolean shard_definition(long definition_index)
 	return FALSE;
 }
 
+int world_rt_source_shard_particle(long definition_index)
+{
+	return shard_definition(definition_index) ? 1 : 0;
+}
+
+real render_frustum_sphere_diameter_in_pixels(struct render_frustum const *frustum, real_point3d const *center,
+	real radius);
+
+/* (world_rt_source_shards) a shard particle's sprite and its corners'
+basis in the world, as build_sprite draws it (render_sprite.c: its basis by
+the definition's orientation in the view's space, then its spin, mirroring
+and size; render_particles.c: its size from its radius, at least the
+definition's least pixels, none under its cutoff): FALSE where the game
+draws none */
+static boolean shard_sprite(struct particle_definition const *definition, struct particle_datum const *particle,
+	long particle_index, struct world_rt_shard *shard)
+{
+	struct bitmap_group *group;
+	struct bitmap_group_sequence const *sequence;
+	struct bitmap_group_sprite const *sprite;
+	struct bitmap_data const *bitmap;
+	real_point3d origin;
+	real_vector3d direction, forward, left, world_forward, world_left;
+	real radius = particle_get_radius(particle_index), diameter, scale, c = 1.0f, s = 0.0f, mx, my;
+	int axis;
+
+	if (definition->bitmap.index == NONE || !(group = bitmap_group_get(definition->bitmap.index)) ||
+		particle->sequence_index < 0 || particle->sequence_index >= group->sequences.count)
+		return FALSE;
+	sequence = TAG_BLOCK_GET_ELEMENT(&group->sequences, particle->sequence_index, struct bitmap_group_sequence);
+	if (sequence->first_bitmap_index == NONE || particle->frame_index < 0 ||
+		particle->frame_index >= sequence->sprites.count)
+		return FALSE;
+	sprite = TAG_BLOCK_GET_ELEMENT(&sequence->sprites, particle->frame_index, struct bitmap_group_sprite);
+	if (sprite->bitmap_index == NONE || sprite->bitmap_index < 0 || sprite->bitmap_index >= group->bitmaps.count)
+		return FALSE;
+	bitmap = TAG_BLOCK_GET_ELEMENT(&group->bitmaps, sprite->bitmap_index, struct bitmap_data);
+	/* (its size: render_particles.c's) */
+	diameter = render_frustum_sphere_diameter_in_pixels(&render.frustum, &particle->position, radius);
+	if (!(diameter > definition->lod_cutoff))
+		return FALSE;
+	scale = (radius + radius) * definition->runtime_oo_width;
+	if (diameter < definition->minimum_pixels)
+		scale *= definition->minimum_pixels / diameter;
+	scale *= (real)bitmap->width * mod_bitmaps_size_scale(bitmap);
+	/* (its basis in the view's space: build_sprite_compute_basis') */
+	matrix4x3_transform_point(&render.frustum.world_to_view, &particle->position, &origin);
+	matrix4x3_transform_normal(&render.frustum.world_to_view, &particle->direction, &direction);
+	if (definition->sprite_orientation == _build_sprite_parallel)
+	{
+		forward = direction;
+		if (normalize3d(&forward) == 0.0f)
+			return FALSE;
+		cross_product3d((real_vector3d const *)&origin, &forward, &left);
+		normalize3d(&left);
+	}
+	else if (definition->sprite_orientation == _build_sprite_perpendicular)
+	{
+		real_vector3d reference, up;
+		real dot;
+
+		matrix4x3_transform_normal(&render.frustum.world_to_view, global_up3d, &reference);
+		dot = dot_product3d(&direction, &reference);
+		if (dot * dot > magnitude_squared3d(&direction) * 0.99f)
+			matrix4x3_transform_normal(&render.frustum.world_to_view, global_left3d, &reference);
+		cross_product3d(&direction, &reference, &forward);
+		if (normalize3d(&forward) == 0.0f)
+			return FALSE;
+		left = forward;
+		up = direction;
+		normalize3d(&up);
+		rotate_vector_about_axis(&left, &up, -1.0f, 0.0f);
+	}
+	else
+	{
+		set_real_vector3d(&forward, 1.0f, 0.0f, 0.0f);
+		set_real_vector3d(&left, 0.0f, 1.0f, 0.0f);
+	}
+	matrix4x3_transform_normal(&render.frustum.view_to_world, &forward, &world_forward);
+	matrix4x3_transform_normal(&render.frustum.view_to_world, &left, &world_left);
+	/* (its spin and mirroring: build_sprite's x, y of a corner's offsets) */
+	if (particle->rotation != 0.0f)
+	{
+		s = sine(particle->rotation);
+		c = cosine(particle->rotation);
+	}
+	mx = TEST_FLAG(particle->flags, _particle_datum_u_mirror_bit) ? -scale : scale;
+	my = TEST_FLAG(particle->flags, _particle_datum_v_mirror_bit) ? -scale : scale;
+	for (axis = 0; axis < 3; axis++)
+	{
+		real f = world_forward.n[axis], l = world_left.n[axis];
+
+		shard->axes[0][axis] = mx * c * f + my * s * l;
+		shard->axes[1][axis] = -mx * s * f + my * c * l;
+		shard->position[axis] = particle->position.n[axis];
+	}
+	shard->sprite.bitmap = definition->bitmap.index;
+	shard->sprite.bitmap_index = sprite->bitmap_index;
+	shard->sprite.bounds[0] = sprite->bounds.x0;
+	shard->sprite.bounds[1] = sprite->bounds.x1;
+	shard->sprite.bounds[2] = sprite->bounds.y0;
+	shard->sprite.bounds[3] = sprite->bounds.y1;
+	shard->sprite.registration[0] = sprite->registration_point.x;
+	shard->sprite.registration[1] = sprite->registration_point.y;
+	return TRUE;
+}
+
 long world_rt_source_shards(struct world_rt_shard *shards, long most)
 {
 	long particle_index, count = 0, last_definition = NONE;
@@ -1096,15 +1225,10 @@ long world_rt_source_shards(struct world_rt_shard *shards, long most)
 		}
 		if (!last_shard)
 			continue;
-		shards[count].position[0] = particle->position.x;
-		shards[count].position[1] = particle->position.y;
-		shards[count].position[2] = particle->position.z;
-		shards[count].direction[0] = particle->direction.i;
-		shards[count].direction[1] = particle->direction.j;
-		shards[count].direction[2] = particle->direction.k;
-		shards[count].rotation = particle->rotation;
-		shards[count].radius = particle->radius;
-		count++;
+		memset(&shards[count], 0, sizeof(shards[count]));
+		if (shard_sprite(particle_definition_get(particle->definition_index), particle, particle_index,
+			&shards[count]))
+			count++;
 	}
 	return count;
 }

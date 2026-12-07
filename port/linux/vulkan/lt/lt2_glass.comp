@@ -1,16 +1,18 @@
 // LT2_GLASS.COMP
 //
 // lt2, lane H (xgpu_vulkan_lt2_reflect.c's traced glass): the ray-traced glass (the structure's breakable panes while
-// they stand and the fragments they break into: world_rt.c's instances with the glass bit, XGPU_WORLD_AO_INSTANCE_GLASS,
+// they stand and the shards they break into: world_rt.c's instances with the glass bit, XGPU_WORLD_AO_INSTANCE_GLASS,
 // mask LT2_GLASS_MASK alone). Run once a view, as its transparent draws begin (xgpu_vulkan_stream.c's traced_glass),
 // over a copy of the window's colour (LT2_GLASS_SCREEN, the window's format, read and written in place): each pixel's
 // eye ray, to the opaque surface the pre-pass found there (LT2_IMAGE_FULL_INPUTS' distance; the sky's reach where none),
 // meets the glass in front of it nearest first (LT2_GLASS_LAYERS at most). Each pane it meets lets the frame behind it
 // through times its material's tint (its transmission and tint map, linear: lt2_candidate_taken's, the light the
 // shadows and reflections pass through it too) and adds its own mirror ray's light (lt2_reflect_ray, lit from the bake as
-// the forward glass's reflection is: lt2_reflect_glass.comp) times the glass shader's reflection strength at the view
-// (its perpendicular and parallel brightness, xgpu_stream.h's XGPU_WORLD_RT_MATERIAL_REFLECTION_*: Halo's reflection
-// pass's lerp by the view's cosine squared). The window's colour is Halo's, in its gamma (2.2): taken linear, tinted,
+// the forward glass's reflection is: lt2_reflect_glass.comp) times glass's Fresnel at the view (a pane's two faces,
+// never under the glass shader's reflection art: its perpendicular and parallel brightness, xgpu_stream.h's
+// XGPU_WORLD_RT_MATERIAL_REFLECTION_*, Halo's reflection pass's lerp by the view's cosine squared); what it reflects
+// does not pass it. A breakable pane's flying shard is Halo's sprite of it (world_rt.c's shards): its clear texels
+// no glass. The window's colour is Halo's, in its gamma (2.2): taken linear, tinted,
 // added to and put back, as the game's own multiply and add do. A pixel with no glass is not written. Deterministic: one
 // ray a pixel and one a glass layer, no history.
 // own: the rectangle to work (the window's pixels), the pre-pass's window corners (the pixels' rays).
@@ -27,6 +29,8 @@ layout(local_size_x = 8, local_size_y = 8) in;
 // (the traced glass's instances' own mask bit: xgpu_vulkan_rt.c's, from the instance's glass bit)
 #define LT2_GLASS_MASK 0x10u
 #define LT2_GLASS_LAYERS 4
+// (glass's reflectance head-on, one face: ((1.5 - 1) / (1.5 + 1))^2)
+#define LT2_GLASS_F0 0.04
 // (the reflection's bytes: xgpu_stream.h's XGPU_WORLD_RT_MATERIAL_REFLECTION_*_SHIFT, _SCALE)
 #define LT2_GLASS_PERPENDICULAR_SHIFT 16
 #define LT2_GLASS_PARALLEL_SHIFT 24
@@ -71,8 +75,12 @@ void main()
         LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoOpaqueEXT, LT2_GLASS_MASK, eye, t_min, d, t_max))
         {
             vec3 let_through;
+            bool cut;
             float t = rayQueryGetIntersectionTEXT(q, false);
-            bool taken = lt2_candidate_taken(q, d, vec2(0.0, angle), true, let_through);
+            bool taken = lt2_candidate_taken(q, d, vec2(0.0, angle), true, let_through, cut);
+            // (a shard's sprite clear there: no glass)
+            if (cut)
+                continue;
             if (t < nearest)
             {
                 nearest = t;
@@ -96,14 +104,17 @@ void main()
             n = tbn[2];
         if (dot(n, d) > 0.0)
             n = -n;
-        // (its reflection's strength at the view: Halo's lerp from the parallel to the perpendicular by the cosine
-        // squared, linear)
+        // (Halo's reflection art at the view: its lerp from the parallel to the perpendicular by the cosine squared,
+        // linear)
         uint flags = table.words[HIT_MATERIALS + (material << 4) + 2u];
         float perpendicular = float((flags >> LT2_GLASS_PERPENDICULAR_SHIFT) & 0xFFu) / LT2_GLASS_REFLECTION_SCALE;
         float parallel = float((flags >> LT2_GLASS_PARALLEL_SHIFT) & 0xFFu) / LT2_GLASS_REFLECTION_SCALE;
         float f = clamp(-dot(n, d), 0.0, 1.0);
-        float strength = pow(clamp(mix(parallel, perpendicular, f * f), 0.0, 1.0), 2.2);
-        if (strength > 0.0)
+        float art = pow(clamp(mix(parallel, perpendicular, f * f), 0.0, 1.0), 2.2);
+        // (glass's own Fresnel, a pane's two faces: Schlick's from glass's 4% head-on (index 1.5) to all at grazing,
+        // twice over less what passes both, 2F / (1 + F); never under the art's)
+        float schlick = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * pow(1.0 - f, 5.0);
+        float strength = max(art, 2.0 * schlick / (1.0 + schlick));
         {
             vec3 p = eye + d * c.t;
             float wide = angle * c.t;
@@ -114,7 +125,8 @@ void main()
             if (!any(isnan(radiance)) && !any(isinf(radiance)))
                 added += through * max(radiance, vec3(0.0)) * strength;
         }
-        through *= tint;
+        // (what it reflects does not pass it)
+        through *= tint * (1.0 - strength);
         t_min = c.t + max(1.0e-4, c.t * 1.0e-5);
         if (t_min >= t_max)
             break;
