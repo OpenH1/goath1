@@ -893,7 +893,8 @@ bool lt2_light_reaches(Lt2Light light, vec3 low, vec3 high, out float d2)
 // middle as the receiver sees it, lt2_light_centre) and how far short of it the ray stops (its emitter's body)
 vec3 lt2_light_at(Lt2Light light, Lt2LightMore more, Lt2Receiver r, out vec3 to, out float short_by)
 {
-    to = lt2_light_point(light, more, lt2_light_centre(light, more, r.weapon), r.p, vec2(0.5));
+    to = int(light.axis.w + 0.5) == LT2_LIGHT_LINE ? lt2_line_peak(light, r.p, r.n) :
+        lt2_light_point(light, more, lt2_light_centre(light, more, r.weapon), r.p, vec2(0.5));
     // (short of the emitter's body, its rays not to end inside it; an object's glow named by its emitter passes its
     // emitter, and its rays end at its middle: whatever else lies near it, a vehicle's legs about its glowing ring,
     // shadows it. A glow whose emitter no ray meets (a GLOW instance with no rigid carrier: one riding a skinned body,

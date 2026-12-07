@@ -313,6 +313,29 @@ float lt2_line_light(Lt2Light l, vec3 p, vec3 n, vec3 shaded)
     return max(e, 0.0) / (2.0 * h);
 }
 
+// a line light's point that gives p the most light, for p's shadow ray (n the receiver's normal): its integrand's
+// peak, (a + b t) / (d2 + t^2)^(3/2) at t = 2 b d2 / (3 a + sqrt(9 a^2 + 8 b^2 d2)) (a = n.v, b = n.u), kept on the
+// segment's part in front of p. Its nearest point is that for a wall beside it (b = 0); for the ground under a column
+// the peak is up it, where the light comes from, not at its foot behind a ledge
+vec3 lt2_line_peak(Lt2Light l, vec3 p, vec3 n)
+{
+    vec3 u = l.axis.xyz, c = l.position.xyz - p;
+    float h = max(l.extent.z, 1.0e-4), along = dot(c, u);
+    vec3 v = c - along * u;
+    float d2 = max(dot(v, v), max(l.extent.x * l.extent.x, 1.0e-8)), a = dot(n, v), b = dot(n, u);
+    float t = 2.0 * b * d2 / max(3.0 * a + sqrt(9.0 * a * a + 8.0 * b * b * d2), 1.0e-8);
+    float t0 = along - h, t1 = along + h;
+    if (abs(b) > 1.0e-6)
+    {
+        float cut = -a / b;
+        if (b > 0.0)
+            t0 = max(t0, cut);
+        else
+            t1 = min(t1, cut);
+    }
+    return p + v + u * clamp(t, t0, max(t0, t1));
+}
+
 // the light's gel at p (linear: the old pass's pow(gel, 2.2)): 1 none; the cookie's from the gel's origin (0 outside
 // its frame), a gel cube's from the emitter's middle (lt/e1.frag's gel_cube), the flashlight's cube from the gel's
 // origin (its texels whole: the cookie's 80 squared, warped, lost the gel's rings)
