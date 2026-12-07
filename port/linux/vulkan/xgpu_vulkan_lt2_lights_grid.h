@@ -130,7 +130,7 @@ a longer one, is listed to it alone (its light past it not reached) */
 #define LT2_CHANGED_MOST 128
 
 /* the shapes (xgpu_vulkan_lt2.h's LT2_LIGHT_POINT ...) */
-enum { LT2_SHAPE_POINT, LT2_SHAPE_SPOT, LT2_SHAPE_PANEL, LT2_SHAPE_SUN };
+enum { LT2_SHAPE_POINT, LT2_SHAPE_SPOT, LT2_SHAPE_PANEL, LT2_SHAPE_SUN, LT2_SHAPE_LINE };
 /* texel 4's w */
 enum
 {
@@ -167,12 +167,14 @@ struct lt2_lamp_in
 /* an object's glow summed on the GPU (lt/lt2_lights_glow.comp, a frame or
 two late): its owner, its power (sum of L A k / pi), the light-weighted
 middle of its glowing triangles and that weight (sum of luminance(L) A),
-its glowing area */
+its glowing area, and the light-weighted spread of its glowing area about
+its middle (the covariance: xx, yy, zz, xy, xz, yz; all 0 none known),
+whose long axis makes a long glow a line light (lt2_lamps) */
 #define LT2_GLOW_UNMET 0xfffffffeu
 struct lt2_glow_in
 {
 	uint32_t owner;
-	float power[3], middle[3], weight, area;
+	float power[3], middle[3], weight, area, spread[6];
 	/* its instance's id in the frame's ray-traced scene (as a ray query
 	names it: xgpu_vulkan_rt.c's built id), a GLOW instance's (which no ray
 	meets) its carrier's, the part it rides, whose body holds its light's

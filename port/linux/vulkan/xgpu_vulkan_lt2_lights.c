@@ -109,7 +109,8 @@ lights (none may be lost: the stress check of no caps).
 
 _Static_assert(sizeof(struct xgpu_vulkan_lt2_light) == 4 * 4 * sizeof(float), "a light's record: 4 texels");
 _Static_assert(LT2_SHAPE_POINT == LT2_LIGHT_POINT && LT2_SHAPE_SPOT == LT2_LIGHT_SPOT &&
-	LT2_SHAPE_PANEL == LT2_LIGHT_PANEL && LT2_SHAPE_SUN == LT2_LIGHT_SUN, "the shapes");
+	LT2_SHAPE_PANEL == LT2_LIGHT_PANEL && LT2_SHAPE_SUN == LT2_LIGHT_SUN && LT2_SHAPE_LINE == LT2_LIGHT_LINE,
+	"the shapes");
 _Static_assert(LT2_COOKIE_SIZE == XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_COOKIE_SIZE, "the cookie's size");
 _Static_assert(LT2_FALLOFF_VALUES == XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_FALLOFF, "the falloff's values");
 _Static_assert(XGPU_LT_GRID_WIDTH == 160 && XGPU_LT_GRID_HEIGHT == 90 && XGPU_LT_GRID_DEPTH == 64,
@@ -162,7 +163,7 @@ LT2_GLOW_BUFFER_JOBS) */
 #define LT2_GLOW_SLOT (LT2_BUFFER_OWN_LIGHTS + 1)
 #define LT2_GLOW_JOBS_FIRST 256
 #define LT2_GLOW_BUFFER_JOBS 64
-#define LT2_GLOW_SUMMARY_WORDS 12u
+#define LT2_GLOW_SUMMARY_WORDS 20u
 #define LT2_GLOW_BYTES(jobs) (4u * (uint32_t)(jobs) * (XGPU_VULKAN_RT_GLOW_JOB_WORDS + LT2_GLOW_SUMMARY_WORDS))
 #define LT2_GLOW_TURNS 4
 /* (a glow's emitted radiance over what it draws: its material's
@@ -199,7 +200,9 @@ struct lt2_glow_kept
 	has a summary */
 	uint32_t key[3], seen, asked;
 	int has;
-	float power[3], middle[3], weight, area;
+	/* (spread: its glowing area's covariance about its middle in its mesh's
+	space, xx, yy, zz, xy, xz, yz) */
+	float power[3], middle[3], weight, area, spread[6];
 };
 
 static struct lt2_lights lt2_lights;
@@ -367,6 +370,20 @@ static void lt2d_glows_read(void)
 		}
 		kept->weight = v[7];
 		kept->area = v[3];
+		/* (the second moments over the weight, less the middle's: words 12
+		to 14 xx yy zz, 16 to 18 xy xz yz; in double, the two near alike) */
+		{
+			static const int pairs[6][2] = { { 0, 0 }, { 1, 1 }, { 2, 2 }, { 0, 1 }, { 0, 2 }, { 1, 2 } };
+			int e;
+
+			for (e = 0; e < 6; e++)
+			{
+				double c = (double)v[e < 3 ? 12 + e : 13 + e] / (double)v[7] -
+					(double)kept->middle[pairs[e][0]] * (double)kept->middle[pairs[e][1]];
+
+				kept->spread[e] = isfinite(c) ? (float)c : 0.0f;
+			}
+		}
 		kept->has = 1;
 	}
 }
@@ -453,6 +470,24 @@ static void lt2d_glows_place(const float eye[3])
 		}
 		glow->weight = kept->weight * scale2;
 		glow->area = kept->area * scale2;
+		/* (its spread in the world: A C A^T, A the transform's linear part) */
+		{
+			static const int pairs[6][2] = { { 0, 0 }, { 1, 1 }, { 2, 2 }, { 0, 1 }, { 0, 2 }, { 1, 2 } };
+			float c[3][3];
+			int e, i, l;
+
+			for (e = 0; e < 6; e++)
+				c[pairs[e][0]][pairs[e][1]] = c[pairs[e][1]][pairs[e][0]] = kept->spread[e];
+			for (e = 0; e < 6; e++)
+			{
+				double sum = 0.0;
+
+				for (i = 0; i < 3; i++)
+					for (l = 0; l < 3; l++)
+						sum += (double)t[pairs[e][0]][i] * c[i][l] * (double)t[pairs[e][1]][l];
+				glow->spread[e] = (float)sum;
+			}
+		}
 	}
 }
 

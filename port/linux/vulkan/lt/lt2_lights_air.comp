@@ -280,7 +280,9 @@ void main()
         uint light_row = lt2_light_row(i);
         Lt2Light l = lt2_light_record(light_row);
         Lt2LightMore m = lt2_light_more(light_row);
-        vec3 from = lt2_light_centre(l, m, true), to = from - p;
+        // (a line's from its segment's point nearest p)
+        vec3 from = int(l.axis.w + 0.5) == LT2_LIGHT_LINE ? lt2_light_nearest(l, p) : lt2_light_centre(l, m, true);
+        vec3 to = from - p;
         float d2 = dot(to, to);
         if (!(d2 > 1.0e-8))
             continue;
