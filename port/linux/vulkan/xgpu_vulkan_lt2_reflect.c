@@ -92,6 +92,7 @@ static struct
 	int kept_valid;
 	struct xgpu_vulkan_image *glass_light, *glass_ratio;
 	int said_glass, said_water;
+	uint32_t said_traced_glass;
 } reflect;
 
 static float lt2_reflect_least(void)
@@ -387,6 +388,7 @@ void xgpu_vulkan_lt2_reflect_prepare(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_anchor.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass_anchor.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_glass.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_water.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_mirror_clear.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_mirror_select.comp");
@@ -497,6 +499,42 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass(struct xgpu_vulkan_image
 	if (light)
 		reflect.said_glass = 1;
 	return light;
+}
+
+/* ---------- the traced glass (xgpu_vulkan_lt2.h; lt/lt2_glass.comp)
+
+Its screen in the glass light's slot (unused between the forward glass's
+dispatches, which set and clear it each): read and written in place. */
+
+int xgpu_vulkan_lt2_reflect_traced_glass(struct xgpu_vulkan_image *screen, const int32_t rectangle[4],
+	const int32_t corners[4])
+{
+	uint32_t groups[3], glass;
+	int32_t own[8];
+	int written = LT2_REFLECT_GLASS_LIGHT, ok;
+
+	if (!screen || !rectangle || !corners || !xgpu_vulkan_lt2_reflect_glass_ready())
+		return 0;
+	if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1] || !xgpu_vulkan_image_storage(screen))
+		return 0;
+	glass = xgpu_vulkan_rt_glass_count();
+	if (!glass)
+		return 0;
+	memcpy(own, rectangle, 4 * sizeof(own[0]));
+	memcpy(own + 4, corners, 4 * sizeof(own[0]));
+	groups[0] = ((uint32_t)(rectangle[2] - rectangle[0]) + 7u) / 8u;
+	groups[1] = ((uint32_t)(rectangle[3] - rectangle[1]) + 7u) / 8u;
+	groups[2] = 1;
+	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, screen);
+	ok = xgpu_vulkan_lt2_dispatch(&reflect.kept, "lt2_glass.comp", groups, own, sizeof(own), &written, 1);
+	xgpu_vulkan_lt2_section_end();
+	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, NULL);
+	if (ok && reflect.said_traced_glass != glass)
+		host_logf(HOST_LOG_INFO, "vulkan: lt2: traced glass, %u instances (the breakable panes and their fragments)",
+			(unsigned)glass);
+	if (ok)
+		reflect.said_traced_glass = glass;
+	return ok;
 }
 
 /* ---------- the level's water's reflection (shader_transparent_water: the

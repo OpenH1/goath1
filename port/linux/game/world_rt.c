@@ -113,6 +113,10 @@ made here (world_rt_lamps: none) */
 #define WORLD_RT_UNEVALUATED 256
 /* (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_OWN_LIGHT: a rigid instance's pad) */
 #define WORLD_RT_INSTANCE_OWN_LIGHT (1u << 31)
+/* (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_GLASS, pad: a structure's or a
+rigid object's) ray-traced glass, lt2's traced glass's alone to draw
+(world_rt_panes_add, the fragments), no raster glass drawn for it */
+#define WORLD_RT_INSTANCE_GLASS (1u << 30)
 
 /* the least volume a mesh is turned by: a closed node's is far more */
 #define WORLD_RT_ORIENT_LEAST 1.0e-6f
@@ -1316,8 +1320,25 @@ static void world_rt_panes_add(long *count)
 			continue;
 		instance = world_rt_instance_add(count, world_rt.bsps[bsp_index].panes[pane], 0, WORLD_RT_STRUCTURE);
 		if (instance)
+		{
 			memcpy(instance->transform, identity, sizeof(identity));
+			instance->pad = WORLD_RT_INSTANCE_GLASS;
+		}
 	}
+}
+
+int lt_lights_pass_on(void);
+
+/* whether a breakable pane of the loaded BSP is the ray-traced glass's (its
+mesh made, with the ray-traced lighting on), which the game then draws no
+raster glass for (structure_render.c) */
+int world_rt_pane_traced(short pane)
+{
+	short bsp_index = world_rt.bsp_index;
+
+	return lt_lights_pass_on() && bsp_index >= 0 && bsp_index < WORLD_RT_BSPS &&
+		world_rt.structure == world_rt.bsps[bsp_index].render && pane >= 0 &&
+		pane < world_rt.bsps[bsp_index].pane_count && world_rt.bsps[bsp_index].panes[pane] != 0;
 }
 
 static void world_rt_unit(float vector[3]);
@@ -1399,6 +1420,7 @@ static void world_rt_shards_add(long *count)
 		instance = world_rt_instance_add(count, world_rt.bsps[bsp_index].shards[broken[nearest]], 0, WORLD_RT_OBJECT);
 		if (!instance)
 			break;
+		instance->pad = WORLD_RT_INSTANCE_GLASS;
 		for (axis = 0; axis < 3; axis++)
 		{
 			instance->transform[axis][0] = side * (c * u[axis] + s * v[axis]);

@@ -1073,6 +1073,9 @@ one that can move, whose shadow on the still light the bake does not hold.
 lt2's movers' shadow rays take these alone (lt/lt2_movers_main.glsl's
 LT2_MOVERS_MASK); every other ray takes them by their OBJECT bit */
 #define XGPU_VULKAN_INSTANCE_MOVING 128u
+/* how many of the frame's instances are traced glass (xgpu_stream.h's
+XGPU_WORLD_AO_INSTANCE_GLASS: their mask's bit 16 too) */
+uint32_t xgpu_vulkan_rt_glass_count(void);
 /* the level's emitters' list (lt/emitters.comp's form) in the hit table,
 made again where the structure's instances or the materials' evaluations
 changed: its word and its count; its generation (a new list a new one; 0

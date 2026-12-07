@@ -2605,6 +2605,14 @@ fixture lit live (dynamic_lights.c's dynamic_lights_fixture_lit: its light
 is its spot, its lens's glow that light seen): the light tree leaves its
 glow out, as the object lamps did */
 #define XGPU_WORLD_AO_INSTANCE_OWN_LIGHT (1u << 31)
+/* (pad, a STRUCTURE or a rigid OBJECT instance, with the ray-traced
+lighting) ray-traced glass: a breakable pane of the structure while it
+stands, or a fragment it broke into (port/linux/game/world_rt.c's panes and
+fragments). Its instance takes mask bit 16 too (the shadowless objects'
+bit, which nothing sends any more: xgpu_vulkan_rt.c's rt_instance_of), so
+that lt2's traced glass (lt/lt2_glass.comp) meets it alone; every other ray
+meets it by its kind, as before. The game draws no raster glass for it */
+#define XGPU_WORLD_AO_INSTANCE_GLASS (1u << 30)
 struct xgpu_world_ao_instance
 {
 	float transform[3][4];

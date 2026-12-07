@@ -643,6 +643,16 @@ static unsigned long material_roughness(struct shader const *shader, float stren
 	return (unsigned long)code << WORLD_RT_MATERIAL_ROUGHNESS_SHIFT;
 }
 
+/* (shader_transparent_glass's reflection: its type, its colours head-on and
+at grazing view (real_argb_color, brightness first), its cube map's tag
+index: rasterizer_xbox_transparent_geometry.c's
+shader_transparent_glass_definition) */
+#define WORLD_RT_GLASS_REFLECTION_TYPE 0x8A
+#define WORLD_RT_GLASS_REFLECTION_DYNAMIC_MIRROR 2
+#define WORLD_RT_GLASS_REFLECTION_PERPENDICULAR 0x8C
+#define WORLD_RT_GLASS_REFLECTION_PARALLEL 0x9C
+#define WORLD_RT_GLASS_REFLECTION_MAP_INDEX (0xAC + 12)
+
 static void material_reflection(struct shader const *shader, struct world_rt_source_material *material)
 {
 	float perpendicular, parallel;
@@ -666,6 +676,29 @@ static void material_reflection(struct shader const *shader, struct world_rt_sou
 		parallel = shader_real(shader, WORLD_RT_MODEL_REFLECTION_PARALLEL) *
 			shader_luminance(shader, WORLD_RT_MODEL_REFLECTION_PARALLEL + 4);
 		material->flags |= WORLD_RT_MATERIAL_MASK_MULTIPURPOSE;
+	}
+	else if (shader->base.type == _world_rt_shader_type_transparent_glass)
+	{
+		/* (glass: its reflection pass's colours head-on and at grazing view,
+		each its brightness (alpha) times its colour's luminance, where the
+		game draws the pass: a reflection map, or the ray-traced lighting's
+		own mirror ray, and a brightness; lt2's traced glass reads them,
+		lt/lt2_glass.comp. A mirror's, roughness none) */
+		long reflection_map;
+
+		memcpy(&reflection_map, (char const *)shader + WORLD_RT_GLASS_REFLECTION_MAP_INDEX, sizeof(reflection_map));
+		perpendicular = shader_real(shader, WORLD_RT_GLASS_REFLECTION_PERPENDICULAR) *
+			shader_luminance(shader, WORLD_RT_GLASS_REFLECTION_PERPENDICULAR + 4);
+		parallel = shader_real(shader, WORLD_RT_GLASS_REFLECTION_PARALLEL) *
+			shader_luminance(shader, WORLD_RT_GLASS_REFLECTION_PARALLEL + 4);
+		if (reflection_map == NONE && shader_short(shader, WORLD_RT_GLASS_REFLECTION_TYPE) !=
+			WORLD_RT_GLASS_REFLECTION_DYNAMIC_MIRROR)
+			perpendicular = parallel = 0.0f;
+		material->flags |= reflection_byte(perpendicular) << WORLD_RT_MATERIAL_REFLECTION_PERPENDICULAR_SHIFT |
+			reflection_byte(parallel) << WORLD_RT_MATERIAL_REFLECTION_PARALLEL_SHIFT;
+		if (perpendicular > 0.0f || parallel > 0.0f)
+			material->flags |= 1ul << WORLD_RT_MATERIAL_ROUGHNESS_SHIFT;
+		return;
 	}
 	else
 		return;
