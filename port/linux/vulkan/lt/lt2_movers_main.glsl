@@ -584,7 +584,7 @@ void main()
     {
         // (both for a receiver facing as the pixel does: lt2_movers_shapes.glsl's R)
         float there = kind == LT2_VIS_KIND_FIRST_PERSON ? 0.0 : lt2_owner_light(int(own_slot), n);
-        float ratio = 1.0;
+        float ratio = 1.0, around = 1.0;
         if (there > 0.0)
         {
             vec3 toward = lt2_sun_count() > 0 ? normalize(lt2_sun(0).axis.xyz) : vec3(0.0, 0.0, 1.0);
@@ -595,9 +595,9 @@ void main()
             if (!on)
                 start = p + (dot(n, toward) >= 0.0 ? n : -n) * (0.01 + 0.002 * distance);
             float own_share = on ? smoothstep(0.0, LT2_OWN_SHADOW_FADE, min(facing, dot(n, toward))) : 0.0;
-            float suns = own_share < 1.0 ? lt2_owner_suns(p, start - p, LT2_LIGHT_MASK_SUN, owner, 0u, 0.0) : 0.0;
+            float suns = own_share < 1.0 ? lt2_owner_suns(p, start - p, n, LT2_LIGHT_MASK_SUN, owner, 0u, 0.0) : 0.0;
             if (own_share > 0.0)
-                suns = mix(suns, lt2_owner_suns(p, start - p, LT2_LIGHT_MASK_SUN, 0u, owner, 0.005 + 0.002 * distance),
+                suns = mix(suns, lt2_owner_suns(p, start - p, n, LT2_LIGHT_MASK_SUN, 0u, owner, 0.005 + 0.002 * distance),
                     own_share);
             // (the still light at the pixel from the probes outside the object's own body (its shapes in the tile),
             // as far as they can tell it: where the body holds the probes about the pixel, the light at the lighting
@@ -635,8 +635,12 @@ void main()
             }
             lt2_probes_body_count = 0;
             ratio = lt2_owner_light_ratio(here, there);
+            // (the light from every side alone, the still light's at both ends: what v0's ambient and light from
+            // below stand for, which the suns' shadows do not touch)
+            around = lt2_owner_light_ratio(mix(lt2_owner_still_light(int(own_slot), n), probed, told),
+                lt2_owner_still_light(int(own_slot), n));
         }
-        result.rgb = vec3(ratio);
+        result.rgb = vec3(ratio, ratio, around);
     }
     imageStore(lt2_float_out[LT2_IMAGE_MOVERS], pixel, result);
 }
