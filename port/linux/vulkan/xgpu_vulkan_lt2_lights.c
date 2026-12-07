@@ -86,7 +86,10 @@ to the counts (xgpu_vulkan_lt2_lights_grid.h). HALO_LT2_LIGHTS_LOG=1
 (checking): each second, the lights, the cells made and the longest list,
 and the peaks since the map's start (lights, the longest list, the lists'
 words, the glowing instances); with the glows on, how many were read and
-taken and the strongest's power and reach.
+taken and the strongest's power and reach. HALO_LT2_LIGHTS_COPIES=N
+(checking): each changing light made N lights at its place, each with its
+N-th of its power: the same picture from N times the lights (none may be
+lost: the stress check of no caps).
 */
 
 #include "xgpu_vulkan_lt2.h"
@@ -228,7 +231,7 @@ static struct
 	whether on (HALO_LT2_GLOWS), whether the map's were said */
 	struct lt2_glow_turn glow_turns[LT2_GLOW_TURNS];
 	struct lt2_glow_in *glows;
-	int glow_count, glows_on, glows_said, effect_glows_off;
+	int glow_count, glows_on, glows_said, effect_glows_off, copies;
 	/* the kept summaries (kept_capacity), the frame's number, its glowing
 	instances (the jobs: job_capacity room) and each one's kept entry (-1
 	none), the frame's chosen to be summed; the most glowing instances a
@@ -632,11 +635,14 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 		lt2d.glows_on = !glows || atoi(glows) != 0;
 		glows = getenv("HALO_LT2_EFFECT_GLOWS");
 		lt2d.effect_glows_off = glows && atoi(glows) == 0;
+		glows = getenv("HALO_LT2_LIGHTS_COPIES");
+		lt2d.copies = glows ? atoi(glows) : 0;
 		if (!lt2d.glows_on)
 			lt2d.glow_count = 0;
 	}
 	memset(&input, 0, sizeof(input));
 	input.effect_glows_off = lt2d.effect_glows_off;
+	input.copies = lt2d.copies;
 	input.list = window >= 0 ? xgpu_vulkan_lt_lights(window, &input.listed, &input.list_frame) : NULL;
 	if (input.list)
 	{

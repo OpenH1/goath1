@@ -222,6 +222,11 @@ struct lt2_lights_input
 	/* the effects' and contrails' glows (XGPU_LT_LIGHT_SOURCE_EFFECT records)
 	left out (HALO_LT2_EFFECT_GLOWS=0: checking) */
 	int effect_glows_off;
+	/* (checking: HALO_LT2_LIGHTS_COPIES) each changing light made this many
+	lights at its place (a hair apart), each with its share of its power:
+	the same light in all, from many more lights than a frame has (0 or 1:
+	none) */
+	int copies;
 	int cut, emitters_new;
 	/* the BSP's still lights, every one whatever is in view
 	(xgpu_vulkan_lt_still_set: count of them, NULL while the set is not

@@ -1432,6 +1432,8 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 	the glows' and lamps' groups, the list's own records; none cut by a
 	count) */
 	most = (input->rows > 0 ? input->rows : 0) + lt2_lamps_most(input) + (input->list ? input->listed : 0);
+	if (input->copies > 1)
+		most *= input->copies;
 	room = lights->frame_capacity;
 	if (!lt2_grow((void **)&lights->frame, &room, most + 1, sizeof(lights->frame[0]), LT2_LIGHTS_FIRST))
 		return;
@@ -1483,6 +1485,25 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 	}
 	count += lights->lamps_taken;
 	count += lt2_list_only(input, frame + count);
+	/* (checking: each light as copies lights, its power shared) */
+	if (input->copies > 1)
+	{
+		int copy, made = count, axis2;
+
+		for (index = 0; index < made; index++)
+		{
+			for (axis2 = 0; axis2 < 3; axis2++)
+				frame[index].t[1][axis2] /= (float)input->copies;
+			for (copy = 1; copy < input->copies; copy++)
+			{
+				struct lt2_frame_light *light = &frame[count++];
+
+				*light = frame[index];
+				light->t[0][0] += 0.002f * (float)copy;
+				light->id[1] ^= (uint32_t)copy * 0x01000193u;
+			}
+		}
+	}
 	lt2_slots(lights, frame, count, NULL, &gone_count);
 	gone = lights->gone;
 	/* (the boxes of cells to make: a gone light's, a moved one's old and new) */
