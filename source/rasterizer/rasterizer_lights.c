@@ -90,6 +90,7 @@ symbols in this file:
 #include "render.h"
 #include "render/render_cameras_internal.h" /* port: render_frustum_sphere_visible */
 #include "scenario/scenario.h"
+#include <stdlib.h> /* port: getenv (rasterizer_lights_port_window) */
 #include "tag_files/tag_groups.h"
 #include "rasterizer_widgets.h"
 #include "rasterizer.h"
@@ -1082,6 +1083,25 @@ void rasterizer_lights_begin(
 	return;
 }
 
+/* port: the window's room for lights: MAXIMUM_LIGHTS_PER_WINDOW, or fewer
+with HALO_LIGHTS_WINDOW=N (checking: classic draws N, and the ray-traced
+lighting, which is not held to the window, every light still:
+port/linux/game/dynamic_lights.c's dynamic_lights_beyond) */
+long rasterizer_lights_port_window(
+	void)
+{
+	static long window = -1;
+
+	if (window < 0)
+	{
+		char const *given = getenv("HALO_LIGHTS_WINDOW");
+
+		window = given && atol(given) > 0 && atol(given) < MAXIMUM_LIGHTS_PER_WINDOW ? atol(given) :
+			MAXIMUM_LIGHTS_PER_WINDOW;
+	}
+	return window;
+}
+
 long rasterizer_light_submit(
 	struct rasterizer_light_submit_parameters const *parameters)
 {
@@ -1121,7 +1141,7 @@ long rasterizer_light_submit(
 		return NONE;
 	}
 
-	if (rasterizer_lights.light_count<MAXIMUM_LIGHTS_PER_WINDOW)
+	if (rasterizer_lights.light_count<rasterizer_lights_port_window())
 	{
 		light_index= rasterizer_lights.light_count++;
 		rasterizer_lights.lights[light_index]= *parameters;

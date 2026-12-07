@@ -44,6 +44,9 @@
 #include "lt2_sky_tag.glsl"
 #define LT2_BAKE_LAMPS_AT (LT2_BAKE_SKY_AT + LT2_BAKE_SKY_MOST * 8u)
 #define LT2_BAKE_LAMP_TRIANGLE 0u
+// (a glow's fixture, xgpu_vulkan_lt2_bake.c's lt2_bake_glow_fixture: a triangle lamp that lights its mount about the
+// glow, never the glow's own face: no point straight behind it, where the glow is drawn)
+#define LT2_BAKE_LAMP_FIXTURE 1u
 // (lane D's still light: its index in lane D's still list, word 4; lt/lt2_lights.glsl evaluates it)
 #define LT2_BAKE_LAMP_STILL 3u
 #define LT2_BAKE_CANDIDATES 8
@@ -474,10 +477,20 @@ vec3 lt2_bake_lamp(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, out
     // (the most light, E / pi's luminance, the lamp can give a point: a triangle its radiance's, all of a point's
     // hemisphere filled with it; lane D's its colour's by its profile's floor, 1 / max(d^2, r^2))
     bound = lt2_luminance(w3.rgb);
-    if (kind == LT2_BAKE_LAMP_TRIANGLE)
+    if (kind == LT2_BAKE_LAMP_TRIANGLE || kind == LT2_BAKE_LAMP_FIXTURE)
     {
         vec3 e1 = w1.xyz, e2 = w2.xyz;
         float area = w1.w;
+        // (a fixture's footprint: a point whose foot on its plane is inside it; lit there, a lit panel's bars and the
+        // gaps between them were washed into one blob)
+        if (kind == LT2_BAKE_LAMP_FIXTURE)
+        {
+            vec3 facing = cross(e1, e2), rel = p - w0.xyz;
+            float f2 = dot(facing, facing);
+            float b1 = dot(cross(rel, e2), facing) / max(f2, 1.0e-24), b2 = dot(cross(e1, rel), facing) / max(f2, 1.0e-24);
+            if (f2 > 0.0 && b1 >= 0.0 && b2 >= 0.0 && b1 + b2 <= 1.0)
+                return vec3(0.0);
+        }
         float drawn = lt2_bake_triangle_draw(w0.xyz, e1, e2, area, p, xi);
         float s = sqrt(xi.x);
         y = w0.xyz + e1 * (s * (1.0 - xi.y)) + e2 * (s * xi.y);

@@ -1105,6 +1105,12 @@ in the hit table */
 #define XGPU_VULKAN_RT_GLOW_JOB_WORDS 20u
 #define XGPU_VULKAN_RT_GLOW_ALL 0xFFFFFFFFu
 int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_GLOW_JOB_WORDS], int most);
+/* whether a GLOW job's glows' maps are found (its words 16 and 17: their
+first word in the hit table and count): one not yet found is not summed */
+int xgpu_vulkan_rt_store_glow_maps_found(uint32_t at, uint32_t count);
+/* (lt2's glows) the glows' maps of count records from the hit table's word
+at not looked for yet found now, past rt_textures_find's spreading */
+void xgpu_vulkan_rt_textures_find_glows(uint32_t at, uint32_t count);
 /* (xgpu_vulkan_stream.c's, for xgpu_vulkan_rt.c) the skinning's compute
 shader (xgpu_spirv.h's xgpu_spirv_rt_skin: its words, which the caller
 frees; 0 none), of XGPU_VULKAN_RT_SKIN_GROUP invocations a group */
@@ -1120,8 +1126,10 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void);
 array of cube maps: the old light pass's gels): each entry's texture slot (the
 scene's, xgpu_stream.h's xgpu_world_rt_texture; 0 none, a white cube), set
 each frame before the pass; and whether a slot's cube map has been found */
-#define XGPU_VULKAN_RT_GELS 8u
-void xgpu_vulkan_rt_gels(const uint32_t slots[XGPU_VULKAN_RT_GELS]);
+/* the hit set's gel cubes (set 1 binding 4): one a scene texture slot, its
+cube (a stand-in where it has none), so every gel a frame names has its
+entry (lt/lt2_lights.glsl's lt2_gel_cubes) */
+#define XGPU_VULKAN_RT_GELS 512u
 int xgpu_vulkan_rt_gel_found(uint32_t slot);
 /* the fog screen's layers' maps (the hit set's binding 1 past the scene's
 slots: XGPU_VULKAN_RT_FOG_SCREEN_SLOT, one a layer, which the compose reads,

@@ -215,6 +215,29 @@ MOMENTS = {
          (40, cam(3.0, -30.0, 88.8, 165, -18, 12))],
         "",
         "a50's opening at night: the Covenant's portable shields on the cliff, the ground about them; a slow pan"),
+    # (a50's Covenant camp at night, held still (ai_braindead), its effects made on cue on its actors: a plasma bolt's
+    # impact, a needle's burst, a fuel rod's blast, a Wraith mortar's; effects with no light part, lit by their glow:
+    # lt_lights.c's lt_glows_append)
+    "a50_blasts": (
+        "levels\\a50\\a50", 40, 50,
+        [(30, "set cheat_deathless_player true"), (36, "ai_erase_all"),
+         (37, "ai_place covenant_area2/grunts_middle"), (37, "ai_place covenant_area2/jackals_left"),
+         (37, "ai_place covenant_area2/elites_left"), (37.5, "ai_braindead covenant_area2 true"),
+         (39.5, cam(-4.0, -26.0, 90.0, 318, -12)),
+         # (the impact and the burst from behind a boulder, which hides them: their light must not come through it;
+         # then above it, the blasts in view)
+         (44.5, cam(-4.0, -26.0, 97.0, 318, -38)),
+         (41, 'effect_new_on_object_marker "weapons\\plasma rifle\\effects\\impact stone" '
+              '(list_get (ai_actors covenant_area2/jackals_left) 0) ""'),
+         (43, 'effect_new_on_object_marker "weapons\\needler\\effects\\needle detonate" '
+              '(list_get (ai_actors covenant_area2/elites_left) 0) ""'),
+         (45, 'effect_new_on_object_marker "weapons\\fuel rod gun\\effects\\explosion" '
+              '(list_get (ai_actors covenant_area2/grunts_middle) 0) ""'),
+         (47.5, 'effect_new_on_object_marker "vehicles\\wraith\\effects\\wraith mortar explosion" '
+                '(list_get (ai_actors covenant_area2/jackals_left) 1) ""')],
+        "",
+        "a50's Covenant camp at night: a plasma impact and a needle burst behind a boulder (41, 43 s), then from above "
+        "it a fuel rod blast and a Wraith mortar blast (45, 47.5 s), made on cue on its actors"),
     # (a30's BSP 1, the emitter screen's first spot: a lamp-lit room with no solved file, black live before the one
     # rule; the sweep's scene_a30_bsp1)
     "a30_bsp1": (
@@ -336,6 +359,12 @@ MOMENTS = {
          (53, "breakable_surface_break 2 265.45 -590.0 22.0")],
         "",
         "b40's BSP 8 south window seen close and straight on from the room, shot and breaking into Halo's shards"),
+    "b40_shaft": (
+        "levels\\b40\\b40", 50, 60,
+        [(46, "ai_erase_all"), (47, "switch_bsp 3"),
+         (49, cam(44.553, -13.145, 48.62, 281.2, 71.9)), (50, cam(44.553, -13.145, 48.62, 281.2, 71.9))],
+        "",
+        "b40's BSP 3: a shaft of Covenant wall discs and light strips, looking up (a playtest report's view); held"),
     # (b40's frozen pools, BSP 0 (levels\\b40\\shaders\\b40_cliff_ice at about (136, -62.6, -1) and (137, -38, -1)): the
     # script's camera a unit over the ice, looking along it at a low angle, moved slowly sideways past it (lt2's
     # reflections: the ice's Fresnel, its motion and stability)
@@ -366,6 +395,18 @@ MOMENTS = {
          (49, cam(-53.16, -6.05, 2.86, -15, -9)), (50, cam(-53.16, -6.05, 2.86, 15, -9, 10))],
         "",
         "c10's BSP 1 (the worst cells: x3.60): a lamp-lit room, live from its emitter file; a slow pan"),
+    # (c10's swamp in its lavender fog, BSP 0, under the canopy (lt2_classic_drift.py's c10_swamp camera): the
+    # atmospheric fog opaque at 22 wu, the level in lt_fog_levels.c's table; a held camera)
+    "c10_swamp": (
+        "levels\\c10\\c10", 50, 54,
+        [(46, "ai_erase_all"), (49, cam(-138.0, -41.5, 39.8, 305, -6))],
+        "",
+        "c10's swamp in its fog under the canopy, a held camera"),
+    "c10_swampflash": (
+        "levels\\c10\\c10", 50, 58,
+        [(46, "ai_erase_all")] + [(t, f"unit_set_desired_flashlight_state {PLAYER} 1") for t in (47, 48, 49)],
+        "50-54 move=0,1; 50-58 look=0.1,0",
+        "c10's swamp in first person at night with the flashlight on, walking into the mist, a slow turn"),
     "d40_bsp4": (
         "levels\\d40\\d40", 7, 17,
         [(3, "ai_erase_all"), (4, "switch_bsp 4"),

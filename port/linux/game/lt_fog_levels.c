@@ -38,14 +38,13 @@ static struct lt_fog_level
 	/* the share of the fog lit physically, 0 to 1 */
 	float lit;
 } const lt_fog_levels[] = {
-	/* c10's swamp: its lavender mist is the level's look, and under the
-	canopy the air the sky reaches is about 5% of Classic's fog light, near
-	black (Bungie's lightmap has the swamp as dark: it is the fog alone that
-	Classic draws bright). BSPs 0 and 5 are the swamp's, the two its fog
-	(levels\c10\swamp fog) is in; the facility's (1 to 4) are lit by its
-	lamps, and keep the lit fog */
-	{ "levels\\c10\\c10", 0, 0.0f },
-	{ "levels\\c10\\c10", 5, 0.0f },
+	/* (none now. c10's swamp, BSPs 0 and 5, was here at 0 while the
+	compose blended the fog in Halo's gamma: lit, its mist went near black
+	under the canopy. With the fog composited in linear light (lt/compose.frag's
+	fogged) the lit mist reads as a dim night mist over the ground, and at
+	Classic's flat brightness it washed the swamp grey: it is lit, as every
+	level. A level is listed as { "levels\\x\\x", bsp or NONE, lit }) */
+	{ NULL, NONE, 1.0f },
 };
 
 static int lt_fog_level_name_is(char const *name, char const *other)
@@ -67,7 +66,7 @@ float lt_fog_level_lit(void)
 	is no key, another map's may be the same) */
 	if (global_scenario_index == NONE || !(scenario = tag_get_name(global_scenario_index)))
 		return 1.0f;
-	for (index = 0; index < (int)NUMBEROF(lt_fog_levels); index++)
+	for (index = 0; lt_fog_levels[index].scenario; index++)
 	{
 		struct lt_fog_level const *level = &lt_fog_levels[index];
 

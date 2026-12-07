@@ -216,6 +216,8 @@ hundred thousand) */
 /* the textures' slots: the scene's, then the fog screen's layers' maps
 (xgpu_vulkan_rt_fog_screen_maps), which the game's slots never name */
 #define RT_TEXTURE_SLOTS (XGPU_WORLD_RT_TEXTURES + XGPU_VULKAN_RT_FOG_SCREEN_LAYERS)
+_Static_assert(XGPU_VULKAN_RT_GELS == XGPU_WORLD_RT_TEXTURES,
+	"a gel entry a scene texture slot (lt/lt2_lights.glsl's lt2_gel_cubes)");
 _Static_assert(XGPU_VULKAN_RT_FOG_SCREEN_SLOT == XGPU_WORLD_RT_TEXTURES, "the fog screen's slots past the scene's");
 /* a mesh of so many triangles has a buffer of its own, and is compacted */
 #define RT_OWN_TRIANGLES 1024u
@@ -524,11 +526,9 @@ static struct
 	one, so writing a set again writes only the slots changed since its
 	own version, rt_texture_changed, xgpu_vulkan_rt_hit_set) */
 	uint64_t texture_versions[RT_TEXTURE_SLOTS], textures_all_version;
-	/* (each slot's cube map's view, a light's gel: VK_NULL_HANDLE none),
-	the gels the light pass projects this frame (their slots, 0 none:
-	xgpu_vulkan_rt_gels) and their stand-in, a white cube */
+	/* (each slot's cube map's view, a light's gel: VK_NULL_HANDLE none;
+	the gels' entries, one a slot) and their stand-in, a white cube */
 	VkImageView cube_views[RT_TEXTURE_SLOTS];
-	uint32_t gels[XGPU_VULKAN_RT_GELS];
 	struct xgpu_vulkan_image *cube_stand_in;
 	struct xgpu_vulkan_image *stand_in;
 	VkSampler sampler;
@@ -1794,14 +1794,6 @@ void xgpu_vulkan_rt_textures(const struct xgpu_world_rt_texture *textures, uint3
 	}
 }
 
-void xgpu_vulkan_rt_gels(const uint32_t slots[XGPU_VULKAN_RT_GELS])
-{
-	if (!rt.ready || !memcmp(rt.gels, slots, sizeof(rt.gels)))
-		return;
-	memcpy(rt.gels, slots, sizeof(rt.gels));
-	rt.hit_version++;
-}
-
 void xgpu_vulkan_rt_fog_screen_maps(const struct xgpu_stream_texture_stage *stages, uint32_t count)
 {
 	uint32_t layer;
@@ -1898,6 +1890,38 @@ slots as in play, RT_TEXTURES_FOUND a frame) */
 static int rt_settling;
 static unsigned char rt_settle_alpha[RT_TEXTURE_SLOTS];
 
+/* a slot's image found now (its views, the stand-in where it has none) */
+static void rt_texture_find(uint32_t slot)
+{
+	const struct xgpu_stream_texture_stage *stage = &rt.textures[slot];
+	struct xgpu_vulkan_image *image = NULL;
+	VkImageView view;
+
+	/* (as a draw's stage: an Xbox texture with its palette, a P8 bump
+	map's vector palette, not its indices as grey) */
+	if (stage->source == XGPU_STREAM_SOURCE_TEXTURE || stage->source == XGPU_STREAM_SOURCE_IMAGE)
+		image = xgpu_vulkan_textures_get(stage);
+	/* (a cube map, a light's gel, in the gels' array at its slot) */
+	view = image && xgpu_vulkan_image_description(image)->type == XGPU_VULKAN_IMAGE_CUBE ?
+		xgpu_vulkan_image_view(image) : VK_NULL_HANDLE;
+	if (view != rt.cube_views[slot])
+	{
+		rt.cube_views[slot] = view;
+		rt.hit_version++;
+	}
+	/* (a 2D one alone: the array is of 2D images) */
+	view = image && xgpu_vulkan_image_description(image)->type == XGPU_VULKAN_IMAGE_2D ?
+		xgpu_vulkan_image_view(image) : VK_NULL_HANDLE;
+	if (!view)
+		view = xgpu_vulkan_image_view(rt.stand_in);
+	if (view != rt.texture_views[slot])
+	{
+		rt_texture_changed(slot);
+		rt.texture_views[slot] = view;
+		rt.hit_version++;
+	}
+}
+
 static void rt_textures_find(void)
 {
 	uint32_t slot, found = 0;
@@ -1910,11 +1934,7 @@ static void rt_textures_find(void)
 		return;
 	for (slot = 1; slot < RT_TEXTURE_SLOTS; slot++)
 	{
-		const struct xgpu_stream_texture_stage *stage = &rt.textures[slot];
-		struct xgpu_vulkan_image *image = NULL;
-		VkImageView view;
-
-		if (stage->source == XGPU_STREAM_SOURCE_NONE)
+		if (rt.textures[slot].source == XGPU_STREAM_SOURCE_NONE)
 			continue;
 		/* (under the loading screen every alpha map: rt_settle) */
 		if (!rt.texture_views[slot] && !(rt_settling && rt_settle_alpha[slot]))
@@ -1923,29 +1943,31 @@ static void rt_textures_find(void)
 				continue;
 			found++;
 		}
-		/* (as a draw's stage: an Xbox texture with its palette, a P8 bump
-		map's vector palette, not its indices as grey) */
-		if (stage->source == XGPU_STREAM_SOURCE_TEXTURE || stage->source == XGPU_STREAM_SOURCE_IMAGE)
-			image = xgpu_vulkan_textures_get(stage);
-		/* (a cube map, a light's gel, in the gels' array: xgpu_vulkan_rt_gels) */
-		view = image && xgpu_vulkan_image_description(image)->type == XGPU_VULKAN_IMAGE_CUBE ?
-			xgpu_vulkan_image_view(image) : VK_NULL_HANDLE;
-		if (view != rt.cube_views[slot])
-		{
-			rt.cube_views[slot] = view;
-			rt.hit_version++;
-		}
-		/* (a 2D one alone: the array is of 2D images) */
-		view = image && xgpu_vulkan_image_description(image)->type == XGPU_VULKAN_IMAGE_2D ?
-			xgpu_vulkan_image_view(image) : VK_NULL_HANDLE;
-		if (!view)
-			view = xgpu_vulkan_image_view(rt.stand_in);
-		if (view != rt.texture_views[slot])
-		{
-			rt_texture_changed(slot);
-			rt.texture_views[slot] = view;
-			rt.hit_version++;
-		}
+		rt_texture_find(slot);
+	}
+}
+
+/* (lt2's objects' glows: xgpu_vulkan_lt2_lights.c) the glows' maps from the
+hit table's word at, count records (as xgpu_vulkan_rt_store_glow_maps_found
+reads them), each slot given and not looked for yet found now: a glow new
+to the frame is summed the frame it comes, not once rt_textures_find's
+RT_TEXTURES_FOUND a frame (a load's spreading over frames, for the scene's
+other slots) reaches its maps */
+void xgpu_vulkan_rt_textures_find_glows(uint32_t at, uint32_t count)
+{
+	uint32_t index, k;
+
+	if (!rt.ready || !rt.hit_words || !rt.hit_layout || !rt_stand_in_make())
+		return;
+	for (index = 0; index < count; index++)
+	{
+		struct xgpu_world_rt_glow glow;
+
+		memcpy(&glow, rt.hit_words + at + index * XGPU_WORLD_RT_GLOW_WORDS, sizeof(glow));
+		for (k = 0; k < glow.map_count && k < 4u; k++)
+			if (glow.slots[k] && glow.slots[k] < RT_TEXTURE_SLOTS &&
+				rt.textures[glow.slots[k]].source != XGPU_STREAM_SOURCE_NONE && !rt.texture_views[glow.slots[k]])
+				rt_texture_find(glow.slots[k]);
 	}
 }
 
@@ -1958,7 +1980,6 @@ void xgpu_vulkan_rt_textures_again(void)
 	memset(rt.texture_views, 0, sizeof(rt.texture_views));
 	rt.textures_all_version = rt.hit_version + 1u;
 	memset(rt.cube_views, 0, sizeof(rt.cube_views));
-	memset(rt.gels, 0, sizeof(rt.gels));
 	rt.textures_serial = 0;
 	rt.hit_version++;
 }
@@ -2766,6 +2787,97 @@ int xgpu_vulkan_rt_store_glow_maps_found(uint32_t at, uint32_t count)
 				return 0;
 	}
 	return 1;
+}
+
+/* the structure's glows (GLOW instances whose pad has XGPU_WORLD_AO_
+INSTANCE_STILL_GLOW: world_rt.c's structure glows, the additive surfaces the
+traced mesh leaves out, at the identity), each triangle as the glows'
+records above (its first corner, edges wound so that their cross is its
+vertex normals' side, area; word 3 its triangle, word 11 its material, its
+radiance 0 and word 15 -1: no material evaluation, its glow's draw) and its
+job (lt/lt2_bake_glow_draw.comp's four words): its mesh, its triangle, its
+glows' first word in the hit table this frame and their count. The count of
+them all: past most, only the first most are written */
+int xgpu_vulkan_rt_store_still_glows(float (*out)[16], uint32_t (*jobs)[4], int most)
+{
+	uint32_t index;
+	int found = 0;
+
+	if (!rt.ready || !rt.hit_words)
+		return 0;
+	for (index = 0; index < rt.given_count; index++)
+	{
+		const struct xgpu_world_ao_instance *given = &rt.given[index];
+		const uint32_t *record;
+		uint32_t count, corners, attributes, materials, positions, t;
+
+		if (given->kind != XGPU_WORLD_AO_INSTANCE_GLOW || !(given->pad & XGPU_WORLD_AO_INSTANCE_STILL_GLOW) ||
+			given->mesh >= XGPU_STREAM_WORLD_AO_MESHES || !rt.meshes[given->mesh] || !rt.meshes[given->mesh]->indexed ||
+			!rt.glow_count[index])
+			continue;
+		record = rt.hit_words + RT_HIT_MESH + given->mesh * 4u;
+		count = rt.meshes[given->mesh]->count;
+		corners = record[0];
+		attributes = record[1];
+		materials = record[2];
+		if (!attributes)
+			continue;
+		positions = materials + (count + 1u) / 2u;
+		for (t = 0; t < count; t++)
+		{
+			uint32_t material = (rt.hit_words[materials + t / 2u] >> ((t & 1u) * 16u)) & 0xFFFFu, c;
+			float p[3][3], e1[3], e2[3], cross[3], normal[3] = { 0.0f, 0.0f, 0.0f }, area;
+			int k;
+
+			for (c = 0; c < 3; c++)
+			{
+				uint32_t v = rt.hit_words[corners + t * 3u + c];
+				float n[3];
+
+				memcpy(p[c], rt.hit_words + positions + v * 3u, sizeof(p[c]));
+				rt_store_unfold(rt.hit_words[attributes + v * 6u + 2u], n);
+				for (k = 0; k < 3; k++)
+					normal[k] += n[k];
+			}
+			for (k = 0; k < 3; k++)
+			{
+				e1[k] = p[1][k] - p[0][k];
+				e2[k] = p[2][k] - p[0][k];
+			}
+			cross[0] = e1[1] * e2[2] - e1[2] * e2[1];
+			cross[1] = e1[2] * e2[0] - e1[0] * e2[2];
+			cross[2] = e1[0] * e2[1] - e1[1] * e2[0];
+			area = 0.5f * sqrtf(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]);
+			if (!(area > 0.0f) || !isfinite(area))
+				continue;
+			if (cross[0] * normal[0] + cross[1] * normal[1] + cross[2] * normal[2] < 0.0f)
+			{
+				float swap[3];
+
+				memcpy(swap, e1, sizeof(swap));
+				memcpy(e1, e2, sizeof(e1));
+				memcpy(e2, swap, sizeof(e2));
+			}
+			if (found < most)
+			{
+				memset(out[found], 0, sizeof(out[found]));
+				memcpy(out[found], p[0], sizeof(p[0]));
+				memcpy(out[found] + 3, &t, sizeof(t));
+				memcpy(out[found] + 4, e1, sizeof(e1));
+				out[found][7] = area;
+				memcpy(out[found] + 8, e2, sizeof(e2));
+				memcpy(out[found] + 11, &material, sizeof(material));
+				out[found][15] = -1.0f;
+				jobs[found][0] = given->mesh;
+				jobs[found][1] = t;
+				jobs[found][2] = RT_HIT_GLOWS + rt.glow_copy * RT_GLOW_COPY +
+					(uint32_t)rt.glow_first[index] * XGPU_WORLD_RT_GLOW_WORDS;
+				jobs[found][3] = rt.glow_count[index];
+			}
+			found++;
+		}
+	}
+	return found;
 }
 
 static int rt_store_self_lit(float (*out)[16], int most, int glows)
@@ -4585,6 +4697,9 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 			continue;
 		if (given->kind != XGPU_WORLD_AO_INSTANCE_GLOW && (given->pad & XGPU_WORLD_AO_INSTANCE_OWN_LIGHT))
 			continue;
+		/* (not the structure's own glows: lt2's bake lights them, still) */
+		if (given->kind == XGPU_WORLD_AO_INSTANCE_GLOW && (given->pad & XGPU_WORLD_AO_INSTANCE_STILL_GLOW))
+			continue;
 		/* (a still object's whose glow the bake holds: the bake's light,
 		xgpu_vulkan_rt_store_object_glows; one demoted is lane D's at once) */
 		if (rt_glows_baked_count && rt.facts_known && rt.facts[index][0] != 0xFFFFFFFFu &&
@@ -4773,11 +4888,8 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 	/* (the gels the lights project: lt/lt2_lights.glsl's lt2_gel_cubes) */
 	for (slot = 0; slot < XGPU_VULKAN_RT_GELS; slot++)
 	{
-		uint32_t texture = rt.gels[slot];
-
 		gels[slot].sampler = rt.sampler;
-		gels[slot].imageView = texture && texture < XGPU_WORLD_RT_TEXTURES && rt.cube_views[texture] ?
-			rt.cube_views[texture] : cube_stand_in;
+		gels[slot].imageView = slot && rt.cube_views[slot] ? rt.cube_views[slot] : cube_stand_in;
 		gels[slot].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 	}
 	writes[1] = writes[0];

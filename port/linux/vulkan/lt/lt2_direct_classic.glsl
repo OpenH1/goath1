@@ -40,10 +40,10 @@ float lt2_light_classic_scale(uint row)
 }
 
 // whether the frame has the falloff (the dynamic lights' cells came, the cookie and the falloff with them: the lane's
-// w) and the light its colour as drawn
+// w's low bit) and the light its colour as drawn
 bool lt2_light_classic_on(float scale)
 {
-    return scale != 0.0 && pass.lane[LT2_LANE_LIGHTS].w != 0u;
+    return scale != 0.0 && LT2_LIGHTS_COOKIE_ON;
 }
 
 // the game's distance attenuation at x = d / r (0 to 1; gamma), its 32 values linear between them (xgpu_spirv.c's
@@ -116,16 +116,19 @@ float lt2_sphere_cosine(float c, float s2)
 // pixel: a grid of LT2_SPHERE_GRID x LT2_SPHERE_GRID over the disk's part above the horizon (the chord the plane
 // cuts it at, the disk's frame turned so that the chord is square to it), each weighed by the share of the area it
 // stands for; first LT2_SPHERE_FIRST of them spread over the grid, the rest only where those disagree (a penumbra):
-// a receiver wholly lit or wholly shadowed pays four rays, one in a penumbra sixteen, and the shadow's edge is
-// smooth, without noise, in sixteenths
+// a receiver wholly lit or wholly shadowed pays two rays (on the grid's diagonal), one in a penumbra sixteen, and the
+// shadow's edge is smooth, without noise, in sixteenths
 
 #define LT2_SPHERE_GRID 4
-#define LT2_SPHERE_FIRST 4
+#define LT2_SPHERE_FIRST 2
+// (sin of the angular radius under which a sphere's shadow is one ray's)
+#define LT2_SPHERE_SMALL 0.05
 
-// the k-th point of the grid, (0, 1)^2: the first LT2_SPHERE_FIRST one in each row and column, then the rest
+// the k-th point of the grid, (0, 1)^2: the first LT2_SPHERE_FIRST on its diagonal, then one in each row and column,
+// then the rest
 vec2 lt2_sphere_cell(int k)
 {
-    const int order[16] = int[16](1, 7, 8, 14, 0, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 15);
+    const int order[16] = int[16](5, 10, 1, 7, 8, 14, 0, 2, 3, 4, 6, 9, 11, 12, 13, 15);
     int c = order[k];
     return (vec2(float(c & 3), float(c >> 2)) + 0.5) / float(LT2_SPHERE_GRID);
 }
@@ -150,6 +153,11 @@ vec3 lt2_light_seen(Lt2Light l, Lt2LightMore m, Lt2Receiver r, vec3 to, float sh
     float x0 = s > 1.0e-4 ? clamp(-h / (radius * s), -1.0, 1.0) : (h > 0.0 ? -1.0 : 1.0);
     if (x0 >= 1.0)
         return lt2_light_shadow(m, r, to, short_by);
+    // (a small sphere, its angular radius's sine under LT2_SPHERE_SMALL: its penumbra under a tenth of the distance
+    // from what stands between to the receiver, its shadow one ray's to the middle of its part above the horizon; a
+    // glow seen from past twenty of its radii)
+    if (radius < LT2_SPHERE_SMALL * d)
+        return lt2_light_shadow(m, r, middle + radius * (0.5 * (x0 + 1.0)) * a, short_by);
     vec3 sum = vec3(0.0), first = vec3(0.0);
     float weight = 0.0;
     bool alike = true;

@@ -193,6 +193,8 @@ void dynamic_lights_note(long rasterizer_light_index, long flags, real cone_scal
 	real_point3d const *tick_position);
 boolean dynamic_lights_first_person(long weapon_index, real_point3d *position);
 void dynamic_lights_submit(void);
+void dynamic_lights_begin(void);
+long dynamic_lights_beyond(struct rasterizer_light_submit_parameters const *parameters);
 void rt_lights_materials_debug_frame(void); /* port: port/linux/game/rt_lights_materials.c */
 void dynamic_lights_brighten(long rasterizer_light_index, real scale);
 void dynamic_lights_owner(long rasterizer_light_index, long object_index);
@@ -1348,6 +1350,7 @@ void lights_preprocess_scene(
 	dynamic_lights_rank(lights_globals.scene_point_lights, lights_globals.scene_point_light_count,
 		light_port_rank_describe);
 	rasterizer_lights_begin();
+	dynamic_lights_begin();
 	for (rendered_cluster_index = 0;
 		rendered_cluster_index < render.rendered_cluster_count;
 		rendered_cluster_index++)
@@ -1378,6 +1381,9 @@ void lights_preprocess_scene(
 		/* port: a weapon's glow's brightness past the rasterizer's
 		(light_port_weapon_glow) */
 		real weapon_glow_scale = 1.0f;
+		/* port: its index among the frame's lights: the rasterizer's, or past
+		the window's room (dynamic_lights_beyond); NONE none */
+		long port_light_index = NONE;
 		/* port: a lens-flare-only light's other markers, where its flare
 		is drawn too (lit as its flare draws, below) */
 		struct object_marker flare_markers[MAXIMUM_LENS_FLARES_PER_LIGHT];
@@ -1727,6 +1733,11 @@ void lights_preprocess_scene(
 						&light_parameters.color);
 					light->rasterizer_light_index = rasterizer_light_submit(
 						&light_parameters);
+					/* port: (one the window had no room for: the ray-traced
+					lighting's list has it past the window, its index there,
+					port/linux/game/dynamic_lights.c; classic's 128 as they are) */
+					port_light_index = light->rasterizer_light_index != NONE ?
+						light->rasterizer_light_index : dynamic_lights_beyond(&light_parameters);
 					/* (port: the lights submitted so far: not a light the
 					window had no room for (MAXIMUM_LIGHTS_PER_WINDOW), whose
 					index is NONE: that made the count 0, and every object
@@ -1754,7 +1765,7 @@ void lights_preprocess_scene(
 					cone (as rasterizer_set_model_lighting_point_light's), a
 					bolt's glow, and whether the structure is lit by the
 					game's own pass (light_port_lights_structure) */
-					if (light->rasterizer_light_index != NONE && halo_dynamic_lights_enhanced())
+					if (port_light_index != NONE && halo_dynamic_lights_enhanced())
 					{
 						real cone_scale = 0.0f;
 						real cone_offset = 1.0f;
@@ -1781,18 +1792,18 @@ void lights_preprocess_scene(
 							if (object_definition_get(object->definition_index)->object.model.index == NONE)
 								flags |= HALO_DYNAMIC_LIGHT_HALO;
 						}
-						dynamic_lights_note(light->rasterizer_light_index, flags, cone_scale, cone_offset, &light->position);
-						dynamic_lights_owner(light->rasterizer_light_index, light->object_index);
-						dynamic_lights_identify(light->rasterizer_light_index, scene_light_handle);
+						dynamic_lights_note(port_light_index, flags, cone_scale, cone_offset, &light->position);
+						dynamic_lights_owner(port_light_index, light->object_index);
+						dynamic_lights_identify(port_light_index, scene_light_handle);
 						if (weapon_glow_scale != 1.0f)
-							dynamic_lights_brighten(light->rasterizer_light_index, weapon_glow_scale);
+							dynamic_lights_brighten(port_light_index, weapon_glow_scale);
 						/* (and its copies on its flare's other markers) */
 						{
 							short marker_index;
 
 							for (marker_index = 1; marker_index < flare_marker_count; marker_index++)
 							{
-								dynamic_lights_copy(light->rasterizer_light_index, marker_index,
+								dynamic_lights_copy(port_light_index, marker_index,
 									&flare_markers[marker_index].matrix.position,
 									&flare_markers[marker_index].matrix.forward);
 							}
@@ -1802,7 +1813,9 @@ void lights_preprocess_scene(
 						the game gathers its surfaces, or its own clusters where it
 						is drawn in no cluster; every one where the game lights
 						every surface in view with it, a first-person weapon's
-						supersized light) */
+						supersized light; the classic window's lights alone: one past
+						it has no mask) */
+						if (light->rasterizer_light_index != NONE)
 						{
 							short clusters[MAXIMUM_CLUSTERS_PER_LIGHT];
 							short cluster_count = NONE;

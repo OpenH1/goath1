@@ -1228,6 +1228,11 @@ def cmd_clean(argv):
     if args.builds:
         for tree in sorted(BUILDS.glob("*")) if BUILDS.exists() else []:
             log = tree / "build.log"
+            if not tree.exists():
+                # a link whose build is gone: nothing to keep (it made every clean stop here)
+                tree.unlink(missing_ok=True)
+                say("removed broken link", tree.name)
+                continue
             if (log.stat().st_mtime if log.exists() else tree.stat().st_mtime) < cutoff:
                 with locked(f"build-{tree.name}.lock", "clean"):
                     git("worktree", "remove", "--force", str(tree), check=False)

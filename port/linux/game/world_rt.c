@@ -206,6 +206,17 @@ struct world_rt_glow_mesh
 	unsigned int slots[4];
 };
 
+/* a structure glow: an additive material of a BSP's (a transparent generic
+or chicago shader drawn adding that lets all light through, so the traced
+mesh leaves it out: b40's energy column, its strips' cards), its GLOW
+mesh's id and its glow as the structure draws it, still (world_rt_source_
+glow_still: its instance set each frame) */
+struct world_rt_structure_glow
+{
+	unsigned long mesh;
+	struct world_rt_glow glow;
+};
+
 /* ---------- globals */
 
 static struct
@@ -244,6 +255,11 @@ static struct
 			unsigned long mesh;
 		} shard_meshes[WORLD_RT_SHARD_MESHES];
 		short shard_mesh_count;
+		/* (as drawn) its glows: the additive surfaces its render mesh
+		leaves out, a GLOW mesh each material, made with its render mesh
+		(world_rt_structure_glows_make) */
+		struct world_rt_structure_glow *glows;
+		long glow_count;
 	} bsps[WORLD_RT_BSPS];
 	/* (as drawn) the map's materials (their keys; how many) and textures'
 	slots (from 1: each its map or image, and the header last sent), the
@@ -879,9 +895,16 @@ static void world_rt_material_eval_made(long index, struct world_rt_source_mater
 		/* (the map's first: the names of the map before forgotten) */
 		lt2_material_names_forget();
 	}
-	if (index < 0 || index >= WORLD_RT_MATERIALS || world_rt.eval_count >= WORLD_RT_MATERIALS ||
-		!world_rt_source_material_eval(source->shader, source->permutation, source->as_model, &eval))
+	if (index < 0 || index >= WORLD_RT_MATERIALS || world_rt.eval_count >= WORLD_RT_MATERIALS)
 		return;
+	if (!world_rt_source_material_eval(source->shader, source->permutation, source->as_model, &eval))
+	{
+		/* (named all the same: a glow's material, a transparent shader's
+		with no evaluation, is the material table's too, its emission_scale
+		read by the bake's and the objects' glows) */
+		lt2_material_named(index, source->shader);
+		return;
+	}
 	eval.record.index = (unsigned int)index;
 	/* (the cube map's, XGPU_WORLD_RT_EVAL_MAP_CUBE: a cube's slot, as a
 	gel's) */
@@ -916,9 +939,11 @@ stream's first frame has many) is sent before the draw that names it, not
 with the next frame's */
 static void world_rt_material_evals_send(void)
 {
-	if (!world_rt.eval_shaders || !world_rt.eval_count)
+	if (!world_rt.eval_shaders)
 		return;
 	lt2_material_names_send();
+	if (!world_rt.eval_count)
+		return;
 	world_rt_textures_frame();
 	halo_world_rt_material_evals(world_rt.evals, (unsigned long)world_rt.eval_count);
 	world_rt.eval_count = 0;
@@ -1475,6 +1500,126 @@ int world_rt_particle_traced(long definition_index, long object_index)
 		world_rt_source_shard_particle(definition_index);
 }
 
+/* (as drawn) a BSP's glows (world_rt_structure_glow): each additive
+material its render mesh leaves out a GLOW mesh of its own, emitters alone
+(no ray meets them), its triangles in the world, turned to face as their
+normals do (one side: the side the bake's lamps light), its glow as the
+structure draws it, still; the frame's instances carry them
+(world_rt_structure_glows_add) and lt2's bake lights them
+(xgpu_vulkan_lt2_bake.c's lt2_bake_glows). A material whose draw the
+evaluation cannot run (world_rt_source_glow) has none */
+static void world_rt_structure_glows_make(short bsp_index)
+{
+	struct world_rt_source_mesh glows, part;
+	long material, triangle, made_count = 0, triangles = 0;
+
+	memset(&glows, 0, sizeof(glows));
+	memset(&part, 0, sizeof(part));
+	if (bsp_index < 0 || bsp_index >= WORLD_RT_BSPS || world_rt.bsps[bsp_index].glows)
+		return;
+	if (world_rt_source_structure_glows(bsp_index, &glows) <= 0 || !world_rt_source_mesh_make(&glows) ||
+		world_rt_source_structure_glows(bsp_index, &glows) <= 0)
+		goto done;
+	part.vertex_count = glows.triangle_count * 3;
+	part.triangle_count = glows.triangle_count;
+	part.material_count = 1;
+	if (!world_rt_source_mesh_make(&part))
+		goto done;
+	world_rt.bsps[bsp_index].glows = calloc((size_t)glows.material_count, sizeof(*world_rt.bsps[bsp_index].glows));
+	if (!world_rt.bsps[bsp_index].glows)
+		goto done;
+	for (material = 0; material < glows.material_count; material++)
+	{
+		struct world_rt_source_material const *source = &glows.materials[material];
+		struct world_rt_structure_glow *out = &world_rt.bsps[bsp_index].glows[made_count];
+		struct world_rt_source_map maps[4];
+		struct world_rt_material made;
+		unsigned long id, size;
+		long found;
+		int map, new_one;
+
+		memset(&out->glow, 0, sizeof(out->glow));
+		if (!world_rt_source_glow_still(source->shader, NULL, &out->glow, maps))
+			continue;
+		part.vertex_count = part.triangle_count = 0;
+		for (triangle = 0; triangle < glows.triangle_count; triangle++)
+		{
+			int corner;
+
+			if (glows.triangle_materials[triangle] != material)
+				continue;
+			for (corner = 0; corner < 3; corner++)
+			{
+				part.vertices[part.vertex_count] = glows.vertices[glows.triangles[triangle][corner]];
+				part.triangles[part.triangle_count][corner] = (unsigned long)part.vertex_count++;
+			}
+			world_rt_face_out(part.vertices, part.triangles[part.triangle_count]);
+			part.triangle_materials[part.triangle_count++] = 0;
+		}
+		if (!part.triangle_count)
+			continue;
+		/* (every triangle the first geometry's: no ray tests it) */
+		part.opaque_count = part.triangle_count;
+		part.material_count = 1;
+		part.materials[0] = *source;
+		size = world_rt_blob(&part);
+		found = size ? world_rt_material(source, &source->maps[WORLD_RT_MAP_LIGHTMAP], &made, &new_one) : -1;
+		id = found >= 0 ? world_rt_id_take() : 0;
+		if (!id)
+			continue;
+		halo_world_rt_mesh(id, world_rt.blob, size);
+		world_rt.count_triangles += part.triangle_count;
+		world_rt.render_bytes += (unsigned long long)part.triangle_count * WORLD_RT_TRIANGLE_BYTES;
+		out->mesh = id;
+		out->glow.material = (unsigned int)found;
+		for (map = 0; map < 4; map++)
+			out->glow.slots[map] = maps[map].bitmap != -1 ? world_rt_slot(&maps[map], 0) : 0;
+		triangles += part.triangle_count;
+		made_count++;
+	}
+	world_rt.bsps[bsp_index].glow_count = made_count;
+	platform_log("world ao: the ray-traced scene's structure, BSP %d: %ld glow meshes (%ld additive triangles)",
+		(int)bsp_index, made_count, triangles);
+done:
+	world_rt_source_mesh_free(&glows);
+	world_rt_source_mesh_free(&part);
+}
+
+static struct world_ao_instance *world_rt_instance_add(long *count, unsigned long mesh, unsigned long owner,
+	unsigned int kind);
+
+/* the frame's structure glows: a GLOW instance of each of the BSP's glow
+meshes, at the identity, owner 0, its pad's STILL_GLOW bit, with its
+glow (the first of the frame's: the glows go in their instances' order) */
+static void world_rt_structure_glows_add(long *count)
+{
+	static const float identity[3][4] = { { 1.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f, 0.0f },
+		{ 0.0f, 0.0f, 1.0f, 0.0f } };
+	short bsp_index = world_rt.bsp_index;
+	long index;
+
+	if (bsp_index < 0 || bsp_index >= WORLD_RT_BSPS || !world_rt.structure ||
+		world_rt.structure != world_rt.bsps[bsp_index].render)
+		return;
+	if (!world_rt.glows)
+		world_rt.glows = malloc(sizeof(*world_rt.glows) * WORLD_RT_GLOWS);
+	if (!world_rt.glows)
+		return;
+	for (index = 0; index < world_rt.bsps[bsp_index].glow_count && world_rt.glow_count < WORLD_RT_GLOWS; index++)
+	{
+		struct world_rt_structure_glow const *glow = &world_rt.bsps[bsp_index].glows[index];
+		struct world_ao_instance *instance = world_rt_instance_add(count, glow->mesh, 0, WORLD_RT_GLOW);
+
+		if (!instance)
+			return;
+		memcpy(instance->transform, identity, sizeof(identity));
+		instance->pad = WORLD_RT_INSTANCE_STILL_GLOW;
+		world_rt.glows[world_rt.glow_count] = glow->glow;
+		world_rt.glows[world_rt.glow_count].instance = (unsigned int)(*count - 1);
+		world_rt.glow_count++;
+	}
+}
+
 /* (as drawn) the structure's render mesh in its collision
 mesh's place, the frame after that was made: its opaque triangles, then its
 alpha-tested ones and the transparent ones that let less than all light
@@ -1518,6 +1663,7 @@ static void world_rt_structure_render(void)
 		halo_world_ao_mesh_release(world_rt.bsps[bsp_index].collision);
 	world_rt.bsps[bsp_index].collision = 0;
 	world_rt_panes_render(bsp_index);
+	world_rt_structure_glows_make(bsp_index);
 	platform_log("world ao: the ray-traced scene's structure, BSP %d, as drawn: %ld "
 		"triangles (collision %ld), %ld of them alpha-tested or transparent, %ld transparent left out; %ld vertices, %ld materials "
 		"(%ld of the map's), %ld textures; %.0f KB, read in %.2f ms", (int)bsp_index, count, world_rt.collision_count,
@@ -2683,6 +2829,8 @@ void world_rt_frame(unsigned long frame)
 	}
 	world_rt_panes_add(&count);
 	world_rt_shards_add(&count);
+	/* (its glows, the structure's additive surfaces: lt2's bake's) */
+	world_rt_structure_glows_add(&count);
 	/* (the objects; the static scenery the field and its pages hold, a
 	tree or a rock, as the structure is: owner 0, so it stops a ray and
 	occludes nothing, its occlusion the field's, not counted twice, yet a
@@ -2971,6 +3119,12 @@ void world_rt_map_unloaded(void)
 	world_rt.bsp_index = -1;
 	world_rt.render_due = 0;
 	world_rt.preloaded = world_rt.preloading = 0;
+	{
+		int bsp_index;
+
+		for (bsp_index = 0; bsp_index < WORLD_RT_BSPS; bsp_index++)
+			free(world_rt.bsps[bsp_index].glows);
+	}
 	memset(world_rt.bsps, 0, sizeof(world_rt.bsps));
 	free(world_rt.materials);
 	world_rt.materials = NULL;

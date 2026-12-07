@@ -1846,12 +1846,14 @@ struct xgpu_stream_rt_bounce
 /* LT_LIGHTS: a window's light list for the light-transport pass
 (~/dev/rt2-realtime-design.md's contract C4; port/linux/game/lt_lights.c,
 whose lt_lights.h has the game's copy of the light, the same: change both):
-count lights (0 to XGPU_STREAM_LT_LIGHTS_MAXIMUM, 144 bytes each) inline at
+count lights (148 bytes each; as many as the frame has: the list is no
+fixed size, XGPU_STREAM_LT_LIGHTS_MAXIMUM only a stream's sanity, far past
+any frame's, a longer one broken) inline at
 lights (none: 0), the window (0 to 3) and the game's count of lists sent.
 A list turns the ray-traced lighting on (display.ray_traced_lighting); window -1, with none, turns it off; window -2, with none, turns
 it on before its first list (as a map is prepared, so that its shaders are
 the pass's variant: lt_lights.c's lt_lights_announce) */
-#define XGPU_STREAM_LT_LIGHTS_MAXIMUM 1024
+#define XGPU_STREAM_LT_LIGHTS_MAXIMUM (1 << 20)
 enum
 {
 	XGPU_LT_LIGHT_POINT,
@@ -1881,8 +1883,10 @@ enum
 	newer recording would be, keeps these records in the list as lights */
 	XGPU_LT_LIGHT_STILL_SET,
 };
-/* the most lights the BSP's still set has */
-#define XGPU_STREAM_LT_STILL_MAXIMUM 512
+/* a still set's size past which a share's head is not believed (a
+sanity bound on a damaged stream, not a cap: the set is every still light
+the BSP has, its storage grown to it) */
+#define XGPU_STREAM_LT_STILL_MAXIMUM (1 << 20)
 /* an XGPU_LT_LIGHT_OBJECT_EMITTER record's flags: an additive part drawn
 from both sides, which glows toward both */
 #define XGPU_LT_LAMP_TWO_SIDED 1u
@@ -1940,6 +1944,9 @@ enum
 	XGPU_LT_LIGHT_SOURCE_EMITTER = 8,
 	XGPU_LT_LIGHT_SOURCE_FIXTURE = 9,
 	XGPU_LT_LIGHT_SOURCE_STILL_SET = 10,
+	/* an effect's or a contrail's glow (lt_lights.h has its members): a
+	changing light of the list alone, no dynamic light's row of the game's */
+	XGPU_LT_LIGHT_SOURCE_EFFECT = 11,
 };
 /* a record's gel_slot from here on: its gel's cube map, the ray-traced
 scene's texture slot gel_slot - XGPU_LT_GEL_TEXTURE (xgpu_world_rt_texture's),
@@ -1994,8 +2001,9 @@ struct xgpu_stream_fog
 };
 
 /* LT_INPUTS: bytes of the inputs (lt_lights_inputs.h's struct lt_inputs,
-its lights and lamps) at inputs, for window's list of frame */
-#define XGPU_STREAM_LT_INPUTS_MOST (4u << 20)
+its lights and lamps) at inputs, for window's list of frame (as many lights
+as the frame has: the most a stream's sanity, far past any frame's) */
+#define XGPU_STREAM_LT_INPUTS_MOST (64u << 20)
 struct xgpu_stream_lt_inputs
 {
 	uint32_t header;
@@ -2611,12 +2619,18 @@ glow out, as the object lamps did */
 #define XGPU_WORLD_AO_INSTANCE_OWN_LIGHT (1u << 31)
 /* (pad, a STRUCTURE or a rigid OBJECT instance, with the ray-traced
 lighting) ray-traced glass: a breakable pane of the structure while it
-stands, or a fragment it broke into (port/linux/game/world_rt.c's panes and
-fragments). Its instance takes mask bit 16 too (the shadowless objects'
+stands, or a shard it broke into (port/linux/game/world_rt.c's panes and
+shards). Its instance takes mask bit 16 too (the shadowless objects'
 bit, which nothing sends any more: xgpu_vulkan_rt.c's rt_instance_of), so
 that lt2's traced glass (lt/lt2_glass.comp) meets it alone; every other ray
-meets it by its kind, as before. The game draws no raster glass for it */
+meets it by its kind, as before. The game draws no raster glass for it.
+Read on those kinds alone: a GLOW instance's same bit is _STILL_GLOW */
 #define XGPU_WORLD_AO_INSTANCE_GLASS (1u << 30)
+/* (a GLOW instance's pad) the structure's own additive surfaces (b40's
+energy column), still, at the identity, owner 0: lt2's bake lights them
+(xgpu_vulkan_lt2_bake.c's lt2_bake_glows), so the objects' glow lights
+(xgpu_vulkan_rt_glowing) leave them out */
+#define XGPU_WORLD_AO_INSTANCE_STILL_GLOW (1u << 30)
 struct xgpu_world_ao_instance
 {
 	float transform[3][4];

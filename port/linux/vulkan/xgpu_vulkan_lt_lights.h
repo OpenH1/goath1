@@ -42,8 +42,10 @@ the lists last carried whole: each triangle its corners (wound to glow
 toward their normal), its group's radiance (linear) and its group; count of
 them, groups of groups, whether the set is solved from the lightmap (the
 level lit live), and its number (a new one each time a set is whole); NULL
-(0s) none */
-#define XGPU_VULKAN_LT_EMITTERS_MAXIMUM 8192
+(0s) none. The set is every triangle the BSP has (the room grown to it):
+XGPU_VULKAN_LT_EMITTERS_MAXIMUM is a sanity bound on a damaged stream's
+count, not a cap */
+#define XGPU_VULKAN_LT_EMITTERS_MAXIMUM (1 << 22)
 struct xgpu_vulkan_lt_emitter
 {
 	float corners[9], radiance[3];
@@ -57,8 +59,8 @@ this frame's place): each its corners (wound to glow toward their normal),
 radiance (linear), its object's ray-traced owner and whether it glows
 toward both sides (an additive part drawn from both), and its id (its index
 among every lamp in the world, lt_lights_build.c's); count of them. lt2's
-objects' glows (xgpu_vulkan_lt2_lights.c) */
-#define XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM 512
+objects' glows (xgpu_vulkan_lt2_lights.c). Every lamp the list sent, the
+room grown to it */
 struct xgpu_vulkan_lt_object_lamp
 {
 	float corners[9], radiance[3];

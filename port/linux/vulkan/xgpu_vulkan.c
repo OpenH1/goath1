@@ -5849,6 +5849,17 @@ void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image)
 			vk.light_shadows = NULL;
 		xgpu_vulkan_world_ao_touch();
 	}
+	/* (and lt2's readers' images: the pre-pass's guides, let go of on a
+	new level's lights before lt2 drew again, were named by the next frame's
+	first draws' set, a freed image's view in vkUpdateDescriptorSets) */
+	for (index = 0; index < XGPU_VULKAN_LT2_READS; index++)
+	{
+		if (vk.lt2_read[index] == image)
+		{
+			vk.lt2_read[index] = NULL;
+			xgpu_vulkan_world_ao_touch();
+		}
+	}
 	/* (with discards: the submission's passes keep their views, which are
 	freed after it, and store what they drew as before) */
 	for (index = 0; index < vk.segment_count; index++)
