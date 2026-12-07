@@ -84,3 +84,19 @@ reason = "the ship's opening drawn as a glow (a50 BSP 0, d20 BSP 1): haze in an 
 emission_scale = 0.0
 reason = "d20's coolant sheen: a see-through effect, not a light"
 
+
+["levels/c10/shaders/c10light 25paleblue"]
+emission_scale = 0.3
+reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
+
+["levels/c10/shaders/c10light 50paleblue"]
+emission_scale = 0.3
+reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
+
+["levels/c10/shaders/c10light 100paleblue"]
+emission_scale = 0.3
+reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
+
+["levels/c10/shaders/c10light 150paleblue"]
+emission_scale = 0.3
+reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
