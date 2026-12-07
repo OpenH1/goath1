@@ -2597,6 +2597,10 @@ static void lt_grid_declare(struct module *m, struct pixel_state *state);
 static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, unsigned int normal, unsigned int *live,
 	unsigned int *fog);
 static unsigned int lt_light_combiners(struct module *m, struct pixel_state *state, BOOL affine);
+static unsigned int lt_sheet_light(struct module *m, struct pixel_state *state, unsigned int colour);
+static void lt_glass_declare(struct module *m, struct pixel_state *state);
+static void lt_sheet_rays(struct module *m, struct pixel_state *state, unsigned int *normal, unsigned int *cosine,
+	unsigned int *mirror);
 static int lt_grid_view(void);
 static unsigned int lt_grid_view_colour(struct module *m, unsigned int light, unsigned int live);
 static unsigned int lt_forward_light(struct module *m, struct pixel_state *state, unsigned int p, unsigned int n,
@@ -6720,6 +6724,7 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	lt_light_combiners: 1 affine in it, -1 not, 0 none; the lightmap's stage,
 	never sampled, or -1) */
 	int lt_light = 0, lt_light_stage = -1;
+	BOOL lt_sheet = FALSE;
 	const char *lt_light_why = NULL;
 	int stage;
 
@@ -6739,6 +6744,16 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	{
 		lt_light = xgpu_spirv_pixel_light(program, &lt_light_stage, &lt_light_why);
 		lt_light_stage = -1;
+	}
+	/* (a sheet that reflects light with none of its own: its whole colour lit,
+	lt_sheet_light) */
+	else if (lt_shader_on && program->dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID && options->lt_lit_sheet &&
+		!world_inputs && !occluder && !lt_forward && !self_illuminated)
+	{
+		lt_sheet = TRUE;
+		/* (its point, for the face it shows: lt_sheet_light) */
+		if (options->world_position_input || options->world_position_projected)
+			world_position = TRUE;
 	}
 
 	memset(&state, 0, sizeof(state));
@@ -6814,7 +6829,7 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		lt_grid_declare(&m, &state);
 	}
 	/* (a transparent the light grid lights: lt_light_combiners) */
-	else if (lt_light)
+	else if (lt_light || lt_sheet)
 		lt_grid_declare(&m, &state);
 	/* (the volumetric fog in its fog register's place: lt_fog_register) */
 	if (lt_shader_on && options->lt_fog && program->fog)
@@ -7154,6 +7169,8 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	}
 	if (lt_light)
 		result = lt_light_combiners(&m, &state, lt_light > 0);
+	else if (lt_sheet && !options->glass_layer)
+		result = lt_sheet_light(&m, &state, combiners(&m, &state));
 	else
 		result = combiners(&m, &state);
 	/* (... and the light its self-illumination adds past white, toward its
@@ -7418,7 +7435,16 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		store(&m, color_out, op(&m, OP_COMPOSITE_CONSTRUCT, m.t_uv4, 4, (unsigned int[]){ constant_uint(&m, 0),
 			constant_uint(&m, 0), constant_uint(&m, 0), constant_uint(&m, 0) }));
 	else if (options->glass_layer)
+	{
+		/* (a lit sheet's layer: its own mirror ray, lt_sheet_rays) */
+		if (lt_sheet && state.in_world_position)
+		{
+			unsigned int n, c;
+
+			lt_sheet_rays(&m, &state, &n, &c, &state.glass_ray);
+		}
 		store(&m, color_out, glass_layer_words(&m, &state));
+	}
 	else if (options->decal_gbuffer)
 		decal_outputs(&m, options->decal_gbuffer, finite4(&m, result), color_out, decal_out);
 	else
@@ -10979,8 +11005,8 @@ static int lt_grid_view(void)
 static unsigned int lt_grid_view_slice;
 
 /* HALO_LT_GRID_VIEW=2 (checking): the transparents lit by the grid in their
-light input's place (lt_light_combiners) magenta, at their own alpha: where
-they are on screen */
+light input's place (lt_light_combiners) magenta, the lit sheets
+(lt_sheet_light) cyan, at their own alpha: where they are on screen */
 static int lt_light_view(void)
 {
 	static int on = -1;
@@ -11253,6 +11279,108 @@ static unsigned int lt_light_combiners(struct module *m, struct pixel_state *sta
 		constant_splat(m, 3, 2.2f)), fmax_scalar(m, 3, light, 0.0f))), constant_splat(m, 3, 1.0f / 2.2f));
 	classic = colour ? xyz(m, f1) : fadd(m, 3, xyz(m, f0), fmul(m, 3, reflectance, xyz(m, v0)));
 	return vec4_of(m, select_n(m, 3, live, lit, classic), extract(m, f1, 3));
+}
+
+/* a sheet that reflects the light falling on it with no lighting of its own
+(xgpu_spirv_options' lt_lit_sheet: an alpha-blended chicago or generic
+shader's foam, spray, waterfall, river top). Its program's colour f is not
+an albedo: Halo draws it unlit, so its artist painted it as it should look
+in the light of its place (a30's falls about 0.17 linear, a white water's
+albedo of about 0.75 under the gorge's lightmap light of about 0.23, four
+times the rock's look beside it), and lit as an albedo it fell to the rock's
+brightness. So its colour stays its place's, and the ray-traced light gives
+it what Halo's could not:
+- its shading by the light's direction at its place: the grid's light on
+  the face the eye sees over the light there from every way, D = E(n) / e0
+  (lt_grid_light's own factor, 1 + e1 . n / lum(e0), 0 to about 4): the
+  face toward the open air or the sun brighter, a fall turning from it
+  darker, a lamp or a flashlight on it lighting it. n is the sheet's
+  plane's normal from its point's change across the pixels, d(p)/dy x
+  d(p)/dx: toward the eye whatever the triangle's winding, the window's y
+  running down;
+- the light its surface mirrors: water's Fresnel (Schlick, 0.02 head on) at
+  the eye's angle times the traced light along its mirror ray (lt2's water
+  kernel's ray a block of the lighting's resolution, from the sheet's own
+  layer: xgpu_vulkan_stream.c's glass_trace; the image lt_glass), the grid's
+  light about the mirror direction where no ray was traced; taken from the
+  body's light. Next to nothing on a fall seen head on; the sky, the walls
+  and the lights on a river or a pool seen low across it.
+The eye is the window's (the uniforms' effect_eye[0], refraction_uniforms),
+the point the one the vertex shader hands on; with none, Halo's colour; where
+the grid is not made yet, Halo's colour. Its alpha is the program's. As GLSL:
+
+n = cross(dFdy(p), dFdx(p)) / |...|;  v = normalize(eye - p);  c = clamp(dot(n, v), 0, 1);
+D = lum(grid(n)) / lum(grid());  F = 0.02 + 0.98 (1 - c)^5;  r = 2 c n - v;
+s = texelFetch(lt_glass, pixel);  L = s.a > 0.5 ? s.rgb : grid(r);
+rgb = live ? pow((1 - F) pow(max(f.rgb, 0), 2.2) D + F max(L, 0), 1 / 2.2) : f.rgb */
+#define LT_SHEET_F0 0.02f
+static const float lt_sheet_luminance[3] = { 0.2126f, 0.7152f, 0.0722f };
+
+/* the sheet's normal toward the eye, its view vector and its mirror ray
+(lt_sheet_light; its layer's variant's ray, glass_layer_words) */
+static void lt_sheet_rays(struct module *m, struct pixel_state *state, unsigned int *normal, unsigned int *cosine,
+	unsigned int *mirror)
+{
+	unsigned int p = pixel_input(m, state, state->in_world_position, m->t_v3), v, n;
+
+	n = ext2(m, GLSL_CROSS, m->t_v3, op1(m, OP_DPDY, m->t_v3, p), op1(m, OP_DPDX, m->t_v3, p));
+	n = fscale(m, 3, n, ext1(m, GLSL_INVERSE_SQRT, m->t_float, fmax_scalar(m, 1, fdot(m, n, n), 1.0e-24f)));
+	v = fsub(m, 3, xyz(m, uniform(m, U_EFFECT_EYE, 0)), p);
+	v = fscale(m, 3, v, ext1(m, GLSL_INVERSE_SQRT, m->t_float, fmax_scalar(m, 1, fdot(m, v, v), 1.0e-24f)));
+	*normal = n;
+	*cosine = ext3(m, GLSL_F_CLAMP, m->t_float, fdot(m, n, v), constant_float(m, 0.0f), constant_float(m, 1.0f));
+	*mirror = fsub(m, 3, fscale(m, 3, n, fmul(m, 1, *cosine, constant_float(m, 2.0f))), v);
+}
+
+static unsigned int lt_sheet_light(struct module *m, struct pixel_state *state, unsigned int colour)
+{
+	unsigned int live, unused, lit, normal, c, r, k, fresnel, light, mean, shading, traced, sampled, image, size, pixel,
+		at, operands[4], s, mirrored;
+
+	if (!state->in_world_position)
+		return colour;
+	lt_sheet_rays(m, state, &normal, &c, &r);
+	light = lt_grid_light(m, state, normal, &live, NULL);
+	if (lt_grid_view())
+		return vec4_of(m, lt_grid_view_colour(m, light, live), extract(m, colour, 3));
+	if (lt_light_view())
+		return vec4_of(m, constant_vector(m, 3, (const float[]){ 0.0f, 1.0f, 1.0f }), extract(m, colour, 3));
+	mean = lt_grid_light(m, state, 0, &unused, NULL);
+	shading = fdiv(m, 1, fdot(m, light, constant_vector(m, 3, lt_sheet_luminance)),
+		fmax_scalar(m, 1, fdot(m, mean, constant_vector(m, 3, lt_sheet_luminance)), 1.0e-6f));
+	k = fsub(m, 1, constant_float(m, 1.0f), c);
+	k = fmul(m, 1, fmul(m, 1, k, k), fmul(m, 1, fmul(m, 1, k, k), k));
+	fresnel = fadd(m, 1, constant_float(m, LT_SHEET_F0), fmul(m, 1, constant_float(m, 1.0f - LT_SHEET_F0), k));
+	/* (the traced mirror ray's light at the pixel, the grid's where none) */
+	mirrored = fmax_scalar(m, 3, lt_grid_light(m, state, r, &unused, NULL), 0.0f);
+	if (!state->lt_glass)
+		lt_glass_declare(m, state);
+	sampled = load(m, type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE), state->lt_glass);
+	image = op(m, OP_IMAGE, type_sampled_image(m, DIM_2D, FALSE, FALSE, FALSE), 1, &sampled);
+	size = image_size(m, image, m->t_iv2);
+	pixel = op1(m, OP_CONVERT_F_TO_S, m->t_iv2, xy(m, load(m, m->t_v4, state->frag_coord)));
+	at = ext3(m, GLSL_S_CLAMP, m->t_iv2, pixel, op(m, OP_COMPOSITE_CONSTRUCT, m->t_iv2, 2,
+		(unsigned int[]){ constant_int(m, 0), constant_int(m, 0) }), ext2(m, GLSL_S_MAX, m->t_iv2,
+		op2(m, OP_I_SUB, m->t_iv2, size, op(m, OP_COMPOSITE_CONSTRUCT, m->t_iv2, 2,
+		(unsigned int[]){ constant_int(m, 1), constant_int(m, 1) })), op(m, OP_COMPOSITE_CONSTRUCT, m->t_iv2, 2,
+		(unsigned int[]){ constant_int(m, 0), constant_int(m, 0) })));
+	operands[0] = image;
+	operands[1] = at;
+	operands[2] = IMAGE_OPERANDS_LOD;
+	operands[3] = constant_int(m, 0);
+	s = op(m, OP_IMAGE_FETCH, m->t_v4, 4, operands);
+	traced = select_n(m, 3, compare(m, OP_F_ORD_GREATER_THAN, extract(m, s, 3), constant_float(m, 0.5f)),
+		fmax_scalar(m, 3, xyz(m, s), 0.0f), mirrored);
+	/* (HALO_LT_GRID_VIEW=3, checking: the sheet's mirror ray's light alone, red where none was traced) */
+	if (getenv("HALO_LT_GRID_VIEW") && atoi(getenv("HALO_LT_GRID_VIEW")) == 3)
+		return vec4_of(m, select_n(m, 3, compare(m, OP_F_ORD_GREATER_THAN, extract(m, s, 3), constant_float(m, 0.5f)),
+			ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, s), 0.0f), constant_splat(m, 3, 1.0f / 2.2f)),
+			constant_vector(m, 3, (const float[]){ 1.0f, 0.0f, 0.0f })), constant_float(m, 1.0f));
+	lit = fscale(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, colour), 0.0f), constant_splat(m, 3, 2.2f)),
+		fmax_scalar(m, 1, shading, 0.0f));
+	lit = ext3(m, GLSL_F_MIX, m->t_v3, lit, traced, splat(m, 3, fresnel));
+	lit = ext2(m, GLSL_POW, m->t_v3, lit, constant_splat(m, 3, 1.0f / 2.2f));
+	return vec4_of(m, select_n(m, 3, live, lit, xyz(m, colour)), extract(m, colour, 3));
 }
 
 /* whether a reflection's texel is HALO_LT_E1's pass's: the structure's

@@ -171,6 +171,13 @@ MOMENTS = {
          (30, cam(-70.0, 20.0, 3.4, 25, -9, 12))],
         "",
         "b30's beach in the sun: the Pelicans landing, a Warthog, an Elite, their shadows on the sand; a slow camera move"),
+    # (b30's shoreline from the beach, its waves sheet (an alpha-blended chicago shader, foam that scrolls) in the sun:
+    # the lit sheets' moment, beside a30's waterfall)
+    "b30_waves": (
+        "levels\\b30\\b30", 30, 34,
+        [(26, "ai_erase_all"), (29, cam(-73.0, 16.0, 4.0, 110, -15))],
+        "",
+        "b30's shoreline foam in the sun, a held camera"),
     "b30_ring": (
         "levels\\b30\\b30", 30, 33,
         [(26, "ai_erase_all"), (29, cam(-73.0, 16.0, 3.4, 50, 22)), (30, cam(-73.0, 16.0, 3.4, 50, 22))],

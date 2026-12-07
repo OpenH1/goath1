@@ -330,6 +330,10 @@ struct xgpu_spirv_options
 	(XGPU_DYNAMIC_LIGHTS_GRID_LIT): v0's rgb its own colour, which the light
 	grid's light multiplies as the classic light did */
 	BOOL lt_lit_colour;
+	/* ... or a sheet the game's choice says reflects light (an alpha blend,
+	XGPU_DYNAMIC_LIGHTS_GRID) whose vertex program lights nothing: its whole
+	colour, Halo's under the white light it assumed, is lit by the grid's */
+	BOOL lt_lit_sheet;
 	/* the ray-traced lighting's volumetric fog (port/linux/vulkan/lt/fog.glsl):
 	the draw's fog register is the light grid's medium (xgpu_spirv.c's
 	lt_fog_register), the grid's sets bound (the occlusion's) */
