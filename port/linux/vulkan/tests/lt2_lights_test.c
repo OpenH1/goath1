@@ -3,7 +3,8 @@ LT2_LIGHTS_TEST.C
 
 lt2, lane D's core (xgpu_vulkan_lt2_lights_grid.c) without Vulkan or a GPU
 (tools/test_lt2_lights.py): the lights classified (suns, still, changing),
-the grid's lists against a brute-force reach, the cap, the incremental rule
+the grid's lists against a brute-force reach, no cap (every light listed,
+strongest first; more lights than the first slots and lists hold), the incremental rule
 (a moved light's cells made again, the rest kept, the uploads of what
 changed), the window's move, the still set's changes for the bake, a map's
 forgetting.
@@ -30,8 +31,10 @@ static int failures;
 	} while (0)
 
 static struct lt2_lights lights;
-static struct xgpu_stream_lt_light list[96];
-static uint32_t bits[96];
+#define TEST_MANY 1200
+static struct xgpu_stream_lt_light list[TEST_MANY + 8];
+static uint32_t bits[TEST_MANY + 8];
+#define LISTED_MOST 2048
 static float position[128][4], color[128][4], cone[128][4];
 
 static int found(void *context, uint32_t texture)
@@ -137,17 +140,18 @@ static int contains(const int *slots, int count, int slot)
 }
 
 /* every point of a lattice about the camera: each light that reaches it is in
-its cell's list (the list's cap not reached) */
+its cell's list */
 static void check_reach(const char *what)
 {
 	float p[3];
-	int listed[LT2_CELL_CAP], reach[LT2_LIGHTS_MOST], missing = 0;
+	static int listed[LISTED_MOST], reach[LISTED_MOST];
+	int missing = 0;
 
 	for (p[0] = -40.0f; p[0] <= 40.0f; p[0] += 1.37f)
 		for (p[1] = -40.0f; p[1] <= 40.0f; p[1] += 1.37f)
 			for (p[2] = -12.0f; p[2] <= 12.0f; p[2] += 1.37f)
 			{
-				int count = lt2_lights_at(&lights, p, listed), k, wanted = brute(p, reach);
+				int count = lt2_lights_at(&lights, p, listed, LISTED_MOST), k, wanted = brute(p, reach);
 
 				for (k = 0; k < wanted; k++)
 					missing += !contains(listed, count, reach[k]);
@@ -161,7 +165,8 @@ int main(void)
 {
 	struct lt2_lights_input input;
 	struct lt2_lights_region regions[LT2_REGIONS_MOST];
-	int slots[LT2_CELL_CAP], count, k, index;
+	static int slots[LISTED_MOST];
+	int count, k, index;
 	float p[3];
 
 	lt2_lights_reset(&lights);
@@ -200,21 +205,21 @@ int main(void)
 	p[0] = 1.0f;
 	p[1] = 2.0f;
 	p[2] = 0.5f;
-	count = lt2_lights_at(&lights, p, slots);
+	count = lt2_lights_at(&lights, p, slots, LISTED_MOST);
 	CHECK(count >= 1 && contains(slots, count, 0));
 	p[0] = 10.0f;
 	p[1] = 10.0f;
 	p[2] = 0.0f;
-	count = lt2_lights_at(&lights, p, slots);
+	count = lt2_lights_at(&lights, p, slots, LISTED_MOST);
 	CHECK(!contains(slots, count, 2) && count <= 2);
 	/* the spot points down (-z): a cell far above its apex is outside its cone */
 	p[0] = -5.0f;
 	p[1] = 0.0f;
 	p[2] = 9.5f;
-	count = lt2_lights_at(&lights, p, slots);
+	count = lt2_lights_at(&lights, p, slots, LISTED_MOST);
 	CHECK(!contains(slots, count, 1));
 	p[2] = -4.0f;
-	count = lt2_lights_at(&lights, p, slots);
+	count = lt2_lights_at(&lights, p, slots, LISTED_MOST);
 	CHECK(contains(slots, count, 1));
 	check_reach("first frame");
 	/* the first upload: the whole grid */
@@ -244,7 +249,7 @@ int main(void)
 	p[0] = -3.0f;
 	p[1] = 2.0f;
 	p[2] = 0.5f;
-	count = lt2_lights_at(&lights, p, slots);
+	count = lt2_lights_at(&lights, p, slots, LISTED_MOST);
 	CHECK(!contains(slots, count, 0));
 	check_reach("a light moved");
 
@@ -260,11 +265,11 @@ int main(void)
 	p[0] = 10.0f;
 	p[1] = 10.0f;
 	p[2] = 0.0f;
-	count = lt2_lights_at(&lights, p, slots);
+	count = lt2_lights_at(&lights, p, slots, LISTED_MOST);
 	CHECK(count >= 1);
 	check_reach("a light demoted");
 
-	/* many lights in one place: the cap, strongest first */
+	/* many lights in one place: every one listed, strongest first */
 	for (index = 0; index < 70; index++)
 	{
 		record(5 + index, XGPU_LT_LIGHT_POINT, 20.0f + 0.01f * (float)index, -20.0f, 0.0f, 3.0f);
@@ -274,12 +279,12 @@ int main(void)
 	}
 	input_make(&input, 75, 73, 5);
 	lt2_lights_frame(&lights, &input);
-	CHECK(lights.cells_over > 0 && lights.longest == LT2_CELL_CAP);
+	CHECK(lights.longest == 70);
 	p[0] = 20.0f;
 	p[1] = -20.0f;
 	p[2] = 0.0f;
-	count = lt2_lights_at(&lights, p, slots);
-	CHECK(count == LT2_CELL_CAP);
+	count = lt2_lights_at(&lights, p, slots, LISTED_MOST);
+	CHECK(count == 70);
 	for (k = 1; k < count; k++)
 	{
 		const float *a = lights.rows[LT2_LIGHT_ROW_CHANGING + slots[k - 1]][1];
@@ -292,7 +297,7 @@ int main(void)
 	input_make(&input, 5, 3, 6);
 	lt2_lights_frame(&lights, &input);
 	CHECK(lights.changing == 3);
-	count = lt2_lights_at(&lights, p, slots);
+	count = lt2_lights_at(&lights, p, slots, LISTED_MOST);
 	CHECK(count == 0);
 	check_reach("lights gone");
 
@@ -307,12 +312,12 @@ int main(void)
 	p[0] = 601.0f;
 	p[1] = 0.0f;
 	p[2] = 0.0f;
-	count = lt2_lights_at(&lights, p, slots);
+	count = lt2_lights_at(&lights, p, slots, LISTED_MOST);
 	CHECK(count == 1);
 	p[0] = 1.0f;
 	p[1] = 2.0f;
 	p[2] = 0.5f;
-	CHECK(lt2_lights_at(&lights, p, slots) == 0);
+	CHECK(lt2_lights_at(&lights, p, slots, LISTED_MOST) == 0);
 
 	/* back: the old lights' cells made again */
 	input_make(&input, 6, 4, 8);
@@ -377,7 +382,7 @@ int main(void)
 	p[0] = 1.0f;
 	p[1] = 0.0f;
 	p[2] = -0.5f;
-	CHECK(lt2_lights_at(&lights, p, slots) == 1);
+	CHECK(lt2_lights_at(&lights, p, slots, LISTED_MOST) == 1);
 
 	/* the objects' glows: two triangles of one object (a needler's crystals) one
 	point light at their middle, its power L A / (4 pi) each, its owner the
@@ -692,6 +697,63 @@ int main(void)
 		for (k = 0; k < (int)lights.changing; k++)
 			cube |= lights.rows[LT2_LIGHT_ROW_CHANGING + k][3][1] > 0.0f;
 		CHECK(cube);
+	}
+
+	/* far more lights than the first slots (LT2_LIGHTS_FIRST) and the first
+	lists' buffer hold, all in reach of one place: every one has a slot and
+	is listed there, strongest first; the buffer grew; then all gone, their
+	rooms let go of and reused */
+	{
+		struct lt2_lights_input input;
+		struct lt2_lights_words runs[64];
+		uint32_t top;
+		int k, sorted = 1;
+
+		lt2_lights_reset(&lights);
+		for (index = 0; index < TEST_MANY; index++)
+		{
+			struct xgpu_stream_lt_light *many = record(index, XGPU_LT_LIGHT_POINT, 0.003f * (float)index, 1.0f,
+				0.5f, 12.0f);
+
+			many->id[0] = 50000u + (uint32_t)index;
+			many->id[1] = (uint32_t)XGPU_LT_LIGHT_SOURCE_EFFECT << 24;
+			many->power[0] = many->power[1] = many->power[2] = 1.0f + (float)(index % 37);
+			bits[index] = SCENE_LIGHT_NEW;
+		}
+		input_make(&input, TEST_MANY, 0, 50);
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.changing == TEST_MANY && lights.top == TEST_MANY);
+		CHECK(lights.slot_capacity >= TEST_MANY && lights.rows_capacity >= LT2_LIGHT_ROW_CHANGING + TEST_MANY);
+		CHECK(lights.longest == TEST_MANY && lights.peak_longest == TEST_MANY);
+		CHECK(lights.lists_grown && lights.lists_capacity > LT2_LISTS_FIRST);
+		p[0] = 1.0f;
+		p[1] = 1.0f;
+		p[2] = 0.5f;
+		count = lt2_lights_at(&lights, p, slots, LISTED_MOST);
+		CHECK(count == TEST_MANY);
+		for (k = 1; k < count && k < LISTED_MOST; k++)
+			sorted &= lights.rows[LT2_LIGHT_ROW_CHANGING + slots[k - 1]][1][0] >=
+				lights.rows[LT2_LIGHT_ROW_CHANGING + slots[k]][1][0];
+		CHECK(sorted);
+		check_reach("many lights");
+		count = lt2_lights_list_regions(&lights, runs, 64);
+		CHECK(count >= 1 && runs[count - 1].first + runs[count - 1].count <= lights.lists_top);
+		lights.lists_grown = 0;
+		top = lights.lists_top;
+		/* (the same again: nothing written) */
+		for (index = 0; index < TEST_MANY; index++)
+			bits[index] = 0;
+		input_make(&input, TEST_MANY, 0, 51);
+		lt2_lights_frame(&lights, &input);
+		CHECK(lt2_lights_list_regions(&lights, runs, 64) == 0);
+		/* (all gone, then back: the rooms reused, the buffer no larger) */
+		input_make(&input, 0, 0, 52);
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.changing == 0 && lights.lists_used == 0);
+		input_make(&input, TEST_MANY, 0, 53);
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.changing == TEST_MANY && lights.lists_top == top && !lights.lists_grown);
+		lt2_lights_free(&lights);
 	}
 
 	if (failures)
