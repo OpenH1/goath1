@@ -116,9 +116,6 @@ the integrands are smooth on each piece, so this is exact to the float */
 /* (halo_dynamic_lights.h's HALO_DYNAMIC_LIGHTS_FLASHLIGHTS: the backend's
 flashlight table's slots) */
 #define LT_FLASHLIGHT_SLOTS 4
-/* the object lamps a view's pass takes (xgpu_vulkan_lt_lights.h's
-XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM) */
-#define LT_OBJECT_LAMPS_SENT 512
 
 /* ---------- the game's math, as real_math.h has it */
 
@@ -181,14 +178,14 @@ static void lt_left(struct xgpu_stream_lt_light *out)
 }
 
 /* the suns after count records; the count of all */
-static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *lights, int count)
+static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *lights, int count, int maximum)
 {
 	int live = in->live, index;
 	short sky_index = (short)in->sky_index;
 
 	if (!in->has_sky)
 		return count;
-	for (index = 0; index < in->sky_light_count && count < XGPU_STREAM_LT_LIGHTS_MAXIMUM; index++)
+	for (index = 0; index < in->sky_light_count && count < maximum; index++)
 	{
 		struct lt_input_sky_light const *light = &in->sky_lights[index];
 		struct xgpu_stream_lt_light *out = &lights[count];
@@ -228,7 +225,7 @@ static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *ligh
 	radiance over the whole sphere (the lightmap tool's uniform sky; below
 	the horizon the ground stands in front of it), forward up, its angular
 	diameter the whole turn) */
-	if (live && count < XGPU_STREAM_LT_LIGHTS_MAXIMUM)
+	if (live && count < maximum)
 	{
 		struct xgpu_stream_lt_light *out = &lights[count];
 		float const *color = in->ambient_color;
@@ -432,13 +429,13 @@ static long lt_copy_parent(struct lt_input_light const *lights, long game_count,
 
 /* the lights' records and the suns', every float finite: the count */
 int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const *lights,
-	struct xgpu_stream_lt_light *records)
+	struct xgpu_stream_lt_light *records, int maximum)
 {
 	long index, game_count = in->game_count, count = in->light_count;
 	int written = 0, flashlights = 0;
 	float reach_energy = lt_reach_energy(in) / lt_window_energy();
 
-	for (index = 0; index < count && written < XGPU_STREAM_LT_LIGHTS_MAXIMUM; index++)
+	for (index = 0; index < count && written < maximum; index++)
 	{
 		struct lt_input_light const *light = &lights[index];
 		struct xgpu_stream_lt_light *out = &records[written];
@@ -615,10 +612,10 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 			out->flags |= XGPU_LT_LIGHT_REAL_SKY;
 		written++;
 	}
-	written = lt_suns(in, records, written);
+	written = lt_suns(in, records, written, maximum);
 	/* (the BSP's default lighting, as the tag stores it: lt_lights.h's
 	XGPU_LT_LIGHT_DEFAULT_LIGHTING) */
-	if (in->has_default && written < XGPU_STREAM_LT_LIGHTS_MAXIMUM)
+	if (in->has_default && written < maximum)
 	{
 		struct xgpu_stream_lt_light *out = &records[written];
 
@@ -775,14 +772,14 @@ __attribute__((visibility("default"))) int lt_lights_unit_build(void const *reco
 
 	if (bytes < sizeof(*in) || in->version != LT_INPUTS_VERSION || in->bytes != bytes || in->light_count < 0 ||
 		in->lamp_count < 0 || in->sky_light_count < 0 || in->sky_light_count > LT_INPUTS_SKY_LIGHTS ||
-		maximum < XGPU_STREAM_LT_LIGHTS_MAXIMUM ||
 		sizeof(*in) + (unsigned long)in->light_count * sizeof(*lights) + (unsigned long)in->lamp_count * sizeof(*lamps) !=
-			bytes)
+			bytes ||
+		maximum < LT_LIGHTS_BUILD_MOST(in) + recorded_count)
 		return -1;
 	lights = (struct lt_input_light const *)(in + 1);
 	lamps = (struct lt_input_lamp const *)(lights + in->light_count);
-	count = lt_lights_build_list(in, lights, out);
-	for (index = 0; index < recorded_count && count < XGPU_STREAM_LT_LIGHTS_MAXIMUM; index++)
+	count = lt_lights_build_list(in, lights, out, maximum);
+	for (index = 0; index < recorded_count && count < maximum; index++)
 	{
 		/* (and the effects' and contrails' glows, lt_lights.c's, of no input) */
 		if (recorded[index].kind == XGPU_LT_LIGHT_EMITTER || recorded[index].kind == XGPU_LT_LIGHT_STILL_SET ||
@@ -790,6 +787,6 @@ __attribute__((visibility("default"))) int lt_lights_unit_build(void const *reco
 			(recorded[index].id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_EFFECT)
 			out[count++] = recorded[index];
 	}
-	return lt_lights_build_lamps(in, lamps, out, count, XGPU_STREAM_LT_LIGHTS_MAXIMUM);
+	return lt_lights_build_lamps(in, lamps, out, count, maximum);
 }
 #endif
