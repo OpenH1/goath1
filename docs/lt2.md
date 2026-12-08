@@ -22,6 +22,11 @@ HALO_RAY_TRACED_LIGHTING=1 HALO_PT=1 build/linux_x86_64/halo
 
 `lt2_pt.comp` starts at the rasterized surface, evaluates diffuse and rough GGX reflection, samples registered
 sources with visibility rays, and follows a diffuse or specular continuation through the posed ray-tracing scene.
+For the static sources, eight candidates share one visibility ray. Selection accounts for the receiving
+surface's diffuse and glossy response to each candidate. At a reflecting model, the original game looks up a
+direction in an artist-blurred cube map. PT measures the angular blur of that cube and uses it for the model's
+GGX roughness at camera and bounce hits. An explicit roughness override takes precedence.
+
 The diffuse lighting per unit albedo and the already-weighted specular radiance occupy separate halves of the light
 image. The final material pass applies albedo, adds specular radiance and surface emission, and applies the game's
 fog and display mapping. Opaque lighting uses fixed exposure in this mode. The painted sky, forward effects, glass
@@ -38,15 +43,19 @@ alongside the tag values.
 
 | Launch option | Effect |
 | --- | --- |
-| `HALO_PT_SPP` | Independent paths per lighting pixel and frame, 1 through 16, default 1. |
+| `HALO_PT_SPP` | `auto` or unset assigns one path to ordinary surfaces, three to reflective first-person surfaces, and two to other non-mirror surfaces with perceptual roughness below 0.5 and view-dependent Fresnel reflectance of at least 0.2 in any color channel. A number from 1 through 16 fixes the count for every lit pixel. Held reference mode defaults to one fixed path. |
 | `HALO_PT_BOUNCES` | Surface bounces after the primary hit, 1 through 8, default 1. |
 | `HALO_LT2_SCALE` | Existing lighting divisor, 1 through 4. The default selects a divisor from the input resolution. |
 | `HALO_PT_REFERENCE=1` | Runs the same estimator with playable filtering disabled. The replay can accumulate its output across held plays. |
 
 `lt2_pt_resolve.comp` reconstructs playable lighting before composition. It reprojects with the raster motion
 vectors (including skinned models), falls back to the previous camera for the BSP, and tests receiver, material,
-normal and depth before reusing history. Diffuse history reaches 12 frames. Gloss and first-person history reach
-four. Camera cuts, resolution changes and skipped frames begin fresh history.
+normal and depth before reusing history. The glossy filter gathers current samples over matching roughness
+and specular mask, including a second ring of neighbors on rough reflective surfaces. An isolated peak is
+limited using the next-brightest compatible tap when the neighborhood has enough samples. This filtering
+can dim a thin highlight. Glossy history is bounded by the inner neighborhood and lasts up to four frames.
+Diffuse history reaches twelve frames on world surfaces and four on the first-person model. Camera cuts,
+resolution changes and skipped frames begin fresh history.
 
 ### Compare a change
 
@@ -59,6 +68,17 @@ The following example draws 60 consecutive frames and holds one of them. Actual 
 python tools/pt_compare.py beach.hrpl --replay build/linux_x86_64/halo_replay \
     --start 300 --count 60 --frame 326 --plays 64 --out build/pt-beach
 ```
+
+To compare two revisions of the playable path tracer, supply the previous executable with
+`--previous-replay`. The tool uses one fixed path for the moving frames unless you pass `--spp auto`
+or another sample count. Request consecutive held poses to measure flicker. For example,
+`--frame 625 --frame 626 --region strip 393 301 446 388` measures a crop of the cyan reflection on the
+960×540 south-gate recording. Extend `--start` and `--count` to cover the requested frames.
+The manifest reports the mean absolute luminance error for each pose. For adjacent poses it also reports
+how much the change from one playable frame to the next differs from the change in the reference at those same
+pixels. Both measures use display-linear luminance and share the candidate's high-sample reference.
+For source diagnosis, `--bounces 1 --reference-bounces 4` also reveals energy that the playable path loses
+at its bounce limit. Use equal depths to isolate sampling and reconstruction error.
 
 The tool requires NumPy and Pillow. Its two PNG sequences use the same frame IDs. The held reference averages diffuse and
 specular separately in scene-linear RGB before composition (1,024 samples per pixel in this example). It keeps
@@ -84,7 +104,7 @@ frame generation.
 The formats and meanings are in `port/linux/vulkan/xgpu_vulkan_lt2.h`, which is the contract. The GPU side is
 `port/linux/vulkan/lt/lt2_common.glsl`.
 
-Rules every lane keeps:
+The shipping lt2 lanes follow these rules.
 
 - No ReSTIR, no radiance cache, no denoiser. Still light is baked, changing light is traced deterministically. DLSS
   Super Resolution alone must give a clean picture.

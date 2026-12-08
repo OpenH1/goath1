@@ -37,8 +37,31 @@ def reference_error(view):
     return {"mean_linear_luminance": mean, "tile_p90_relative_standard_error": float(np.percentile(errors, 90))}
 
 
+def luminance_residuals(pictures):
+    """Both playable images minus their common held reference, in display-linear luminance."""
+    code = np.arange(256, dtype=np.float32) / 255.0
+    lut = np.where(code <= 0.04045, code / 12.92, ((code + 0.055) / 1.055) ** 2.4)
+    weights = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    values = [lut[np.asarray(image)] @ weights for image in pictures]
+    return [y - values[2] for y in values[:2]]
 
-def compare_pose(paths, output, samples):
+
+def motion_error(current, previous, regions):
+    height, width = current.shape
+    result = {}
+    for name, (x0, y0, x1, y1) in {"full_frame": (0, 0, width, height), **regions}.items():
+        if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
+            raise ValueError(f"region {name} is outside the {width}x{height} frame")
+        delta = current[y0:y1, x0:x1]
+        stats = {"mean_absolute_error": float(np.abs(delta).mean(dtype=np.float64))}
+        if previous is not None:
+            change = delta - previous[y0:y1, x0:x1]
+            stats["frame_difference_mae"] = float(np.abs(change).mean(dtype=np.float64))
+        result[name] = stats
+    return result
+
+
+def compare_pose(paths, output, samples, baseline_label):
     """The full-frame display error and a labeled comparison of the three original PNGs."""
     pictures = []
     for path in paths:
@@ -52,12 +75,13 @@ def compare_pose(paths, output, samples):
     width = min(800, pictures[0].width)
     height = max(1, round(width * pictures[0].height / pictures[0].width))
     sheet = Image.new("RGB", (3 * width, height + 26))
-    labels = ["Shipping lt2", "Playable path tracing", f"Held reference ({samples} spp)"]
+    labels = [baseline_label, "Playable path tracing", f"Held reference ({samples} spp)"]
     for i, (picture, label) in enumerate(zip(pictures, labels)):
         sheet.paste(picture.resize((width, height), Image.Resampling.LANCZOS), (i * width, 26))
         ImageDraw.Draw(sheet).text((i * width + 8, 5), label, fill="white")
     sheet.save(output)
-    return error
+    return error, luminance_residuals(pictures)
+
 
 def run_mode(replay, recording, folder, settings, requests):
     folder.mkdir()
@@ -81,11 +105,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recording", type=Path)
     parser.add_argument("--replay", type=Path, required=True)
+    parser.add_argument("--previous-replay", type=Path, help="compare the previous playable PT build against this build")
+    parser.add_argument("--region", nargs=5, action="append", default=[],
+                        metavar=("NAME", "X0", "Y0", "X1", "Y1"), help="measure an output-pixel rectangle, end exclusive")
     parser.add_argument("--start", type=int, required=True, help="first recorded frame of the moving clip")
     parser.add_argument("--count", type=int, default=60, help="consecutive frames to draw in each moving render")
     parser.add_argument("--frame", type=int, action="append", required=True, help="held reference within the clip, repeatable")
     parser.add_argument("--plays", type=int, default=64, help="held plays of 16 spp each, a multiple of eight")
     parser.add_argument("--bounces", type=int, default=1)
+    parser.add_argument("--spp", choices=["auto", *map(str, range(1, 17))], default="1",
+                        help="playable sampling budget on both builds, defaults to one path per pixel")
+    parser.add_argument("--reference-bounces", type=int, choices=range(1, 9),
+                        help="bounce depth for the held reference, defaults to the playable depth")
     parser.add_argument("--out", type=Path, required=True, help="new directory for this run")
     args = parser.parse_args()
     if args.start < 0 or not 1 <= args.count <= 100000 or not all(args.start <= n < args.start + args.count for n in args.frame):
@@ -93,39 +124,66 @@ def main():
     if not 8 <= args.plays <= 100000 or args.plays % 8 or not 1 <= args.bounces <= 8:
         parser.error("plays must be a multiple of 8 in [8, 100000] and bounces in [1, 8]")
     recording, replay = args.recording.resolve(strict=True), args.replay.resolve(strict=True)
+    reference_bounces = args.reference_bounces or args.bounces
+    previous_replay = args.previous_replay.resolve(strict=True) if args.previous_replay else None
+    regions = {}
+    for name, *bounds in args.region:
+        if name in regions or name == "full_frame":
+            parser.error(f"duplicate or reserved region name {name}")
+        try:
+            x0, y0, x1, y1 = map(int, bounds)
+        except ValueError:
+            parser.error(f"region {name} requires integer pixel bounds")
+        if not (0 <= x0 < x1 and 0 <= y0 < y1):
+            parser.error(f"region {name} must have positive width and height in the image")
+        regions[name] = (x0, y0, x1, y1)
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     metadata = {"recording_sha256": digest(recording), "replay_sha256": digest(replay), "start": args.start,
-                "count": args.count, "bounces": args.bounces, "reference_spp": 16 * args.plays, "poses": {}}
+                "count": args.count, "bounces": args.bounces, "reference_bounces": reference_bounces,
+                "reference_spp": 16 * args.plays, "playable_spp": args.spp, "poses": {}}
     sequence = list(range(args.start, args.start + args.count))
     moving = {}
-    for name, enabled in [("lt2", "0"), ("candidate", "1")]:
+    baseline = "previous" if previous_replay else "lt2"
+    if previous_replay:
+        metadata["previous_replay_sha256"] = digest(previous_replay)
+    metadata["regions"] = regions
+    for name, binary, enabled in [(baseline, previous_replay or replay, "1" if previous_replay else "0"),
+                                  ("candidate", replay, "1")]:
         folder = out / name
         request = {"cmd": "rt_frames", "n": args.start, "count": args.count, "warm": -1, "last": 1,
                    "every": 1, "dir": str(folder)}
-        settings = {"HALO_PT": enabled, "HALO_PT_SPP": "1", "HALO_PT_REFERENCE": "0", "HALO_PT_BOUNCES": str(args.bounces)}
-        info, frames = run_mode(replay, recording, folder, settings, [{"cmd": "info"}, request])
+        settings = {"HALO_PT": enabled, "HALO_PT_SPP": args.spp, "HALO_PT_REFERENCE": "0", "HALO_PT_BOUNCES": str(args.bounces)}
+        info, frames = run_mode(binary, recording, folder, settings, [{"cmd": "info"}, request])
         if [p["frame"] for p in frames["pictures"]] != sequence:
             raise RuntimeError(f"{name} did not draw every requested frame")
         if any(not Path(p["png"]).is_file() for p in frames["pictures"]):
             raise RuntimeError(f"{name} missing image")
         moving[name] = {p["frame"]: p["png"] for p in frames["pictures"]}
         metadata[name] = {"width": frames["width"], "height": frames["height"], "build": info.get("build")}
+    previous_n, prior_residuals = None, [None, None]
     for n in sorted(set(args.frame)):
         folder = out / f"reference-{n}"
         request = {"cmd": "rt_view", "view": "lt2", "n": n, "hold": args.plays, "last": args.plays, "warm": -1,
                    "pt_mean": True, "accumulate": "lt2,lt2_reflect", "dir": str(folder), "save": str(folder)}
-        settings = {"HALO_PT": "1", "HALO_PT_REFERENCE": "1", "HALO_PT_SPP": "16", "HALO_PT_BOUNCES": str(args.bounces)}
+        settings = {"HALO_PT": "1", "HALO_PT_REFERENCE": "1", "HALO_PT_SPP": "16", "HALO_PT_BOUNCES": str(reference_bounces)}
         reply, = run_mode(replay, recording, folder, settings, [request])
-        if reply.get("pt_mean_plays") != args.plays or not reply.get("pictures") or not Path(reply["pictures"][-1]["png"]).is_file():
+        pictures = reply.get("pictures", [])
+        if (reply.get("pt_mean_plays") != args.plays or not pictures or
+                pictures[-1].get("frame") != n or not Path(pictures[-1]["png"]).is_file()):
             raise RuntimeError(f"frame {n} did not compose the scene-linear mean of every held play")
         views = {v["view"]: v for v in reply["accumulated"]}
         if set(views) != {"lt2", "lt2_reflect"} or any(v["plays"] != args.plays or min(v["batches"]) == 0 for v in views.values()):
             raise RuntimeError(f"frame {n} missing a reference lobe or sample batch")
         metrics = {key: reference_error(v) for key, v in views.items()}
-        metrics["candidate_vs_reference_display"] = compare_pose(
-            (moving["lt2"][n], moving["candidate"][n], reply["pictures"][-1]["png"]),
-            out / f"frame-{n}.png", args.plays * 16)
+        metrics["candidate_vs_reference_display"], residuals = compare_pose(
+            (moving[baseline][n], moving["candidate"][n], pictures[-1]["png"]),
+            out / f"frame-{n}.png", args.plays * 16, "Previous path tracer" if previous_replay else "Shipping lt2")
+        metrics["display_linear"] = {
+            name: motion_error(residual, prior if previous_n == n - 1 else None, regions)
+            for name, residual, prior in zip((baseline, "candidate"), residuals, prior_residuals)
+        }
+        previous_n, prior_residuals = n, residuals
         metadata["poses"][n] = metrics
     (out / "comparison.json").write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n")
     print(out / "comparison.json")

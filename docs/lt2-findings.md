@@ -1346,3 +1346,112 @@ The game used FSR from 1920×1080 to 3840×2160, one path per lighting pixel, on
 | South-gate hall | 7.90 / 9.03 ms | 7.96 / 9.31 ms |
 
 Both warm captures fit the 16.67 ms budget. The first beach capture exceeded it.
+
+### The door against Classic
+
+The lightmap in the retail b30 cache contains a broad bright patch on the receiver. On the
+`metal strips decorative wide` panel at x=13.127, y=−22, its decoded luminance is 0.397 at
+z=10, 0.962 at z=11 and 0.638 at z=12. The two placed fixtures are only 0.135 world units in
+front of that plane. Their light hits it at a grazing angle. The level geometry blocks the
+narrow sun from the center of the panel. All 703 authored BSP emitter triangles reached the
+host. Three nearby material families can directly light the center, including
+`light bright overhead` and `light dim white`.
+
+A Classic raster run on the Adreno used the same retail cache, camera script and two screenshot
+times as the 4090 recording. The maximum correlation of scene edges was at zero pixel offset
+for both poses. Each held PT image here used 512 paths per pixel. Only the allowed number of
+bounces changed between PT runs. Values are mean display-linear luminance in the door region.
+
+| Camera | Classic | Shipping ray tracing | PT, one bounce | PT, four bounces |
+| --- | ---: | ---: | ---: | ---: |
+| Hall, 626 | 0.09548 | 0.07114 | 0.03499 | 0.05029 |
+| Closer, 686 | 0.10802 | 0.07569 | 0.03851 | 0.05431 |
+
+The longer paths recover 25% and 23% of the gap to Classic. Raw diffuse illumination on the door
+rises by 0.0634 and 0.0689, with paired standard errors of 0.0032 and 0.0014 across eight sample
+batches. A global fill would also brighten the adjacent wall, which at the first pose was
+already about five times as bright as Classic in the previous high-sample run. Source inventory,
+indirect transport and receiver shading remain separate tests for the rest of the baked patch.
+
+### Rough reflections during play
+
+The previous preview selected one of eight candidate static light samples by its diffuse irradiance alone.
+A small cyan emitter can be a poor diffuse sample and still dominate a strip's reflection toward the camera.
+The new reservoir evaluates each candidate against both the receiver's diffuse and GGX response, then divides
+by the selected target during reconstruction of the sample weight. Both lobes still share one shadow ray.
+The rifle required a material correction as well. Its shader looked up an artist-blurred cube at a mirror
+direction. Treating that as a perfectly smooth physical surface concentrated the sun into isolated pixels.
+PT measures the cube's angular correlation when it becomes resident and uses the resulting width for the GGX lobe.
+
+The comparisons below used the same recordings on both revisions. The roughness correction changes the
+rifle reference. Both playable builds were compared with that same corrected reference at each pose.
+Each row covers five consecutive 960×540 frames. The displayed-pixel error is mean absolute display-linear
+luminance error. The motion error uses the difference between adjacent frames after subtracting the change
+in the corresponding 512-path reference pair. Raw specular variance is the mean of the per-pixel variances
+over 32 plays with one path per lighting pixel, before filtering.
+
+| Region | Raw variance, before → after | Display error, before → after | Motion error, before → after |
+| --- | ---: | ---: | ---: |
+| Distant cyan reflection, around 626 | 0.910 → 0.364 | 0.05898 → 0.05471 | 0.06341 → 0.06081 |
+| Closer cyan reflection, around 686 | 0.289 → 0.169 | 0.02876 → 0.02523 | 0.02046 → 0.01762 |
+| Beach rifle, around 324 | 2760.84 → 0.261 | 0.03872 → 0.03361 | 0.04632 → 0.05122 |
+
+The rectangles in output pixel coordinates, with exclusive upper bounds, were (393,301)–(446,388),
+(268,410)–(349,496) and (575,351)–(674,518). The mean raw reflected luminances in the two floor crops
+were 0.1132 and 0.0768, against high-sample values of 0.1147 and 0.0778. At the distant crop the one-path
+display mean was still only 0.028 against 0.079 in the held references. Suppressing isolated samples
+removes some legitimate highlights. The rifle's maximum specular pixel in the held 512-path image
+fell from 534.4 to 0.876 after recovering the material width. This describes a changed highlight shape.
+
+Reprojecting a longer, unbounded glossy history onto the receiver left streaks during the approach.
+At frame 626 the floor near the strip reprojects about 2.5 pixels horizontally and −4.5 vertically
+between frames. A reflected emitter need not follow the same screen path. The selected build keeps
+the shorter, bounded history, filters current estimates over compatible surfaces and limits isolated
+peaks. Across frames 745–747 during the fast turn away from the door, whole-frame motion error fell
+from 0.07832 to 0.06812 against a 256-path reference.
+
+Allocating paths by primary material also addresses the moving rifle. The first automatic budget gave four paths
+to a reflective first-person surface, two to another reflective surface with perceptual roughness above zero
+and below 0.5, and one elsewhere. The allocation uses material inputs and is independent of the sampled light.
+
+| Region | 1/2/4 display error | 1/2/4 motion error | Motion error reduction from previous preview |
+| --- | ---: | ---: | ---: |
+| Distant cyan reflection | 0.04541 | 0.05609 | 11.5% |
+| Closer cyan reflection | 0.02175 | 0.01579 | 22.9% |
+| Beach rifle | 0.02332 | 0.03951 | 14.7% |
+
+The rifle's mean displayed luminance reached 0.0352 against the corrected reference's 0.0419. The distant
+strip reached 0.0416 against 0.0792 and remains visibly weak. The fast-turn whole-frame motion error reached
+0.06009, down 23% from the previous preview. The 463-frame film uses the same recorded camera, animation
+and effects on each side. The raw references and region errors were computed from lossless images.
+
+The 1/2/4 allocation missed the 16.67 ms p90 target on the beach in both warm runs. The selected build
+(`5c88be0d2`) uses three paths on reflective first-person surfaces. It spends the second world path only
+when view-dependent Fresnel reflectance reaches 0.2 in at least one channel on a non-mirror surface below
+0.5 roughness. Explicit numeric path counts and the held reference can still be fixed independently.
+
+Live whole-frame p90 in milliseconds on 5900x.fabric's RTX 4090, driver 620.85.02. Each cell gives the
+first pass followed by two warm runs. Each scene window contains 240 frames at 3840×2160 output, FSR from
+1920×1080, one bounce, with zero frames generated.
+
+| Path allocation | Beach, first / warm / warm | Hall, first / warm / warm |
+| --- | ---: | ---: |
+| One everywhere | 18.70 / 11.80 / 11.81 | 9.24 / 9.79 / 9.64 |
+| Two everywhere | 20.86 / 18.30 / 18.53 | 20.42 / 14.35 / 16.46 |
+| First automatic 1/2/4 | 20.60 / 16.72 / 17.28 | 19.24 / 14.16 / 14.04 |
+| Selected automatic 1/2/3 | 19.84 / 15.14 / 15.91 | 13.86 / 14.16 / 13.42 |
+
+On full replay with the packaged build's shader set, the selected budget gave the following results against
+the same 512-path poses. The first two regions retained their 1/2/4 motion scores. The rifle gave up some
+of the four-path improvement while beating the previous preview in both measures. During the three-frame
+fast turn, the selected whole-frame motion error was 0.06009.
+
+| Region | Selected display error | Selected motion error | Motion error reduction from previous preview |
+| --- | ---: | ---: | ---: |
+| Distant cyan reflection | 0.04541 | 0.05609 | 11.5% |
+| Closer cyan reflection | 0.02175 | 0.01579 | 22.9% |
+| Beach rifle | 0.02543 | 0.04241 | 8.4% |
+
+Selected-build mean raw specular luminance on the rifle was 0.06075 against 0.06048 in the reference.
+Its displayed mean was 0.0329 against 0.0419. The distant strip reached 0.0416 against 0.0792.
+The raw strip mean was 0.1140 against 0.1147; much of the displayed highlight is still lost between the one-frame estimates and the composed image.
