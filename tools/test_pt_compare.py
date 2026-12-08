@@ -4,11 +4,22 @@ import pytest
 np = pytest.importorskip("numpy")
 Image = pytest.importorskip("PIL.Image")
 
-from pt_compare import luminance_residuals, motion_error
+from pt_compare import luminance_residuals, motion_error, pt_dimensions
 
 
 def render(values):
     return Image.fromarray(np.repeat(np.uint8([values])[:, :, None], 3, axis=2))
+
+
+def test_pt_dimensions_detects_subsampled_lighting_after_native_startup(tmp_path):
+    log = tmp_path / "replay.log"
+    log.write_text("vulkan: source-lit path tracing dispatched at 3840x2160 (1 spp), render 3840x2160\n"
+                   "vulkan: source-lit path tracing dispatched at 960x540 (1/2/3 spp, 1 bounces), render 2560x1440\n")
+    assert pt_dimensions(tmp_path)[-1] == {"lighting": [960, 540], "render": [2560, 1440]}
+    with pytest.raises(RuntimeError, match="expected full PT input"):
+        pt_dimensions(tmp_path, [2560, 1440])
+    log.write_text("vulkan: source-lit path tracing dispatched at 2560x1440 (1 spp), render 2560x1440\n")
+    assert pt_dimensions(tmp_path, [2560, 1440])[0]["lighting"] == [2560, 1440]
 
 
 def test_motion_distinguishes_lighting_noise_from_the_recorded_action():
@@ -45,6 +56,7 @@ def test_cli_compares_both_playable_builds_against_the_same_deeper_reference(tmp
         assert recording_path == recording
         calls.append((binary, settings["HALO_PT"], settings["HALO_PT_BOUNCES"]))
         folder.mkdir()
+        (folder / "replay.log").write_text("")
         request = requests[-1]
         n = request["n"]
         if request["cmd"] == "rt_frames":

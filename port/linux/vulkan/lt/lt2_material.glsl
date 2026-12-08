@@ -32,6 +32,22 @@
 #define LT2_MATERIAL_BODY 5u
 #define LT2_MATERIAL_BUMP_SCALE 6u
 
+// The authored material key, or the triangle's evaluated shader in an older
+// frame. The path tracer and its reconstruction guides must agree on this.
+uint lt2_surface_material(uint guide, Lt2Vis vis)
+{
+    uint key = guide & 0x3fffu;
+    if ((guide & 0x8000u) != 0u && key != 0u)
+        return key - 1u;
+    if (vis.kind != LT2_VIS_KIND_NONE)
+    {
+        uint record = vis.mesh << 2;
+        if (table.words[record + 1u] != 0u)
+            return (table.words[table.words[record + 2u] + (vis.triangle >> 1)] >> ((vis.triangle & 1u) * 16u)) & 65535u;
+    }
+    return 0xffffffffu;
+}
+
 // the material's value of field (LT2_MATERIAL_*) where the table sets it, else derived
 float lt2_material_value(uint material, uint field, float derived)
 {

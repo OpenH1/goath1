@@ -154,11 +154,11 @@ no jitter (`motion_vectors_technique`).
 - **License.** The NVIDIA RTX SDKs license: the runtime may be shipped inside an application, the SDK must not be
   made subject to an open-source license, NVIDIA's attribution is required (splash, credits) and NVIDIA is to be
   told before a commercial release. The repository holds none of the SDK.
-- **Ray Reconstruction.** The module's second feature (its ABI 2; an ABI 1 module still gives Super Resolution): NGX's
-  DLSS-D. The SDK's 310.9.16 has its runtime, `libnvidia-ngx-dlssd.so.310.9.16` / `nvngx_dlssd.dll`, staged and packed
-  beside Super Resolution's, and the add-on keeps the feature, but the game uses none of it: it was the old light
-  pass's denoiser and upscaler on RTX, and the ray-traced lighting (lt2, `docs/lt2.md`) has no denoiser, Super
-  Resolution upscaling its frame as any other.
+- **Ray Reconstruction.** The ABI 2 module packs NGX's DLSS-D runtime beside Super Resolution's.
+  Experimental source-lit PT can request it with `HALO_PT_RR=1` when DLSS temporal AA is selected.
+  The host supplies the noisy frame in linear light and the PT material and reflection guides.
+  It reapplies the display transform after reconstruction. Ordinary lt2 uses Super Resolution.
+  See [source-lit PT](lt2.md#experimental-source-lit-path) for the launch settings.
 
 ### The add-on
 

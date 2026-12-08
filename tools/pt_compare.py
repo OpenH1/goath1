@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
 import numpy as np
@@ -83,6 +84,17 @@ def compare_pose(paths, output, samples, baseline_label):
     return error, luminance_residuals(pictures)
 
 
+def pt_dimensions(folder, expected=None):
+    """Return the recorded lighting and raster sizes in dispatch order, including warmup."""
+    log = folder / "replay.log"
+    pattern = r"source-lit path tracing dispatched at (\d+)x(\d+) [^\n]*?, render (\d+)x(\d+)"
+    sizes = [{"lighting": [int(w), int(h)], "render": [int(rw), int(rh)]}
+             for w, h, rw, rh in re.findall(pattern, log.read_text(errors="replace"))]
+    if expected and (not sizes or sizes[-1] != {"lighting": expected, "render": expected}):
+        raise RuntimeError(f"{folder.name} expected full PT input {expected}, logged {sizes}. See {log}")
+    return sizes
+
+
 def run_mode(replay, recording, folder, settings, requests):
     folder.mkdir()
     log = folder / "replay.log"
@@ -118,11 +130,15 @@ def main():
     parser.add_argument("--reference-bounces", type=int, choices=range(1, 9),
                         help="bounce depth for the held reference, defaults to the playable depth")
     parser.add_argument("--out", type=Path, required=True, help="new directory for this run")
+    parser.add_argument("--pt-render-size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"),
+                        help="require the candidate and reference to end at this full PT and raster input size")
     args = parser.parse_args()
     if args.start < 0 or not 1 <= args.count <= 100000 or not all(args.start <= n < args.start + args.count for n in args.frame):
         parser.error("choose a nonempty frame interval and reference poses inside it")
     if not 8 <= args.plays <= 100000 or args.plays % 8 or not 1 <= args.bounces <= 8:
         parser.error("plays must be a multiple of 8 in [8, 100000] and bounces in [1, 8]")
+    if args.pt_render_size and min(args.pt_render_size) < 1:
+        parser.error("PT render dimensions must be positive")
     recording, replay = args.recording.resolve(strict=True), args.replay.resolve(strict=True)
     reference_bounces = args.reference_bounces or args.bounces
     previous_replay = args.previous_replay.resolve(strict=True) if args.previous_replay else None
@@ -161,6 +177,8 @@ def main():
             raise RuntimeError(f"{name} missing image")
         moving[name] = {p["frame"]: p["png"] for p in frames["pictures"]}
         metadata[name] = {"width": frames["width"], "height": frames["height"], "build": info.get("build")}
+        if enabled == "1":
+            metadata[name]["pt_dispatch_sizes"] = pt_dimensions(folder, args.pt_render_size if name == "candidate" else None)
     previous_n, prior_residuals = None, [None, None]
     for n in sorted(set(args.frame)):
         folder = out / f"reference-{n}"
@@ -176,6 +194,7 @@ def main():
         if set(views) != {"lt2", "lt2_reflect"} or any(v["plays"] != args.plays or min(v["batches"]) == 0 for v in views.values()):
             raise RuntimeError(f"frame {n} missing a reference lobe or sample batch")
         metrics = {key: reference_error(v) for key, v in views.items()}
+        metrics["pt_dispatch_sizes"] = pt_dimensions(folder, args.pt_render_size)
         metrics["candidate_vs_reference_display"], residuals = compare_pose(
             (moving[baseline][n], moving["candidate"][n], pictures[-1]["png"]),
             out / f"frame-{n}.png", args.plays * 16, "Previous path tracer" if previous_replay else "Shipping lt2")

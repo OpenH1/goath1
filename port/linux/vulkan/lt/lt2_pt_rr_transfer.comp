@@ -1,0 +1,41 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "pt_display.glsl"
+
+// The full 3D scene, including the forward draws between PT composition and
+// temporal AA. The HUD is drawn later. Inputs and outputs are full windows.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D scene;
+layout(binding = 1) uniform sampler2D albedo;
+layout(binding = 2, rgba16f) uniform writeonly image2D destination;
+layout(push_constant) uniform Transfer { uint encode; } transfer;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(destination);
+    if (any(greaterThanEqual(p, size)))
+        return;
+    vec4 color = texelFetch(scene, p, 0);
+    ivec2 guide = ivec2((vec2(p) + 0.5) * vec2(textureSize(albedo, 0)) / vec2(size));
+    bool opaque = texelFetch(albedo, guide, 0).a >= 0.5;
+    if (transfer.encode == 1u)
+    {
+        if (opaque)
+            color.rgb = pt_shoulder(color.rgb, false);
+        color.rgb = pow(max(color.rgb, vec3(0.0)), vec3(1.0 / 2.2));
+    }
+    else
+    {
+        color.rgb = pow(max(color.rgb, vec3(0.0)), vec3(2.2));
+        if (opaque)
+            color.rgb = pt_unshoulder(color.rgb);
+        if (transfer.encode == 2u)
+        {
+            if (opaque)
+                color.rgb = pt_shoulder(color.rgb, false);
+            color.rgb = pow(color.rgb, vec3(1.0 / 2.2));
+        }
+    }
+    imageStore(destination, p, vec4(min(color.rgb, vec3(65504.0)), color.a));
+}

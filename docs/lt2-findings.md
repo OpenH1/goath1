@@ -1345,7 +1345,7 @@ The game used FSR from 1920×1080 to 3840×2160, one path per lighting pixel, on
 | Beach firefight | 16.26 / 18.93 ms | 9.48 / 12.38 ms |
 | South-gate hall | 7.90 / 9.03 ms | 7.96 / 9.31 ms |
 
-Both warm captures fit the 16.67 ms budget. The first beach capture exceeded it.
+Both warm captures fit the 16.67 ms budget used for that iteration. The first beach capture exceeded it.
 
 ### The door against Classic
 
@@ -1425,7 +1425,7 @@ strip reached 0.0416 against 0.0792 and remains visibly weak. The fast-turn whol
 0.06009, down 23% from the previous preview. The 463-frame film uses the same recorded camera, animation
 and effects on each side. The raw references and region errors were computed from lossless images.
 
-The 1/2/4 allocation missed the 16.67 ms p90 target on the beach in both warm runs. The selected build
+The 1/2/4 allocation missed that iteration's 16.67 ms p90 target on the beach in both warm runs. The selected build
 (`5c88be0d2`) uses three paths on reflective first-person surfaces. It spends the second world path only
 when view-dependent Fresnel reflectance reaches 0.2 in at least one channel on a non-mirror surface below
 0.5 roughness. Explicit numeric path counts and the held reference can still be fixed independently.
@@ -1455,3 +1455,77 @@ fast turn, the selected whole-frame motion error was 0.06009.
 Selected-build mean raw specular luminance on the rifle was 0.06075 against 0.06048 in the reference.
 Its displayed mean was 0.0329 against 0.0419. The distant strip reached 0.0416 against 0.0792.
 The raw strip mean was 0.1140 against 0.1147; much of the displayed highlight is still lost between the one-frame estimates and the composed image.
+
+### RTX 4090 baseline for 120 Hz
+
+The same playable build (`5c88be0d2`) ran the b30 firefight and hall approach on the RTX 4090 with the Linux
+DLSS add-on. The NGX log confirmed Super Resolution from 1920×1080 to 3840×2160. The uncapped offscreen run
+advanced the game by 1/120 second per render, with one bounce, automatic 1/2/3 paths and zero generated frames.
+Each scene window covered 960 frames. The two runs shared a cache. The second was the warm measurement.
+
+| Scene | First whole-frame p90 | Warm whole-frame p90 | Warm whole-frame p99 | Warm GPU p90 | Warm frames within 8.33 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Beach firefight | 17.04 ms | 15.61 ms | 27.85 ms | 15.62 ms | 0 / 960 |
+| South-gate hall | 14.72 ms | 14.30 ms | 16.96 ms | 14.35 ms | 0 / 960 |
+
+Warm game-thread CPU p90 was 3.71 ms on the beach and 2.48 ms in the hall. The previous FSR run used a
+1/30-second motion step. Comparing the two tables also changes the sequence of poses and temporal histories.
+
+In a separate GPU profile, six kernel-timing summaries from inside each scene window covered 180 timed frames
+per scene. The path-tracing dispatch averaged 7.52 ms on the beach and 8.47 ms in the hall. DLSS averaged
+1.56 and 1.54 ms respectively, and the PT resolve averaged 0.33 and 0.59 ms.
+
+A separate 960×540 replay isolated noise at a fixed pose. The camera and draw commands stayed fixed, the
+renderer advanced its random seeds, and both sample budgets used the playable filter. After 32 held plays,
+16 consecutive frames gave these mean absolute changes in equivalent 8-bit gray levels.
+
+| Region | Automatic 1/2/3 paths | 16 paths |
+| --- | ---: | ---: |
+| Beach sand, frame 324 | 1.92 | 0.31 |
+| Rifle, frame 324 | 8.15 | 3.98 |
+| Distant cyan strip, frame 626 | 9.26 | 5.78 |
+| Beach sky, frame 324 | 0.00 | 0.00 |
+
+The sand's raw specular contribution was zero. Its raw diffuse standard deviation (root mean per-pixel
+variance) fell from 0.205 to 0.051. Both diffuse illumination and glossy reflections need reconstruction at
+the playable ray budget.
+
+### Full-density source-lit PT on the RTX 4090
+
+The Silent Cartographer firefight and south-gate camera route ran with NVIDIA Ray Reconstruction at
+3840×2160 output. Both the raster and PT lighting used the listed input size. This run used the 4090,
+NVIDIA driver 620.85.02, NGX runtime 310.9.16, automatic 1/2/3 camera paths and one continuation bounce.
+The benchmark advanced the game by 1/120 second per rendered frame with dynamic resolution, vsync and
+frame generation off. Each window covers 960 rendered frames in one offscreen run per input size.
+
+| Input | Scene | Frame p50 | Frame p90 | Frame p99 | GPU p90 | Frames within 8.33 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 2560×1440 (Quality) | Beach | 22.04 ms | 26.59 ms | 30.44 ms | 26.54 ms | 0 / 960 |
+| 2560×1440 (Quality) | Hall | 22.73 ms | 25.75 ms | 34.22 ms | 25.80 ms | 0 / 960 |
+| 3840×2160 (native) | Beach | 43.23 ms | 53.33 ms | 65.36 ms | 53.32 ms | 0 / 960 |
+| 3840×2160 (native) | Hall | 48.70 ms | 51.47 ms | 54.20 ms | 51.45 ms | 0 / 960 |
+
+At 1440p input, game-thread CPU p90 was 4.25 ms on the beach and 2.53 ms in the hall. At native 4K,
+the corresponding GPU times were about twice those at 1440p. Both input resolutions exceeded the 120 Hz
+budget on this route.
+
+For image quality, two fresh recordings captured 196 frames of beach combat and hall motion at 30 Hz.
+Native and Quality started recording 69 frames apart. After alignment, tick, eye position, forward and up
+vectors and horizontal field of view matched in every frame. All three candidates produced 3840×2160 images.
+Each of the four test poses and its two adjacent frames had a separate native reference accumulated
+from 32 held plays at 16 paths per pixel per play.
+
+Mean absolute luma error was measured in the original 4K pixels on a 0–255 display-code scale.
+
+| Crop | 1440p + SR and PT filter | 1440p + RR | Native + RR |
+| --- | ---: | ---: | ---: |
+| Moving beach rifle | 10.96 | 3.58 | 3.22 |
+| Distant floor reflection | 17.59 | 11.68 | 9.80 |
+| Near floor reflection | 9.57 | 6.79 | 6.30 |
+
+Over nine frames with the camera at rest near the door, mean absolute change per frame was 1.01 levels
+with Quality SR, 0.26 with Quality RR and 0.30 with native RR. The finite 512-sample references also
+contain grain. At the more distant moving floor, the 99th percentile of positive luma error rose from
+49.96 with Quality SR to 66.98 with Quality RR, even as the mean error fell. Average brightness alone
+misses that behavior. Native RR retains finer sand texture and floor edges than Quality RR in the
+full-resolution crops.

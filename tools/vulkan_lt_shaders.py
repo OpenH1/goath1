@@ -69,12 +69,14 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
 # xgpu_vulkan_lt2_kernel looks up by its source's name)
 LT2_KERNELS = [(f"{path.stem}_{path.suffix[1:]}_spirv", path.name, [])
                for path in sorted(FOLDER.glob("lt2_*")) if path.suffix in (".frag", ".comp")]
+# Keep the hit-distance output out of the default path tracer's ray loop.
+LT2_KERNELS.append(("lt2_pt_rr_comp_spirv", "lt2_pt.comp", ["PT_RR"]))
 # (and each one's RADV form, <name>_radv: lt2_common.glsl's LT2_RAY_WALK with its proceed ahead of its initialize
 # (LT_RQ_PROCEED_FIRST), as RADV's lowering of ray queries reads a freed initialize otherwise (Mesa 26.3.1's
 # radv_nir_lower_ray_queries.c, lower_rq_proceed); xgpu_vulkan_lt.c takes them on RADV alone, and a reload's names are
 # the plain set's)
-LT2_RADV_KERNELS = [(name.replace("_spirv", "_radv_spirv"), source, ["LT_RQ_PROCEED_FIRST"])
-                    for name, source, _ in LT2_KERNELS]
+LT2_RADV_KERNELS = [(name.replace("_spirv", "_radv_spirv"), source, [*defines, "LT_RQ_PROCEED_FIRST"])
+                    for name, source, defines in LT2_KERNELS]
 
 
 def kernel_name(source: str, defines=()) -> str:
@@ -86,6 +88,8 @@ def kernel_name(source: str, defines=()) -> str:
         stem += "_model"
     if "CHECK" in defines:
         stem += "_check"
+    if "PT_RR" in defines:
+        stem += "_rr"
     return stem + dot + suffix
 
 
@@ -129,9 +133,9 @@ def text(glslang=None, validate=True) -> str:
     # (lt2's kernels by their sources' names: xgpu_vulkan_lt2.c's xgpu_vulkan_lt2_kernel)
     lines.append("static const struct { const char *source; const uint32_t *words, *radv; size_t count, radv_count; } "
                  "lt2_kernels[] = {")
-    for name, source, _ in LT2_KERNELS:
+    for name, source, defines in LT2_KERNELS:
         radv = name.replace("_spirv", "_radv_spirv")
-        lines.append(f'\t{{ "{source}", {name}, {radv}, sizeof({name}) / sizeof(uint32_t), '
+        lines.append(f'\t{{ "{kernel_name(source, defines)}", {name}, {radv}, sizeof({name}) / sizeof(uint32_t), '
                      f'sizeof({radv}) / sizeof(uint32_t) }},')
     lines += ["\t{ NULL, NULL, NULL, 0, 0 }", "};", ""]
     return "\n".join(lines)

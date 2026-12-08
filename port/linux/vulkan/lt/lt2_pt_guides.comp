@@ -1,0 +1,104 @@
+// Full raster-resolution inputs for DLSS Ray Reconstruction. Light texels
+// can cover several camera pixels. A hit distance belongs to one reflecting
+// surface, so don't interpolate distances across silhouettes or materials.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN ivec4 full; ivec4 corners; ivec4 read;
+#include "lt2_common.glsl"
+#include "lt2_material.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const float sky_distance = 65504.0;
+
+bool lighting_texel(ivec2 p, uvec4 surface, uvec4 guide, vec3 point, vec3 face, out ivec2 chosen)
+{
+    if (own.read.x == 1)
+    {
+        chosen = p;
+        return true;
+    }
+    vec2 uv = (vec2(p - own.corners.xy) + 0.5) / vec2(own.corners.zw - own.corners.xy);
+    vec2 low = vec2(pass.corners.xy) + uv * vec2(pass.corners.zw - pass.corners.xy) - 0.5;
+    ivec2 base = ivec2(floor(low));
+    float nearest = 10.0;
+    for (int y = 0; y < 2; ++y)
+        for (int x = 0; x < 2; ++x)
+        {
+            ivec2 q = clamp(base + ivec2(x,y), pass.rectangle.xy, pass.rectangle.zw - 1);
+            uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, q);
+            if ((words.y & LT2_INPUT_PRESENT) == 0u || words.w != surface.w ||
+                ((lt2_fetch_uint(LT2_IMAGE_GUIDES, q).z ^ guide.z) & 0x3fffu) != 0u)
+                continue;
+            vec3 other = lt2_pixel_ray(q, words.w) * uintBitsToFloat(words.z);
+            if (abs(dot(other - point, face)) > max(0.003, 0.01 * uintBitsToFloat(surface.z)) ||
+                dot(face, lt2_unfold(unpackSnorm2x16(words.x))) < 0.9)
+                continue;
+            vec2 delta = vec2(q) - low;
+            float apart = dot(delta, delta);
+            if (apart < nearest)
+            {
+                chosen = q;
+                nearest = apart;
+            }
+        }
+    return nearest < 10.0;
+}
+
+// Karis's split-sum environment BRDF approximation. The specular albedo
+// includes the grazing-angle response and roughness of the primary lobe.
+vec3 rr_specular_albedo(vec3 f0, float roughness, float nv)
+{
+    if (all(equal(f0, vec3(0.0))))
+        return vec3(0.0);
+    vec4 r = roughness * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float a = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    vec2 ab = vec2(-1.04, 1.04) * a + r.zw;
+    return clamp(f0 * ab.x + ab.y, 0.0, 1.0);
+}
+
+void main()
+{
+    ivec2 p = own.full.xy + ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, own.full.zw)))
+        return;
+    if (all(equal(p, own.full.xy)))
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(2, pass.size.y),
+            vec4(pass.size.x, own.read.x, own.read.y, 0));
+    vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, p);
+    uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, p);
+    vec4 nr = vec4(0.0), diffuse = vec4(vec3(0.5), 0.0);
+    vec3 specular = vec3(0.0);
+    float hit = sky_distance;
+    if ((words.y & LT2_INPUT_PRESENT) != 0u && albedo.a >= 0.5)
+    {
+        vec2 screen = (vec2(p - own.corners.xy) + 0.5) * 2.0 / vec2(own.corners.zw - own.corners.xy) - 1.0;
+        float t = lt2_first_person(words.w) && pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
+        vec3 ray = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, t));
+        uvec4 guide = lt2_fetch_uint(LT2_IMAGE_FULL_GUIDES, p);
+        vec3 geometric = lt2_unfold(unpackSnorm2x16(words.x)), face = geometric;
+        vec3 n = lt2_unfold(unpackSnorm2x16(guide.x));
+        if (dot(n, geometric) < 0.0) n = geometric;
+        if (dot(face, ray) > 0.0) face = -face;
+        if (dot(n, face) <= 0.0 || dot(n, ray) >= 0.0) n = face;
+        ivec2 q;
+        bool same = lighting_texel(p, words, guide, ray * uintBitsToFloat(words.z), geometric, q);
+        uint material = (guide.z & 0x8000u) != 0u ? (guide.z & 0x3fffu) - 1u : 0xffffffffu;
+        float roughness = lt2_material_roughness(material, float((guide.z >> 16) & 255u) / 255.0);
+        hit = 0.0;
+        if (same)
+        {
+            material = lt2_surface_material(guide.z, lt2_vis_read(q));
+            roughness = lt2_fetch(LT2_IMAGE_FINAL, q + ivec2(pass.size.x, 0)).a;
+            hit = lt2_fetch(LT2_IMAGE_FINAL, q).a * LT2_PT_RR_HIT_SCALE;
+        }
+        float override = lt2_material_reflectance(material);
+        vec3 f0 = override >= 0.0 ? vec3(override) : lt2_fetch(LT2_IMAGE_FULL_SPECULAR_ALBEDO, p).rgb;
+        diffuse = vec4(max(albedo.rgb, vec3(0.0)), 1.0);
+        nr = vec4(n, clamp(roughness, 0.0, 1.0));
+        specular = rr_specular_albedo(clamp(f0, 0.0, 1.0), nr.w, max(dot(n, -ray), 0.0));
+    }
+    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], p, nr);
+    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], p, diffuse);
+    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], p, vec4(specular, 1.0));
+    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], p, vec4(hit, 0.0, 0.0, 0.0));
+}

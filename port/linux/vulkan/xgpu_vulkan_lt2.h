@@ -140,11 +140,10 @@ void xgpu_vulkan_lt2_prepare(void);
 joined (the backend's shutdown, before it saves the pipeline cache) */
 void xgpu_vulkan_lt2_kernels_stop(void);
 
-/* THE LIGHTING SCALE. The game draws the 3D view at its render scale's
-resolution (native 4K, or 1080p for DLSS to upscale); lt2 lights it at that
-resolution divided by a whole number, scale: the smallest that brings the
-lighting within LT2_SCALE_PIXELS (native 4K: 2, lit at 1080p; 1080p: 1),
-HALO_LT2_SCALE=N (1 to 4) to choose. Where scale is above 1 the frame lane
+/* THE LIGHTING SCALE. Source-lit PT lights the view at the raster render
+resolution by default. The hybrid lanes divide it by the smallest whole
+number that brings the lighting within LT2_SCALE_PIXELS.
+HALO_LT2_SCALE=N (1 to 4) overrides either default. Where scale is above 1 the frame lane
 shrinks the pre-pass's inputs, guides and the material pass's targets to a
 texel each (lt/lt2_scale_down.comp: the output pixel under the texel's
 middle, its distance measured again along the texel's ray), every lane works
@@ -249,6 +248,11 @@ enum
 	                               lane G's shadows of the objects read it */
 	LT2_IMAGE_PROBES,           /* lane G: its probe grid, read through lt/lt2_movers.glsl's lt2_probe_at */
 	LT2_IMAGE_OWN_VIS = 16,     /* each lane's own: 8 from here */
+	/* PT resolve uses 16–19 after vis. RR packs its full-size guides in 20–23. */
+	LT2_IMAGE_PT_RR_NORMAL = 20,
+	LT2_IMAGE_PT_RR_DIFFUSE,
+	LT2_IMAGE_PT_RR_SPECULAR,
+	LT2_IMAGE_PT_RR_DISTANCE,
 	LT2_IMAGE_OWN_STILL = 24,
 	LT2_IMAGE_OWN_LIGHTS = 32,
 	LT2_IMAGE_OWN_DIRECT = 40,
@@ -435,9 +439,9 @@ the probes') and read the still image (the pixels'):
   dominant direction and share at the pixel (the objects' shadows on it are
   lane G's). */
 void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame);
-/* the bake's work this frame (a part, within its budget, until it is whole;
-then nothing) and frame->still */
-void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame);
+/* Maintain the bake and its emitter table. Hybrid lighting and replay
+diagnostics also request the rasterized still-light images. */
+void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame, int draw_images);
 /* 1 once the bake is whole for the map's structure (its readers read
 nothing before) */
 int xgpu_vulkan_lt2_bake_ready(void);

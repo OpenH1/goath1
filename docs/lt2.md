@@ -20,6 +20,14 @@ build, both switches can be set at launch.
 HALO_RAY_TRACED_LIGHTING=1 HALO_PT=1 build/linux_x86_64/halo
 ```
 
+This launches native 4K input on an RTX card with the [DLSS add-on](temporal-aa.md#the-add-on) installed.
+
+```sh
+HALO_RAY_TRACED_LIGHTING=1 HALO_PT=1 HALO_PT_RR=1 HALO_TEMPORAL_AA=dlss \
+HALO_WINDOW_SIZE=3840x2160 HALO_RESOLUTION=native HALO_RENDER_SCALE=1 HALO_LT2_SCALE=1 \
+HALO_DYNAMIC_RESOLUTION=false HALO_FRAME_GENERATION=off build/linux_x86_64/halo
+```
+
 `lt2_pt.comp` starts at the rasterized surface, evaluates diffuse and rough GGX reflection, samples registered
 sources with visibility rays, and follows a diffuse or specular continuation through the posed ray-tracing scene.
 For the static sources, eight candidates share one visibility ray. Selection accounts for the receiving
@@ -45,7 +53,8 @@ alongside the tag values.
 | --- | --- |
 | `HALO_PT_SPP` | `auto` or unset assigns one path to ordinary surfaces, three to reflective first-person surfaces, and two to other non-mirror surfaces with perceptual roughness below 0.5 and view-dependent Fresnel reflectance of at least 0.2 in any color channel. A number from 1 through 16 fixes the count for every lit pixel. Held reference mode defaults to one fixed path. |
 | `HALO_PT_BOUNCES` | Surface bounces after the primary hit, 1 through 8, default 1. |
-| `HALO_LT2_SCALE` | Existing lighting divisor, 1 through 4. The default selects a divisor from the input resolution. |
+| `HALO_LT2_SCALE` | Lighting divisor, 1 through 4. Source-lit PT defaults to 1 and traces at the full raster input resolution. |
+| `HALO_PT_RR=1` | Requests NVIDIA DLSS Ray Reconstruction for a single view with a floating-point scene buffer (`display.hdr=auto` or `on`). Requires `HALO_TEMPORAL_AA=dlss` and the DLSS add-on. A render scale of 1 uses native input. For a 4K output, `HALO_RENDER_SCALE=0.6666667` uses DLSS Quality from 2560×1440. |
 | `HALO_PT_REFERENCE=1` | Runs the same estimator with playable filtering disabled. The replay can accumulate its output across held plays. |
 
 `lt2_pt_resolve.comp` reconstructs playable lighting before composition. It reprojects with the raster motion
@@ -54,8 +63,15 @@ normal and depth before reusing history. The glossy filter gathers current sampl
 and specular mask, including a second ring of neighbors on rough reflective surfaces. An isolated peak is
 limited using the next-brightest compatible tap when the neighborhood has enough samples. This filtering
 can dim a thin highlight. Glossy history is bounded by the inner neighborhood and lasts up to four frames.
-Diffuse history reaches twelve frames on world surfaces and four on the first-person model. Camera cuts,
+Diffuse gathers neighbors near the receiver's plane on static geometry. The confidence of that estimate
+controls how quickly it responds to a changing shadow or flash. Diffuse history reaches 24 frames on the
+world, twelve on other objects and four on the first-person model. Camera cuts,
 resolution changes and skipped frames begin fresh history.
+
+With Ray Reconstruction active, the renderer gives NGX the current noisy image before the playable spatial
+and temporal filters. It supplies diffuse and specular albedo, world-space shading normal, roughness,
+specular hit distance, depth, motion vectors and camera jitter. The HUD is composed afterward. An unavailable
+feature or rejected evaluation falls back to the existing rendering path.
 
 ### Compare a change
 
@@ -85,8 +101,15 @@ specular separately in scene-linear RGB before composition (1,024 samples per pi
 the raw float fields, their tile-level batch error, a three-way image and the playable image's RGB error in display space. A discrepancy that survives increasing the reference's
 sampling budget points to the scene inputs, material conversion or transport model. A discrepancy confined to
 the playable image points to sampling or reconstruction. Use a separate live run for frame-time percentiles.
-The initial quality target is 4K output at 60 rendered frames per second on the RTX 4090, or 16.67 ms p90 without
-frame generation.
+The source-lit PT target on the RTX 4090 is an image close to native 3840×2160 at 120 rendered frames per
+second, with frame generation off. Compare against a native 3840×2160 high-sample reference. Measure native
+4K and DLSS Quality from 2560×1440, tracing at the full input resolution in each (`HALO_LT2_SCALE=1`).
+Judge reconstruction on moving geometry, fine floor detail and reflected highlights. Measure whole-frame p90
+against 8.33 ms and report p99 and the fraction of frames over budget. Verify the PT lighting, render and DLSS
+output sizes in the renderer log. The comparison tool's `--pt-render-size 3840 2160` checks the final
+candidate and reference dispatches. For live timing, advance the game by 1/120 second per rendered frame.
+Offscreen runs measure throughput. A 120 Hz display is
+needed to check presentation pacing.
 
 
 ## The frame

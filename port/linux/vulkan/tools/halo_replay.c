@@ -151,7 +151,7 @@ static void vulkan_calls_watch(uint64_t *ticks, uint64_t *counts)
 /* the views' fields */
 static const char *const vulkan_light_view_names[4] = { "r", "g", "b", "a" };
 
-/* "lt2", "lt2_reflect" and "lt2_mask": nothing to turn on, a setting no code reads */
+/* Request the diagnostic images, including still-light coverage for the PT mask. */
 static const char *vulkan_view_setting(const char *name)
 {
 	return name && (!strcmp(name, "lt2") || !strcmp(name, "lt2_reflect") || !strcmp(name, "lt2_mask")) ?

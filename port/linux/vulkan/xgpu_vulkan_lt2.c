@@ -9,6 +9,7 @@ the counts of a sparse pass's launch the GPU's own (an indirect dispatch).
 */
 
 #include "xgpu_vulkan_lt2.h"
+#include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_exposure.h"
 #include "xgpu_vulkan_pt_resolve.h"
 #include "xgpu_vulkan_pt_mean.h"
@@ -173,10 +174,12 @@ int xgpu_vulkan_lt2_settings_fresh(unsigned *seen)
 
 static struct
 {
-	int enabled, reference, bounces, samples, announced, no_materials;
+	int enabled, reference, bounces, samples, no_materials, replay_views;
+	uint32_t logged_width, logged_height, logged_full_width, logged_full_height;
 	uint32_t number;
 	struct xgpu_vulkan_buffer *cube_roughness;
 	uint64_t cube_version[XGPU_WORLD_RT_TEXTURES];
+	struct xgpu_vulkan_image *rr_guides[4];
 } pt;
 
 static int pt_count(const char *name, int fallback, int low, int high)
@@ -204,8 +207,9 @@ int xgpu_vulkan_pt_on(void)
 		const char *samples = getenv("HALO_PT_SPP");
 
 		pt.enabled = mode && !strcmp(mode, "1");
-		pt.announced = 0;
+		pt.logged_width = 0;
 		pt.reference = reference && !strcmp(reference, "1");
+		pt.replay_views = pt_count("HALO_LT2_VIEWS", 0, 0, 1);
 		pt.bounces = pt_count("HALO_PT_BOUNCES", 1, 1, 8);
 		/* Zero selects the playable per-material path budget. A reference
 		always uses a fixed count, one unless the caller supplies it. */
@@ -1385,6 +1389,11 @@ void xgpu_vulkan_lt2_prepare(void)
 		xgpu_vulkan_lt2_kernel_prepare("lt2_pt.comp");
 		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_resolve.comp");
 		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_mean.comp");
+		if (!pt.reference && getenv("HALO_PT_RR") && !strcmp(getenv("HALO_PT_RR"), "1"))
+		{
+			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_rr.comp");
+			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_guides.comp");
+		}
 	}
 	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air_mark.comp");
@@ -1402,10 +1411,9 @@ void xgpu_vulkan_lt2_prepare(void)
 	lt2_prepare_batch_start();
 }
 
-/* the lighting scale (xgpu_vulkan_lt2.h): HALO_LT2_SCALE=N where given (1
-to 4), else the least whole number that brings the lighting within
-LT2_SCALE_PIXELS */
-static int lt2_scale_for(uint32_t width, uint32_t height)
+/* Source-lit PT traces at the raster resolution. The hybrid lanes use
+their own pixel budget. An explicit divisor takes priority for either. */
+static int lt2_scale_for(uint32_t width, uint32_t height, int path_traced)
 {
 	static unsigned seen;
 	static int given;
@@ -1420,6 +1428,8 @@ static int lt2_scale_for(uint32_t width, uint32_t height)
 	}
 	if (given)
 		return given;
+	if (path_traced)
+		return 1;
 	while (scale < 4 && (uint64_t)(width / (uint32_t)scale) * (height / (uint32_t)scale) > LT2_SCALE_PIXELS)
 		scale++;
 	return scale;
@@ -1540,6 +1550,46 @@ static double lt2_seconds(int *game)
 	return xgpu_vulkan_lt2_clock();
 }
 
+/* At the raster size used by NGX, including where lt2 shaded fewer texels.
+   A failed allocation or dispatch leaves the normal playable resolve selected. */
+static int pt_pack_rr_guides(struct xgpu_vulkan_lt2_frame *frame)
+{
+	struct xgpu_vulkan_dlss_pt_frame guides;
+	struct { int32_t full[4], corners[4], read[4]; } params = { 0 };
+	int writes[] = { LT2_IMAGE_PT_RR_NORMAL, LT2_IMAGE_PT_RR_DIFFUSE, LT2_IMAGE_PT_RR_SPECULAR,
+		LT2_IMAGE_PT_RR_DISTANCE, LT2_IMAGE_FINAL };
+	uint32_t groups[3];
+	int i;
+
+	for (i = 0; i < 4; ++i)
+	{
+		uint8_t format = writes[i] == LT2_IMAGE_PT_RR_DISTANCE ? XGPU_VULKAN_FORMAT_R16F :
+			XGPU_VULKAN_FORMAT_RGBA16F;
+		pt.rr_guides[i] = xgpu_vulkan_lt2_image(pt.rr_guides[i], format, frame->full_width, frame->full_height);
+		if (!pt.rr_guides[i] || !xgpu_vulkan_image_storage(pt.rr_guides[i]))
+			return 0;
+		xgpu_vulkan_lt2_set_image(frame, writes[i], pt.rr_guides[i]);
+	}
+	memcpy(params.full, frame->full_rectangle, sizeof(params.full));
+	memcpy(params.corners, frame->pass->corners, sizeof(params.corners));
+	params.read[0] = frame->scale;
+	params.read[1] = 8 | 16; /* LT2_READ_PT and LT2_READ_PT_RR */
+	groups[0] = (uint32_t)(params.full[2] - params.full[0] + 7) / 8;
+	groups[1] = (uint32_t)(params.full[3] - params.full[1] + 7) / 8;
+	groups[2] = 1;
+	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_guides.comp", groups, &params, sizeof(params), writes, 5))
+		return 0;
+	guides.normal_roughness = pt.rr_guides[0];
+	guides.diffuse_albedo = pt.rr_guides[1];
+	guides.specular_albedo = pt.rr_guides[2];
+	guides.hit_distance = pt.rr_guides[3];
+	memcpy(guides.camera, frame->pass->camera, sizeof(guides.camera));
+	memcpy(guides.rectangle, params.full, sizeof(guides.rectangle));
+	guides.reset = frame->cut;
+	xgpu_vulkan_dlss_pt_frame(&guides);
+	return 1;
+}
+
 static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
 	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block)
 {
@@ -1592,7 +1642,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		return 0;
 	/* (the lighting's resolution: the output's over the scale, its corners
 	the output's over it, the low ones down and the high ones up) */
-	frame.scale = lt2_scale_for(frame.full_width, frame.full_height);
+	frame.scale = lt2_scale_for(frame.full_width, frame.full_height, path_traced);
 	frame.width = (frame.full_width + (uint32_t)frame.scale - 1) / (uint32_t)frame.scale;
 	frame.height = (frame.full_height + (uint32_t)frame.scale - 1) / (uint32_t)frame.scale;
 	lt2_scale_corners(frame.full_rectangle, frame.scale, frame.width, frame.height, frame.rectangle);
@@ -1702,7 +1752,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		lt2.held = 1;
 		lt2.whole_frames = 0;
 		xgpu_vulkan_lt2_lights_draw(&frame);
-		xgpu_vulkan_lt2_still_draw(&frame);
+		xgpu_vulkan_lt2_still_draw(&frame, 0);
 		return 0;
 	}
 	if (path_traced && !have_materials)
@@ -1744,7 +1794,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		(void)xgpu_vulkan_lt2_dispatch(&frame, "lt2_scale_snap.comp", groups, NULL, 0, &snapped, 1);
 	}
 	xgpu_vulkan_lt2_lights_draw(&frame);
-	xgpu_vulkan_lt2_still_draw(&frame);
+	xgpu_vulkan_lt2_still_draw(&frame, !path_traced || pt.replay_views);
 	if (path_traced)
 		lt2.volume = 0;
 	else
@@ -1783,7 +1833,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 			uint32_t seed[4];
 			int32_t full_corners[4], read[4];
 		} args = { 0 };
-		struct xgpu_vulkan_image *resolved;
+		struct xgpu_vulkan_image *resolved = NULL;
+		int rr = !pt.reference && xgpu_vulkan_dlss_pt_enabled(pass->corners, frame.full_width, frame.full_height);
 
 		args.seed[0] = pt.number++;
 		args.seed[1] = (uint32_t)pt.bounces;
@@ -1796,18 +1847,28 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		memcpy(args.full_corners, pass->corners, sizeof(args.full_corners));
 		args.read[0] = frame.scale;
 		args.read[1] = 8; /* lt2_light_read.glsl's LT2_READ_PT */
-		if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt.comp", groups, &args, sizeof(args), &written, 1))
+		if (rr && !xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt_rr.comp", groups, &args, sizeof(args), &written, 1))
+			rr = 0;
+		if (!rr && !xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt.comp", groups, &args, sizeof(args), &written, 1))
 		{
 			host_logf(HOST_LOG_WARN, "vulkan: source-lit path tracing dispatch failed");
 			return 0;
 		}
-		if (!pt.announced)
+		if (pt.logged_width != frame.width || pt.logged_height != frame.height ||
+			pt.logged_full_width != frame.full_width || pt.logged_full_height != frame.full_height)
 		{
-			host_logf(HOST_LOG_INFO, "vulkan: source-lit path tracing dispatched at %ux%u (%u%s spp, %u bounces)",
-				frame.width, frame.height, args.seed[2], pt.samples ? "" : "/2/3", args.seed[1]);
-			pt.announced = 1;
+			host_logf(HOST_LOG_INFO, "vulkan: source-lit path tracing dispatched at %ux%u (%u%s spp, %u bounces), render %ux%u",
+				frame.width, frame.height, args.seed[2], pt.samples ? "" : "/2/3", args.seed[1],
+				frame.full_width, frame.full_height);
+			pt.logged_width = frame.width;
+			pt.logged_height = frame.height;
+			pt.logged_full_width = frame.full_width;
+			pt.logged_full_height = frame.full_height;
 		}
-		resolved = pt.reference ? xgpu_vulkan_pt_mean(&frame, lt2.final) : xgpu_vulkan_pt_resolve(&frame, lt2.final);
+		if (pt.reference)
+			resolved = xgpu_vulkan_pt_mean(&frame, lt2.final);
+		else if (!rr || !pt_pack_rr_guides(&frame))
+			resolved = xgpu_vulkan_pt_resolve(&frame, lt2.final);
 		if (resolved)
 			lt2.light_read.light = resolved;
 	}
@@ -1931,6 +1992,7 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 
 	/* (its kernels' times under one owner: "LT2 lt2_x.comp") */
 	xgpu_vulkan_pass_owner("LT2");
+	xgpu_vulkan_dlss_pt_frame(NULL);
 	lt2.held = 0;
 	/* (the auto exposure meters only the pixels the pre-pass drew a surface at: the sky left out) */
 	if (inputs)

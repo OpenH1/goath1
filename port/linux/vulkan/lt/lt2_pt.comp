@@ -25,6 +25,12 @@ float pt_lamp_target(PtVertex v, vec3 f, vec3 y, uint lamp);
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+#ifdef PT_RR
+// World units, along the first sampled glossy continuation from the camera
+// surface. Zero means no such sample, 65504 an environment hit.
+float pt_hit_distance = 0.0;
+#endif
+
 vec2 pt_random_pair(inout uint h)
 {
     float x = lt2_bake_random(h);
@@ -231,6 +237,10 @@ void pt_path(PtVertex v, inout uint h, inout vec3 diffuse_sum, inout vec3 specul
             break;
         }
         Lt2BakeHit hit = lt2_bake_trace(origin, ray, LT2_BAKE_REACH, cone);
+#ifdef PT_RR
+        if (depth == 0u && glossy && pt_hit_distance == 0.0)
+            pt_hit_distance = hit.hit ? min(hit.t, 65504.0) : 65504.0;
+#endif
         weight *= hit.through;
         vec3 emission;
         if (!hit.hit)
@@ -291,15 +301,7 @@ void main()
         v.instance = vis.kind != LT2_VIS_KIND_NONE ? vis.instance : 0xffffffffu;
         v.triangle = vis.kind == LT2_VIS_KIND_STRUCTURE ? vis.triangle : LT2_BAKE_NO_TRIANGLE;
         uvec4 guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
-        uint key = guide.z & 0x3fffu, material = 0xffffffffu;
-        if ((guide.z & 0x8000u) != 0u && key > 0u)
-            material = key - 1u;
-        else if (vis.kind != LT2_VIS_KIND_NONE)
-        {
-            uint record = vis.mesh << 2;
-            if (table.words[record + 1u] != 0u)
-                material = (table.words[table.words[record+2u] + (vis.triangle >> 1)] >> ((vis.triangle & 1u)*16u)) & 65535u;
-        }
+        uint material = lt2_surface_material(guide.z, vis);
         pt_parameters(v, material, lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb,
             float((guide.z >> 16) & 255u)/255.0, (guide.z & 0xc000u) == 0xc000u);
         primary_roughness = v.roughness;
@@ -332,7 +334,11 @@ void main()
     }
     if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
     if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);
+#ifdef PT_RR
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(max(diffuse, vec3(0.0)), pt_hit_distance / LT2_PT_RR_HIT_SCALE));
+#else
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(max(diffuse, vec3(0.0)), 0.0));
+#endif
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + ivec2(pass.size.x, 0),
         vec4(max(specular, vec3(0.0)), (own.seed.w & 1u) != 0u ? primary_roughness : 1.0));
 }

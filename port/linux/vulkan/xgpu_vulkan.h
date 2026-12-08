@@ -368,6 +368,8 @@ enum
 	/* a stencil alone (S8_UINT; D24S8's format where the device draws into
 	none): SMAA's marks (xgpu_vulkan_post.c), an attachment only */
 	XGPU_VULKAN_FORMAT_S8,
+	/* Primary specular ray distance for DLSS Ray Reconstruction, in world units. */
+	XGPU_VULKAN_FORMAT_R16F,
 	XGPU_VULKAN_FORMAT_COUNT
 };
 

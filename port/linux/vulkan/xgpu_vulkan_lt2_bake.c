@@ -3441,7 +3441,7 @@ static void lt2_bake_power(struct xgpu_vulkan_lt2_frame *frame)
 		bake.lamp_count, bake.count);
 }
 
-void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
+void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame, int draw_images)
 {
 	uint32_t groups[3];
 	int written[3] = { LT2_IMAGE_STILL, LT2_IMAGE_STILL_DIRECTION, LT2_IMAGE_STILL_ANCHOR };
@@ -3507,9 +3507,9 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
 		lt2_bake_bind(frame, 0);
 	}
 
-	/* (no still image while the loading screen holds for the bake: no
-	picture reads it) */
-	if (xgpu_vulkan_lt2_bake_holding())
+	/* PT samples the emitter table and traces its own lighting. Its replay
+	mask can still read the per-pixel bake coverage. */
+	if (!draw_images || xgpu_vulkan_lt2_bake_holding())
 		return;
 	bake.still = xgpu_vulkan_lt2_image(bake.still, XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
 	bake.direction = xgpu_vulkan_lt2_image(bake.direction, XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);

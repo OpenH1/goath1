@@ -37,6 +37,7 @@
 
 #include "camera.glsl"
 #include "fog.glsl"
+#include "pt_display.glsl"
 #include "lt2_highlight.glsl"
 // (lt2's light, sizes.y 1: read at the lighting's resolution, lt2_light_both, from the occlusion set's bindings)
 #define LT2_LIGHT_READ_HAS_CAMERA
@@ -321,12 +322,7 @@ void main()
         // Both lobes, the surface's own light and the intervening medium are combined in scene-linear RGB.
         vec3 radiance = lit + max(reflected_light.rgb, vec3(0.0)) + max(emitted, vec3(0.0));
         vec3 seen = fogged_linear(pixel, words, radiance, air) * read.exposure;
-        // A hue-preserving shoulder on the way into Halo's display-referred framebuffer.
-        // Above the knee, slope starts at one and approaches display white at infinite radiance.
-        float peak = max(max(seen.r, seen.g), seen.b);
-        const float knee = 0.8;
-        if (peak > knee)
-            seen *= (knee + (1.0 - knee) * ((peak - knee) / (peak - knee + 1.0 - knee))) / peak;
+        seen = pt_shoulder(seen, (read.flags & LT2_READ_PT_RR) != 0u);
         result = vec4(pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
         return;
     }
