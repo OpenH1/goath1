@@ -15,10 +15,40 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 #include "lt2_pt_reproject.glsl"
 
+
+// The 20-tap filter reads across a two-pixel border around each 8x8 workgroup.
+// Only the material and coverage bits are needed in x, leaving an unambiguous
+// sentinel for pixels where the material pass wrote no surface.
+shared uvec4 tile_surface[144]; // material/coverage, owner, mesh and depth bits
+shared vec3 tile_normal[144], tile_ray[144];
+shared vec4 tile_diffuse[144], tile_specular[144];
+
+void load_tile(ivec2 first)
+{
+    for (uint i = gl_LocalInvocationIndex; i < 144u; i += 64u)
+    {
+        ivec2 q = clamp(first + ivec2(i % 12u, i / 12u), pass.rectangle.xy, pass.rectangle.zw - 1);
+        uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, q);
+        uvec4 guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, q);
+        tile_surface[i] = uvec4(guide.z & 0xff003fffu, words.w, lt2_fetch_uint(LT2_IMAGE_VIS, q).x, words.z);
+        if ((words.y & LT2_INPUT_PRESENT) == 0u)
+            tile_surface[i].x = 0xffffffffu;
+        tile_normal[i] = lt2_unfold(unpackSnorm2x16(guide.x));
+        tile_ray[i] = lt2_pixel_ray(q, words.w);
+        tile_diffuse[i] = lt2_fetch(LT2_IMAGE_FINAL, q);
+        tile_specular[i] = lt2_fetch(LT2_IMAGE_FINAL, q + ivec2(pass.size.x, 0));
+    }
+    barrier();
+}
+
 void main()
 {
     ivec2 p;
-    if (!lt2_pixel(p))
+    // Edge lanes also load the tile and reach its barrier before returning.
+    bool valid = lt2_pixel(p);
+    ivec2 first = p - ivec2(gl_LocalInvocationID.xy) - ivec2(2);
+    load_tile(first);
+    if (!valid)
         return;
     if (all(equal(p, pass.rectangle.xy)))
         for (int i = 0; i <= min(8, pass.size.x * 2 - 1); ++i)
@@ -69,23 +99,23 @@ void main()
             ivec2 q = p + neighbors[i];
             if (!inside(q, pass.rectangle))
                 continue;
-            uvec4 b = lt2_fetch_uint(LT2_IMAGE_INPUTS, q);
-            uvec4 nearby = lt2_fetch_uint(LT2_IMAGE_GUIDES, q);
-            if ((nearby.z & 0x3fffu) != material || (b.y & LT2_INPUT_PRESENT) == 0u || b.w != words.w ||
-                lt2_fetch_uint(LT2_IMAGE_VIS, q).x != mesh ||
-                dot(normal, lt2_unfold(unpackSnorm2x16(nearby.x))) < 0.94)
+            ivec2 local = q - first;
+            int ti = local.y * 12 + local.x;
+            uvec4 surface = tile_surface[ti];
+            if (surface.x == 0xffffffffu || (surface.x & 0x3fffu) != material || surface.y != words.w ||
+                surface.z != mesh || dot(normal, tile_normal[ti]) < 0.94)
                 continue;
-            float near_depth = uintBitsToFloat(b.z);
+            float near_depth = uintBitsToFloat(surface.w);
             bool same_depth = abs(near_depth - depth) <= 0.008 * depth;
             float w = i < 4 ? 0.75 : i < 8 ? 0.5 : 0.30;
             // A floor viewed obliquely can span very different ray lengths.
             // Compare a BSP neighbor against the receiver's geometric plane.
             bool diffuse_neighbor = world ?
-                abs(near_depth * dot(face, lt2_pixel_ray(q, words.w)) - plane) <= max(0.0001, 0.001 * depth) :
+                abs(near_depth * dot(face, tile_ray[ti]) - plane) <= max(0.0001, 0.001 * depth) :
                 i < 8 && same_depth;
             if (diffuse_neighbor)
             {
-                vec3 d = lt2_fetch(LT2_IMAGE_FINAL, q).rgb;
+                vec3 d = tile_diffuse[ti].rgb;
                 low_d = min(low_d, d);
                 high_d = max(high_d, d);
                 sum_d += w * d;
@@ -96,8 +126,8 @@ void main()
             }
             if (i >= gloss_count || !same_depth)
                 continue;
-            vec4 s = lt2_fetch(LT2_IMAGE_FINAL, q + gloss);
-            uint mask = guide.z >> 24u, other_mask = nearby.z >> 24u;
+            vec4 s = tile_specular[ti];
+            uint mask = guide.z >> 24u, other_mask = surface.x >> 24u;
             if ((mask == 0u) != (other_mask == 0u) || abs(int(mask) - int(other_mask)) >= 12 ||
                 abs(roughness - s.a) > 12.0 / 255.0)
                 continue;
