@@ -1746,3 +1746,94 @@ its own material, probability and current shadow. Camera moves and dynamic block
 change the result. The recurrence count establishes opportunities for lookup. A moving-image
 comparison against the high-sample reference must establish whether the receivers agree on which
 emitters matter.
+
+### Sharing emitter proposals at a reflected structure hit
+
+Commits `4e249afe9` and `65599b674` implement the triangle/direction proposal described above.
+They preserve a full-support distribution and test visibility on every selected light. An analytic
+four-emitter check exercises the actual shader with repeated emitter IDs, partly populated tables
+and hash collisions. The Vulkan lifecycle test covers camera cuts, partial views, failed updates
+and switching back to the original trace. The original sampler remains available in the same build.
+
+On the RTX 4090, four interleaved runs at 2560×1440 PT input and 3840×2160 RR output measured the
+same 117 frames in each scene. Values in the GPU columns are the means across all frames and runs.
+The PT column includes the table clear and uses 30 GPU timestamp samples in the hall per run.
+
+| Secondary structure sampler | Beach GPU, ms | Hall GPU, ms | Hall PT, ms |
+| --- | ---: | ---: | ---: |
+| Original, eight candidates | 19.23 | 26.47 | 19.06 |
+| Original proposals, four candidates | 18.84 | 23.59 | 16.34 |
+| Four, also record a table | 18.89 | 23.76 | 16.58 |
+| Four, guide draws with the previous table | 19.10 | 23.64 | 16.32 |
+
+Most of the hall time saved comes from evaluating four fewer candidates per eligible hit. Guidance
+spends some of that saving on a better choice of emitters. At the near and distant cyan strips,
+80.9% and 83.5% of eligible hits found valid history. About 40% of all their draws used it.
+The clear took 0.005 ms. Ray Reconstruction took about 4.0 ms at this input size.
+
+Twelve camera-matched native 4K references used 512 paths per pixel, one bounce and no reconstruction.
+The table compares the moving 4K outputs to those common references. Errors use display-linear
+luminance. Temporal error measures the difference between the playable frame change and the
+reference change over two adjacent frame pairs.
+
+| Sampler | Distant floor absolute / temporal | Near floor absolute / temporal |
+| --- | ---: | ---: |
+| Original eight | 0.03455 / 0.05490 | 0.01861 / 0.02341 |
+| Original four | 0.03508 / 0.05575 | 0.01875 / 0.02341 |
+| Guided four | 0.03478 / 0.05542 | 0.01864 / 0.02341 |
+
+The four-candidate controls produced identical pictures. On the turn toward daylight, guided four
+reduced overview absolute error by 2.7% relative to eight. Rifle absolute error moved by less than
+0.5%. The floor differences are small and depend on the crop. Resampling 32×32 spatial blocks gives
+intervals spanning zero for the difference in floor error between guided four and the original eight.
+These are four moments from one level, and the held references retain sampling noise.
+
+One separate change reduces the cost of drawing from the triangle's 32 nearby lights. Their cumulative
+probabilities are monotonic and end at 65,535. Five binary-search probes select the same interval
+as the linear scan, including across zero-weight entries. An exhaustive GPU test covered 5,963,776
+draws on lists with repeated thresholds and checked both the selected emitter and its probability.
+On the 4090, three camera-matched Quality-input poses had byte-identical raw diffuse, raw specular
+and reconstructed 4K RGB. Two opposite-order pairs with the eight-candidate tracer lowered PT time
+from 11.27 to 10.41 ms on the beach and 14.94 to 14.25 ms in the hall. These figures belong to that
+paired test; the independent guidance timings above use their own control. The hybrid shaders
+continue to use the original lookup.
+
+With four guided candidates, the five-probe lookup reduced PT from 11.09 to 10.47 ms on the
+beach and 12.59 to 12.06 ms in the hall at Quality. The arithmetic change selected the same
+intervals. The order of concurrent votes for the next guidance table can vary between plays.
+
+Absolute timings also depend on transient frames. In the original Quality comparison, source
+frames 615–624 averaged 58.2 ms on the GPU with eight candidates. They averaged 25.2 ms when
+that comparison was repeated separately. The surrounding intervals agreed within 0.2 ms.
+In a separate four-way control, the previous and current binaries using either an embedded or
+externally loaded copy of the identical eight-candidate shader all measured 14.89–14.91 ms
+for the hall PT block. Draws and registered lights matched. The cause of the earlier spike
+was unresolved. Gains from the two paired experiments cannot be added across runs.
+
+At native 4K, the original and guided samplers averaged 47.16 and 41.06 ms over hall frames
+633–749. The beach figures were 43.72 and 37.85 ms over frames 274–390. A burst in the original
+sampler around frames 282–292 dominated the beach comparison. In frames 314–390 they took
+37.90 and 37.50 ms, and in 391–430 they took 37.68 and 40.28 ms. The near-floor temporal error
+was 0.02333 with either native sampler. The distant error was 0.04790 with eight and 0.04831
+with guided four. The high-sample comparisons and a second experiment assigning exactly half
+the candidates to each proposal did not establish a further image-quality gain from that allocation.
+
+Restricting the proposal table to specular continuations kept the four-candidate budget for diffuse
+hits. The native hall-turn temporal error increased 2.7% and the 99th percentile of positive error
+increased 6.6% versus guiding both lobes. The late beach segment gained 2.33 ms in the first pair
+and lost 1.68 ms when the order reversed. The preview uses guidance for both diffuse and glossy
+continuations. It enables guided four in its 4090 launcher; the ordinary engine default remains
+eight with guidance off.
+
+The matched pictures also expose a material difference worth isolating. On the near-strip crop
+at canonical frame 686, rays from the recorded camera intersected the retail BSP's
+`levels/b30/shaders/metal plate floor` on 6,935 of 6,966 sampled pixel centers. At the distant
+crop it was 4,427 of 4,611. These counts use static geometry. The values 0.15 roughness and
+0.55 reflectance for that material come from `port/assets/rt/materials.toml`. The retail tag
+has a bumped reflection cube and colored endpoints. The hybrid conductor path in
+`lt2_reflect_pixel.glsl` tints its normal reflectance and keeps the per-texel reflection mask.
+In `lt2_pt.comp`, an explicit reflectance override replaces the sampled RGB with a constant
+and the grazing endpoint with white. The RR specular-albedo guide makes the same replacement.
+This supplies a specific comparison to run for the broad glossy appearance of the PT floor.
+A held PT image shares those material choices. The bright pillar faces belong to other
+materials, and the dark central door has the independent lighting differences measured above.
