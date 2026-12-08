@@ -85,7 +85,7 @@ vec3 lt2_reference_radiance(vec3 origin, vec3 d, vec2 cone, int bounces, bool mi
     {
         Lt2BakeHit hit = lt2_bake_trace(origin, d, LT2_BAKE_REACH, cone);
         if (mirror && b == 0 && own.seed.z == 0u)
-            sum += weight * lt2_path_glow(origin, d, hit.t, cone);
+            sum += weight * lt2_path_glow(origin, d, hit.t, cone, hit.nearest_glass);
         weight *= hit.through;
         if (!hit.hit)
         {

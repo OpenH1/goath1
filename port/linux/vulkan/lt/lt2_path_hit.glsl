@@ -42,7 +42,7 @@ uint lt2_path_glow_draw(uint instance, uint material)
 
 // A delta continuation has no explicit area-light sample. Add each visible card to the background
 // along that ray. The physical closest hit clips the segment, and glass is integrated up to each card.
-vec3 lt2_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone)
+vec3 lt2_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone, float nearest_glass)
 {
     vec3 sum = vec3(0.0);
     if (pass.scene_at.w == 0u)
@@ -76,7 +76,11 @@ vec3 lt2_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone)
         cone_footprint(d, cone.x + cone.y * c.t, e1, e2, uv, dx, dy);
         vec3 emission = pow(glow_run(draw, st, dx, dy), vec3(2.2)) * lt2_material_emission_scale(material);
         if (any(greaterThan(emission, vec3(0.0))))
-            sum += emission * lt2_bake_transmission(origin, d, c.t, cone);
+        {
+            if (nearest_glass <= c.t)
+                emission *= lt2_bake_transmission(origin, d, c.t, cone);
+            sum += emission;
+        }
     }
     return sum;
 }

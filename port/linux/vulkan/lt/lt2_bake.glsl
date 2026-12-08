@@ -295,8 +295,7 @@ vec4 lt2_bake_candidate_texel(rayQueryEXT q, vec3 d, vec2 cone, uint at)
     return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx * scale, dy * scale);
 }
 
-// a candidate: taken (an opaque one, an alpha-tested one whose map passes), or not and through the light it lets
-// through (a transparent one's transmission, linear: lt/e1.frag's candidate_taken). An alpha-tested one's map is read
+// A candidate blocks the ray when opaque or when its cutout alpha passes. Its cutout map is read
 // at its finest level, where the ray meets it: a ray has no footprint, and the texel's hundreds of samples, each through
 // its own point of the map, take the share of it that is open. Read at the cone's footprint (the receiving texel's
 // side, a tenth of a unit), the test took a mip in which the holes were gone: the Covenant's alpha grate (a P8 bump map
@@ -304,17 +303,29 @@ vec4 lt2_bake_candidate_texel(rayQueryEXT q, vec3 d, vec2 cone, uint at)
 // the circuits 9 cm behind it, a third of d20's and a50's lamps, lit nothing (the bake 2 to 4 stops under the
 // lightmap, its rare leaks the anchor's dark slashes). The near lamps' visibility read it so already (cone 0:
 // lt/lt2_bake_near.comp). A transparent one's transmission is a mean, at the footprint
-bool lt2_bake_candidate(rayQueryEXT q, vec3 d, vec2 cone, out vec3 through)
+// The material address is nonzero (HIT_MATERIALS onwards) only for glass. A hole in a
+// cutout passes unit light. Only a caller integrating glass needs its textured transmission.
+bool lt2_bake_blocks(rayQueryEXT q, vec3 d, out uint glass)
 {
-    through = vec3(1.0);
+    glass = 0u;
     if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
         return true;
     uint at = lt2_bake_candidate_material(q);
-    bool transparent = (table.words[at + 2u] & LT2_MATERIAL_TRANSPARENT) != 0u;
-    vec4 texel = !transparent ? lt2_bake_candidate_texel(q, d, vec2(0.0), at) :
-        table.words[at + 4u] != 0u ? lt2_bake_candidate_texel(q, d, cone, at) : vec4(1.0);
-    if (!transparent)
-        return texel.a > uintBitsToFloat(table.words[at + 3u]);
+    if ((table.words[at + 2u] & LT2_MATERIAL_TRANSPARENT) == 0u)
+        return lt2_bake_candidate_texel(q, d, vec2(0.0), at).a > uintBitsToFloat(table.words[at + 3u]);
+    glass = at;
+    return false;
+}
+
+bool lt2_bake_candidate(rayQueryEXT q, vec3 d, vec2 cone, out vec3 through)
+{
+    through = vec3(1.0);
+    uint at;
+    if (lt2_bake_blocks(q, d, at))
+        return true;
+    if (at == 0u)
+        return false;
+    vec4 texel = table.words[at + 4u] != 0u ? lt2_bake_candidate_texel(q, d, cone, at) : vec4(1.0);
     uint word = table.words[at + 15u], mode = word >> LT2_TRANSMISSION_MODE_SHIFT;
     if (mode == LT2_TRANSMISSION_SHAPE && !(texel.a > uintBitsToFloat(table.words[at + 3u])))
         return false;
@@ -360,12 +371,11 @@ vec3 lt2_bake_transmission(vec3 origin, vec3 d, float t_max, vec2 cone)
     return through;
 }
 
-// a ray's nearest hit in the still world (alpha-tested), and the light the transparent surfaces short of it let
-// through (a second walk of the non-opaque geometry alone, to the hit)
+// A ray's nearest blocking hit and the light transparent surfaces transmit in front of it.
 struct Lt2BakeHit
 {
     bool hit;
-    float t;
+    float t, nearest_glass;
     vec3 through;
     Committed c;
     uint instance;
@@ -377,12 +387,15 @@ Lt2BakeHit lt2_bake_trace(vec3 origin, vec3 d, float t_max, vec2 cone)
     hit.hit = false;
     hit.t = t_max;
     hit.instance = 0u;
+    hit.nearest_glass = uintBitsToFloat(0x7f800000u);
     rayQueryEXT q;
     LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, LT2_BAKE_MASK_TRACED, origin, 0.0, d, t_max))
     {
-        vec3 unused;
-        if (lt2_bake_candidate(q, d, cone, unused))
+        uint glass;
+        if (lt2_bake_blocks(q, d, glass))
             rayQueryConfirmIntersectionEXT(q);
+        else if (glass != 0u)
+            hit.nearest_glass = min(hit.nearest_glass, rayQueryGetIntersectionTEXT(q, false));
     }
     if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
     {
@@ -391,7 +404,11 @@ Lt2BakeHit lt2_bake_trace(vec3 origin, vec3 d, float t_max, vec2 cone)
         hit.t = hit.c.t;
         hit.instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
     }
-    hit.through = lt2_bake_transmission(origin, d, hit.t, cone);
+    // Candidates arrive in traversal order. Glass behind the final hit cannot tint it.
+    // Where the interval contains glass, gather against the final endpoint as before.
+    hit.through = vec3(1.0);
+    if (hit.nearest_glass <= hit.t)
+        hit.through = lt2_bake_transmission(origin, d, hit.t, cone);
     return hit;
 }
 

@@ -396,7 +396,7 @@ void pt_path(PtVertex v, uint primary_paths, uint path_index, inout uint h, inou
 #endif
         if (delta)
         {
-            vec3 glow = weight * lt2_path_glow(origin, ray, hit.t, cone);
+            vec3 glow = weight * lt2_path_glow(origin, ray, hit.t, cone, hit.nearest_glass);
             if (specular_path) specular_sum += glow;
             else diffuse_sum += glow;
         }
