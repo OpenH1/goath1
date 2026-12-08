@@ -1912,6 +1912,7 @@ static void rt_texture_find(uint32_t slot)
 	if (view != rt.cube_views[slot])
 	{
 		rt.cube_views[slot] = view;
+		rt_texture_changed(slot);
 		rt.hit_version++;
 	}
 	/* (a 2D one alone: the array is of 2D images) */
@@ -1925,6 +1926,13 @@ static void rt_texture_find(uint32_t slot)
 		rt.texture_views[slot] = view;
 		rt.hit_version++;
 	}
+}
+
+uint64_t xgpu_vulkan_rt_cube_version(uint32_t slot)
+{
+	if (slot >= XGPU_WORLD_RT_TEXTURES || !rt.cube_views[slot])
+		return 0;
+	return rt.texture_versions[slot] > rt.textures_all_version ? rt.texture_versions[slot] : rt.textures_all_version;
 }
 
 static void rt_textures_find(void)

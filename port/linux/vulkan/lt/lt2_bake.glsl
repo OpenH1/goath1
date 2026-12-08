@@ -597,7 +597,11 @@ uint lt2_bake_near_draw(uint at, float u, out float chance)
 // ray from origin; unbiased), E / pi; its luminance times its unit direction toward the light into toward, and the
 // lamp it took into which (LT2_BAKE_NO_LAMP none)
 #define LT2_BAKE_NO_LAMP 0xFFFFFFFFu
-vec3 lt2_bake_lamps_near_which(uint triangle, vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout uint h,
+vec3 lt2_bake_lamps_near_which(
+#ifdef LT2_BAKE_PT_LAMPS
+    PtVertex receiver,
+#endif
+    uint triangle, vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout uint h,
     out vec3 toward, out uint which)
 {
     toward = vec3(0.0);
@@ -632,13 +636,17 @@ vec3 lt2_bake_lamps_near_which(uint triangle, vec3 p, vec3 origin, vec3 n, vec3 
         float density, bound;
         vec3 f = lt2_bake_lamp(k, p, n, flat_n, vec2(lt2_bake_random(h), lt2_bake_random(h)), y, density, bound);
         float target = lt2_luminance(f), q = chance * density;
+#ifdef LT2_BAKE_PT_LAMPS
+        // The selected sample serves both lobes through one visibility ray. Dividing
+        // by this same target below leaves each lobe's expected RGB unchanged.
+        if (target > 0.0)
+            target = pt_lamp_target(receiver, f, y, k);
+        float weight = q > 0.0 && target > 0.0 ? target / q : 0.0;
+#else
         // (a candidate's estimate of its lamp's light, target / density, never past the most that lamp can give a
         // point (bound): one past it is the sampler's spike, not light (a point beside a lamp drawn by area, its
         // 1 / d^2), which a texel's mean of hundreds keeps for good as a white speck. The light so is a hair low at
         // worst, never bright)
-        #ifdef LT2_BAKE_LAMP_UNCLAMPED
-        float weight = q > 0.0 && target > 0.0 ? target / q : 0.0;
-#else
         float weight = q > 0.0 && target > 0.0 ? min(target / q, bound / chance) : 0.0;
 #endif
         if (!(weight > 0.0) || isinf(weight))
@@ -666,6 +674,7 @@ vec3 lt2_bake_lamps_near_which(uint triangle, vec3 p, vec3 origin, vec3 n, vec3 
     return e;
 }
 
+#ifndef LT2_BAKE_PT_LAMPS
 // the same without the lamp it took
 vec3 lt2_bake_lamps_near(uint triangle, vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout uint h,
     out vec3 toward)
@@ -686,6 +695,7 @@ vec3 lt2_bake_lamps(vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout u
     uint which;
     return lt2_bake_lamps_near_which(LT2_BAKE_NO_TRIANGLE, p, origin, n, flat_n, cone, h, toward, which);
 }
+#endif
 
 // (lane F's lt/lt2_direct.glsl: a sun whose disk is narrower than this is traced along its axis; a sun as wide as the
 // dome is no sun of its)

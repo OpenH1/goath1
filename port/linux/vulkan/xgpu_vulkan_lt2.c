@@ -175,6 +175,8 @@ static struct
 {
 	int enabled, reference, bounces, samples, announced, no_materials;
 	uint32_t number;
+	struct xgpu_vulkan_buffer *cube_roughness;
+	uint64_t cube_version[XGPU_WORLD_RT_TEXTURES];
 } pt;
 
 static int pt_count(const char *name, int fallback, int low, int high)
@@ -1416,6 +1418,42 @@ static int lt2_scale_for(uint32_t width, uint32_t height)
 	return scale;
 }
 
+/* The model shaders give reflecting guns and scenery a mirror lookup into a
+painted cube. Measure each cube's angular blur once when its image arrives,
+independently of the lightmap bake. The path evaluates the actual scene with
+this roughness at both primary and indirect hits. */
+static int pt_model_cubes(struct xgpu_vulkan_lt2_frame *frame)
+{
+	const int buffer = LT2_BUFFER_OWN_REFLECT + 1;
+	int written = LT2_WRITES_BUFFER(buffer);
+	const uint32_t groups[3] = { 1, 1, 1 };
+	uint32_t slot;
+
+	if (!pt.cube_roughness)
+	{
+		pt.cube_roughness = xgpu_vulkan_lt2_buffer(XGPU_WORLD_RT_TEXTURES * sizeof(float));
+		if (!pt.cube_roughness)
+			return 0;
+		xgpu_vulkan_lt2_set_buffer(frame, buffer, pt.cube_roughness);
+		xgpu_vulkan_lt2_fill(frame, buffer, 0, XGPU_WORLD_RT_TEXTURES * sizeof(float), 0);
+	}
+	xgpu_vulkan_lt2_set_buffer(frame, buffer, pt.cube_roughness);
+	for (slot = 1; slot < XGPU_WORLD_RT_TEXTURES; slot++)
+	{
+		uint64_t version = xgpu_vulkan_rt_cube_version(slot);
+		uint32_t cube[4] = { slot, 1, 0, 0 };
+
+		if (version == pt.cube_version[slot])
+			continue;
+		if (!version)
+			xgpu_vulkan_lt2_fill(frame, buffer, slot * sizeof(float), sizeof(float), 0);
+		else if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_reflect_cube_mean.comp", groups, cube, sizeof(cube), &written, 1))
+			return 0;
+		pt.cube_version[slot] = version;
+	}
+	return 1;
+}
+
 /* a window's corners at the lighting's resolution: the low ones down, the
 high ones up, within its size */
 static void lt2_scale_corners(const int32_t from[4], int scale, uint32_t width, uint32_t height, int32_t to[4])
@@ -1743,6 +1781,9 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		args.seed[0] = pt.number++;
 		args.seed[1] = (uint32_t)pt.bounces;
 		args.seed[2] = (uint32_t)pt.samples;
+		args.seed[3] = !pt.reference;
+		if (!pt_model_cubes(&frame))
+			return 0;
 		memcpy(args.full_corners, pass->corners, sizeof(args.full_corners));
 		args.read[0] = frame.scale;
 		args.read[1] = 8; /* lt2_light_read.glsl's LT2_READ_PT */

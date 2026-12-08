@@ -1051,6 +1051,8 @@ struct xgpu_vulkan_image *xgpu_vulkan_rt_material_map(uint32_t material, uint32_
 /* an evaluated material's record's class and switches (its class_bits:
 XGPU_WORLD_RT_EVAL_CLASS_* in the low 4 bits); 0 none given */
 uint32_t xgpu_vulkan_rt_material_class(uint32_t material);
+/* The bound cube image's revision in the ray hit set, or zero for an empty slot. */
+uint64_t xgpu_vulkan_rt_cube_version(uint32_t slot);
 /* the textures' slots' images found again from the next frame, as at the
 stream's start (a replay played from its start again) */
 void xgpu_vulkan_rt_textures_again(void);
