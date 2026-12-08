@@ -77,6 +77,7 @@ static void test_switch(void)
 {
 	int i;
 
+	bake.inputs = 7;
 	bake.made = 42;
 	bake.state = LT2_BAKE_WHOLE;
 	bake.ready = bake.loading = bake.save_pending = bake.shown_held = bake.holding = 1;
@@ -94,12 +95,13 @@ static void test_switch(void)
 		CHECK(buffers[i].retired == 1, "hybrid buffer %d still retained", i);
 	CHECK(bake.lamps == &buffers[4] && !buffers[4].retired && bake.glows_measured && bake.object_glows_measured,
 		"measured emitters and their active buffer must survive the switch");
-	CHECK(bake.near_wanted == 9, "PT feedback still accepts hybrid's generation");
+	CHECK(bake.inputs == 0 && bake.near_wanted == 9, "PT retained hybrid lamp powers or generation");
+	bake.inputs = 7;
 	lt2_bake_mode(1);
-	CHECK(bake.near_wanted == 9, "stable mode invalidated its source table");
+	CHECK(bake.inputs == 7 && bake.near_wanted == 9, "stable mode invalidated its source table");
 	lt2_bake_mode(0);
 	CHECK(!bake.sources_only && !xgpu_vulkan_lt2_bake_settled() && !bake.texels_shown &&
-		bake.state == LT2_BAKE_WAITING && bake.near_wanted == 10, "hybrid must load or solve for the current scene");
+		bake.state == LT2_BAKE_WAITING && !bake.inputs && bake.near_wanted == 10, "hybrid kept PT lamp powers or bake");
 }
 
 static void test_publish(void)

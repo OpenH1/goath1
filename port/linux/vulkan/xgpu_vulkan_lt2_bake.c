@@ -1423,7 +1423,10 @@ static void lt2_bake_glows_decide(const struct xgpu_vulkan_lt_emitter *emitters,
 			else if (!xgpu_vulkan_lt2_material_emission_set(material))
 				continue;
 		}
-		if (!(light > lamp))
+		/* The source-lit integrator samples the authored radiosity lamp directly.
+		Its visible glow can be brighter than the power that lights the room.
+		The anchored hybrid bake accounts for that difference separately. */
+		if ((bake.sources_only && lamp > 0.0f) || !(light > lamp))
 			continue;
 		/* (its colour its lamp's where it has one: the level's light colour
 		for the shader; what it draws is clamped at white where it is
@@ -3175,13 +3178,14 @@ static int lt2_bake_texel_buffers(uint32_t texels)
 }
 
 /* Stop an in-flight solve before publishing live sources. Hybrid will load
-or solve the current scene when requested again. The source measurements
-and the GPU's active lamp table stay valid across a mode change. */
+or solve the current scene when requested again. Keep the measured glow
+geometry and rebuild the lamp list with the new mode's source powers. */
 static void lt2_bake_mode(int sources_only)
 {
 	if (bake.sources_only == sources_only)
 		return;
 	bake.sources_only = sources_only;
+	bake.inputs = 0;
 	lt2_bake_read_stop();
 	bake.state = bake.made ? LT2_BAKE_WAITING : LT2_BAKE_NONE;
 	bake.ready = bake.shown = bake.shown_held = bake.seed = bake.differ = 0;
