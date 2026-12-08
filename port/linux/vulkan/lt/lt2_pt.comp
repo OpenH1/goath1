@@ -11,7 +11,7 @@ uint pt_mask = 0xffu;
 
 struct PtVertex
 {
-    vec3 p, n, face, v, diffuse, f0;
+    vec3 p, n, face, v, diffuse, f0, f90;
     vec2 cone;
     float roughness;
     uint triangle, owner, instance;
@@ -49,9 +49,9 @@ vec2 pt_random_pair(inout uint h)
     return vec2(x, lt2_bake_random(h));
 }
 
-vec3 pt_fresnel(vec3 f0, float cosine)
+vec3 pt_fresnel(PtVertex v, float cosine)
 {
-    return f0 + (vec3(1.0) - f0) * pow(1.0 - clamp(cosine, 0.0, 1.0), 5.0);
+    return v.f0 + (v.f90 - v.f0) * pow(1.0 - clamp(cosine, 0.0, 1.0), 5.0);
 }
 
 // Heitz's GGX visible normal sampling, as in the earlier Vulkan light pass.
@@ -80,22 +80,22 @@ float pt_smith(float cosine, float alpha2)
 vec3 pt_specular(PtVertex v, vec3 l)
 {
     float nv = max(dot(v.n, v.v), 0.0), nl = max(dot(v.n, l), 0.0);
-    if (nl <= 0.0 || nv <= 0.0 || all(equal(v.f0, vec3(0.0))))
+    if (nl <= 0.0 || nv <= 0.0 || all(equal(max(v.f0, v.f90), vec3(0.0))))
         return vec3(0.0);
     vec3 h = normalize(v.v + l);
     float nh = max(dot(v.n, h), 0.0), alpha = max(v.roughness * v.roughness, 0.001);
     float alpha2 = alpha * alpha, den = (1.0 - nh*nh) + nh*nh * alpha2;
     float vis = 0.5 / max(nl * pt_smith(nv, alpha2) + nv * pt_smith(nl, alpha2), 1.0e-8);
-    return pt_fresnel(v.f0, dot(v.v, h)) * (alpha2 * vis / max(den * den, 1.0e-14));
+    return pt_fresnel(v, dot(v.v, h)) * (alpha2 * vis / max(den * den, 1.0e-14));
 }
 
 // Light reaches the diffuse layer through the interface, then leaves through it toward the viewer.
 // Using only the sampled half-angle's complement can return more than the incident light at grazing views.
 vec3 pt_diffuse_share(PtVertex v, vec3 l)
 {
-    if (all(equal(v.f0, vec3(0.0))))
+    if (all(equal(max(v.f0, v.f90), vec3(0.0))))
         return vec3(1.0);
-    return (vec3(1.0) - pt_fresnel(v.f0, dot(v.n, v.v))) * (vec3(1.0) - pt_fresnel(v.f0, dot(v.n, l)));
+    return (vec3(1.0) - pt_fresnel(v, dot(v.n, v.v))) * (vec3(1.0) - pt_fresnel(v, dot(v.n, l)));
 }
 
 // A perfectly smooth tag has a delta lobe; its specular path sees the actual emitting surface.
@@ -180,10 +180,11 @@ void pt_direct(PtVertex v, vec3 origin, inout uint h, out vec3 diffuse, out vec3
     }
 }
 
-void pt_parameters(inout PtVertex v, uint material, vec3 specular, float roughness, bool authored)
+void pt_parameters(inout PtVertex v, uint material, vec3 specular, vec3 grazing, float roughness, bool authored)
 {
     float override = lt2_material_reflectance(material);
     v.f0 = clamp(override >= 0.0 ? vec3(override) : specular, 0.0, 1.0);
+    v.f90 = override >= 0.0 ? lt2_pt_default_grazing(v.f0) : grazing;
     // A model's zero from model_roughness means a mirror *lookup*. Its authored
     // cube already contains the blur. Keep an explicit ORM or material override.
     if (!authored && roughness == 0.0 && material < LT2_MATERIALS_MOST)
@@ -220,10 +221,11 @@ void pt_path(PtVertex v, inout uint h, inout vec3 diffuse_sum, inout vec3 specul
             else diffuse_sum += reflected;
         }
         float f = max(v.f0.r, max(v.f0.g, v.f0.b));
+        bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
         bool terminal = depth == own.seed.y;
-        if (terminal && lt2_sky_tag_count() == 0u && !(f > 0.0 && pt_mirror(v)))
+        if (terminal && lt2_sky_tag_count() == 0u && !(glossy_surface && pt_mirror(v)))
             break;
-        float chance = f <= 0.0 ? 0.0 : f >= 1.0 && all(equal(v.f0, vec3(1.0))) ? 1.0 : clamp(f, 0.15, 0.85);
+        float chance = !glossy_surface ? 0.0 : all(equal(min(v.f0, v.f90), vec3(1.0))) ? 1.0 : clamp(f, 0.15, 0.85);
         bool glossy = lt2_bake_random(h) < chance;
         bool delta = glossy && pt_mirror(v);
         vec3 ray;
@@ -237,7 +239,7 @@ void pt_path(PtVertex v, inout uint h, inout vec3 diffuse_sum, inout vec3 specul
                 break;
             float sv = pt_smith(nv, alpha*alpha), sl = pt_smith(nl, alpha*alpha);
             float ratio = nl * (nv + sv) / max(nl * sv + nv * sl, 1.0e-9);
-            weight *= pt_fresnel(v.f0, dot(v.v, half_vector)) * (ratio / chance);
+            weight *= pt_fresnel(v, dot(v.v, half_vector)) * (ratio / chance);
         }
         else
         {
@@ -289,7 +291,7 @@ void pt_path(PtVertex v, inout uint h, inout vec3 diffuse_sum, inout vec3 specul
             v.owner = uint(hit.c.custom);
             v.instance = hit.instance;
             v.cone = vec2(wide, 0.0);
-            pt_parameters(v, material, m.specular, m.roughness, false);
+            pt_parameters(v, material, m.specular, m.grazing, m.roughness, false);
         }
         if (specular_path) specular_sum += weight * emission;
         else diffuse_sum += weight * emission;
@@ -353,7 +355,8 @@ void main()
         }
 #endif
         uint material = lt2_surface_material(guide.z, vis);
-        pt_parameters(v, material, lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb,
+        vec3 f0 = lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb;
+        pt_parameters(v, material, f0, lt2_pt_guide_grazing(guide, f0),
             float((guide.z >> 16) & 255u)/255.0, (guide.z & 0xc000u) == 0xc000u);
         primary_roughness = v.roughness;
         v.diffuse = vec3(1.0);
@@ -361,7 +364,7 @@ void main()
         // Allocate independent paths from the primary material alone. A fixed
         // count (including the raw reference) uses exactly the requested paths.
         uint samples = own.seed.z;
-        if ((own.seed.w & 2u) != 0u && any(greaterThan(v.f0, vec3(0.0))))
+        if ((own.seed.w & 2u) != 0u && any(greaterThan(max(v.f0, v.f90), vec3(0.0))))
         {
             if (lt2_first_person(v.owner))
                 samples = 3u;
@@ -370,7 +373,7 @@ void main()
                 // Matte paint often has a small nonzero F0. Spend the second
                 // path when the reflected lobe carries appreciable light,
                 // including a dielectric seen at a grazing angle.
-                vec3 fresnel = pt_fresnel(v.f0, dot(v.n, v.v));
+                vec3 fresnel = pt_fresnel(v, dot(v.n, v.v));
                 if (max(fresnel.r, max(fresnel.g, fresnel.b)) >= 0.2)
                     samples = 2u;
             }

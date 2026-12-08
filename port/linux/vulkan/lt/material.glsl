@@ -43,6 +43,7 @@ struct Material
     // light the surface gives of itself
     vec3 diffuse;
     vec3 specular;
+    vec3 grazing; // PT reflectance at grazing angles (F90)
     vec3 emission;
     // (gamma, as the combiners have them: the checks' and views') T, M, S
     vec3 texture_result;
@@ -328,6 +329,7 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
     // channel) times M (the texture pass's DESTCOLOR blend multiplies the alpha too): so by bump.a as well. (m.mask
     // stays M alone, the texture pass's own output, which HALO_LT_MATERIAL_CHECK compares)
     m.specular = vec3(0.0);
+    m.grazing = vec3(0.0);
     if (MATERIAL_PT)
     {
         // Normal-incidence reflectance (F0). The path integrator applies Fresnel at the actual scattering angle.
@@ -343,6 +345,7 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
         if ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u)
             strength *= bump.rgb;
         m.specular = pow(clamp(strength * (m.mask * bump.a), 0.0, 1.0), vec3(2.2));
+        m.grazing = any(greaterThan(m.specular, vec3(0.0))) ? vec3(1.0) : vec3(0.0);
     }
     else if ((bits & (EVAL_REFLECTION | EVAL_DYNAMIC_MIRROR)) != 0u)
     {
@@ -479,6 +482,14 @@ Material material_model_at(uint at, uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 c
     if (MATERIAL_PT)
         m.emission = material_pt_emission(at, m.emission);
     m.specular = pow(clamp(v1.rgb * r1a * factor, 0.0, 1.0), vec3(2.2));
+    m.grazing = vec3(0.0);
+    if (MATERIAL_PT)
+    {
+        // Both endpoints of a shader_model's reflection use the same multipurpose mask and detail.
+        vec3 parallel = eval_color(table.words[at + 23u]).rgb;
+        float strength = max(uintBitsToFloat(table.words[at + 25u]), 0.0);
+        m.grazing = pow(clamp(parallel * reg(r1.b * strength) * factor, 0.0, 1.0), vec3(2.2));
+    }
     m.texture_result = albedo;
     m.mask = r1.b;
     m.illumination = glow;

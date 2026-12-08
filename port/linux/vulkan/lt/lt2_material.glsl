@@ -48,6 +48,21 @@ uint lt2_surface_material(uint guide, Lt2Vis vis)
     return 0xffffffffu;
 }
 
+// PT material draws store F90 in the redundant normal word. Unclassified draws use
+// the previous dielectric endpoint. An explicit reflectance override also defines a dielectric.
+vec3 lt2_pt_default_grazing(vec3 f0)
+{
+    return any(greaterThan(f0, vec3(0.0))) ? vec3(1.0) : vec3(0.0);
+}
+
+vec3 lt2_pt_guide_grazing(uvec4 guide, vec3 f0)
+{
+    if ((guide.z & 0x8000u) == 0u)
+        return lt2_pt_default_grazing(f0);
+    vec3 gamma = vec3(uvec3(guide.y, guide.y >> 10u, guide.y >> 20u) & 1023u) / 1023.0;
+    return gamma * gamma;
+}
+
 // the material's value of field (LT2_MATERIAL_*) where the table sets it, else derived
 float lt2_material_value(uint material, uint field, float derived)
 {
