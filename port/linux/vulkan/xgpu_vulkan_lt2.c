@@ -220,6 +220,12 @@ int xgpu_vulkan_pt_on(void)
 		pt.feedback_mode = !pt.reference && feedback ? (!strcmp(feedback, "1") ? 2 : !strcmp(feedback, "control")) : 0;
 		pt.feedback_candidates = pt_count("HALO_PT_FEEDBACK_CANDIDATES", 8, 1, 8);
 		pt.feedback_valid = pt.feedback_logged = 0;
+		if (!pt.enabled || !pt.feedback_mode)
+		{
+			xgpu_vulkan_lt2_image_free(pt.feedback_samples);
+			xgpu_vulkan_lt2_image_free(pt.feedback_tiles);
+			pt.feedback_samples = pt.feedback_tiles = NULL;
+		}
 		pt.replay_views = pt_count("HALO_LT2_VIEWS", 0, 0, 1);
 		pt.bounces = pt_count("HALO_PT_BOUNCES", 1, 1, 8);
 		/* Zero selects the playable per-material path budget. A reference

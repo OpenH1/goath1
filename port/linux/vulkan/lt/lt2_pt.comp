@@ -338,8 +338,14 @@ void main()
             pt_tile = uvec4(0u);
         if (sparse)
         {
-            vec2 uv = (vec2(pixel - pass.corners.xy) + 0.5) / vec2(pass.corners.zw - pass.corners.xy);
-            ivec2 full = ivec2(floor(vec2(own.full_corners.xy) + uv * vec2(own.full_corners.zw - own.full_corners.xy)));
+            ivec2 full = pixel;
+            if (own.read.x > 1)
+            {
+                ivec2 size = textureSize(lt2_float[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], 0);
+                ivec4 rect = clamp(own.full_corners, ivec4(0), size.xyxy);
+                vec2 uv = (vec2(pixel - pass.corners.xy) + 0.5) / vec2(pass.corners.zw - pass.corners.xy);
+                full = clamp(rect.xy + ivec2(uv * vec2(rect.zw - rect.xy)), rect.xy, rect.zw - 1);
+            }
             pt_albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, full).rgb;
             uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
             feedback.zw = uvec2(words.x, pt_feedback_surface(words.w, vis.mesh, guide.z));

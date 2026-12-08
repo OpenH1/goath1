@@ -23,7 +23,7 @@ void main()
         uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, p);
         uvec4 guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, p);
         float depth = uintBitsToFloat(words.z);
-        if ((words.y & LT2_INPUT_PRESENT) != 0u && depth > 0.0)
+        if ((words.y & LT2_INPUT_PRESENT) != 0u && depth > 0.0 && !isinf(depth))
         {
             vec3 world = pass.camera[0].xyz + lt2_pixel_ray(p, words.w) * depth;
             if (previous_pixel(p, world, words.w, guide.w, prev))
@@ -32,7 +32,8 @@ void main()
                 vec2 wd = unpackHalf2x16(sample_data.y);
                 float predicted = length(world - pass.previous[0].xyz);
                 vec3 face = lt2_unfold(unpackSnorm2x16(words.x));
-                if (sample_data.x != 0u && wd.x > 0.0 && !isinf(wd.x) &&
+                if (sample_data.x != 0u && wd.x > 0.0 && !isinf(wd.x) && wd.y > 0.0 && !isinf(wd.y) &&
+                    predicted > 0.0 && !isinf(predicted) &&
                     sample_data.w == pt_feedback_surface(words.w, lt2_fetch_uint(LT2_IMAGE_VIS, p).x, guide.z) &&
                     abs(wd.y - predicted) <= max(0.001, 0.012 * predicted) &&
                     dot(face, lt2_unfold(unpackSnorm2x16(sample_data.z))) > 0.94)
