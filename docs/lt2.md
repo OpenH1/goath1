@@ -20,6 +20,12 @@ build, both switches can be set at launch.
 HALO_RAY_TRACED_LIGHTING=1 HALO_PT=1 build/linux_x86_64/halo
 ```
 
+In crowded cells the playable path tracer evaluates the flashlight separately and samples the other
+changing lights twice at a camera hit and once at a bounce. The cell stores the probability of each
+choice, using local strength with a uniform component. A selected light keeps its material response
+and current visibility. Short lists and the raw reference evaluate every changing light in the cell.
+Object glows outside the camera frustum can illuminate a reflected surface.
+
 This launches native 4K input on an RTX card with the [DLSS add-on](temporal-aa.md#the-add-on) installed.
 
 ```sh

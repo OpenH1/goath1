@@ -59,8 +59,11 @@ LT2_GRID_X x _Y x _Z cells about the camera (256 x 256 x 128 world units: the
 dynamic lights' block's reach), each cell at its coordinates modulo the
 window, so a cell's entry stays where it is as the window moves. An entry is
 one RGBA32_UINT texel: x its cell's key (0 none), y the count, z its list's
-first word in the lists' buffer (LT2_BUFFER_OWN_LIGHTS + 2: a word a light,
-its slot), w the room its list has there (the CPU's). A point whose cell's
+first word in the lists' buffer (LT2_BUFFER_OWN_LIGHTS + 2), w the room its
+list has there (the CPU's). The first count words are light slots. In PT
+these are followed by count cumulative masses in [0, 2^31] for the changing
+light sampler, then its explicitly lit flashlight's slot (UINT32_MAX if
+absent). A point whose cell's
 key is not the entry's has no light (the window moved past it, or nothing
 reaches it). A light is listed in a cell where its sphere (range) meets the
 cell's box and its cone (a spot's outer cone, a panel's front, a gel's
@@ -72,8 +75,8 @@ words at least), a list that outgrows its room moved to a larger one, the
 room let go of reused; the buffer grows (doubling) when it is full. Only the
 cells a light's
 change touches are made again: a light new, gone, or moved (its place, range,
-cone, gel); a change of its power alone keeps its cells (their order past the
-cap a frame old until it moves). The window moves (by a quarter) where the
+cone, gel), and in PT a change of its power so the proposals track it.
+The window moves (by a quarter) where the
 camera leaves its middle half: then every light's cells in it are made again.
 After the grid, LT2_COOKIE_ROWS rows hold the flashlight's cookie (80 x 80
 bytes, the dynamic lights' cells' XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_COOKIE), and

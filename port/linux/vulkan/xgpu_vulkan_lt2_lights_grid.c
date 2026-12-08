@@ -635,13 +635,79 @@ static int lt2_strength_order(const void *a, const void *b)
 	return x < y ? -1 : x > y;
 }
 
+/* The PT sampler lights one flashlight explicitly, then samples the other
+eligible slots. Store integer cumulative masses so the shader can recover
+the probability of exactly the draw it made, including quantization. */
+static void lt2_cell_proposals(struct lt2_lights *lights, uint32_t first, int count)
+{
+	uint32_t *cdf = lights->lists + first + count;
+	uint32_t flashlight = UINT32_MAX, end = 0;
+	const uint32_t scale = 1u << 31;
+	double total = 0.0, prefix = 0.0;
+	int k, priority = 0, eligible = 0, seen = 0, changed;
+
+	for (k = 0; k < count; k++)
+	{
+		int slot = lights->cell_slots[k];
+		const float (*row)[4] = lights->rows[lights->changing_row + slot];
+		uint32_t flags;
+
+		memcpy(&flags, &row[4][3], sizeof(flags));
+		if ((flags & LT2_LIGHT_STILL_COPY) || (int)row[2][3] == LT2_SHAPE_SUN)
+			lights->cell_strengths[slot] = -1.0f;
+		else if (flags & LT2_LIGHT_FLASHLIGHT)
+		{
+			int rank = (flags & LT2_LIGHT_FIRST_PERSON) ? 2 : 1;
+			if (rank > priority)
+			{
+				priority = rank;
+				flashlight = (uint32_t)slot;
+			}
+		}
+	}
+	if (flashlight != UINT32_MAX)
+		lights->cell_strengths[flashlight] = -1.0f;
+	for (k = 0; k < count; k++)
+	{
+		float strength = lights->cell_strengths[lights->cell_slots[k]];
+		if (strength >= 0.0f)
+		{
+			total += strength;
+			eligible++;
+		}
+	}
+	changed = cdf[count] != flashlight;
+	cdf[count] = flashlight;
+	for (k = 0; k < count; k++)
+	{
+		float strength = lights->cell_strengths[lights->cell_slots[k]];
+		if (strength >= 0.0f)
+		{
+			double fraction;
+			seen++;
+			prefix += strength;
+			/* The box's estimate cannot know the surface normal or its
+			glossy lobe. Give 1/8 of the mass to a uniform proposal, and
+			reserve one integer per eligible light before rounding. */
+			fraction = (double)seen / eligible;
+			if (total > 0.0 && isfinite(total))
+				fraction = 0.875 * (prefix / total) + 0.125 * fraction;
+			end = seen == eligible ? scale : (uint32_t)seen + (uint32_t)((scale - (uint32_t)eligible) * fraction);
+		}
+		changed |= cdf[k] != end;
+		cdf[k] = end;
+	}
+	if (changed)
+		lt2_list_dirty(lights, first + (uint32_t)count, (uint32_t)count + 1u);
+}
+
 /* the cell c's list made again from the lights whose boxes meet its box of
 cells (candidates: count slots): every light that reaches it, strongest
 first */
 static void lt2_cell_make(struct lt2_lights *lights, const int c[3], const int *candidates, int candidate_count)
 {
 	int count = 0, slot, k, row, texel, index;
-	uint32_t entry[4], key = lt2_key(c), *at = lt2_entry(lights, c, &row, &texel), first, room;
+	uint32_t entry[4], key = lt2_key(c), *at = lt2_entry(lights, c, &row, &texel), first, room, words;
 
 	for (index = 0; index < candidate_count; index++)
 	{
@@ -680,15 +746,15 @@ static void lt2_cell_make(struct lt2_lights *lights, const int c[3], const int *
 	else a room of its size; another cell's (the window's last) let go of) */
 	first = at[2];
 	room = at[3];
-	if (at[0] && room && (at[0] != key || (uint32_t)count > room ||
-		(room > LT2_LIST_LEAST && (uint32_t)count * 4u <= room)))
+	words = lights->path_traced ? 2u * (uint32_t)count + 1u : (uint32_t)count;
+	if (at[0] && room && (at[0] != key || words > room || (room > LT2_LIST_LEAST && words <= room / 4u)))
 	{
 		lt2_list_free(lights, first, room);
 		room = 0;
 	}
 	if (!at[0] || !room)
 	{
-		first = lt2_list_take(lights, (uint32_t)count, &room);
+		first = lt2_list_take(lights, words, &room);
 		if (first == 0xffffffffu)
 		{
 			/* (no memory: none listed, the entry none) */
@@ -710,6 +776,8 @@ static void lt2_cell_make(struct lt2_lights *lights, const int c[3], const int *
 			lights->lists[first + (uint32_t)k] = (uint32_t)lights->cell_slots[k];
 		lt2_list_dirty(lights, first, (uint32_t)count);
 	}
+	if (lights->path_traced)
+		lt2_cell_proposals(lights, first, count);
 	if (!memcmp(at, entry, sizeof(entry)))
 		return;
 	memcpy(at, entry, sizeof(entry));
@@ -1698,6 +1766,7 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 		lights->list_seen = 0;
 		lights->still_set_version = -1;
 		lights->path_traced = input->path_traced;
+		lights->origin_set = 0; /* rebuild all cell lists with this mode's layout */
 	}
 	/* (the suns; the still set once a list) */
 	lt2_suns(lights, input);
@@ -1793,7 +1862,11 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 				memcpy(regions[region_count++], s->box, sizeof(s->box));
 		}
 		else
+		{
+			if (lights->path_traced && s->boxed && memcmp(row[1], light->t[1], 3 * sizeof(float)))
+				memcpy(regions[region_count++], s->box, sizeof(s->box));
 			memcpy(row, light->t, sizeof(light->t));
+		}
 		if (!lights->range_said && !(light->t[0][3] > 0.0f && light->t[0][3] <= LT2_RANGE_MOST))
 			lights->range_said = 1;
 		lights->changing++;

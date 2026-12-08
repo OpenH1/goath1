@@ -1041,6 +1041,8 @@ struct xgpu_world_rt_glow;
 void xgpu_vulkan_rt_glows(const struct xgpu_world_rt_glow *glows, uint32_t count);
 uint32_t xgpu_vulkan_rt_instances_at(void);
 uint32_t xgpu_vulkan_rt_eval_frame_at(void);
+/* The current submitted additive draws in the hit table (word offset and record count). */
+void xgpu_vulkan_rt_glow_draws(uint32_t *at, uint32_t *count);
 /* where the scene's records start in the hit table (lt/scene_records.glsl's
 SCENE_RECORDS_AT: xgpu_vulkan_rt.c's RT_HIT_SCENE) */
 uint32_t xgpu_vulkan_rt_scene_records_at(void);

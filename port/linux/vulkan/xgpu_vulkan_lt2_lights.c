@@ -715,7 +715,8 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 	memcpy(input.camera, frame->pass->camera[0], sizeof(input.camera));
 	for (index = 0; index < 3; index++)
 		memcpy(input.view[index], frame->pass->camera[1 + index], sizeof(input.view[index]));
-	input.view_on = 1;
+	/* A bounce can land outside the camera frustum and see light from a glow there. */
+	input.view_on = !input.path_traced;
 	input.cut = frame->cut;
 	input.gel_found = lt2d_gel_found;
 	/* (the objects' glows: the window's object lamps, xgpu_vulkan_lt_object_lamps) */

@@ -1937,6 +1937,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	common.owners[3] = 0u;
 	common.scene[0] = xgpu_vulkan_rt_scene_records_at();
 	common.scene[1] = xgpu_vulkan_rt_scene_copy();
+	xgpu_vulkan_rt_glow_draws(&common.scene[2], &common.scene[3]);
 	common.time[0] = frame.seconds;
 	common.time[1] = frame.delta;
 	common.sky[0] = (uint32_t)sky_whole;

@@ -212,6 +212,38 @@ uint lt2_light_row(uint index)
     return LT2_LIGHT_ROW_CHANGING + lt2_buffers[LT2_LISTS_BUFFER].words[index];
 }
 
+// PT cell lists append integer CDF endpoints and the explicitly lit flashlight's slot.
+uint lt2_changing_flashlight(uvec2 range)
+{
+    if (range.y == 0u)
+        return 0xffffffffu;
+    uint slot = lt2_buffers[LT2_LISTS_BUFFER].words[range.x + 2u * range.y];
+    return slot == 0xffffffffu ? slot : LT2_LIGHT_ROW_CHANGING + slot;
+}
+
+// Draw a further light. Each interval contains exactly its mass in the 31-bit draw.
+uint lt2_sample_changing(uvec2 range, uint random_word, out float probability)
+{
+    uint cdf = range.x + range.y;
+    uint sample_value = random_word >> 1;
+    uint low = 0u, high = range.y;
+    while (low < high)
+    {
+        uint mid = low + (high - low) / 2u;
+        if (sample_value < lt2_buffers[LT2_LISTS_BUFFER].words[cdf + mid])
+            high = mid;
+        else
+            low = mid + 1u;
+    }
+    probability = 0.0;
+    if (low == range.y)
+        return 0xffffffffu;
+    uint before = low == 0u ? 0u : lt2_buffers[LT2_LISTS_BUFFER].words[cdf + low - 1u];
+    uint mass = lt2_buffers[LT2_LISTS_BUFFER].words[cdf + low] - before;
+    probability = float(mass) * (1.0 / 2147483648.0);
+    return lt2_light_row(range.x + low);
+}
+
 // the list's index-th light (an index of lt2_lights_at's range)
 Lt2Light lt2_light(uint index)
 {

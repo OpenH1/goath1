@@ -2290,8 +2290,10 @@ specular at the primary surface reduced the brightest tenth of the distant floor
 near floor by 3.7%. Removing the primary glossy continuation reduced those pixels by 78.1% and
 46.6%. Those percentages are changes in display-linear luminance after composition.
 
-Halo draws the cards additively. The light table already contains their emitting triangles, while
-the ordinary path intersection skips that geometry. A directional light sampler for the reflected
-surface can use the light table's actual triangle corners and radiance, with a separate visibility
-test against scene geometry. It must retain the transmittance of transparent geometry and account
-for overlapping light cards. Registering the cards as opaque walls would change the level.
+Halo draws these cards additively and registers their emitting triangles in the light table.
+A later review found that both the playable path tracer and its reference still included the glow
+instance bit in their physical ray masks. An opaque glow proxy could therefore block a path in
+the build used for these measurements. Beta 1 excludes those proxies from physical intersections.
+A perfect mirror ray separately gathers the submitted cards in front of the physical hit, applies
+the glass transmission up to each card and continues to see the background. Rough surfaces still
+sample the registered emitters.

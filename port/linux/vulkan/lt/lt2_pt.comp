@@ -6,7 +6,7 @@
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read;
 #define LT2_BAKE_MASK_TRACED pt_mask
 #include "lt2_common.glsl"
-uint pt_mask = 0xffu;
+uint pt_mask;
 #include "lt2_still.glsl"
 
 struct PtVertex
@@ -174,9 +174,33 @@ void pt_direct(PtVertex v, vec3 origin, inout uint h, bool primary, out vec3 dif
         specular += e * pt_specular(v, l);
     }
     uvec2 range = lt2_lights_at(v.p);
-    for (uint i = range.x; i < range.x + range.y; ++i)
+    uint samples = primary ? 2u : 1u;
+    bool enumerate = (own.seed.w & 1u) == 0u || range.y <= samples + 1u;
+    // The raw reference and short lists evaluate each row. In a busy cell the
+    // flashlight has its own sample and zero probability in the remaining pool.
+    uint flashlight = enumerate ? 0xffffffffu : lt2_changing_flashlight(range);
+    uint evaluations = enumerate ? range.y : samples + uint(flashlight != 0xffffffffu);
+    for (uint i = 0u; i < evaluations; ++i)
     {
-        uint row = lt2_light_row(i);
+        uint row;
+        float sample_weight = 1.0;
+        if (enumerate)
+            row = lt2_light_row(range.x + i);
+        else if (i == samples)
+            row = flashlight;
+        else
+        {
+            // Split the CDF into two equal-probability strata at the camera.
+            // Across the strata the sum still estimates each row's light once.
+            uint draw = lt2_bake_next(h);
+            if (samples == 2u)
+                draw = (draw >> 1) | (i << 31);
+            float probability;
+            row = lt2_sample_changing(range, draw, probability);
+            if (row == 0xffffffffu || !(probability > 0.0))
+                continue;
+            sample_weight = 1.0 / (float(samples) * probability);
+        }
         Lt2Light l = lt2_light_record(row);
         Lt2LightMore m = lt2_light_more(row);
         if (int(l.axis.w + 0.5) == LT2_LIGHT_SUN || (m.unlit != 0u && m.unlit == v.owner) ||
@@ -191,6 +215,7 @@ void pt_direct(PtVertex v, vec3 origin, inout uint h, bool primary, out vec3 dif
         float reach = m.emitter == 0u ? d - max(l.extent.x, 0.0) : d;
         if (reach > 0.0)
             e *= lt2_path_visible(origin, to/d, reach, v.cone, uvec3(m.owner, m.carrier, 0u), m.emitter);
+        e *= sample_weight;
         vec3 dynamic_d = e * pt_diffuse_share(v, to/d);
         vec3 dynamic_s = vec3(0.0);
         diffuse += dynamic_d;
@@ -307,6 +332,12 @@ void pt_path(PtVertex v, uint primary_paths, uint path_index, inout uint h, inou
         if (depth == 0u && glossy && pt_hit_distance == 0.0)
             pt_hit_distance = hit.hit ? min(hit.t, 65504.0) : 65504.0;
 #endif
+        if (delta)
+        {
+            vec3 glow = weight * lt2_path_glow(origin, ray, hit.t, cone);
+            if (specular_path) specular_sum += glow;
+            else diffuse_sum += glow;
+        }
         weight *= hit.through;
         vec3 emission;
         if (!hit.hit)
@@ -357,7 +388,7 @@ void pt_shade(ivec2 pixel, out vec4 result_d, out vec4 result_s)
 #ifndef PT_RR
         weapon_history = lt2_first_person(v.owner) && (own.seed.w & 1u) != 0u;
 #endif
-        pt_mask = lt2_first_person(v.owner) ? 0xffu & ~0x08u : 0xffu & ~0x04u;
+        pt_mask = lt2_path_mask(v.owner);
         v.v = normalize(pass.camera[0].xyz - v.p);
         if (dot(v.face, v.v) < 0.0) v.face = -v.face;
         if (dot(v.n, v.v) <= 0.0 || dot(v.n, v.face) <= 0.0) v.n = v.face;

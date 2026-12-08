@@ -337,7 +337,8 @@ struct xgpu_vulkan_lt2_common
 	light tree's emitter slots (xgpu_vulkan_rt_emitter_slots_at) */
 	uint32_t owners[4];
 	/* x where the scene's records start (lt/scene_records.glsl's
-	SCENE_RECORDS_AT), y the frame's scene copy, z, w 0 */
+	SCENE_RECORDS_AT), y the frame's scene copy, z the submitted additive
+	draws' first word, w their count (xgpu_vulkan_rt_glow_draws) */
 	uint32_t scene[4];
 	/* x seconds, y delta, z, w 0 */
 	float time[4];

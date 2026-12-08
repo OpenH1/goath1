@@ -225,6 +225,57 @@ static void gate_fixtures(void)
 	lt2_lights_free(&lights);
 }
 
+static void changing_proposals(void)
+{
+	struct lt2_lights_input input;
+	struct lt2_lights_words uploads[4];
+	const uint32_t *entry = lights.grid[0][0], *slots, *cdf;
+	uint32_t before = 0, mass[4] = { 0 }, first_mass, order[4];
+	int i;
+
+	lt2_lights_reset(&lights);
+	for (i = 0; i < 4; i++)
+	{
+		struct xgpu_stream_lt_light *light = record(i, XGPU_LT_LIGHT_POINT, 0.5f + i * 0.5f, 1, 1, 8);
+		light->power[0] = light->power[1] = light->power[2] = (float)(1 << i);
+		bits[i] = SCENE_LIGHT_NEW;
+		row_of(i, light);
+	}
+	list[3].flags = XGPU_LT_LIGHT_FLASHLIGHT;
+	input_make(&input, 4, 4, 1);
+	lt2_lights_frame(&lights, &input);
+	input.path_traced = 1;
+	lt2_lights_frame(&lights, &input);
+	CHECK(entry[1] == 4 && entry[3] >= 9);
+	if (entry[1] != 4 || entry[3] < 9)
+		goto done;
+	slots = lights.lists + entry[2];
+	cdf = slots + 4;
+	memcpy(order, slots, sizeof(order));
+	for (i = 0; i < 4; i++)
+	{
+		mass[i] = cdf[i] - before;
+		before = cdf[i];
+	}
+	CHECK(cdf[4] == slots[0] && lights.slots[slots[0]].id[0] == list[3].id[0]);
+	CHECK(mass[0] == 0 && mass[1] > mass[2] && mass[2] > mass[3] && mass[3] > 0);
+	CHECK(before == (1u << 31));
+	first_mass = mass[1];
+	(void)lt2_lights_list_regions(&lights, uploads, 4);
+	lights.lists_grown = 0;
+	/* Only the brightest sampled light changes power; it keeps its slot
+	and rank. The uploaded probabilities must track the new power. */
+	list[2].power[0] = list[2].power[1] = list[2].power[2] = 6.0f;
+	lt2_lights_frame(&lights, &input);
+	slots = lights.lists + entry[2];
+	cdf = slots + 4;
+	CHECK(!memcmp(order, slots, sizeof(order)));
+	CHECK(cdf[0] == 0 && cdf[1] > first_mass && cdf[3] == (1u << 31));
+	CHECK(lt2_lights_list_regions(&lights, uploads, 4) > 0);
+done:
+	lt2_lights_free(&lights);
+}
+
 int main(void)
 {
 	struct lt2_lights_input input;
@@ -870,6 +921,7 @@ int main(void)
 	}
 
 	gate_fixtures();
+	changing_proposals();
 	if (failures)
 		printf("%d failures\n", failures);
 	else

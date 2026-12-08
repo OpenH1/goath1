@@ -161,7 +161,7 @@ tree_glow, xgpu_vulkan_rt_emitter_slots_at) */
 for each scene), each texture slot's and each mesh's; ~/dev/rt2-scene-records.md) */
 #define RT_HIT_SCENE (RT_HIT_GLOWS + RT_EVAL_FRAMES * RT_GLOW_COPY)
 _Static_assert(XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM == SCENE_INSTANCES_MOST && XGPU_WORLD_RT_TEXTURES == SCENE_TEXTURE_SLOTS &&
-	XGPU_STREAM_WORLD_AO_MESHES == SCENE_MESHES,
+	XGPU_STREAM_WORLD_AO_MESHES == SCENE_MESHES && SCENE_INSTANCES_MOST <= SCENE_INSTANCE_GLOW_INDEX_MASK + 1u,
 	"lt/scene_records.glsl's layout is the hit table's");
 #define RT_HIT_DATA (RT_HIT_SCENE + SCENE_RECORDS_WORDS(RT_SCENES))
 /* (the emitters' lists made in turn: one is made again only once the GPU
@@ -513,7 +513,7 @@ static struct
 	uint32_t eval_frame;
 	/* (the glows' copy now, and each given instance's glows in it: their
 	first and count, xgpu_vulkan_rt_glows) */
-	uint32_t glow_copy;
+	uint32_t glow_copy, glows_kept;
 	uint16_t glow_first[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM], glow_count[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM];
 	/* (each GLOW instance's first glow's material: lt2's glows' logs name it) */
 	uint16_t glow_material[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM];
@@ -1231,6 +1231,7 @@ static void rt_meshes_release(void)
 	rt.emitter_slot_count = 0;
 	rt.emitter_key_count = 0;
 	rt.emitter_keys_version++;
+	rt.glows_kept = 0;
 	memset(rt.glow_count, 0, sizeof(rt.glow_count));
 	for (id = 0; id < rt.chunk_count; id++)
 		rt_garbage_add(&rt.chunks[id], VK_NULL_HANDLE);
@@ -1766,6 +1767,13 @@ void xgpu_vulkan_rt_glows(const struct xgpu_world_rt_glow *glows, uint32_t count
 		last = glow->instance;
 		kept++;
 	}
+	rt.glows_kept = kept;
+}
+
+void xgpu_vulkan_rt_glow_draws(uint32_t *at, uint32_t *count)
+{
+	*at = RT_HIT_GLOWS + rt.glow_copy * RT_GLOW_COPY;
+	*count = rt.glows_kept;
 }
 
 /* a texture slot's view changed (or will, by the next frame's
@@ -7320,6 +7328,8 @@ static void rt_scene_records(const struct rt_scene *scene)
 		mesh = rt.given[index].mesh < XGPU_STREAM_WORLD_AO_MESHES ? rt.meshes[rt.given[index].mesh] : NULL;
 		memcpy(record + SCENE_INSTANCE_TRANSFORM, rt.given[index].transform, 12u * 4u);
 		record[SCENE_INSTANCE_FLAGS] = xgpu_vulkan_rt_instance_flags(index, &record[SCENE_INSTANCE_OBJECT]);
+		if (rt.given[index].kind == XGPU_WORLD_AO_INSTANCE_GLOW)
+			record[SCENE_INSTANCE_FLAGS] |= index << SCENE_INSTANCE_GLOW_INDEX_SHIFT;
 		/* (gpu-feed's: every triangle of its mesh opaque, so one geometry
 		and never a candidate: an indexed mesh's opaque ones first
 		(rt_mesh.opaque_count), a collision mesh's all one opaque geometry,

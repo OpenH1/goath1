@@ -1,3 +1,86 @@
+#include "lt2_glow_draw.glsl"
+#include "lt2_material.glsl"
+
+// xgpu_stream.h's instance kinds. The body and first-person weapon occupy different projections.
+// Additive draw meshes have their own bit and never block a shadow or end a path.
+#define LT2_PATH_MASK_PHYSICAL 0x1fu
+#define LT2_PATH_MASK_FIRST_PERSON 0x04u
+#define LT2_PATH_MASK_PLAYER 0x08u
+#define LT2_PATH_MASK_GLOW 0x20u
+
+uint lt2_path_mask(uint owner)
+{
+    return LT2_PATH_MASK_PHYSICAL & ~(lt2_first_person(owner) ? LT2_PATH_MASK_PLAYER : LT2_PATH_MASK_FIRST_PERSON);
+}
+
+// The hit table's current draw records are sorted by submitted instance. The TLAS contains only the built instances.
+uint lt2_path_glow_draw(uint instance, uint material)
+{
+    uint at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+        instance * SCENE_INSTANCE_WORDS;
+    uint submitted = (table.words[at + SCENE_INSTANCE_FLAGS] >> SCENE_INSTANCE_GLOW_INDEX_SHIFT) &
+        SCENE_INSTANCE_GLOW_INDEX_MASK;
+    uint lo = 0u, hi = pass.scene_at.w;
+    while (lo < hi)
+    {
+        uint mid = (lo + hi) >> 1;
+        if (table.words[pass.scene_at.z + mid * 96u] < submitted)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    for (uint i = lo; i < pass.scene_at.w; i++)
+    {
+        uint draw = pass.scene_at.z + i * 96u;
+        if (table.words[draw] != submitted)
+            break;
+        if (table.words[draw + 1u] == material)
+            return draw;
+    }
+    return 0u;
+}
+
+// A delta continuation has no explicit area-light sample. Add each visible card to the background
+// along that ray. The physical closest hit clips the segment, and glass is integrated up to each card.
+vec3 lt2_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone)
+{
+    vec3 sum = vec3(0.0);
+    if (pass.scene_at.w == 0u)
+        return sum;
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoOpaqueEXT, LT2_PATH_MASK_GLOW, origin, 0.0, d, t_max))
+    {
+        Committed c;
+        c.t = rayQueryGetIntersectionTEXT(q, false);
+        c.geometry = rayQueryGetIntersectionGeometryIndexEXT(q, false);
+        c.sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false));
+        c.custom = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
+        c.instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, false));
+        c.primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false));
+        c.barycentrics = rayQueryGetIntersectionBarycentricsEXT(q, false);
+        c.to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
+        uint material;
+        vec2 st, uv[3];
+        vec3 p[3];
+        mat3 tbn;
+        if (!hit_surface(c, material, st, uv, p, tbn))
+            continue;
+        // world_rt_face_out winds each emitting side outward. A two-sided model has two opposite triangles.
+        vec3 e1 = p[1] - p[0], e2 = p[2] - p[0];
+        if (dot(cross(e1, e2), d) >= 0.0)
+            continue;
+        uint draw = lt2_path_glow_draw(c.instance, material);
+        if (draw == 0u)
+            continue;
+        vec2 dx, dy;
+        cone_footprint(d, cone.x + cone.y * c.t, e1, e2, uv, dx, dy);
+        vec3 emission = pow(glow_run(draw, st, dx, dy), vec3(2.2)) * lt2_material_emission_scale(material);
+        if (any(greaterThan(emission, vec3(0.0))))
+            sum += emission * lt2_bake_transmission(origin, d, c.t, cone);
+    }
+    return sum;
+}
+
 // a ray's lift off a surface at p (lt2_bake.comp's)
 float lt2_reference_lift(vec3 p)
 {

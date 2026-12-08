@@ -345,6 +345,21 @@ vec3 lt2_bake_visible(vec3 origin, vec3 d, float t_max, vec2 cone)
     return through;
 }
 
+// Transmission along a segment ending at or before its nearest blocking surface.
+vec3 lt2_bake_transmission(vec3 origin, vec3 d, float t_max, vec2 cone)
+{
+    vec3 through = vec3(1.0);
+    rayQueryEXT again;
+    LT2_RAY_WALK(again, rayQueryInitializeEXT(again, scene, gl_RayFlagsCullOpaqueEXT, LT2_BAKE_MASK_TRACED, origin, 0.0,
+        d, t_max))
+    {
+        vec3 let_through;
+        if (!lt2_bake_candidate(again, d, cone, let_through))
+            through *= let_through;
+    }
+    return through;
+}
+
 // a ray's nearest hit in the still world (alpha-tested), and the light the transparent surfaces short of it let
 // through (a second walk of the non-opaque geometry alone, to the hit)
 struct Lt2BakeHit
@@ -361,7 +376,6 @@ Lt2BakeHit lt2_bake_trace(vec3 origin, vec3 d, float t_max, vec2 cone)
     Lt2BakeHit hit;
     hit.hit = false;
     hit.t = t_max;
-    hit.through = vec3(1.0);
     hit.instance = 0u;
     rayQueryEXT q;
     LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, LT2_BAKE_MASK_TRACED, origin, 0.0, d, t_max))
@@ -377,14 +391,7 @@ Lt2BakeHit lt2_bake_trace(vec3 origin, vec3 d, float t_max, vec2 cone)
         hit.t = hit.c.t;
         hit.instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
     }
-    rayQueryEXT again;
-    LT2_RAY_WALK(again, rayQueryInitializeEXT(again, scene, gl_RayFlagsCullOpaqueEXT, LT2_BAKE_MASK_TRACED, origin, 0.0,
-        d, hit.t))
-    {
-        vec3 let_through;
-        if (!lt2_bake_candidate(again, d, cone, let_through))
-            hit.through *= let_through;
-    }
+    hit.through = lt2_bake_transmission(origin, d, hit.t, cone);
     return hit;
 }
 

@@ -96,7 +96,10 @@
 // (gpu-feed) every triangle of its mesh is opaque (no alpha-tested or transparent material): committed by the RT
 // cores in hardware, no candidate goes back to the shader
 #define SCENE_INSTANCE_OPAQUE_BIT 8u
-// (bits 4-15 free; 16-31 reserved for the owners above in this order: engine-still 16-19, gpu-feed 20-23,
+// Bits 4-15 of a GLOW mesh hold its original submitted instance index, the key to its current draw records.
+#define SCENE_INSTANCE_GLOW_INDEX_SHIFT 4u
+#define SCENE_INSTANCE_GLOW_INDEX_MASK 0xfffu
+// (16-31 reserved for the owners above in this order: engine-still 16-19, gpu-feed 20-23,
 // bindless 24-27)
 
 // the words the records take for a number of scenes' copies (xgpu_vulkan_rt.c's RT_HIT_DATA after them)
