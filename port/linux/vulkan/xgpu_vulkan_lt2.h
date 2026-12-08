@@ -301,8 +301,6 @@ enum
 	LT2_BUFFER_OWN_STILL = 3,    /* 3: the bake's texels among them */
 	LT2_BUFFER_OWN_LIGHTS = 6,   /* 3 */
 	LT2_BUFFER_OWN_DIRECT = 9,   /* 3 */
-	/* Sparse PT updates and the following trace share a surface cache. */
-	LT2_BUFFER_PT_DIFFUSE = LT2_BUFFER_OWN_DIRECT + 1,
 	LT2_BUFFER_OWN_MOVERS = 12,  /* 2 */
 	LT2_BUFFER_OWN_REFLECT = 14, /* 2 */
 	LT2_BUFFER_OWN_EFFECTS = 16, /* 4 */

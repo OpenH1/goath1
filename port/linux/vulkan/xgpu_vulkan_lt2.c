@@ -178,7 +178,6 @@ struct pt_trace_args
 {
 	uint32_t seed[4];
 	int32_t full_corners[4], read[4];
-	uint32_t cache[4];
 };
 
 static struct
@@ -201,9 +200,6 @@ static struct
 	uint32_t native_pixels;
 	struct xgpu_vulkan_buffer *native_queue;
 	struct xgpu_vulkan_buffer *secondary_read, *secondary_write;
-	struct xgpu_vulkan_buffer *diffuse_cache;
-	uint64_t diffuse_frame, diffuse_generation;
-	int diffuse_enabled, diffuse_logged;
 } pt;
 
 static int pt_count(const char *name, int fallback, int low, int high)
@@ -274,15 +270,6 @@ int xgpu_vulkan_pt_on(void)
 		always uses a fixed count, one unless the caller supplies it. */
 		pt.samples = !pt.reference && (!samples || !strcmp(samples, "auto")) ? 0 :
 			pt_count("HALO_PT_SPP", 1, 1, 16);
-		pt.diffuse_enabled = pt.enabled && !pt.reference && !pt.samples && pt.bounces == 1 &&
-			pt_count("HALO_PT_DIFFUSE_CACHE", 0, 0, 1);
-		pt.diffuse_logged = 0;
-		pt.diffuse_generation = 0;
-		if (!pt.diffuse_enabled)
-		{
-			xgpu_vulkan_lt2_buffer_free(pt.diffuse_cache);
-			pt.diffuse_cache = NULL;
-		}
 		if (pt.enabled && !pt.samples)
 			host_logf(HOST_LOG_INFO, "vulkan: source-lit path tracing enabled, automatic 1/2/3 samples, %d bounce(s), playable",
 				pt.bounces);
@@ -658,8 +645,6 @@ static void lt2_kernels_taken(void)
 		lt2_kernel_drawn(index, lt2.making[k].module);
 		made++;
 	}
-	if (made)
-		pt.diffuse_generation = 0;
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	host_logf(HOST_LOG_INFO, "vulkan: lt2: the reload's kernels drawn from this frame: %d of %d changed made "
 		"(%.0f ms apart, the ones before drawn meanwhile)", made, lt2.making_count,
@@ -1476,8 +1461,6 @@ void xgpu_vulkan_lt2_prepare(void)
 	if (xgpu_vulkan_pt_on())
 	{
 		xgpu_vulkan_lt2_kernel_prepare("lt2_pt.comp");
-		if (pt.diffuse_enabled)
-			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_irradiance.comp");
 		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_resolve.comp");
 		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_mean.comp");
 		if (pt.feedback_mode)
@@ -1658,64 +1641,6 @@ static double lt2_seconds(int *game)
 		return (double)input * 1.0e-9;
 	*game = 0;
 	return xgpu_vulkan_lt2_clock();
-}
-
-/* The sparse update measures diffuse bounce light at visible BSP surfaces.
-Only the elected updater accesses a bucket's old payload. lt2_section orders
-these writes before the path tracer reads the completed records. */
-#define PT_DIFFUSE_BUCKETS (1u << 17)
-#define PT_DIFFUSE_BYTES (PT_DIFFUSE_BUCKETS * 20u * sizeof(uint32_t))
-
-static void pt_diffuse_update(struct xgpu_vulkan_lt2_frame *frame, struct pt_trace_args *args)
-{
-	uint64_t generation, number = xgpu_vulkan_frame_number();
-	uint32_t groups[3];
-	int write = LT2_WRITES_BUFFER(LT2_BUFFER_PT_DIFFUSE);
-
-	if (!pt.diffuse_enabled || frame->pass->corners[0] || frame->pass->corners[1] ||
-		frame->pass->corners[2] != (int32_t)frame->full_width || frame->pass->corners[3] != (int32_t)frame->full_height ||
-		args->seed[0] == UINT32_MAX)
-		return;
-	/* The lamp generation advances when the BSP lattice is replaced,
-	and when a static fixture or its source row changes. */
-	generation = xgpu_vulkan_lt2_bake_lamps_generation();
-	if (!generation)
-		return;
-	if (!pt.diffuse_cache)
-	{
-		pt.diffuse_cache = xgpu_vulkan_lt2_buffer(PT_DIFFUSE_BYTES);
-		if (!pt.diffuse_cache)
-		{
-			host_logf(HOST_LOG_WARN, "vulkan: PT diffuse cache allocation failed, using live samples");
-			pt.diffuse_enabled = 0;
-			return;
-		}
-	}
-	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_PT_DIFFUSE, pt.diffuse_cache);
-	if ((frame->cut || number != pt.diffuse_frame + 1 || generation != pt.diffuse_generation) &&
-		!lt2_fill(frame, LT2_BUFFER_PT_DIFFUSE, 0, PT_DIFFUSE_BYTES, 0, "PT diffuse cache clear"))
-		return;
-	/* One jittered receiver per 8x8 lighting pixels, 8x8 receivers per
-	workgroup. The per-bucket timestamp lets unvisited records age in place. */
-	groups[0] = ((uint32_t)(frame->rectangle[2] - frame->rectangle[0]) + 63u) / 64u;
-	groups[1] = ((uint32_t)(frame->rectangle[3] - frame->rectangle[1]) + 63u) / 64u;
-	groups[2] = 1;
-	args->cache[0] = 1u;
-	args->cache[1] = PT_DIFFUSE_BUCKETS - 1u;
-	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_irradiance.comp", groups, args, sizeof(*args), &write, 1))
-	{
-		args->cache[0] = 0;
-		pt.diffuse_generation = 0;
-		return;
-	}
-	pt.diffuse_frame = number;
-	pt.diffuse_generation = generation;
-	if (!pt.diffuse_logged)
-	{
-		host_logf(HOST_LOG_INFO, "vulkan: PT world-space diffuse cache active (%u surface buckets, sparse bounce updates)",
-			PT_DIFFUSE_BUCKETS);
-		pt.diffuse_logged = 1;
-	}
 }
 
 static int pt_feedback_continues(const struct xgpu_vulkan_lt2_frame *frame, uint64_t number, uint64_t generation)
@@ -2178,7 +2103,6 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		args.read[0] = frame.scale;
 		lt2.light_read.reads[7] = xgpu_vulkan_lt2_volume_sun();
 		args.read[1] = 8 | (lt2.light_read.reads[7] ? 4 : 0); /* LT2_READ_PT, LT2_READ_AIR */
-		pt_diffuse_update(&frame, &args);
 		if (!(pt.feedback_mode || pt.secondary_mode) || !pt_feedback_trace(&frame, groups, rr, &args))
 		{
 			if (rr && !xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt_rr.comp", groups, &args, sizeof(args), &written, 1))

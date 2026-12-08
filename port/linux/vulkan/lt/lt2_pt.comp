@@ -3,7 +3,7 @@
 #extension GL_GOOGLE_include_directive : require
 #define MATERIAL_PT true
 #define LT2_LIGHT_FLAG_STILL_COPY 4096u
-#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 cache;
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read;
 #define LT2_BAKE_MASK_TRACED pt_mask
 #include "lt2_common.glsl"
 uint pt_mask;
@@ -57,14 +57,6 @@ vec3 pt_fresnel(PtVertex v, float cosine)
 {
     return v.f0 + (v.f90 - v.f0) * pow(1.0 - clamp(cosine, 0.0, 1.0), 5.0);
 }
-
-#include "lt2_pt_irradiance.glsl"
-#ifdef PT_IRR_UPDATE
-vec3 pt_update_dynamic;
-float pt_update_grazing;
-bool pt_update_moving;
-vec2 pt_update_direction;
-#endif
 
 // Heitz's GGX visible normal sampling, as in the earlier Vulkan light pass.
 vec3 pt_visible_normal(vec3 v, vec3 n, float alpha, vec2 u)
@@ -181,10 +173,6 @@ void pt_direct(PtVertex v, vec3 origin, inout uint h, bool primary, out vec3 dif
         diffuse += e * pt_diffuse_share(v, l);
         specular += e * pt_specular(v, l);
     }
-#ifdef PT_IRR_UPDATE
-    vec3 still_d = diffuse, still_s = specular;
-    diffuse = specular = vec3(0.0);
-#endif
     uvec2 range = lt2_lights_at(v.p);
     uint samples = primary ? 2u : 1u;
     bool enumerate = (own.seed.w & 1u) == 0u || range.y <= samples + 1u;
@@ -242,13 +230,6 @@ void pt_direct(PtVertex v, vec3 origin, inout uint h, bool primary, out vec3 dif
             pt_changing_weapon_light += vec2(lt2_luminance(dynamic_d), lt2_luminance(dynamic_s));
 #endif
     }
-#ifdef PT_IRR_UPDATE
-    // The terminal reflected contribution of changing lights will be published
-    // separately, with short history. The caller applies the path throughput.
-    pt_update_dynamic = v.diffuse * diffuse + specular;
-    diffuse = still_d;
-    specular = still_s;
-#endif
 }
 
 float pt_roughness(uint material, float roughness, bool authored)
@@ -282,18 +263,7 @@ void pt_path(PtVertex v, uint primary_paths, uint path_index, inout uint h, inou
         else
             pt_secondary_key = 0u;
 #endif
-#ifdef PT_IRR_UPDATE
-        // A cache entry supplies only the first diffuse continuation. The pixel
-        // still estimates its direct light, including direct combat illumination.
-        diffuse = specular = vec3(0.0);
-        if (depth != 0u)
-        {
-            pt_direct(v, origin, h, false, diffuse, specular);
-            pt_update_dynamic *= weight;
-        }
-#else
         pt_direct(v, origin, h, depth == 0u, diffuse, specular);
-#endif
         if (depth == 0u)
         {
             diffuse_sum += diffuse; // the compositor applies the primary albedo exactly once
@@ -336,23 +306,7 @@ void pt_path(PtVertex v, uint primary_paths, uint path_index, inout uint h, inou
         }
         else
         {
-#ifdef PT_IRR_UPDATE
-            ray = lt2_bake_cosine(v.n, depth == 0u ? pt_update_direction : pt_random_pair(h));
-            if (depth == 0u)
-                pt_update_grazing = pow(1.0 - max(dot(v.n, ray), 0.0), 5.0);
-#else
-            if (depth == 0u && (own.cache.x & 1u) != 0u && v.triangle != LT2_BAKE_NO_TRIANGLE &&
-                own.seed.y == 1u && !lt2_first_person(v.owner))
-            {
-                vec3 cached;
-                if (pt_irr_diffuse(v, h, cached))
-                {
-                    diffuse_sum += cached / (1.0 - chance);
-                    break;
-                }
-            }
             ray = lt2_bake_cosine(v.n, pt_random_pair(h));
-#endif
             weight *= v.diffuse * pt_diffuse_share(v, ray) / (1.0 - chance);
         }
         if (dot(v.face, ray) <= 0.0 || all(lessThanEqual(weight, vec3(0.0))))
@@ -400,10 +354,6 @@ void pt_path(PtVertex v, uint primary_paths, uint path_index, inout uint h, inou
             // The table also contains self-lit BSP glows and still/dynamic object glow proxies. Counting their
             // drawn emission again on this walk would add the same light twice.
             emission = delta ? max(m.emission, vec3(0.0)) : vec3(0.0);
-#ifdef PT_IRR_UPDATE
-            if (depth == 0u)
-                pt_update_moving = v.triangle == LT2_BAKE_NO_TRIANGLE;
-#endif
             v.v = -ray;
             if (dot(v.n, v.v) <= 0.0) v.n = v.face;
             v.diffuse = max(m.diffuse, vec3(0.0));
@@ -420,9 +370,6 @@ void pt_path(PtVertex v, uint primary_paths, uint path_index, inout uint h, inou
     }
 }
 
-#ifdef PT_IRR_UPDATE
-#include "lt2_pt_irradiance_update.glsl"
-#else
 void pt_shade(ivec2 pixel, out vec4 result_d, out vec4 result_s)
 {
 #ifdef PT_FEEDBACK
@@ -595,4 +542,3 @@ void main()
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset, result_s);
 #endif
 }
-#endif
