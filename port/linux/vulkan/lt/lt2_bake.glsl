@@ -490,6 +490,12 @@ vec3 lt2_bake_lamp(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, out
     {
         vec3 e1 = w1.xyz, e2 = w2.xyz;
         float area = w1.w;
+#ifdef LT2_BAKE_PT_LAMPS
+        // Every point on a planar triangle emits into the same half-space.
+        // Retain the original per-sample check near the plane.
+        if (dot(cross(e1, e2), p - w0.xyz) < -1.0e-5 * (2.0 * area))
+            return vec3(0.0);
+#endif
         // (a fixture's footprint: a point whose foot on its plane is inside it; lit there, a lit panel's bars and the
         // gaps between them were washed into one blob. And a flat emitter puts no light on the plane it lies in: a
         // fixture lights only what is in front of its glow's own plane (its lift behind it, LT2_BAKE_GLOW_FIXTURE_FRONT
