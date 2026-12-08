@@ -71,6 +71,7 @@ LT2_KERNELS = [(f"{path.stem}_{path.suffix[1:]}_spirv", path.name, [])
                for path in sorted(FOLDER.glob("lt2_*")) if path.suffix in (".frag", ".comp")]
 # Keep the hit-distance output out of the default path tracer's ray loop.
 LT2_KERNELS.extend([("lt2_pt_rr_comp_spirv", "lt2_pt.comp", ["PT_RR"]),
+                    ("lt2_pt_irradiance_comp_spirv", "lt2_pt.comp", ["PT_IRR_UPDATE"]),
                     ("lt2_pt_feedback_comp_spirv", "lt2_pt.comp", ["PT_FEEDBACK"]),
                     ("lt2_pt_rr_feedback_comp_spirv", "lt2_pt.comp", ["PT_RR", "PT_FEEDBACK"]),
                     ("lt2_pt_secondary_comp_spirv", "lt2_pt.comp", ["PT_SECONDARY"]),
@@ -96,6 +97,8 @@ def kernel_name(source: str, defines=()) -> str:
         stem += "_model"
     if "CHECK" in defines:
         stem += "_check"
+    if "PT_IRR_UPDATE" in defines:
+        stem += "_irradiance"
     if "PT_RR" in defines:
         stem += "_rr"
     if "PT_FEEDBACK" in defines:
@@ -151,9 +154,14 @@ def text(glslang=None, validate=True) -> str:
     # (lt2's kernels by their sources' names: xgpu_vulkan_lt2.c's xgpu_vulkan_lt2_kernel)
     lines.append("static const struct { const char *source; const uint32_t *words, *radv; size_t count, radv_count; } "
                  "lt2_kernels[] = {")
+    registered = set()
     for name, source, defines in LT2_KERNELS:
+        entry = kernel_name(source, defines)
+        if entry in registered:
+            raise ValueError(f"Duplicate LT2 shader name {entry} for {name}")
+        registered.add(entry)
         radv = name.replace("_spirv", "_radv_spirv")
-        lines.append(f'\t{{ "{kernel_name(source, defines)}", {name}, {radv}, sizeof({name}) / sizeof(uint32_t), '
+        lines.append(f'\t{{ "{entry}", {name}, {radv}, sizeof({name}) / sizeof(uint32_t), '
                      f'sizeof({radv}) / sizeof(uint32_t) }},')
     lines += ["\t{ NULL, NULL, NULL, 0, 0 }", "};", ""]
     return "\n".join(lines)

@@ -301,10 +301,8 @@ enum
 	LT2_BUFFER_OWN_STILL = 3,    /* 3: the bake's texels among them */
 	LT2_BUFFER_OWN_LIGHTS = 6,   /* 3 */
 	LT2_BUFFER_OWN_DIRECT = 9,   /* 3 */
-	/* Playable PT uses the direct lane's spare slots for two generations
-	of measured diffuse light on static BSP surfaces. */
-	LT2_BUFFER_PT_DIFFUSE_READ = LT2_BUFFER_OWN_DIRECT + 1,
-	LT2_BUFFER_PT_DIFFUSE_WRITE = LT2_BUFFER_OWN_DIRECT + 2,
+	/* Sparse PT updates and the following trace share a surface cache. */
+	LT2_BUFFER_PT_DIFFUSE = LT2_BUFFER_OWN_DIRECT + 1,
 	LT2_BUFFER_OWN_MOVERS = 12,  /* 2 */
 	LT2_BUFFER_OWN_REFLECT = 14, /* 2 */
 	LT2_BUFFER_OWN_EFFECTS = 16, /* 4 */

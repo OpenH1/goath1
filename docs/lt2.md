@@ -54,15 +54,16 @@ fog and display mapping. Opaque lighting uses fixed exposure in this mode. The p
 and water still use the existing renderer. The sky lighting uses the authored ambient color and directional fills.
 On a map load, PT measures the emissive materials, publishes the static light table and builds the nearby
 light lists for each structure triangle. Play can begin once those inputs are ready and the renderer has
-drawn four complete frames. The per-texel irradiance buffers and their solve belong to hybrid lighting and
+drawn four complete frames. The full-level irradiance buffers and their solve belong to hybrid lighting and
 explicit bake diagnostics. PT still shares the structure geometry and scene light registration with hybrid.
-The playable path tracer also keeps short-lived measurements of diffuse light at the last bounce on
-static level geometry. Each entry belongs to a single triangle and a world-space cell one eighth
-of a world unit wide. Nearby hits with matching normals can reuse it after six samples. It stores
-the incoming light and its grazing-angle moment so each hit applies its own reflectance. Sun,
-static emitters and diffuse sky contribute to that measurement. Changing lights are sampled at the
-current hit. Glossy lighting keeps its directional sampling and short glossy contact rays use live
-samples throughout. The two tables occupy 12 MiB and populate during play.
+
+In one-bounce, automatic-sample play, a separate compute pass samples diffuse bounce lighting
+on static level surfaces. Each 8×8 tile proposes a receiver. One receiver per occupied world cell
+traces four cosine-weighted paths and stores incoming light per unit albedo and its grazing-angle
+moment. The camera shader can then reuse the whole diffuse bounce for a matching triangle,
+normal and footprint. It still computes direct lighting and glossy paths at each pixel.
+Moving-object bounce and changing-light contributions use a shorter history. A nearby blocker,
+a cold cell or an expired entry sends the pixel through the live path. The table occupies 10 MiB.
 
 Levels can require work to recover the sources that produced the original baked lighting.
 

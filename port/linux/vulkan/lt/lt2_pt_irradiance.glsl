@@ -1,24 +1,12 @@
-// The raw incident diffuse integral and its Schlick grazing moment, both RGB.
-// Their difference reconstructs the incoming interface transmission for any F0/F90.
+// RGB incident radiance averaged over the cosine hemisphere and its Schlick
+// grazing moment. The receiver can then apply both of its own Fresnel endpoints.
 struct PtIrradiance
 {
     vec3 energy, grazing;
 };
 
-void pt_incident(inout PtIrradiance e, vec3 light, float cosine)
-{
-    e.energy += light;
-    e.grazing += light * pow(1.0 - clamp(cosine, 0.0, 1.0), 5.0);
-}
-
-vec3 pt_transmitted(PtIrradiance e, PtVertex v)
-{
-    return (vec3(1.0) - pt_fresnel(v, dot(v.n, v.v))) *
-        max(e.energy * (vec3(1.0) - v.f0) - e.grazing * (v.f90 - v.f0), vec3(0.0));
-}
-
-#define PT_IRR_READ lt2_buffers[LT2_BUFFER_OWN_DIRECT + 1].words
-#define PT_IRR_WRITE lt2_buffers[LT2_BUFFER_OWN_DIRECT + 2].words
+#define PT_IRR_WORD lt2_buffers[LT2_BUFFER_OWN_DIRECT + 1].words
+#define PT_IRR_MOVING (1u << 28)
 
 uint pt_irr_hash(uint key)
 {
@@ -27,56 +15,59 @@ uint pt_irr_hash(uint key)
     return h ^ (h >> 16u);
 }
 
-// Each entry covers one world-space cell on one BSP triangle. The table's hash controls
-// its address only. The previous buffer must match the full cell and primitive.
-bool pt_irr_lookup(PtVertex v, inout uint h, out uint address, out bool writer,
-    out uint history)
+// Use the triangle's dominant plane so interpolation always reaches surface
+// cells. The grid is fixed in world space at each power-of-two footprint level.
+uvec3 pt_irr_cell(PtVertex v, vec2 offset, out float side)
 {
-    address = history = 0u;
-    writer = false;
-    uvec3 cell = uvec3(ivec3(floor(v.p * 8.0)));
-    uint key = v.triangle + 1u;
-    uint hash = pt_irr_hash(key ^ cell.x * 73856093u ^ cell.y * 19349663u ^ cell.z * 83492791u);
-    address = (hash & own.cache.y) * 12u;
-    // The election is independent of lighting and visibility, including a completely dark result.
-    if ((lt2_bake_next(h) & 7u) == 0u)
-    {
-        writer = atomicCompSwap(PT_IRR_WRITE[address], 0u, key) == 0u;
-        if (writer)
-            for (uint i = 0u; i < 3u; ++i)
-                PT_IRR_WRITE[address + 8u + i] = cell[i];
-    }
-    // Stagger cells' 32-frame epochs. Even a constantly visible point forgets a visibility change.
-    if ((own.cache.x & 2u) == 0u || ((own.seed.x + hash) & 31u) == 0u || PT_IRR_READ[address] != key ||
-        any(notEqual(uvec3(PT_IRR_READ[address + 8u], PT_IRR_READ[address + 9u], PT_IRR_READ[address + 10u]), cell)))
-        return false;
-    uint meta = PT_IRR_READ[address + 1u];
-    vec3 normal = unpackUnorm4x8(meta).xyz * 2.0 - 1.0;
-    if (dot(normal, v.n) < 0.99)
-        return false;
-    history = meta >> 24u;
-    return history >= 6u;
+    vec3 a = abs(v.face);
+    uint axis = a.z >= a.x && a.z >= a.y ? 2u : a.y >= a.x ? 1u : 0u;
+    vec2 p = axis == 2u ? v.p.xy : axis == 1u ? v.p.xz : v.p.yz;
+    int exponent = int(clamp(ceil(log2(max(16.0 * v.cone.x, 1.0e-6))), -7.0, -3.0));
+    side = exp2(float(exponent));
+    return uvec3(uvec2(ivec2(floor(p / side + offset))), uint(exponent + 7) * 3u + axis);
 }
 
-PtIrradiance pt_irr_read(uint address)
+uint pt_irr_hash_cell(uvec3 cell, uint triangle)
 {
-    return PtIrradiance(uintBitsToFloat(uvec3(PT_IRR_READ[address + 2u], PT_IRR_READ[address + 3u], PT_IRR_READ[address + 4u])),
-        uintBitsToFloat(uvec3(PT_IRR_READ[address + 5u], PT_IRR_READ[address + 6u], PT_IRR_READ[address + 7u])));
+    return pt_irr_hash((triangle + 1u) ^ cell.x * 73856093u ^ cell.y * 19349663u ^ cell.z * 83492791u);
 }
 
-void pt_irr_store(uint address, vec3 normal, uint history, PtIrradiance fresh)
+bool pt_irr_match(PtVertex v, uvec3 cell, uint address, uint meta)
 {
-    if (any(isnan(fresh.energy)) || any(isinf(fresh.energy)) ||
-        any(isnan(fresh.grazing)) || any(isinf(fresh.grazing)))
-        return;
-    uint count = min(history + 1u, 12u);
-    PtIrradiance old = history > 0u ? pt_irr_read(address) : fresh;
-    vec3 e = mix(old.energy, fresh.energy, 1.0 / float(count));
-    vec3 g = mix(old.grazing, fresh.grazing, 1.0 / float(count));
-    PT_IRR_WRITE[address + 1u] = (packUnorm4x8(vec4(normal * 0.5 + 0.5, 0.0)) & 0xffffffu) | (count << 24u);
-    for (uint i = 0u; i < 3u; ++i)
-    {
-        PT_IRR_WRITE[address + 2u + i] = floatBitsToUint(e[i]);
-        PT_IRR_WRITE[address + 5u + i] = floatBitsToUint(g[i]);
-    }
+    return PT_IRR_WORD[address] == v.triangle + 1u &&
+        all(equal(uvec3(PT_IRR_WORD[address + 8u], PT_IRR_WORD[address + 9u], PT_IRR_WORD[address + 10u]), cell)) &&
+        dot(unpackUnorm4x8(meta).xyz * 2.0 - 1.0, v.n) >= 0.99;
 }
+
+vec3 pt_irr_read3(uint at)
+{
+    return uintBitsToFloat(uvec3(PT_IRR_WORD[at], PT_IRR_WORD[at + 1u], PT_IRR_WORD[at + 2u]));
+}
+
+#ifndef PT_IRR_UPDATE
+bool pt_irr_diffuse(PtVertex v, inout uint h, out vec3 light)
+{
+    light = vec3(0.0);
+    // One bilinear tap in expectation, with independent paths and frames. This
+    // avoids a step at every cell boundary without four random-buffer gathers.
+    float side;
+    uvec3 cell = pt_irr_cell(v, pt_random_pair(h) - 0.5, side);
+    uint address = (pt_irr_hash_cell(cell, v.triangle) & own.cache.y) * 20u;
+    uint stamp = PT_IRR_WORD[address + 11u], meta = PT_IRR_WORD[address + 1u];
+    uint age = own.seed.x + 1u - stamp;
+    if (stamp == 0u || age > 2u ||
+        ((meta >> 24u) & 15u) < 3u || !pt_irr_match(v, cell, address, meta))
+        return false;
+    vec3 e = pt_irr_read3(address + 2u), g = pt_irr_read3(address + 5u);
+    if ((meta & PT_IRR_MOVING) != 0u)
+    {
+        if (age > 1u)
+            return false;
+        e += pt_irr_read3(address + 12u);
+        g += pt_irr_read3(address + 15u);
+    }
+    light = (vec3(1.0) - pt_fresnel(v, dot(v.n, v.v))) *
+        max(e * (vec3(1.0) - v.f0) - g * (v.f90 - v.f0), vec3(0.0));
+    return true;
+}
+#endif
