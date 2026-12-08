@@ -207,7 +207,7 @@ float pt_roughness(uint material, float roughness, bool authored)
     return clamp(lt2_material_roughness(material, roughness), 0.0, 1.0);
 }
 
-void pt_path(PtVertex v, inout uint h, inout vec3 diffuse_sum, inout vec3 specular_sum)
+void pt_path(PtVertex v, uint primary_paths, uint path_index, inout uint h, inout vec3 diffuse_sum, inout vec3 specular_sum)
 {
     vec3 weight = vec3(1.0);
     bool specular_path = false;
@@ -243,6 +243,14 @@ void pt_path(PtVertex v, inout uint h, inout vec3 diffuse_sum, inout vec3 specul
             break;
         float chance = !glossy_surface ? 0.0 : all(equal(min(v.f0, v.f90), vec3(1.0))) ? 1.0 : clamp(f, 0.15, 0.85);
         bool glossy = lt2_bake_random(h) < chance;
+        // Cover both lobes of a mixed material when the live primary budget allows it.
+        // Each path carries the reciprocal of its lobe's exact sample fraction.
+        if (depth == 0u && primary_paths > 1u && chance > 0.0 && chance < 1.0)
+        {
+            uint specular_paths = clamp(uint(float(primary_paths) * chance + 0.5), 1u, primary_paths - 1u);
+            chance = float(specular_paths) / float(primary_paths);
+            glossy = path_index < specular_paths;
+        }
         bool delta = glossy && pt_mirror(v);
         vec3 ray;
         if (glossy)
@@ -392,7 +400,7 @@ void pt_shade(ivec2 pixel, out vec4 result_d, out vec4 result_s)
 #ifdef PT_FEEDBACK
             pt_record = sparse && i == 0u;
 #endif
-            pt_path(v, h, diffuse, specular);
+            pt_path(v, (own.seed.w & 2u) != 0u ? samples : 1u, i, h, diffuse, specular);
         }
         diffuse /= float(samples);
         specular /= float(samples);
