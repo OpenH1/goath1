@@ -33,14 +33,19 @@ sources with visibility rays, and follows a diffuse or specular continuation thr
 For the static sources, eight candidates share one visibility ray. Selection accounts for the receiving
 surface's diffuse and glossy response to each candidate. At a reflecting model, the original game looks up a
 direction in an artist-blurred cube map. PT measures the angular blur of that cube and uses it for the model's
-GGX roughness at camera and bounce hits. An explicit roughness override takes precedence.
+GGX roughness at camera and bounce hits. The model's multipurpose reflection mask and the tag's perpendicular
+and parallel reflection colors determine its normal and grazing reflectance. PT and the specular albedo supplied
+to Ray Reconstruction use both endpoints. An explicit roughness override takes precedence.
 
 The diffuse lighting per unit albedo and the already-weighted specular radiance occupy separate halves of the light
 image. The final material pass applies albedo, adds specular radiance and surface emission, and applies the game's
 fog and display mapping. Opaque lighting uses fixed exposure in this mode. The painted sky, forward effects, glass
 and water still use the existing renderer. The sky lighting uses the authored ambient color and directional fills.
-The static source table still uses lt2's map preparation. Levels can require work to recover the sources that
-produced the original baked lighting.
+On a map load, PT measures the emissive materials, publishes the static light table and builds the nearby
+light lists for each structure triangle. Play can begin once those inputs are ready and the renderer has
+drawn four complete frames. The per-texel irradiance buffers and their solve belong to hybrid lighting and
+explicit bake diagnostics. PT still shares the structure geometry and scene light registration with hybrid.
+Levels can require work to recover the sources that produced the original baked lighting.
 
 The Silent Cartographer's south gate illustrates this. The two lamps flanking its center door share a generic
 white light tag with intensity 0.1. Their scenario placements give them a warm color and intensity 0.5. The

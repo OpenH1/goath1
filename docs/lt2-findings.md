@@ -1569,3 +1569,171 @@ and 0.20% on the rifle. Selecting and scoring the neighboring candidates inside 
 cost more than those small image gains. The experiment used only current-frame samples. The
 feedback-guided sampler in NVIDIA's RTXPT prepares its tile distributions before the main trace
 using previous-frame contributions, which remains a separate architectural test.
+
+### Previous-frame light selection in b30
+
+The optional sampler in `37ab9102d` mixes static emitter IDs learned from visible contributions in
+the previous frame with the existing power and triangle-local proposals. On the RTX 4090, with
+2560×1440 lighting and rasterization, 3840×2160 DLSS Ray Reconstruction output, auto 1/2/3 samples
+and one bounce, its tile prepass took 0.07 ms in the south gate. Counters in the trace measured the
+share of primary static-light proposals actually drawn from history. With four candidates on
+receivers with history, that share was 18.3% on the beach, 49.2% at the distant cyan strip, 47.9%
+at the near strip and 36.8% on the turn. Receivers without history and secondary hits kept eight candidates.
+
+| Variant | Beach PT plus tile pass, ms | Hall PT plus tile pass, ms | Distant strip mean absolute error | Distant strip temporal error | Distant strip positive-error p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original, eight candidates | 11.81 | 15.29 | 0.02660 | 0.04282 | 0.1942 |
+| Four with history, learned proposals | 11.93 | 14.09 | 0.02673 | 0.04297 | 0.2105 |
+| Four with history, original proposals | 11.90 | 14.04 | 0.02759 | 0.04388 | 0.2142 |
+| Eight with history, learned proposals | 12.51 | 15.85 | 0.02665 | 0.04306 | 0.2195 |
+
+The timing figures average two opposite-order clean replays. Each uses the same 515 consecutive
+recorded frames with the recorded picture readbacks removed. Timings are GPU milliseconds for the
+tracing and tile passes. Errors use display-linear luminance against three camera-matched native
+4K 512-spp poses per crop. Temporal error is the absolute difference between the change in consecutive
+output frames and the change in their references. The near-strip temporal error was 0.01558 on the
+original and 0.01557 with four guided candidates. The four-candidate control accounts for essentially
+all of the hall speedup. Learned proposals recover some image quality over the four-candidate control,
+but the distant positive outliers exceed the original. The default keeps the original sampler.
+
+### Assault rifle receiver in native 4K
+
+The Silent Cartographer's first-person assault rifle selects the same 1,964-triangle mesh at all
+five detail levels. A same-camera comparison found the silhouette and interpolated normals aligned
+with Classic. The original base texture and multipurpose texture are 512×512. The shell stores
+its worn-metal pattern in the multipurpose reflection mask. The tag has no normal or detail map.
+
+In the source-lit shader, every nonzero reflectance used to approach white at grazing angles.
+On this model the original normal and grazing endpoints both multiply the wear mask. Commit
+`5f406e227` carries both authored endpoints through camera and secondary shading, direct light
+selection and the Ray Reconstruction guide. On the same 4,500 painted pixels beside the ammunition
+counter, mean display-linear luminance was 0.01151 in Classic, 0.09372 in the old native RR path,
+and 0.01903 in the corrected native RR path. The corresponding 512-spp values changed from 0.09478
+to 0.01973. The video covers 202 consecutive 30 Hz frames at native 4K with frame generation off.
+
+Classic's silver bevel remains brighter in shade. Its artist-painted metal reflection cube and the
+PT analytic sky give that bevel different incident light. With four rounds left, the recording also
+contains an active first-person muzzle light and nearby warm particle-derived lights even though the
+flash sprite is no longer prominent. The authored firing effect spawns muzzle and ejection particles.
+The light list combines their power after losing the per-particle attachment marker. Selective removal
+of duplicated illumination would require tracking the originating shot and authored particle location
+through the aggregation. The 60-round pretrigger pose avoids these nearby lights.
+
+### Where the original draw path costs time
+
+Halo still submits structure, object and first-person draws through D3D8. The shim already discards
+the lightmap and reflection draws that ray-traced lighting replaces. The recorded prepass preserves
+the surfaces, alpha tests, depth and first-person stencil needed by subsequent draws. On the native
+4K beach capture the median frame replayed 328 draw records. The hall replayed nine. Before this
+iteration the live game thread's Quality p90 was 4.28 ms on the beach and 2.56 ms in the hall.
+The GPU p90 was 25.87 and 21.74 ms in those same windows.
+
+Across 41,044 vertex-state changes sampled from these captures, 99.8% bound a single stream.
+Commit `0d57ab005` limits updates to the streams actually bound or cleared, and reuses the Vulkan
+vertex attributes for a matching declaration and presence mask. A Ryzen CPU took 26.9–28.1 ns
+per recorded vertex-state change before and 7.7–7.8 ns after. The output state hashes matched in
+both orders, including after redefining a declaration. The change saves roughly 0.005–0.007 ms per
+recorded walk of these frames.
+
+In two 2560×1440-to-4K replays, scene acceleration structure updates, skinning, mesh builds and
+opacity micromap updates together took 0.385–0.388 ms on the beach and 0.303–0.305 ms in the hall.
+These times cover construction and refitting. Ray traversal and hit shading are charged to the
+tracing pass, which took 11.81 and 15.29 ms on those same views before the changes below.
+
+GPU timestamps also identify the cost of retaining the original geometry passes. In the integrated
+Quality replay the material raster pass took 0.663 ms on the beach and 0.377 ms in the hall.
+The additional primary-visibility query took 0.193 and 0.186 ms. The measured gaps between GPU
+submissions were 0.007 and 0.006 ms. Barriers within a submission are included in its GPU time.
+
+* **Irradiance at startup.** The old PT path scheduled 640 samples per texel over 2,097,123 texels
+  in b30. The GPU reported about two seconds for the cold solve. The main bake kernel used 1.98–2.06 ms
+  per timed beach frame while active. Replacing only that kernel with an empty dispatch preserved
+  raw diffuse, raw specular and displayed RGB at four poses. In `80e8e4f85` normal PT prepares the
+  emissive materials, fixture rows and per-triangle proposals independently. At the default b30
+  allocation size the two irradiance/scratch buffers and texel index list total 504 MiB. This
+  figure is calculated from buffer sizes. It excludes the lighting tables PT still uses.
+  With the production refactor, the GPU span in replay frames 211–327 went from 21.953 to
+  19.403 ms. The previous renderer spent 2.081 ms on the bake kernel there. In frames 570–686
+  the previous bake had finished and the span changed from 22.083 to 22.026 ms. Each interval
+  supplies 30 timestamped frames.
+* **NVIDIA reconstruction.** Splitting the GPU timestamp around NGX showed 3.84 ms inside NGX with
+  Quality input, and 7.55 ms with native 4K input. Commit `921e1e4a0` writes the encoded result
+  straight to compatible scene targets, eliminating a 63.3 MiB intermediate image at 4K. Paired
+  handoff timings were 4.081 to 4.018 ms at Quality and 7.900 to 7.837 ms at native. Ten moving
+  native beach and hall frames with matched history had identical RGB and half-float RGBA in
+  both directions of an A/B/B/A replay.
+* **Candidate evaluation.** The shader computed a candidate's selection probability by searching up
+  to 32 nearby light IDs even when its contribution was zero. In `dd9bb97b2` it performs that search
+  after rejecting a zero contribution. The native beach trace took 27.55 ms before and 24.99 ms
+  after in the paired replay. Three matched native poses had identical raw diffuse, raw specular
+  and displayed output.
+
+### Which light produced the floor outliers
+
+A diagnostic split the raw glossy value by light source and scattering lobe. It traced 128 paths
+per pixel with one bounce at the actual 2560×1440 lighting resolution. More than 96% of the mean
+glossy light in each of two south-gate floor crops came from direct light evaluated at the second
+surface hit. The distant strip's extreme samples were traced to static analytic fixtures. The CPU
+enumerated suns followed by fixtures, while the shader used a fixture-only array. With a sun
+present, static sampling could pick the wrong fixture's row and use the wrong probability for its power.
+
+Commit `7d43c2923` indexes the sampling table with the GPU fixture row. Repeating the diagnostic
+with identical seeds and shader binary, the distant crop's estimated single-path variance fell
+from 187.38 to 4.29 and its mean glossy value went from 0.1542 to 0.1473. The near crop's variance
+went from 0.222 to 0.184. These are two finite-sample measurements of a heavy-tailed estimator.
+After the fix, the secondary surface's area-light term accounted for 99.6% of the distant crop's
+measured variance and 85.5% of the near crop's. Reserving one of eight candidates for analytic
+fixtures at secondary object hits measured 4.30 and 0.184. That experiment stayed out of play.
+
+### Live 4K throughput with independent PT sources
+
+The packaged Linux x86-64 game at `b843dd53f` ran on the RTX 4090 with production source
+preparation, automatic 1/2/3 paths per lighting pixel, one bounce, DLSS Ray Reconstruction and
+frame generation off. The beach firefight and south-gate traverse each cover 960 consecutive
+frames with the simulation advancing by 1/120 second per frame. The original comparison is
+`31dfd00a2`, run with the same input sizes, script and reporting windows. These are offscreen
+whole-frame times. Each build supplied one live run per resolution.
+
+| Input → 4K output | Scene | Previous p90, ms | New p50, ms | New p90, ms | New p99, ms | New game-thread p90, ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 2560×1440 Quality | Beach | 25.88 | 20.12 | 25.01 | 36.19 | 4.10 |
+| 2560×1440 Quality | Hall | 21.77 | 21.38 | 22.87 | 25.63 | 2.48 |
+| 3840×2160 native | Beach | 52.38 | 40.52 | 50.69 | 61.13 | 3.88 |
+| 3840×2160 native | Hall | 49.94 | 45.62 | 48.34 | 50.65 | 3.00 |
+
+All 3,840 measured frames exceeded 8.33 ms. The Quality hall p90 and Quality beach p99 increased
+in this run. In a separate real-time cold start, the guest paused the local simulation
+while the renderer prepared sources. The loading screen released after 0.4 s at simulation tick 2,
+the game produced a 4K frame and the designated irradiance-cache directory contained zero files.
+This interval starts after map loading when the game first asks the renderer to hold the screen.
+
+### Cost of lighting a reflected structure surface
+
+Two diagnostic shaders isolated static next-event sampling on a secondary BSP hit. Both used
+the production estimator at the first hit, and the same separately seeded stream for the sun,
+live lights and terminal sky at an eligible second hit. The control kept the eight static-light
+candidates and the selected light's visibility test. The other shader omitted that complete term.
+Each of the four pairs ran the same recorded beach and hall windows, with the ordering reversed
+between runs. Input was 2560×1440 for both rasterization and PT, with 3840×2160 RR output.
+
+| Scene | Control PT, ms | PT with term omitted, ms | Paired PT difference, ms | Whole GPU difference, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Beach | 11.307 | 9.727 | 1.581 (1.565–1.592) | 1.518 |
+| Hall | 14.946 | 9.454 | 5.492 (5.448–5.527) | 5.628 |
+
+Removing the term also removes its illumination. The measured difference bounds the opportunity
+for a replacement that still needs to produce that light, with possible changes in occupancy
+and traversal coherence. Separate untimed counters found 7.03 million eligible secondary hits
+from 7.24 million paths at the distant floor pose and 7.01 million from 7.18 million at the near
+pose. That is about 56 million static candidate draws at either pose. Counting at most the first
+eligible hit per pixel yielded about 3.66 million visits per pose to about 21,100 combinations
+of BSP triangle and outgoing direction, grouped into 64 direction bins. More than 99.9% of
+visits used a key observed in the preceding frame.
+
+This makes it possible to test a proposal shared by nearby reflected hits. Store the IDs of
+emitters that contributed light under that triangle and direction. A receiver can sample those
+IDs mixed with the existing distribution, sample a fresh position on the emitter and evaluate
+its own material, probability and current shadow. Camera moves and dynamic blockers still
+change the result. The recurrence count establishes opportunities for lookup. A moving-image
+comparison against the high-sample reference must establish whether the receivers agree on which
+emitters matter.
