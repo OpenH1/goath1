@@ -485,7 +485,7 @@ static struct
 	from nothing; the next start's to be seeded */
 	int shown, seed;
 	/* the bake */
-	int state, ready, list_mode, save_pending, present, sources_only;
+	int state, ready, list_mode, save_pending, present, sources_only, have_lattice;
 	/* (xgpu_vulkan_lt2_bake_serial: one more each bake made whole) */
 	uint32_t serial;
 	/* the readiness and serial the frame's kernels see (the uniforms' row,
@@ -527,7 +527,7 @@ static struct
 	measured; the objects lit and their boxes (the light's reach), the
 	last measure's, for what came and went */
 	uint64_t object_glows_made, object_glows_hash[2];
-	int object_glow_count, object_glows_measured;
+	int object_glow_count, object_glows_measured, object_glow_readback;
 	struct xgpu_vulkan_buffer *object_glow_buffers[2];
 	uint64_t object_glow_serial;
 	int object_glow_objects;
@@ -1033,6 +1033,23 @@ median) is logged beside them, for reference only. */
 static int lt2_bake_run(struct xgpu_vulkan_lt2_frame *frame, const char *kernel, uint32_t first, uint32_t count,
 	uint32_t flags, uint32_t extra, int written);
 
+/* A successful dispatch owns its mapped job buffer through this submission,
+even when another kind of job in the same measurement cannot dispatch. */
+static int lt2_bake_glow_run(struct xgpu_vulkan_lt2_frame *frame, const char *kernel, uint32_t count,
+	struct xgpu_vulkan_buffer *buffer, uint64_t *serial)
+{
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, buffer);
+	if (!lt2_bake_run(frame, kernel, 0u, count, 0u, 0u, LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL + 2)))
+		return 0;
+	*serial = xgpu_vulkan_serial();
+	return 1;
+}
+
+static int lt2_bake_glow_busy(uint64_t serial)
+{
+	return serial && serial > xgpu_vulkan_completed();
+}
+
 static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 {
 	uint32_t *words, *still_words;
@@ -1043,6 +1060,8 @@ static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 		return;
 	if (bake.glows_made != bake.made)
 	{
+		if (lt2_bake_glow_busy(bake.glow_serial))
+			return;
 		bake.glows_made = bake.made;
 		bake.glows_measured = 0;
 		bake.glow_serial = 0;
@@ -1120,20 +1139,13 @@ static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 			memcpy(&still_words[1 + index * 4], glow_jobs[index], sizeof(glow_jobs[index]));
 		dispatched = 1;
 		if (bake.glow_senv)
-		{
-			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.glow_buffer);
-			dispatched = lt2_bake_run(frame, "lt2_glow_measure.comp", 0u, (uint32_t)bake.glow_senv, 0u, 0u,
-				LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL + 2));
-		}
+			dispatched = lt2_bake_glow_run(frame, "lt2_glow_measure.comp", (uint32_t)bake.glow_senv, bake.glow_buffer,
+				&bake.glow_serial);
 		if (dispatched && bake.glow_still)
-		{
-			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.glow_still_buffer);
-			dispatched = lt2_bake_run(frame, "lt2_bake_glow_draw.comp", 0u, (uint32_t)bake.glow_still, 0u, 0u,
-				LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL + 2));
-		}
+			dispatched = lt2_bake_glow_run(frame, "lt2_bake_glow_draw.comp", (uint32_t)bake.glow_still,
+				bake.glow_still_buffer, &bake.glow_serial);
 		if (dispatched)
 		{
-			bake.glow_serial = xgpu_vulkan_serial();
 			host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: %d self-illuminated and %d additive triangles measured",
 				bake.glow_senv, bake.glow_still);
 		}
@@ -1149,7 +1161,7 @@ static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.list);
 		return;
 	}
-	if (bake.glows_measured || !bake.glow_serial || bake.glow_serial > xgpu_vulkan_completed())
+	if (bake.glows_measured || !bake.glow_serial || lt2_bake_glow_busy(bake.glow_serial))
 		return;
 	read = (const uint32_t *)xgpu_vulkan_buffer_contents(bake.glow_buffer);
 	still_read = (const uint32_t *)xgpu_vulkan_buffer_contents(bake.glow_still_buffer);
@@ -1561,26 +1573,25 @@ static void lt2_bake_object_glows(struct xgpu_vulkan_lt2_frame *frame)
 	uint64_t now[2];
 	int index, k, count[2] = { 0, 0 }, objects = 0, found = 0, a, b;
 
-	if (!bake.made || bake.state == LT2_BAKE_NONE)
+	if (!bake.made || bake.state == LT2_BAKE_NONE || lt2_bake_glow_busy(bake.object_glow_serial))
 		return;
+	bake.object_glow_serial = 0;
 	if (bake.object_glows_made != bake.made)
 	{
 		bake.object_glows_made = bake.made;
 		bake.object_glows_measured = 0;
-		bake.object_glow_serial = 0;
+		bake.object_glow_readback = 0;
 		bake.object_glow_count = 0;
 		bake.object_glow_objects = 0;
 		bake.object_glows_hash[0] = bake.object_glows_hash[1] = 0;
 		xgpu_vulkan_rt_store_object_glows_baked(NULL, 0);
 	}
 	/* (a measure under way: read once the GPU is done with it) */
-	if (bake.object_glow_serial)
+	if (bake.object_glow_readback)
 	{
 		const uint32_t *read[2];
 
-		if (bake.object_glow_serial > 1u && bake.object_glow_serial > xgpu_vulkan_completed())
-			return;
-		bake.object_glow_serial = 0;
+		bake.object_glow_readback = 0;
 		for (k = 0; k < 2; k++)
 			read[k] = bake.object_glow_buffers[k] ? (const uint32_t *)xgpu_vulkan_buffer_contents(
 				bake.object_glow_buffers[k]) : NULL;
@@ -1729,7 +1740,7 @@ static void lt2_bake_object_glows(struct xgpu_vulkan_lt2_frame *frame)
 		object_glow_room = found;
 		for (k = 0; k < 2; k++)
 		{
-			xgpu_vulkan_buffer_destroy(bake.object_glow_buffers[k]);
+			xgpu_vulkan_lt2_buffer_free(bake.object_glow_buffers[k]);
 			bake.object_glow_buffers[k] = xgpu_vulkan_buffer_create((1u + (uint32_t)found * 8u) *
 				(uint32_t)sizeof(uint32_t));
 		}
@@ -1816,9 +1827,8 @@ static void lt2_bake_object_glows(struct xgpu_vulkan_lt2_frame *frame)
 	{
 		if (!count[k])
 			continue;
-		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.object_glow_buffers[k]);
-		if (!lt2_bake_run(frame, k ? "lt2_bake_glow_draw.comp" : "lt2_bake_object_glow.comp", 0u, (uint32_t)count[k],
-			0u, 0u, LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL + 2)))
+		if (!lt2_bake_glow_run(frame, k ? "lt2_bake_glow_draw.comp" : "lt2_bake_object_glow.comp",
+			(uint32_t)count[k], bake.object_glow_buffers[k], &bake.object_glow_serial))
 		{
 			/* (not dispatched: listed again next frame) */
 			bake.object_glows_hash[0] = bake.object_glows_hash[1] = 0;
@@ -1828,7 +1838,7 @@ static void lt2_bake_object_glows(struct xgpu_vulkan_lt2_frame *frame)
 	}
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.list);
 	/* (none dispatched: read at the next frame, with nothing) */
-	bake.object_glow_serial = count[0] || count[1] ? xgpu_vulkan_serial() : 1u;
+	bake.object_glow_readback = 1;
 }
 
 /* the lamps' words made again from what they come from, their hash; then
@@ -2926,11 +2936,20 @@ static int lt2_bake_round_end(uint32_t pass)
 	return 0;
 }
 
+static int lt2_bake_lights_bound(const struct xgpu_vulkan_lt2_frame *frame)
+{
+	const uint32_t *row = frame->common->lane[LT2_LANE_LIGHTS];
+
+	return frame->lights || !(row[0] || row[1] || row[2]);
+}
+
 /* each structure triangle's near lamps made for the lamps and the lattice
 as they are, where they are not yet (lt/lt2_bake_near.comp), before any
 pass samples with them: FALSE not made (no pass this frame) */
 static int lt2_bake_near(struct xgpu_vulkan_lt2_frame *frame)
 {
+	if (!lt2_bake_lights_bound(frame))
+		return 0;
 	if (bake.near_made == bake.near_wanted)
 		return 1;
 	if (bake.near_room < bake.triangles || !lt2_bake_run(frame, "lt2_bake_near.comp", 0u, bake.triangles, 0u, 0u,
@@ -3116,34 +3135,43 @@ static int lt2_bake_inputs_whole(void)
 /* The per-texel irradiance buffers belong to hybrid lighting and bake diagnostics. */
 static int lt2_bake_texel_buffers(uint32_t texels)
 {
-	/* (the texels' and the list's buffers room for the lattice, made again
-	for a larger one, a quarter more (at most the most texels): a level's
-	BSPs, each its own lattice, mostly fit the first's, no buffers made at
-	a switch; the old ones freed once the GPU is past them) */
-	if (bake.room < texels || !bake.texels || !bake.list || !bake.texels_shown)
-	{
-		xgpu_vulkan_lt2_buffer_free(bake.texels);
-		xgpu_vulkan_lt2_buffer_free(bake.list);
-		xgpu_vulkan_lt2_buffer_free(bake.texels_shown);
-		bake.texels = bake.list = bake.texels_shown = NULL;
-		bake.shown_held = 0;
-	}
-	if (!bake.texels)
-	{
-		uint32_t room = texels + texels / 4u < bake.texels_most ? texels + texels / 4u : bake.texels_most;
+	struct xgpu_vulkan_buffer *working, *indices, *shown;
+	uint32_t room, bytes, audit_at;
 
-		room = room > texels ? room : texels;
-		/* (the audit's halves past the alpha's scratch, four words a texel) */
-		bake.audit_at = bake.audit_dir[0] ? (room + lt2_bake_alpha_texels(room)) * (LT2_BAKE_TEXEL_BYTES / 4u) : 0u;
-		bake.texels = xgpu_vulkan_lt2_buffer((room + lt2_bake_alpha_texels(room)) * LT2_BAKE_TEXEL_BYTES +
-			(bake.audit_at ? room * 16u : 0u));
-		bake.list = xgpu_vulkan_lt2_buffer(room * (uint32_t)sizeof(uint32_t));
-		bake.texels_bytes = (room + lt2_bake_alpha_texels(room)) * LT2_BAKE_TEXEL_BYTES;
-		bake.texels_shown = xgpu_vulkan_lt2_buffer(bake.texels_bytes);
-		bake.shown_held = 0;
-		bake.room = room;
+	if (bake.room >= texels && bake.texels && bake.list && bake.texels_shown)
+		return 1;
+	/* Release a smaller lattice before growing; both sets need not fit
+	in VRAM at once. Invalidate the solve even if only part of the next
+	allocation succeeds and a later frame comes back to this BSP. */
+	xgpu_vulkan_lt2_buffer_free(bake.texels);
+	xgpu_vulkan_lt2_buffer_free(bake.list);
+	xgpu_vulkan_lt2_buffer_free(bake.texels_shown);
+	bake.texels = bake.list = bake.texels_shown = NULL;
+	bake.shown_held = bake.shown = bake.ready = 0;
+	bake.room = 0;
+	bake.state = LT2_BAKE_NONE;
+	room = texels + texels / 4u;
+	room = room < bake.texels_most ? room : bake.texels_most;
+	room = room > texels ? room : texels;
+	bytes = (room + lt2_bake_alpha_texels(room)) * LT2_BAKE_TEXEL_BYTES;
+	/* The optional audit starts after the alpha scratch and uses four words per texel. */
+	audit_at = bake.audit_dir[0] ? bytes / sizeof(uint32_t) : 0u;
+	working = xgpu_vulkan_lt2_buffer(bytes + (audit_at ? room * 16u : 0u));
+	indices = working ? xgpu_vulkan_lt2_buffer(room * (uint32_t)sizeof(uint32_t)) : NULL;
+	shown = indices ? xgpu_vulkan_lt2_buffer(bytes) : NULL;
+	if (!shown)
+	{
+		xgpu_vulkan_lt2_buffer_free(indices);
+		xgpu_vulkan_lt2_buffer_free(working);
+		return 0;
 	}
-	return bake.texels && bake.list && bake.texels_shown;
+	bake.texels = working;
+	bake.list = indices;
+	bake.texels_shown = shown;
+	bake.room = room;
+	bake.texels_bytes = bytes;
+	bake.audit_at = audit_at;
+	return 1;
 }
 
 /* Stop an in-flight solve before publishing live sources. Hybrid will load
@@ -3207,6 +3235,7 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 	/* (no lattice this frame (no structure in its scene: a load's frames):
 	the bake kept as it is, unread, till it is back) */
 	texels = xgpu_vulkan_rt_store_lattice(bake.texels_most, &made);
+	bake.have_lattice = texels != 0;
 	if (!texels)
 		return;
 	if (!bake.sources_only && !lt2_bake_texel_buffers(texels))
@@ -3219,8 +3248,10 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 		bake.made = made;
 		bake.count = texels;
 		bake.state = LT2_BAKE_WAITING;
-		bake.glows_measured = 0;
-		bake.object_glows_measured = 0;
+		if (bake.glows_made != made)
+			bake.glows_measured = 0;
+		if (bake.object_glows_made != made)
+			bake.object_glows_measured = 0;
 		bake.ready = 0;
 		bake.waited = bake.steady = 0.0f;
 		bake.inputs = 0;
@@ -3487,7 +3518,7 @@ diagnostic still image shows the previous completed bake. */
 int xgpu_vulkan_lt2_pt_sources_draw(struct xgpu_vulkan_lt2_frame *frame)
 {
 	if (!bake.present)
-		return 1;
+		return !bake.have_lattice && lt2_bake_lights_bound(frame);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 1, bake.lamps);
 	if (bake.sources_only)
 	{
