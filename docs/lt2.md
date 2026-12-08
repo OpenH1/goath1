@@ -57,7 +57,7 @@ light lists for each structure triangle. Play can begin once those inputs are re
 drawn four complete frames. The full-level irradiance buffers and their solve belong to hybrid lighting and
 explicit bake diagnostics. PT still shares the structure geometry and scene light registration with hybrid.
 
-In one-bounce, automatic-sample play, a separate compute pass samples diffuse bounce lighting
+With the experimental diffuse cache enabled in one-bounce, automatic-sample play, a separate compute pass samples diffuse bounce lighting
 on static level surfaces. Each 8×8 tile proposes a receiver. One receiver per occupied world cell
 traces four cosine-weighted paths and stores incoming light per unit albedo and its grazing-angle
 moment. The camera shader can then reuse the whole diffuse bounce for a matching triangle,
@@ -81,7 +81,7 @@ alongside the tag values.
 | `HALO_PT_FEEDBACK_CANDIDATES` | Candidate count from 1 through 8 for primary receivers in tiles with usable history. The default is 8. Secondary hits and empty tiles always draw 8. |
 | `HALO_PT_SECONDARY=1` | Uses visible emitters from the previous frame to guide direct lighting at the first bounce on structure geometry. `budget` draws from the original distributions at the same candidate count. `control` also maintains the two proposal tables. Unset or `0` selects the original eight-candidate tracer. This option takes precedence over primary feedback. |
 | `HALO_PT_SECONDARY_CANDIDATES` | Candidate count from 1 through 8 at an eligible structure hit, including when its history is empty. Defaults to 4. Primary surfaces, object hits and deeper bounces use 8. |
-| `HALO_PT_DIFFUSE_CACHE=0` | Disables world-space diffuse reuse in automatic-sample play. Fixed sample counts and held references use live samples. |
+| `HALO_PT_DIFFUSE_CACHE=1` | Enables experimental world-space diffuse reuse in automatic-sample play. The default is off. The experimental cache produced bright bands across the facility floor on Silent Cartographer. |
 | `HALO_PT_BOUNCES` | Surface bounces after the primary hit, 1 through 8, default 1. |
 | `HALO_LT2_SCALE` | Lighting divisor, 1 through 4. Source-lit PT defaults to 1 and traces at the full raster input resolution. |
 | `HALO_PT_RR=1` | Requests NVIDIA DLSS Ray Reconstruction for a single view with a floating-point scene buffer (`display.hdr=auto` or `on`). Requires `HALO_TEMPORAL_AA=dlss` and the DLSS add-on. A render scale of 1 uses native input. For a 4K output, `HALO_RENDER_SCALE=0.6666667` uses DLSS Quality from 2560×1440. |

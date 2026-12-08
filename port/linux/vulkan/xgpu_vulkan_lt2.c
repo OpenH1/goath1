@@ -275,7 +275,7 @@ int xgpu_vulkan_pt_on(void)
 		pt.samples = !pt.reference && (!samples || !strcmp(samples, "auto")) ? 0 :
 			pt_count("HALO_PT_SPP", 1, 1, 16);
 		pt.diffuse_enabled = pt.enabled && !pt.reference && !pt.samples && pt.bounces == 1 &&
-			pt_count("HALO_PT_DIFFUSE_CACHE", 1, 0, 1);
+			pt_count("HALO_PT_DIFFUSE_CACHE", 0, 0, 1);
 		pt.diffuse_logged = 0;
 		pt.diffuse_generation = 0;
 		if (!pt.diffuse_enabled)
