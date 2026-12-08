@@ -1865,7 +1865,7 @@ static void pt_di_remember(const struct xgpu_vulkan_lt2_frame *frame, uint64_t n
    1) Primary ReSTIR DI (initial fast-area RIS + temporal reuse, then spatial reuse + sun + changing lights, once per pixel).
    2) L2-resident horizontal stripes for bounce raygen -> pure geometry trace -> split BSP/Model secondary shade -> combine. */
 static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], int rr,
-	const struct pt_trace_args *base)
+	const struct pt_trace_args *base, int *rr_guides_done)
 {
 	const int slot_counts = LT2_BUFFER_OWN_DIRECT + 0;
 	const int slot_pixel_map = LT2_BUFFER_OWN_DIRECT + 1;
@@ -1884,7 +1884,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	uint64_t number = xgpu_vulkan_frame_number(), generation = xgpu_vulkan_lt2_bake_lamps_generation();
 	int di_history = pt_di_continues(frame, number, generation);
 	int prev_idx = pt.di_parity, curr_idx = pt.di_parity ^ 1;
-	int use_secondary = 0, sec_budget = 0, sec_history = 0, use_sharc = 0, k;
+	int use_secondary = 0, sec_budget = 0, sec_history = 0, use_sharc = 0, fuse_rr_guides = 0, k;
 	struct pt_wf_args wf;
 	uint32_t sharc_groups[3] = { 262144u / 64u, 1u, 1u };
 	uint32_t sharc_params[4] = { 0u, 16u, 32u, 0u };
@@ -1894,8 +1894,11 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	int writes_trace[4];
 	int writes_shade_bsp[3];
 	int writes_shade_model[2];
-	int writes_combine[1];
+	int writes_combine[5];
 	int writes_sharc[1];
+
+	if (rr_guides_done)
+		*rr_guides_done = 0;
 
 	if (!pt.wavefront || pt.reference || pt.bounces != 1 || pt.feedback_mode || pt.native_width || pt.samples > 3)
 		return 0;
@@ -1988,6 +1991,28 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			use_sharc = 1;
 		}
 	}
+	if (rr && frame->scale == 1)
+	{
+		static const int rr_slots[4] = {
+			LT2_IMAGE_PT_RR_NORMAL, LT2_IMAGE_PT_RR_DIFFUSE,
+			LT2_IMAGE_PT_RR_SPECULAR, LT2_IMAGE_PT_RR_DISTANCE
+		};
+		int ok = 1;
+
+		for (k = 0; k < 4; ++k)
+		{
+			uint8_t format = rr_slots[k] == LT2_IMAGE_PT_RR_DISTANCE ? XGPU_VULKAN_FORMAT_R16F :
+				XGPU_VULKAN_FORMAT_RGBA16F;
+			pt.rr_guides[k] = xgpu_vulkan_lt2_image(pt.rr_guides[k], format, frame->full_width, frame->full_height);
+			if (!pt.rr_guides[k] || !xgpu_vulkan_image_storage(pt.rr_guides[k]))
+			{
+				ok = 0;
+				break;
+			}
+			xgpu_vulkan_lt2_set_image(frame, rr_slots[k], pt.rr_guides[k]);
+		}
+		fuse_rr_guides = ok;
+	}
 	xgpu_vulkan_lt2_set_image(frame, img_res_prev, pt.di_res[prev_idx]);
 	xgpu_vulkan_lt2_set_image(frame, img_res_curr, pt.di_res[curr_idx]);
 	xgpu_vulkan_lt2_set_image(frame, img_surf_prev, pt.di_surf[prev_idx]);
@@ -2003,7 +2028,10 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	memcpy(wf.seed, base->seed, sizeof(wf.seed));
 	memcpy(wf.full_corners, base->full_corners, sizeof(wf.full_corners));
 	memcpy(wf.read, base->read, sizeof(wf.read));
-	wf.seed[3] |= (rr ? 4u : 0u) | (di_history ? 8u : 0u) | (use_secondary ? 16u : 0u) | (use_sharc ? 32u : 0u);
+	wf.seed[3] |= (rr ? 4u : 0u) | (di_history ? 8u : 0u) | (use_secondary ? 16u : 0u) |
+		(use_sharc ? 32u : 0u) | (fuse_rr_guides ? 64u : 0u);
+	if (fuse_rr_guides)
+		wf.read[1] |= 16; /* LT2_READ_PT_RR */
 	wf.read[2] = use_secondary ? pt.secondary_candidates : 4;
 	wf.read[3] = !use_secondary ? 0 : sec_budget ? 4 :
 		((sec_history ? 2 : 0) | (pt.secondary_mode == PT_SECONDARY_GUIDED));
@@ -2024,6 +2052,10 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	writes_shade_model[0] = LT2_WRITES_BUFFER(slot_results);
 	writes_shade_model[1] = LT2_WRITES_BUFFER(slot_sharc);
 	writes_combine[0] = LT2_IMAGE_FINAL;
+	writes_combine[1] = LT2_IMAGE_PT_RR_NORMAL;
+	writes_combine[2] = LT2_IMAGE_PT_RR_DIFFUSE;
+	writes_combine[3] = LT2_IMAGE_PT_RR_SPECULAR;
+	writes_combine[4] = LT2_IMAGE_PT_RR_DISTANCE;
 	writes_sharc[0] = LT2_WRITES_BUFFER(slot_sharc);
 
 	if (use_sharc && (!pt.sharc_valid || frame->cut || generation != pt.sharc_generation))
@@ -2073,7 +2105,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			writes_shade_model, use_sharc ? 2 : 1))
 			return 0;
 		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_combine.comp", stripe_groups, &wf, sizeof(wf),
-			writes_combine, 1))
+			writes_combine, fuse_rr_guides ? 5 : 1))
 			return 0;
 	}
 	if (use_sharc)
@@ -2097,6 +2129,21 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		}
 		pt.feedback_valid = 1;
 		pt_feedback_remember(frame, number, generation);
+	}
+	if (fuse_rr_guides)
+	{
+		struct xgpu_vulkan_dlss_pt_frame guides;
+
+		guides.normal_roughness = pt.rr_guides[0];
+		guides.diffuse_albedo = pt.rr_guides[1];
+		guides.specular_albedo = pt.rr_guides[2];
+		guides.hit_distance = pt.rr_guides[3];
+		memcpy(guides.camera, frame->pass->camera, sizeof(guides.camera));
+		memcpy(guides.rectangle, frame->full_rectangle, sizeof(guides.rectangle));
+		guides.reset = frame->cut;
+		xgpu_vulkan_dlss_pt_frame(&guides);
+		if (rr_guides_done)
+			*rr_guides_done = 1;
 	}
 	if (!pt.wavefront_logged)
 	{
@@ -2431,6 +2478,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		struct pt_trace_args args = { 0 };
 		struct xgpu_vulkan_image *resolved = NULL;
 		int rr = !pt.reference && xgpu_vulkan_dlss_pt_enabled(pass->corners, frame.full_width, frame.full_height);
+		int rr_guides_done = 0;
 
 		args.seed[0] = pt.number++;
 		args.seed[1] = (uint32_t)pt.bounces;
@@ -2444,7 +2492,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		args.read[0] = frame.scale;
 		lt2.light_read.reads[7] = xgpu_vulkan_lt2_volume_sun();
 		args.read[1] = 8 | (lt2.light_read.reads[7] ? 4 : 0); /* LT2_READ_PT, LT2_READ_AIR */
-		if (!pt_wavefront_trace(&frame, groups, rr, &args) &&
+		if (!pt_wavefront_trace(&frame, groups, rr, &args, &rr_guides_done) &&
 			(!(pt.feedback_mode || pt.secondary_mode) || !pt_feedback_trace(&frame, groups, rr, &args)))
 		{
 			if (rr && !xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt_rr.comp", groups, &args, sizeof(args), &written, 1))
@@ -2468,7 +2516,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		}
 		if (pt.reference)
 			resolved = xgpu_vulkan_pt_mean(&frame, lt2.final);
-		else if (!rr || !pt_pack_rr_guides(&frame, args.read[1]))
+		else if (!rr || (!rr_guides_done && !pt_pack_rr_guides(&frame, args.read[1])))
 			resolved = xgpu_vulkan_pt_resolve(&frame, lt2.final);
 		if (resolved)
 			lt2.light_read.light = resolved;

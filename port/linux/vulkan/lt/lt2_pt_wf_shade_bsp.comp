@@ -124,5 +124,6 @@ void main()
     v.roughness = pt_roughness(material, m.roughness, false);
 
     pt_vote_random = pcg4d(uvec4(ray_idx, own.seed.x, task, 0x564f5445u)).yz;
-    wf_shade_secondary_vertex(v, m.emission, weight * through, ray_idx, h, delta, specular_path);
+    bool sharc_eligible = !specular_path || (!delta && cone.y >= 0.1225);
+    wf_shade_secondary_vertex(v, m.emission, weight * through, ray_idx, h, delta, sharc_eligible);
 }

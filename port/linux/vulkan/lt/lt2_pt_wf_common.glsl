@@ -14,6 +14,7 @@
 #define WF_FLAG_DI_HISTORY       8u
 #define WF_FLAG_SECONDARY_GUIDED 16u
 #define WF_FLAG_SHARC            32u
+#define WF_FLAG_RR_GUIDES        64u
 
 // ---------- image slots (unused in PT)
 #define WF_IMG_DI_RES_PREV   (LT2_IMAGE_OWN_DIRECT + 0)
@@ -827,6 +828,23 @@ float pt_lamp_target(PtVertex v, vec3 f, vec3 y, uint lamp)
         response += pt_specular(v, l);
     return wf_luminance(f * response);
 }
+
+// ReSTIR DI selection target: floors GGX roughness to 0.15 so needle-sharp specular
+// peaks don't hijack reservoirs or explode weights across bump-mapped neighbors.
+// Actual shading still uses the exact surface roughness.
+float pt_lamp_target_ris(PtVertex v, vec3 f, vec3 y, uint lamp)
+{
+    vec3 l = normalize(y - v.p);
+    vec3 response = v.diffuse * pt_diffuse_share(v, l);
+    uint kind = wf_lamp_word(LT2_BAKE_LAMPS_AT + lamp * 16u + 3u) & 255u;
+    if (!pt_mirror(v) || kind == LT2_BAKE_LAMP_STILL)
+    {
+        PtVertex vs = v;
+        vs.roughness = max(v.roughness, 0.15);
+        response += pt_specular(vs, l);
+    }
+    return wf_luminance(f * response);
+}
 #endif
 
 // ---------- suns + changing lights (exact match to lt2_pt.comp lines 164-232)
@@ -886,12 +904,20 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
         e *= sample_weight;
         vec3 dynamic_d = e * pt_diffuse_share(v, to / d);
         vec3 dynamic_s = vec3(0.0);
-        diffuse += dynamic_d;
         if ((m.flags & LT2_LIGHT_FLAG_NO_SPECULAR) == 0u && (!pt_mirror(v) || m.emitter == 0u))
-        {
             dynamic_s = e * pt_specular(v, to / d);
-            specular += dynamic_s;
+        if (!primary && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+        {
+            float dlum = wf_luminance(v.diffuse * dynamic_d + dynamic_s);
+            if (dlum > 12.0)
+            {
+                float s = 12.0 / dlum;
+                dynamic_d *= s;
+                dynamic_s *= s;
+            }
         }
+        diffuse += dynamic_d;
+        specular += dynamic_s;
         if (primary && (own.seed.w & WF_FLAG_RR) == 0u && lt2_first_person(v.owner) &&
             (own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
             row >= LT2_LIGHT_ROW_CHANGING && (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) == 0u)
@@ -1020,7 +1046,7 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
 }
 
 void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_weight,
-    uint ray_idx, inout uint h, bool delta, bool specular_path)
+    uint ray_idx, inout uint h, bool delta, bool sharc_eligible)
 {
     vec3 origin = v.p + v.face * wf_lift(v.p);
     vec3 diffuse, specular;
@@ -1091,7 +1117,7 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
         }
     }
 #ifdef WF_USE_SHARC
-    if (!specular_path && (own.seed.w & WF_FLAG_SHARC) != 0u)
+    if (sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u)
         sharc_accumulate(v.p, v.face, pass.camera[0].xyz, rad);
 #endif
     wf_result_add(ray_idx, total_weight * rad);

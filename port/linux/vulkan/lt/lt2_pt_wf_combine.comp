@@ -4,9 +4,21 @@
 #extension GL_GOOGLE_include_directive : require
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
 #include "lt2_common.glsl"
+#include "lt2_material.glsl"
 #include "lt2_pt_wf_common.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
+
+// Karis's split-sum environment BRDF approximation (matching lt2_pt_guides.comp).
+vec3 wf_rr_specular_albedo(vec3 f0, vec3 f90, float roughness, float nv)
+{
+    if (all(equal(max(f0, f90), vec3(0.0))))
+        return vec3(0.0);
+    vec4 r = roughness * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float a = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    vec2 ab = vec2(-1.04, 1.04) * a + r.zw;
+    return clamp(f0 * ab.x + f90 * ab.y, 0.0, 1.0);
+}
 
 void main()
 {
@@ -53,12 +65,58 @@ void main()
     }
 
     float inv_samples = samples > 0u ? (1.0 / float(samples)) : 0.0;
-    vec3 diffuse = primary_d.rgb + bounce_d * inv_samples;
-    vec3 specular = primary_s.rgb + bounce_s * inv_samples;
+    vec3 bd = bounce_d * inv_samples;
+    vec3 bs = bounce_s * inv_samples;
+    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+    {
+        float bd_lum = wf_luminance(bd);
+        if (bd_lum > 10.0)
+            bd *= 10.0 / bd_lum;
+        float bs_lum = wf_luminance(bs);
+        if (bs_lum > 16.0)
+            bs *= 16.0 / bs_lum;
+    }
+    vec3 diffuse = primary_d.rgb + bd;
+    vec3 specular = primary_s.rgb + bs;
     if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
     if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);
 
     float d_alpha = (own.seed.w & WF_FLAG_RR) != 0u ? (hit_distance / LT2_PT_RR_HIT_SCALE) : primary_d.a;
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(max(diffuse, vec3(0.0)), d_alpha));
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset, vec4(max(specular, vec3(0.0)), primary_s.a));
+
+    // Fused RR guides at scale == 1: eliminates the separate 0.96 ms lt2_pt_guides.comp pass.
+    if ((own.seed.w & WF_FLAG_RR_GUIDES) != 0u)
+    {
+        vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
+        uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
+        vec4 nr = vec4(0.0), gd = vec4(vec3(0.5), 0.0);
+        vec3 gs = vec3(0.0);
+        float gh = 65504.0;
+        if ((words.y & LT2_INPUT_PRESENT) != 0u && albedo.a >= 0.5)
+        {
+            vec2 screen = (vec2(pixel - own.full_corners.xy) + 0.5) * 2.0 /
+                vec2(own.full_corners.zw - own.full_corners.xy) - 1.0;
+            float t = lt2_first_person(words.w) && pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
+            vec3 ray = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, t));
+            uvec4 guide = lt2_fetch_uint(LT2_IMAGE_FULL_GUIDES, pixel);
+            vec3 geometric = lt2_unfold(unpackSnorm2x16(words.x)), face = geometric;
+            vec3 n = lt2_unfold(unpackSnorm2x16(guide.x));
+            if (dot(n, geometric) < 0.0) n = geometric;
+            if (dot(face, ray) > 0.0) face = -face;
+            if (dot(n, face) <= 0.0 || dot(n, ray) >= 0.0) n = face;
+            uint material = lt2_surface_material(guide.z, lt2_vis_read(pixel));
+            float roughness = primary_s.a;
+            gh = hit_distance;
+            vec3 f0, f90;
+            lt2_pt_guide_reflectance(material, guide, lt2_fetch(LT2_IMAGE_FULL_SPECULAR_ALBEDO, pixel).rgb, f0, f90);
+            gd = vec4(max(albedo.rgb, vec3(0.0)), 1.0);
+            nr = vec4(n, clamp(roughness, 0.0, 1.0));
+            gs = wf_rr_specular_albedo(f0, f90, nr.w, max(dot(n, -ray), 0.0));
+        }
+        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, nr);
+        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, gd);
+        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], pixel, vec4(gs, 1.0));
+        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(gh, 0.0, 0.0, 0.0));
+    }
 }

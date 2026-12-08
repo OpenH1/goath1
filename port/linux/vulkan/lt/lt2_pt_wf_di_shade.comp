@@ -57,7 +57,7 @@ void main()
         float depth0 = uintBitsToFloat(surf0.y);
         uint M0 = res0.w & 0xFFFFu;
         float W0 = uintBitsToFloat(res0.z);
-        bool own_had_glass = (res0.w & 0x80000000u) != 0u;
+        bool own_verified_clear = (res0.w & 0x40000000u) != 0u;
 
         float w_sum = 0.0, chosen_target = 0.0, chosen_bound = 0.0;
         uint chosen_k = LT2_BAKE_NO_LAMP;
@@ -74,7 +74,7 @@ void main()
             vec3 f0 = pt_wf_lamp_fast(k0, v.p, v.n, v.face, u0, y0, d0, b0);
             float t0 = wf_luminance(f0);
             if (t0 > 0.0)
-                t0 = pt_lamp_target(v, f0, y0, k0);
+                t0 = pt_lamp_target_ris(v, f0, y0, k0);
             float w0 = t0 * W0 * float(M0);
             if (w0 > 0.0 && !isinf(w0))
             {
@@ -127,7 +127,7 @@ void main()
                             vec3 fn = pt_wf_lamp_fast(kn, v.p, v.n, v.face, un, yn, dn, bn);
                             float tn = wf_luminance(fn);
                             if (tn > 0.0)
-                                tn = pt_lamp_target(v, fn, yn, kn);
+                                tn = pt_lamp_target_ris(v, fn, yn, kn);
                             float wn = tn * Wn * float(Mn);
                             if (wn > 0.0 && !isinf(wn))
                             {
@@ -152,9 +152,9 @@ void main()
         if (chosen_src >= 0 && chosen_target > 0.0 && w_sum > 0.0)
         {
             vec3 through;
-            if (chosen_src == 0 && !own_had_glass)
+            if (chosen_src == 0 && own_verified_clear)
             {
-                // Visibility already verified in Stage 1A with no intervening glass.
+                // Initial candidate was already verified visible this frame with unit transmission.
                 through = vec3(1.0);
             }
             else
@@ -209,10 +209,20 @@ void main()
                     if (dot(to_l, to_l) > 0.0)
                     {
                         vec3 l = normalize(to_l);
-                        diffuse += lamp_e * pt_diffuse_share(v, l);
+                        vec3 ld = lamp_e * pt_diffuse_share(v, l);
+                        vec3 ls = vec3(0.0);
                         uint kind = wf_lamp_word(LT2_BAKE_LAMPS_AT + chosen_k * 16u + 3u) & 255u;
                         if (!pt_mirror(v) || kind == LT2_BAKE_LAMP_STILL)
-                            specular += lamp_e * pt_specular(v, l);
+                            ls = lamp_e * pt_specular(v, l);
+                        if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+                        {
+                            float spec_cap = max(6.0 * chosen_bound, 12.0);
+                            float ls_lum = wf_luminance(ls);
+                            if (ls_lum > spec_cap)
+                                ls *= spec_cap / ls_lum;
+                        }
+                        diffuse += ld;
+                        specular += ls;
                     }
                 }
             }

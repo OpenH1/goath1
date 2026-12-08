@@ -45,13 +45,15 @@ void main()
     uint alias_at = LT2_BAKE_LAMPS_AT + count * 16u, near_at;
     bool near = wf_near_list(v.triangle, count, near_at);
 
-    const int WF_DI_CANDIDATES = 4;
+    // BSP triangles have per-triangle near-light lists (2 candidates suffice with temporal+spatial reuse).
+    // Models have no near list (near == false), so draw 6 candidates to stabilize vehicle/weapon lighting.
+    int cand_count = near ? 2 : 6;
     float w_sum = 0.0, chosen_target = 0.0;
     uint chosen_k = LT2_BAKE_NO_LAMP;
     vec2 chosen_u = vec2(0.0);
     vec3 chosen_y = vec3(0.0);
 
-    for (int m = 0; m < WF_DI_CANDIDATES; ++m)
+    for (int m = 0; m < cand_count; ++m)
     {
         uint k;
         float listed = 0.0;
@@ -73,7 +75,7 @@ void main()
         float density, bound;
         vec3 f = pt_wf_lamp_draw(k, v.p, v.n, v.face, u_uv, true, y, density, bound);
         float f_lum = wf_luminance(f);
-        float target = f_lum > 0.0 ? pt_lamp_target(v, f, y, k) : 0.0;
+        float target = f_lum > 0.0 ? pt_lamp_target_ris(v, f, y, k) : 0.0;
         if (!(target > 0.0) || !(density > 0.0))
             continue;
         if (lookup)
@@ -82,7 +84,7 @@ void main()
         float chance = near ? 0.5 * (powered + listed) : powered;
         float q = chance * density;
         float brdf_ratio = target / max(f_lum, 1.0e-12);
-        float max_w = (bound * min(brdf_ratio, 8.0)) / max(chance, 1.0e-6);
+        float max_w = (bound * min(brdf_ratio, 6.0)) / max(chance, 1.0e-6);
         float w = q > 0.0 ? min(target / q, max_w) : 0.0;
         if (!(w > 0.0) || isinf(w))
             continue;
@@ -97,11 +99,32 @@ void main()
     }
 
     uint M_curr = 1u;
-    float W_curr = (chosen_target > 0.0 && w_sum > 0.0) ? (w_sum / (float(WF_DI_CANDIDATES) * chosen_target)) : 0.0;
+    float W_curr = (chosen_target > 0.0 && w_sum > 0.0) ? (w_sum / (float(cand_count) * chosen_target)) : 0.0;
     if (isnan(W_curr) || isinf(W_curr))
         W_curr = 0.0;
 
+    // Visibility reuse BEFORE temporal merge (RTXDI order): an occluded initial candidate
+    // gets W_curr = 0 so it can never assassinate a valid visible 16-frame temporal reservoir.
+    bool init_verified_clear = false;
+    if (W_curr > 0.0 && chosen_k != LT2_BAKE_NO_LAMP)
+    {
+        vec3 origin = v.p + v.face * wf_lift(v.p);
+        vec3 ray = chosen_y - origin;
+        float dist = length(ray);
+        if (dist > 0.0)
+        {
+            vec3 through = wf_visible(origin, ray / dist, dist, v.cone);
+            if (!(wf_luminance(through) > 0.0))
+                W_curr = 0.0;
+            else
+                init_verified_clear = !any(greaterThan(abs(through - vec3(1.0)), vec3(0.001)));
+        }
+        else
+            W_curr = 0.0;
+    }
+
     // Temporal reuse against previous frame's visibility-tested reservoir.
+    bool chosen_from_init = true;
     ivec2 prev;
     if ((own.seed.w & WF_FLAG_DI_HISTORY) != 0u && pass.size.w == 0 &&
         previous_pixel(pixel, v.p, v.owner, guide.w, prev))
@@ -129,7 +152,7 @@ void main()
                         vec3 pf = pt_wf_lamp_fast(pk, v.p, v.n, v.face, pu, py, pdensity, pbound);
                         float ptarget = wf_luminance(pf);
                         if (ptarget > 0.0)
-                            ptarget = pt_lamp_target(v, pf, py, pk);
+                            ptarget = pt_lamp_target_ris(v, pf, py, pk);
                         float pw = ptarget * pW * float(prev_M);
                         if (pw > 0.0 && !isinf(pw))
                         {
@@ -140,6 +163,7 @@ void main()
                                 chosen_u = pu;
                                 chosen_y = py;
                                 chosen_target = ptarget;
+                                chosen_from_init = false;
                             }
                         }
                     }
@@ -152,28 +176,9 @@ void main()
         }
     }
 
-    // Visibility reuse: test winning sample before storing so occluded lights never bleed spatially.
-    // Keep M_curr intact when zeroing W_curr so visibility rejection remains unbiased.
-    bool had_glass = false;
-    if (W_curr > 0.0 && chosen_k != LT2_BAKE_NO_LAMP)
-    {
-        vec3 origin = v.p + v.face * wf_lift(v.p);
-        vec3 ray = chosen_y - origin;
-        float dist = length(ray);
-        if (dist > 0.0)
-        {
-            vec3 through = wf_visible(origin, ray / dist, dist, v.cone);
-            if (!(wf_luminance(through) > 0.0))
-                W_curr = 0.0;
-            else
-                had_glass = any(greaterThan(abs(through - vec3(1.0)), vec3(0.001)));
-        }
-        else
-            W_curr = 0.0;
-    }
-
     uint out_id = (W_curr > 0.0 && chosen_k != LT2_BAKE_NO_LAMP) ? (chosen_k + 1u) : 0u;
-    uint out_w = (M_curr & 0xFFFFu) | (had_glass ? 0x80000000u : 0u);
+    // Bit 30 = verified visible THIS frame with unit transmission (lets Stage 1B skip redundant shadow ray).
+    uint out_w = (M_curr & 0xFFFFu) | ((chosen_from_init && init_verified_clear && out_id != 0u) ? 0x40000000u : 0u);
     imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel,
         uvec4(out_id, packUnorm2x16(chosen_u), floatBitsToUint(W_curr), out_w));
 }
