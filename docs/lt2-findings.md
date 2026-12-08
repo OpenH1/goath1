@@ -1965,3 +1965,153 @@ This sky experiment is separate from the mask preview. Approximately half the ca
 sky map was black at this pose and the forward-rendered water in the visible doorway
 is absent from the captured backdrop. A general environment response needs to handle
 undrawn directions while preserving legitimately dark sky art.
+
+### Camera fog in 343 Guilty Spark
+
+The source-lit path now reads the same atmospheric, planar and screen fog as the classic camera.
+The retail c10 swamp specifies atmospheric fog from the camera to 22 world units. The facility
+uses 40 units and 0.85 maximum density. The renderer integrates these along the view ray,
+including light from the helmet lamp, using the existing volumetric grid. Secondary and shadow
+rays retain their previous treatment. This path needs no hybrid irradiance bake.
+
+Simply enabling the hybrid fog in PT turned the rifle lavender. The painted fog screen already
+has positive opacity at zero distance. Assigning that opacity to the nearest volume cell let
+the flashlight illuminate an entire overlay at the eye. Commit `08ec57ac1` composites the
+authored near opacity separately and lights the increase in opacity over finite distance.
+Local scattering albedo is bounded. The lamp still lights both the terrain and the air.
+
+We matched 240 consecutive swamp cameras across Classic, the old hybrid, and PT before and
+after, with an additional matched facility pose. All four films were rendered on the RTX 4090.
+These are mean Rec. 709 luma values of display-encoded RGB (0–1) in fixed patches at tick 1500.
+
+| Swamp clearing | Classic | Previous PT | Corrected PT | Corrected PT, live native RR |
+| --- | ---: | ---: | ---: | ---: |
+| Distant canopy | 0.210 | 0.083 | 0.204 | 0.205 |
+| Rifle | 0.063 | 0.025 | 0.074 | 0.073 |
+
+The live RR run and the 128-sample held reference corroborate the local resolve. The near
+slope remains brighter than Classic (0.136 versus 0.086), as does the facility floor
+(0.298 versus 0.113 with the local resolve). Moving the facility camera through fog leaves
+that floor discrepancy visible. The fog grid itself cost 0.084 ms on the swamp route and
+0.063 ms at the facility. In two live swamp blocks on this fog revision, native 4K-to-4K
+NVIDIA Ray Reconstruction used 7.83–7.94 ms alongside 51.53–51.56 ms of path tracing.
+Total timed GPU work was 64.60–64.92 ms. Frame generation was off.
+
+### Where the 8.33 ms goes at native 4K
+
+We traced the b30 campaign route through the D3D8 guest, the host stream, the Vulkan passes
+and the lighting shader. These controls use a 3840×2160 raster grid and lighting grid, the
+guided four-candidate secondary sampler, the local resolve and zero generated frames. The
+figures below are mean GPU spans over 30 timestamped frames per replay window. The direct-only
+shader shades the primary hit. The empty shader writes black into the same native lighting
+buffers. Both are diagnostic controls.
+
+| Replay GPU span | Beach | South gate hall |
+| --- | ---: | ---: |
+| Full source lighting | 31.22 ms | 25.40 ms |
+| Primary direct lighting only | 12.90 ms | 11.91 ms |
+| Empty lighting shader | 6.65 ms | 6.12 ms |
+
+The game emitted about 390 guest draws per beach frame and 68 per hall frame. Vulkan counted
+659 and 136 draws respectively. The host walks the recorded world draws for material and
+visibility prepasses, then plays the remaining forward passes, including the sky, decals,
+depth/stencil masks and transparencies. It drops the covered opaque lighting passes. There
+was one full-path dispatch per frame. The verified hardware path used Vulkan ray queries,
+fast-trace geometry and opacity micromaps.
+
+Target selections were common in the guest stream. Of 392 selections per beach frame and
+69 per hall frame, 387 and 66 repeated the preceding target payload. Removing the repeats
+in a replay copy left actual draw counts identical. Mean per-frame GPU time went from
+30.66 to 30.28 ms on the beach and from 25.59 to 25.66 ms in the hall. Live game-thread
+and render-thread work at p90 were 4.22 and 4.12 ms on the beach in the adaptive run.
+Those timers overlap GPU work. Gaps between GPU submissions averaged 0.006 ms in the
+empty-shader control.
+
+In the empty-shader beach block the local denoiser took 1.53 ms, material capture 1.07 ms,
+object glow measurement 0.68 ms and visibility 0.42 ms. Commit `b5f8181cd` loads a
+12×12 tile of guides and lighting for each 8×8 workgroup. It preserves the 20-neighbor
+spatial filter. In the full-path control the denoiser went from 1.81 to 1.31 ms on the
+beach and from 2.51 to 1.55 ms in the hall. All RGB bytes of four 4K comparison frames
+matched both the original and a repeat of the original.
+
+### Reusing a path result across native pixels
+
+The optional `HALO_PT_NATIVE_GROUP=16` mode selects one fresh sample in a rotating 4×4
+group on compatible static surfaces and traces exceptions separately. Compatibility includes
+triangle, material, normal, depth plane and specular parameters. Movers, the first-person
+weapon and sharp specular surfaces retain independent lighting. The classifier builds a
+compact queue for Vulkan indirect dispatch. Each native pixel still has its own material
+and the selected light is from the current frame.
+
+On the initial live build this reduced median frame times from 32.55 to 22.30 ms on the
+beach and from 26.14 to 13.39 ms in the hall. The near cyan strip then broke into bright
+square patches during the camera turn. Compared with full-rate sampling, error against the
+camera-matched 512-spp near-strip reference rose 54.9%, and error in frame-to-frame change
+rose 61.5%. At the distant strip the increases were 38.1% and 38.4%. Beach sand error
+rose 202% against the 256-spp reference. The rifle retained essentially identical error
+and still showed grain against its reference. Full sampling remains the preview default.
+
+The combined Linux x86-64 preview at `b5f8181cd` ran its native launcher on the RTX 4090
+with that fog fix and the tiled resolve. These are whole-frame times in the live game.
+Each row covers 960 frames with a fixed 1/120 s simulation step, uncapped presentation,
+native 3840×2160 at every stage, and zero generated frames. The beach window covers
+scripted combat at 37–45 simulation seconds. The hall window covers a traversal and turn
+at 47–55 seconds. FPS is the reciprocal of the median frame time.
+
+| Silent Cartographer, packaged game | Median | p90 | p99 | Median FPS |
+| --- | ---: | ---: | ---: | ---: |
+| Beach, full sampling | 33.12 ms | 51.22 ms | 76.22 ms | 30.2 |
+| Beach, experimental 4×4 sharing | 22.98 ms | 35.76 ms | 48.88 ms | 43.5 |
+| Hall, full sampling | 26.12 ms | 27.60 ms | 30.46 ms | 38.3 |
+| Hall, experimental 4×4 sharing | 13.56 ms | 15.94 ms | 31.12 ms | 73.8 |
+
+None of the 3,840 frames met 8.33 ms. The preview ZIP's `./play-pt-native-4090.sh`
+selects the measured full-rate local resolve. `HALO_PT_NATIVE_GROUP=16 ./play-pt-native-4090.sh`
+selects the experimental mode for comparison. Neither run uses DLSS.
+
+The full-rate game also logged 18 graphics pipelines missed during map preparation. Fourteen
+were model draws with sampled world occlusion and two dynamic lights. Seventeen misses
+occurred by simulation tick 1110. The last followed the camera cut. In the beach window
+the GPU p90 was 51.19 ms alongside 51.22 ms whole-frame and 4.00 ms of render-thread work.
+There was no logged synchronous pipeline compilation over 10 ms. The pipeline misses are a
+separate cold-start concern tracked in [#1827](https://github.com/OpenH1/goath1/issues/1827).
+
+Two replay variants changed reconstruction so each neighboring ray sample counted only once.
+With 20 distinct donors, near-strip errors were still 20.8% higher for luminance and 17.0%
+higher for motion than full sampling. Distant-strip errors were 21.4% and 18.9% higher.
+The sand error increase fell from 202% to 15.3%. This gather added 0.43 ms on the beach and
+0.35 ms in the hall over the original queue resolve. Both reconstruction variants stayed
+out of the packaged game.
+
+For a throughput bound we also forced one fresh path per 16 or 64 pixels, ignoring native
+geometry and material boundaries. At 1/16 the GPU spans were 10.15 ms on the beach and
+8.92 ms in the hall. At 1/64 they were 8.24 and 8.35 ms. These controls sacrifice correct
+illumination at edges, in reflections and on moving objects. Even this extreme reduction in
+ray density would leave essentially the entire 120 Hz frame occupied.
+
+### Cost of lighting the hit
+
+We ran the full-sampling package's replay with one shader change at a time. The table gives
+the tracing kernel alone in milliseconds, across the same b30 windows (frames 320–436
+and 679–795, 30 GPU timestamp samples each). An unmodified control repeated at the end.
+These controls change the light reaching the camera. Their differences overlap.
+
+| Trace shader | Beach | Hall |
+| --- | ---: | ---: |
+| Full trace, repeated control | 24.57 | 19.11 |
+| Make all shadow rays visible, retain closest-hit rays and light choices | 14.70 | 16.01 |
+| Remove static finite-emitter selection and its shadow, retain sun and dynamic lights | 13.35 | 6.51 |
+| At the real secondary hit use a constant environment modulated by its albedo and normal | 11.56 | 11.20 |
+| Estimate primary direct light once while retaining each pixel's full continuation count | 22.92 | 17.36 |
+
+In the hall, eliminating static finite-emitter evaluation and its selected shadow saved
+12.60 ms. Eliminating every shadow query while keeping light selection saved 3.10 ms.
+The expensive part includes drawing light candidates, evaluating the material response,
+and computing their probabilities at millions of primary and secondary hits. Faster
+triangle traversal alone cannot recover that time. A secondary radiance cache alone
+also leaves substantial primary work. A concrete lighting change to test is to carry
+the selected emitter **point and sampling weight** across compatible shading points,
+then evaluate direction, reflectance and visibility at the receiving point. The earlier
+2×2 experiment copied emitter IDs and repeated the candidate computation in the trace.
+For indirect light, the ground-truth check is the same moving floor strip, rifle and
+combat route alongside the held references.
