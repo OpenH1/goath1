@@ -2115,3 +2115,70 @@ then evaluate direction, reflectance and visibility at the receiving point. The 
 2×2 experiment copied emitter IDs and repeated the candidate computation in the trace.
 For indirect light, the ground-truth check is the same moving floor strip, rifle and
 combat route alongside the held references.
+
+A final experiment allowed compatible samples from the same moving instance and triangle,
+and filtered with up to 20 distinct donors. It used the same pre-fog build and native settings
+as the initial full-rate control. The live beach went from 32.55 to 11.40 ms median (14.10 ms
+p90), and the hall from 26.14 to 11.14 ms (14.12 ms p90). All 1,920 candidate frames exceeded
+8.33 ms. At the same time, mean reference error rose 40% on the rifle and 34% at the near
+reflection. On 11,722 strong silhouette-edge pixels the rifle's luminance error rose 18%.
+This variant stayed out of the preview.
+
+### The foreground floor in the c10 facility
+
+At tick 1915, after the swamp route, the camera faces the ramp into the facility. The PT
+floor was visibly washed out. Both the ambient medium and the helmet lamp were present.
+With fixed exposure and the same camera, removing the medium changed the near-floor mean
+from 0.0767 to 0.0773. Removing the flashlight gave 0.0765. Removing glossy lighting gave
+0.0635. The larger discrepancy persisted in the diffuse light.
+
+The BSP lists shader radiosity power and emission color for its fixtures. The running game
+converted that exitance to radiance by dividing by π. The remaster code
+then compared each matched source to a glow measured from the texture that depicts the
+fixture. The comparison included an artist-assigned gain, 75 for several of these materials.
+In the source-lit PT view, the brighter measured glow could replace the authored lamp.
+In this BSP, measured glows totaling 1,243 in luminance times area displaced 1,408 source
+triangles totaling 439. The runtime log calls those entries file lamps. This capture used
+the game shader tags. The optional per-BSP fit to the retail lightmaps was disabled.
+
+The initial experiment, `e8df1063b`, retained every matched source's authored power for illuminating the world.
+Unmatched emissive geometry still participates. The renderer rebuilds the light list when
+switching between hybrid and source-lit modes. Rays still evaluate the same geometry and
+materials, and the fixtures still have their visible glow.
+
+| Fixed c10 crop, mean display-linear luma | Classic | PT before | PT after |
+| --- | ---: | ---: | ---: |
+| Near floor | 0.0124 | 0.0767 | 0.0217 |
+| Corridor wall | 0.0189 | 0.0320 | 0.0210 |
+| Recess above the ramp | 0.0313 | 0.0725 | 0.0528 |
+
+The floor region covers native pixels x = 1536–2188 and y = 1620–1792.
+Its 192-path held value fell from 0.0877 to 0.0254. A CPU intersection
+of 135 evenly spaced rays in the larger foreground crop hit the retail `metal flat generic`
+material throughout. Its base map, bump map and interior cubemap are shared with b30.
+The fixed swamp canopy, rifle and slope changed by less than 0.00002 in mean linear luma.
+
+The cross-map check caught an unwanted side effect. At 256 spp in b30 the near cyan
+reflection fell from 0.0445 to 0.0157 and the distant strip from 0.0433 to 0.0157.
+The doorway crop fell from 0.0747 to 0.0211. Commit `07a515a07` therefore makes the
+choice part of the fixture material. The 17 measured c10 facility lamp materials with
+glow gains above one opt into `pt_use_tag_power`. This includes the orange fixture
+shared with b40. Each marked material uses the original power wherever the same lamp
+geometry has a matching source. Other materials keep their current lighting.
+
+A separate live c10 run used the pre-existing per-BSP emitter fit to the retail lightmaps.
+On the broad experimental build with native 4K Ray Reconstruction, it reduced the floor
+from 0.0271 to 0.0245 and the recess from 0.0636 to 0.0563. Classic measured 0.0124
+and 0.0313 respectively. The fit also emitted from both sides of its 2,050 triangles.
+The preview retains the original tag sources.
+
+The packaged preview at `07a515a07` reproduced the correction in live play on the
+RTX 4090 with NVIDIA Ray Reconstruction at 3840×2160 input and output, frame
+generation off. At the same facility camera the near-floor mean fell from 0.09345
+to 0.02713, against 0.01238 in Classic. The corridor wall fell from 0.03874
+to 0.02333 (Classic 0.01887) and the recess from 0.09152 to 0.06357 (Classic
+0.03134). The floor and recess are still roughly twice as bright as the original.
+The before/after pan replays the same 90 native camera frames in both builds.
+At 256 spp the b30 rifle, distant reflection, near reflection and doorway recovered
+their pre-experiment mean luminances of 0.00884, 0.04333, 0.04449 and 0.07475.
+The live and held scores are in `build/lt2-iterations/012/scoped-check/results/`.
