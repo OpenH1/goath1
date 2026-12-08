@@ -46,9 +46,9 @@ void main()
     uint alias_at = LT2_BAKE_LAMPS_AT + count * 16u, near_at;
     bool near = use_grid ? wf_grid_near_list(v.p, count, near_at) : wf_near_list(v.triangle, count, near_at);
 
-    // With the 3D static-lamp grid, BOTH BSP and dynamic models get local near-light lists (2 candidates suffice).
-    // Outside the lamp grid (or fallback without grid), draw 4 candidates from the global alias table.
-    int cand_count = near ? 2 : (use_grid ? 4 : 6);
+    // With the 3D static-lamp grid, draw 4 candidates indoors/locally so dark rooms reliably
+    // find visible lamps on the first try instead of flashing on rare 1/q hits.
+    int cand_count = near ? 4 : (use_grid ? 4 : 6);
     float w_sum = 0.0, chosen_target = 0.0;
     uint chosen_k = LT2_BAKE_NO_LAMP;
     vec2 chosen_u = vec2(0.0);
@@ -104,14 +104,14 @@ void main()
     if (isnan(W_curr) || isinf(W_curr))
         W_curr = 0.0;
 
-    // Unbiased Russian Roulette on tiny static-lamp candidates (e.g. distant indoor lamps
-    // sampled on outdoor beach pixels) to skip useless cross-map shadow rays.
+    // Conservative unbiased Russian Roulette only on truly negligible candidates (est < 0.002)
+    // with p_keep >= 0.25 so dark rooms (luminance ~0.01-0.02) never suffer 50x sparkle spikes.
     if (W_curr > 0.0 && chosen_k != LT2_BAKE_NO_LAMP && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
     {
         float est = W_curr * chosen_target;
-        if (est < 0.01)
+        if (est < 0.002)
         {
-            float p_keep = clamp(est * 100.0, 0.02, 1.0);
+            float p_keep = clamp(est * 500.0, 0.25, 1.0);
             if (wf_random(h) < p_keep)
                 W_curr /= p_keep;
             else

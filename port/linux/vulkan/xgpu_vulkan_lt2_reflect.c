@@ -380,16 +380,31 @@ void xgpu_vulkan_lt2_reflect_draw(struct xgpu_vulkan_lt2_frame *frame)
 	reflect.kept_valid = 1;
 }
 
+void xgpu_vulkan_lt2_reflect_keep(struct xgpu_vulkan_lt2_frame *frame)
+{
+	if (!frame)
+		return;
+	reflect.kept = *frame;
+	reflect.kept_serial = xgpu_vulkan_serial();
+	reflect.kept_valid = 1;
+}
+
+void xgpu_vulkan_lt2_reflect_prepare_glass(void)
+{
+	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass_anchor.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass_add.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_glass.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_water.comp");
+}
+
 void xgpu_vulkan_lt2_reflect_prepare(void)
 {
 	xgpu_vulkan_lt2_reflect_scale_prepare();
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_select.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_trace.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_anchor.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass_anchor.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_glass.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_water.comp");
+	xgpu_vulkan_lt2_reflect_prepare_glass();
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_mirror_clear.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_mirror_select.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_mirror_trace.comp");

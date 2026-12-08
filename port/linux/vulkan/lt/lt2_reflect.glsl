@@ -69,6 +69,8 @@
 #define LT2_REFLECT_LIGHTS_SHADOWED 1
 // each pixel's reflection anchored to classic's cube term there (lt2_reflect_pixel.glsl; HALO_LT2_REFLECT_ANCHOR=0 off)
 #define LT2_REFLECT_ANCHOR 16u
+// pure path-traced mode: SHaRC radiance cache is live in LT2_BUFFER_OWN_STILL + 0 (no bake/probes)
+#define LT2_REFLECT_PT_SHARC 32u
 // the debug views: the selection (green chosen; red a specular lobe below the threshold; blue a specular albedo but no
 // lobe in the guides), the reflection as traced before the compose's product, the hits' kinds (green the structure lit
 // by the bake, red the structure not, cyan an object lit by the probes, magenta an object not, blue the sky, yellow a
@@ -144,6 +146,7 @@ vec4 lt2_reflect_debug(vec3 colour, vec3 specular)
 // (the sky map's layout and its octahedral square; its texels read here from the slot, not its own binding)
 #include "sky.glsl"
 #include "lt2_effects.glsl"
+#include "lt2_pt_sharc.glsl"
 
 float lt2_luminance(vec3 c)
 {
@@ -462,6 +465,22 @@ vec3 lt2_sky_lobe(vec3 d, float alpha)
     return max(mix(max(smooth_sky, vec3(0.0)), sharp, kept), vec3(0.0));
 }
 
+// Lambertian sky irradiance (E / pi) from the sky map's SH row (fallback for uncached PT reflection hits).
+vec3 lt2_sky_irradiance(vec3 n)
+{
+    if (textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
+        return vec3(0.0);
+    vec3 u = normalize(n);
+    vec3 irr = vec3(0.0);
+    for (int i = 0; i < 9; i++)
+    {
+        float conv = i == 0 ? 1.0 : i < 4 ? (2.0 / 3.0) : 0.25;
+        irr += conv * texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE + i, SKY_SH_ROW), 0).rgb *
+            sky_sh_basis(i, u);
+    }
+    return max(irr, vec3(0.0));
+}
+
 // the reflection's lobe for the miss's sky (lt2_reflect_ray_behind's): set by the trace before its ray, 0 a mirror
 float lt2_reflect_alpha = 0.0;
 
@@ -650,6 +669,20 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
     {
         lit = true;
         lt2_reflect_kind = c.custom == 0 ? vec3(0.0, 0.5, 0.0) : vec3(0.0, 1.0, 1.0);
+    }
+    // In pure PT (no bake/probes), query SHaRC (world-space outgoing radiance cache: sun + sky + lamps + bounce).
+    // On a cache miss (e.g. distant cliffs/mountains), fall back to sky ambient + live suns + changing lights below.
+    if (!lit && (flags & LT2_REFLECT_PT_SHARC) != 0u)
+    {
+        vec3 cached_rad;
+        if (sharc_query(p, n, pass.camera[0].xyz, cached_rad))
+        {
+            vec3 radiance = max(cached_rad, vec3(0.0)) * through;
+            return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
+        }
+        vec3 sky_dir = normalize(shaded + vec3(0.0, 0.0, 0.45));
+        float sky_vis = lt2_clear(p + n * lt2_ray_lift(wide), sky_dir, 64.0, LT2_MASK_SUN, vec2(wide, 0.0)) ? 0.55 : 0.08;
+        e += lt2_sky_irradiance(shaded) * sky_vis;
     }
     // (the still answer has the suns in it (the lightmap's, or the bake's from its visibilities), with no ray;
     // elsewhere one shadow ray a sun)

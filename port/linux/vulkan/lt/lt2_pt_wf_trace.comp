@@ -200,11 +200,11 @@ void main()
                 all(equal(h_to_world[3], vec3(0.0, 0.0, 0.0)));
             bool is_bsp = mesh == table.words[LT2_BAKE_HEADER + 1u] && is_identity;
 
-            // Secondary-hit SHaRC query: diffuse and rough-glossy (roughness >= 0.35) bounces
-            // check the world-space radiance cache (31/32 rays); 1/32 refresh rays, cold cells,
-            // and sharp/medium specular reflections shade live.
+            // Secondary-hit SHaRC query: diffuse and rough/medium-glossy (roughness >= 0.20,
+            // covering Forerunner interior metal at 0.22-0.25) bounces check the world-space
+            // radiance cache (31/32 rays); 1/32 refresh rays, cold cells, and sharp mirrors shade live.
             bool cached_hit = false;
-            bool sharc_eligible = !specular_path || (!delta && cone.y >= 0.1225);
+            bool sharc_eligible = !specular_path || (!delta && cone.y >= 0.04);
             if (sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u && ((task ^ own.seed.x) & 31u) != 0u)
             {
                 uint record = mesh << 2, attributes = table.words[record + 1u];

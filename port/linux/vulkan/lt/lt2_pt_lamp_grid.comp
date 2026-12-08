@@ -11,13 +11,54 @@
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
 #include "lt2_common.glsl"
 #include "lt2_lights.glsl"
+#define WF_NEED_RAY_OPS
 #define WF_NEED_LAMPS
 #include "lt2_pt_wf_common.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
+#define WF_GRID_CANDS 32u
+
 shared vec3 s_min[64];
 shared vec3 s_max[64];
+
+// Fast opaque-structure visibility check between a cell sample point and a lamp position.
+bool lamp_grid_ray_clear(vec3 p, vec3 target)
+{
+    vec3 delta = target - p;
+    float dist = length(delta);
+    if (!(dist > 0.05))
+        return true;
+    vec3 dir = delta / dist;
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene,
+        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+        0x01u, p + dir * 0.02, 0.0, dir, max(dist - 0.08, 0.01)))
+    {
+        rayQueryConfirmIntersectionEXT(q);
+    }
+    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+vec3 lamp_grid_target(uint k)
+{
+    uint word = LT2_BAKE_LAMPS_AT + k * 16u;
+    uint kind = wf_lamp_word(word + 3u) & 255u;
+    if (kind == LT2_BAKE_LAMP_TRIANGLE || kind == LT2_BAKE_LAMP_FIXTURE)
+    {
+        vec4 w0 = wf_lamp_vec4(word);
+        vec4 w1 = wf_lamp_vec4(word + 4u);
+        vec4 w2 = wf_lamp_vec4(word + 8u);
+        vec3 lit = cross(w1.xyz, w2.xyz);
+        float len = length(lit);
+        vec3 n = len > 0.0 ? lit / len : vec3(0.0);
+        return w0.xyz + (w1.xyz + w2.xyz) * (1.0 / 3.0) + n * 0.05;
+    }
+    uint which = wf_lamp_word(word + 4u);
+    if (which < lt2_still_count())
+        return lt2_light_record(lt2_still_row(which)).position.xyz;
+    return vec3(0.0);
+}
 
 float lamp_cell_bound(uint k, vec3 cmin, vec3 cmax)
 {
@@ -149,12 +190,13 @@ void main()
     vec3 cmin = gmin + vec3(float(cx), float(cy), float(cz)) * cell_size;
     vec3 cmax = cmin + cell_size;
 
-    uint top_k[WF_LAMP_GRID_NEAR];
-    float top_w[WF_LAMP_GRID_NEAR];
-    for (uint i = 0u; i < WF_LAMP_GRID_NEAR; ++i)
+    // Stage 1: gather top-32 candidate lamps by unoccluded geometric bound.
+    uint cand_k[WF_GRID_CANDS];
+    float cand_w[WF_GRID_CANDS];
+    for (uint i = 0u; i < WF_GRID_CANDS; ++i)
     {
-        top_k[i] = 0xFFFFu;
-        top_w[i] = 0.0;
+        cand_k[i] = 0xFFFFu;
+        cand_w[i] = 0.0;
     }
     uint min_slot = 0u;
     float min_w = 0.0;
@@ -164,16 +206,64 @@ void main()
         float score = lamp_cell_bound(k, cmin, cmax);
         if (score > min_w)
         {
-            top_k[min_slot] = k;
-            top_w[min_slot] = score;
-            min_w = top_w[0];
+            cand_k[min_slot] = k;
+            cand_w[min_slot] = score;
+            min_w = cand_w[0];
             min_slot = 0u;
+            for (uint i = 1u; i < WF_GRID_CANDS; ++i)
+            {
+                if (cand_w[i] < min_w)
+                {
+                    min_w = cand_w[i];
+                    min_slot = i;
+                }
+            }
+        }
+    }
+
+    // Stage 2: 4-ray cell-to-lamp visibility weighting (penalizing lamps behind walls by 0.05x)
+    // so dark indoor rooms get visible local lamps at the top of their CDF instead of bright
+    // lamps occluded behind walls in adjacent rooms. Runs once per map load (0 ms/frame).
+    vec3 probes[4];
+    probes[0] = mix(cmin, cmax, vec3(0.25, 0.25, 0.30));
+    probes[1] = mix(cmin, cmax, vec3(0.75, 0.25, 0.70));
+    probes[2] = mix(cmin, cmax, vec3(0.25, 0.75, 0.70));
+    probes[3] = mix(cmin, cmax, vec3(0.75, 0.75, 0.30));
+
+    uint top_k[WF_LAMP_GRID_NEAR];
+    float top_w[WF_LAMP_GRID_NEAR];
+    for (uint i = 0u; i < WF_LAMP_GRID_NEAR; ++i)
+    {
+        top_k[i] = 0xFFFFu;
+        top_w[i] = 0.0;
+    }
+    uint top_min_slot = 0u;
+    float top_min_w = 0.0;
+
+    for (uint c = 0u; c < WF_GRID_CANDS; ++c)
+    {
+        if (cand_k[c] == 0xFFFFu || !(cand_w[c] > 0.0))
+            continue;
+        vec3 target = lamp_grid_target(cand_k[c]);
+        float vis = 0.0;
+        for (int p = 0; p < 4; ++p)
+        {
+            if (lamp_grid_ray_clear(probes[p], target))
+                vis += 0.25;
+        }
+        float score = cand_w[c] * (0.05 + 0.95 * vis);
+        if (score > top_min_w)
+        {
+            top_k[top_min_slot] = cand_k[c];
+            top_w[top_min_slot] = score;
+            top_min_w = top_w[0];
+            top_min_slot = 0u;
             for (uint i = 1u; i < WF_LAMP_GRID_NEAR; ++i)
             {
-                if (top_w[i] < min_w)
+                if (top_w[i] < top_min_w)
                 {
-                    min_w = top_w[i];
-                    min_slot = i;
+                    top_min_w = top_w[i];
+                    top_min_slot = i;
                 }
             }
         }

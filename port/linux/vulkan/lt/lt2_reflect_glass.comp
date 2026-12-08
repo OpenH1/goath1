@@ -63,8 +63,10 @@ void main()
         return;
     }
     // (else the light the draw's reflection stage takes in its cube map's texel's place: the level's scale, lifting no
-    // higher than a glass's cube map's white (lt2_reflect_scale_ceiling's 1), as the cube map's art is scaled)
-    radiance = lt2_reflect_scaled(radiance, lt2_reflect_scale_default(), 1.0);
+    // higher than a glass's cube map's white (lt2_reflect_scale_ceiling's 1), as the cube map's art is scaled; in pure
+    // PT LT2_LANE_STILL is off and LT2_BUFFER_OWN_REFLECT+1 holds cube_roughness instead of the scale table)
+    if (pass.lane[LT2_LANE_STILL].x != 0u)
+        radiance = lt2_reflect_scaled(radiance, lt2_reflect_scale_default(), 1.0);
     imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], pixel, vec4(max(radiance, vec3(0.0)),
         own.block.z != 0 ? 0.5 + 0.5 * met : met));
 }

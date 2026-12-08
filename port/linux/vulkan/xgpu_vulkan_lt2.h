@@ -654,9 +654,13 @@ void xgpu_vulkan_lt2_effects_used(VkAccelerationStructureKHR structure);
 reflect: RGBA16F at the frame's size: rgb the reflected radiance (as the
 old pass's right half: what the compose multiplies by the specular albedo),
 a 1 where a reflection was traced, 0 not (the final then writes 0). */
+#define LT2_REFLECT_PT_SHARC 32u
+
 void xgpu_vulkan_lt2_reflect_begin(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_reflect_draw(struct xgpu_vulkan_lt2_frame *frame);
+void xgpu_vulkan_lt2_reflect_keep(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_reflect_prepare(void);
+void xgpu_vulkan_lt2_reflect_prepare_glass(void);
 /* forward glass's own reflection with lt2 (lt/lt2_reflect_glass.comp):
 whether an lt2 frame was drawn in this submission; and a glass draw's layer
 (RGBA32_UINT, xgpu_spirv.c's glass layer words, the window's size) traced over

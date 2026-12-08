@@ -103,6 +103,7 @@ enum
 	/* shader_model's (rasterizer_xbox_models.c's) */
 	_world_rt_shader_model_two_sided_bit = 1,
 	_world_rt_shader_model_not_alpha_tested_bit = 2,
+	_world_rt_shader_model_alpha_blended_decal_bit = 3,
 	/* a bitmap's type (bitmap_group.h's _bitmap_type_2d) */
 	_world_rt_bitmap_type_2d = 0,
 	_world_rt_bitmap_type_cube_map = 2,
@@ -1421,6 +1422,12 @@ static int model_part_add(struct world_rt_source_mesh *mesh, struct model const 
 			_world_rt_shader_environment_alpha_tested_bit) ? WORLD_RT_SURFACES_ALPHA_TESTED : WORLD_RT_SURFACES_OPAQUE;
 	else if (shader_type_is_transparent(shader->base.type) || shader->base.type != _world_rt_shader_type_model)
 		kind = WORLD_RT_SURFACES_TRANSPARENT;
+	else if (TEST_FLAG(((struct world_rt_shader_model const *)shader)->flags,
+		_world_rt_shader_model_alpha_blended_decal_bit))
+		/* (alpha-blended decals draw with ZWRITE=FALSE, ALPHATEST=FALSE and are
+		skipped by material_draw; tracing them in the BLAS causes self-shadowing
+		blotches over the hull beneath them) */
+		kind = WORLD_RT_SURFACES_TRANSPARENT;
 	else
 		kind = TEST_FLAG(((struct world_rt_shader_model const *)shader)->flags, _world_rt_shader_model_not_alpha_tested_bit) ?
 			WORLD_RT_SURFACES_OPAQUE : WORLD_RT_SURFACES_ALPHA_TESTED;
@@ -1661,7 +1668,14 @@ static short world_rt_permutation_index(long definition, struct model const *mod
 		struct model_region const *region = TAG_BLOCK_GET_ELEMENT(&model->regions, region_index, struct model_region);
 		short permutation = object->object.region_permutations[region_index];
 
-		if (region->permutations.count > 1 && permutation > 0 && permutation < region->permutations.count)
+		if (permutation == NONE)
+		{
+			/* (destroyed/omitted region: rasterizer skips it, models.c:471; do not
+			silently trace permutation 0 in RT) */
+			choice[region_index] = 0xFFu;
+			any = TRUE;
+		}
+		else if (region->permutations.count > 1 && permutation > 0 && permutation < region->permutations.count)
 		{
 			choice[region_index] = (unsigned char)permutation;
 			any = TRUE;
@@ -1715,7 +1729,7 @@ static short model_detail_region_geometry(struct model const *model, struct mode
 	struct model_region_permutation const *permutation;
 	short base = (short)(detail % WORLD_RT_DETAIL_STRIDE), index = choice[region_index];
 
-	if (region->permutations.count <= 0 || !region->permutations.address)
+	if (region->permutations.count <= 0 || !region->permutations.address || index == 0xFF)
 		return NONE;
 	if (index >= region->permutations.count)
 		index = 0;

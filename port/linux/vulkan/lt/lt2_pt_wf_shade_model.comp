@@ -138,6 +138,6 @@ void main()
     lt2_pt_reflectance(lt2_material_reflectance(material), m.specular, m.grazing, m.environment_mask, v.f0, v.f90);
     v.roughness = pt_roughness(material, m.roughness, false);
 
-    bool sharc_eligible = !specular_path || (!delta && cone.y >= 0.1225);
+    bool sharc_eligible = !specular_path || (!delta && cone.y >= 0.04);
     wf_shade_secondary_vertex(v, m.emission, weight * through, ray_idx, h, delta, sharc_eligible);
 }
