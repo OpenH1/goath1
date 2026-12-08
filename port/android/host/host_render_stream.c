@@ -1443,29 +1443,27 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		uint32_t stream_count = (uint32_t)__builtin_popcount(vertices->streams);
 		uint32_t attribute_count = (uint32_t)__builtin_popcount(vertices->attributes);
 		const float (*values)[4];
-		int s, reg;
+		uint32_t bits;
 
 		if (!vertices->layout || vertices->layout >= XGPU_STREAM_LAYOUTS || !decoder->layouts[vertices->layout])
 			return XGPU_STREAM_ERROR_ID;
 		if (sizeof(*vertices) + stream_count * sizeof(*streams) + attribute_count * 16 > size)
 			return XGPU_STREAM_ERROR_RECORD;
 		input->layout = decoder->layouts[vertices->layout];
+		/* Draws usually bind a single stream. Clear the slots that disappeared
+		and apply only the wire records that follow, in register order. */
+		for (bits = input->present & ~vertices->streams; bits; bits &= bits - 1u)
+			memset(&input->streams[__builtin_ctz(bits)], 0, sizeof(input->streams[0]));
 		input->present = vertices->streams;
-		memset(input->streams, 0, sizeof(input->streams));
-		for (s = 0; s < 16; s++)
+		for (bits = vertices->streams; bits; bits &= bits - 1u)
 		{
-			if (!(vertices->streams & (1u << s)))
-				continue;
 			if (streams->segment < 0 && !data_inside(decoder, start, size, streams->data, streams->bytes))
 				return XGPU_STREAM_ERROR_BOUNDS;
-			input->streams[s] = *streams++;
+			input->streams[__builtin_ctz(bits)] = *streams++;
 		}
 		values = (const void *)streams;
-		for (reg = 0; reg < 16; reg++)
-		{
-			if (vertices->attributes & (1u << reg))
-				memcpy(input->attributes[reg], *values++, 16);
-		}
+		for (bits = vertices->attributes; bits; bits &= bits - 1u)
+			memcpy(input->attributes[__builtin_ctz(bits)], *values++, sizeof(input->attributes[0]));
 		CALL(set_vertices, input);
 		break;
 	}

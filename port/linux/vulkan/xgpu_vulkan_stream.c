@@ -433,6 +433,9 @@ static struct
 	values; streamed data's guest addresses, copied into the ring for a
 	submission at its first draw */
 	struct xgpu_vulkan_attribute attributes[16];
+	struct xgpu_stream_vertex_element elements[16];
+	uint32_t element_count;
+	int element_scaled_shorts;
 	uint16_t strides[16];
 	uint16_t integer_attributes;
 	uint32_t present;
@@ -3100,32 +3103,51 @@ static VkFormat element_format(uint8_t format, int *integers)
 	}
 }
 
-static void stream_set_vertices(void *context, const struct host_render_vertex_input *input)
+/* The wire declaration can be redefined in place. Compare its elements, not
+the decoder's pointer, before reusing the translated formats and bindings. */
+static void vertex_attributes(const struct xgpu_stream_layout_define *layout, uint32_t present)
 {
-	uint32_t integers = 0, index;
+	uint32_t count = layout ? layout->element_count : 0, integers = 0, index;
+	size_t bytes = count * sizeof(stream.elements[0]);
 
-	(void)context;
+	if (stream.present == present && stream.element_count == count &&
+		stream.element_scaled_shorts == stream.capabilities.scaled_shorts &&
+		(!count || !memcmp(stream.elements, layout->elements, bytes)))
+		return;
+	stream.element_count = count;
+	stream.element_scaled_shorts = stream.capabilities.scaled_shorts;
+	if (count)
+		memcpy(stream.elements, layout->elements, bytes);
 	memset(stream.attributes, 0, sizeof(stream.attributes));
-	if (input->layout)
+	for (index = 0; index < count; index++)
 	{
-		for (index = 0; index < input->layout->element_count; index++)
-		{
-			const struct xgpu_stream_vertex_element *element = &input->layout->elements[index];
-			int integer;
+		const struct xgpu_stream_vertex_element *element = &layout->elements[index];
+		int integer;
 
-			if (element->reg >= 16 || element->stream >= 16 || !(input->present & (1u << element->stream)))
-				continue;
-			stream.attributes[element->reg].format = (uint32_t)element_format(element->format, &integer);
-			stream.attributes[element->reg].binding = element->stream;
-			stream.attributes[element->reg].offset = element->offset;
-			if (integer)
-				integers |= 1u << element->reg;
-		}
+		if (element->reg >= 16 || element->stream >= 16 || !(present & (1u << element->stream)))
+			continue;
+		stream.attributes[element->reg].format = (uint32_t)element_format(element->format, &integer);
+		stream.attributes[element->reg].binding = element->stream;
+		stream.attributes[element->reg].offset = element->offset;
+		if (integer)
+			integers |= 1u << element->reg;
 	}
 	stream.integer_attributes = (uint16_t)integers;
+}
+
+static void stream_set_vertices(void *context, const struct host_render_vertex_input *input)
+{
+	uint32_t bits;
+
+	(void)context;
+	vertex_attributes(input->layout, input->present);
+	/* Rebind every present source, even if the guest address is unchanged:
+	the submitted inline bytes or mirror segment may have changed. */
+	bits = stream.present | input->present;
 	stream.present = input->present;
-	for (index = 0; index < 16; index++)
+	for (; bits; bits &= bits - 1u)
 	{
+		unsigned index = (unsigned)__builtin_ctz(bits);
 		const struct xgpu_stream_vertex_stream *source = &input->streams[index];
 		struct vertex_source *to = &stream.streams[index];
 
