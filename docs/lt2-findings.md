@@ -1837,3 +1837,39 @@ and the grazing endpoint with white. The RR specular-albedo guide makes the same
 This supplies a specific comparison to run for the broad glossy appearance of the PT floor.
 A held PT image shares those material choices. The bright pillar faces belong to other
 materials, and the dark central door has the independent lighting differences measured above.
+
+### Live frame times for the guided 4090 preview
+
+The packaged Linux executables for `b843dd53f` and `e66b79ecb` ran the same Silent
+Cartographer beach firefight and south-gate hall route on the RTX 4090. Each window covers
+960 real frames. The simulation advances by 1/120 second each frame so both builds cover
+the same action even when rendering takes longer. The game ran offscreen with frame
+generation and dynamic resolution off. Both input sizes produced a 3840×2160 output.
+The current preview uses four guided secondary light candidates and the five-probe lookup.
+
+| Input | Scene | Previous PT median, ms | Current PT median, ms | Current PT p90, ms | FPS at current median |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2560×1440 | Beach | 19.82 | 19.31 | 23.76 | 51.8 |
+| 2560×1440 | Hall | 20.10 | 18.55 | 20.04 | 53.9 |
+| 3840×2160 | Beach | 40.65 | 38.97 | 49.15 | 25.7 |
+| 3840×2160 | Hall | 45.69 | 39.50 | 41.40 | 25.3 |
+
+All 3,840 current PT frames took longer than 8.33 ms. The native hall median fell by
+6.20 ms. Its GPU median was 39.46 ms and the game thread median was 2.29 ms. The live
+numbers cover the whole preview update. The replay experiments above isolate the cost
+of changing the number of candidates, guiding the sample and accelerating the lookup.
+
+The current package also ran its hybrid renderer with full lighting density on both grids.
+Each run loaded its static irradiance cache before the firefight. A dedicated native rerun
+replaced a pass that shared the GPU with a Keyes capture.
+
+| Hybrid input | Scene | Median, ms | p90, ms | Frames within 8.33 ms |
+| --- | --- | ---: | ---: | ---: |
+| 2560×1440 | Beach | 10.35 | 12.45 | 2/960 |
+| 2560×1440 | Hall | 8.13 | 9.45 | 735/960 |
+| 3840×2160 | Beach | 19.04 | 23.22 | 0/960 |
+| 3840×2160 | Hall | 14.32 | 15.87 | 0/960 |
+
+The hybrid renderer reuses the static lighting solution across frames. The PT preview
+samples sources at reflected surfaces and runs Ray Reconstruction. At native 4K the
+two modes differed by 19.93 ms on the beach and 25.18 ms in the hall at their medians.
