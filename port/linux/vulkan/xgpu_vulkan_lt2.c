@@ -178,6 +178,7 @@ struct pt_trace_args
 {
 	uint32_t seed[4];
 	int32_t full_corners[4], read[4];
+	uint32_t cache[4];
 };
 
 static struct
@@ -200,6 +201,9 @@ static struct
 	uint32_t native_pixels;
 	struct xgpu_vulkan_buffer *native_queue;
 	struct xgpu_vulkan_buffer *secondary_read, *secondary_write;
+	struct xgpu_vulkan_buffer *diffuse_cache[2];
+	uint64_t diffuse_frame, diffuse_generation;
+	int diffuse_enabled, diffuse_logged;
 } pt;
 
 static int pt_count(const char *name, int fallback, int low, int high)
@@ -270,6 +274,16 @@ int xgpu_vulkan_pt_on(void)
 		always uses a fixed count, one unless the caller supplies it. */
 		pt.samples = !pt.reference && (!samples || !strcmp(samples, "auto")) ? 0 :
 			pt_count("HALO_PT_SPP", 1, 1, 16);
+		pt.diffuse_enabled = pt.enabled && !pt.reference && !pt.samples &&
+			pt_count("HALO_PT_DIFFUSE_CACHE", 1, 0, 1);
+		pt.diffuse_logged = 0;
+		pt.diffuse_generation = 0;
+		if (!pt.diffuse_enabled)
+		{
+			xgpu_vulkan_lt2_buffer_free(pt.diffuse_cache[0]);
+			xgpu_vulkan_lt2_buffer_free(pt.diffuse_cache[1]);
+			pt.diffuse_cache[0] = pt.diffuse_cache[1] = NULL;
+		}
 		if (pt.enabled && !pt.samples)
 			host_logf(HOST_LOG_INFO, "vulkan: source-lit path tracing enabled, automatic 1/2/3 samples, %d bounce(s), playable",
 				pt.bounces);
@@ -645,6 +659,8 @@ static void lt2_kernels_taken(void)
 		lt2_kernel_drawn(index, lt2.making[k].module);
 		made++;
 	}
+	if (made)
+		pt.diffuse_generation = 0;
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	host_logf(HOST_LOG_INFO, "vulkan: lt2: the reload's kernels drawn from this frame: %d of %d changed made "
 		"(%.0f ms apart, the ones before drawn meanwhile)", made, lt2.making_count,
@@ -1643,6 +1659,51 @@ static double lt2_seconds(int *game)
 	return xgpu_vulkan_lt2_clock();
 }
 
+/* Each BSP triangle and world-space cell can own a twelve-word record in
+the previous frame's table. Paths elect writers in the cleared current table.
+lt2_section orders both uses on the graphics queue across submissions. */
+#define PT_DIFFUSE_BUCKETS (1u << 17)
+#define PT_DIFFUSE_BYTES (PT_DIFFUSE_BUCKETS * 12u * sizeof(uint32_t))
+
+static uint64_t pt_diffuse_begin(struct xgpu_vulkan_lt2_frame *frame, struct pt_trace_args *args, uint64_t number)
+{
+	uint64_t generation;
+	unsigned int current = (unsigned int)(number & 1u);
+	int i;
+
+	if (!pt.diffuse_enabled || frame->pass->corners[0] || frame->pass->corners[1] ||
+		frame->pass->corners[2] != (int32_t)frame->full_width || frame->pass->corners[3] != (int32_t)frame->full_height)
+		return 0;
+	/* The lamp generation advances when the BSP lattice is replaced,
+	and when a static fixture or its source row changes. */
+	generation = xgpu_vulkan_lt2_bake_lamps_generation();
+	if (!generation)
+		return 0;
+	for (i = 0; i < 2; i++)
+	{
+		if (!pt.diffuse_cache[i])
+			pt.diffuse_cache[i] = xgpu_vulkan_lt2_buffer(PT_DIFFUSE_BYTES);
+		if (!pt.diffuse_cache[i])
+		{
+			host_logf(HOST_LOG_WARN, "vulkan: PT diffuse cache allocation failed, using live samples");
+			xgpu_vulkan_lt2_buffer_free(pt.diffuse_cache[0]);
+			xgpu_vulkan_lt2_buffer_free(pt.diffuse_cache[1]);
+			pt.diffuse_cache[0] = pt.diffuse_cache[1] = NULL;
+			pt.diffuse_enabled = 0;
+			return 0;
+		}
+	}
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_PT_DIFFUSE_READ, pt.diffuse_cache[1u - current]);
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_PT_DIFFUSE_WRITE, pt.diffuse_cache[current]);
+	if (!lt2_fill(frame, LT2_BUFFER_PT_DIFFUSE_WRITE, 0, PT_DIFFUSE_BYTES, 0, "PT diffuse cache clear"))
+		return 0;
+	args->cache[0] = 1u;
+	if (!frame->cut && number == pt.diffuse_frame + 1 && pt.diffuse_generation == generation)
+		args->cache[0] |= 2u;
+	args->cache[1] = PT_DIFFUSE_BUCKETS - 1u;
+	return generation;
+}
+
 static int pt_feedback_continues(const struct xgpu_vulkan_lt2_frame *frame, uint64_t number, uint64_t generation)
 {
 	return pt.feedback_valid && generation && generation == pt.feedback_generation && !frame->cut &&
@@ -2090,6 +2151,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		struct pt_trace_args args = { 0 };
 		struct xgpu_vulkan_image *resolved = NULL;
 		int rr = !pt.reference && xgpu_vulkan_dlss_pt_enabled(pass->corners, frame.full_width, frame.full_height);
+		uint64_t number = xgpu_vulkan_frame_number(), diffuse_generation;
 
 		args.seed[0] = pt.number++;
 		args.seed[1] = (uint32_t)pt.bounces;
@@ -2103,6 +2165,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		args.read[0] = frame.scale;
 		lt2.light_read.reads[7] = xgpu_vulkan_lt2_volume_sun();
 		args.read[1] = 8 | (lt2.light_read.reads[7] ? 4 : 0); /* LT2_READ_PT, LT2_READ_AIR */
+		diffuse_generation = pt_diffuse_begin(&frame, &args, number);
+		pt.diffuse_generation = 0;
 		if (!(pt.feedback_mode || pt.secondary_mode) || !pt_feedback_trace(&frame, groups, rr, &args))
 		{
 			if (rr && !xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt_rr.comp", groups, &args, sizeof(args), &written, 1))
@@ -2112,6 +2176,13 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 				host_logf(HOST_LOG_WARN, "vulkan: source-lit path tracing dispatch failed");
 				return 0;
 			}
+		}
+		pt.diffuse_frame = number;
+		pt.diffuse_generation = diffuse_generation;
+		if ((args.cache[0] & 2u) && !pt.diffuse_logged)
+		{
+			host_logf(HOST_LOG_INFO, "vulkan: PT world-space diffuse cache active (%u surface buckets)", PT_DIFFUSE_BUCKETS);
+			pt.diffuse_logged = 1;
 		}
 		if (pt.logged_width != frame.width || pt.logged_height != frame.height ||
 			pt.logged_full_width != frame.full_width || pt.logged_full_height != frame.full_height)
