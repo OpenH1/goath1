@@ -37,6 +37,11 @@ GGX roughness at camera and bounce hits. The model's multipurpose reflection mas
 and parallel reflection colors determine its normal and grazing reflectance. PT and the specular albedo supplied
 to Ray Reconstruction use both endpoints. An explicit roughness override takes precedence.
 
+For an environment shader with a curated metal reflectance (F0 of at least 0.2), the table value
+describes exposed metal. The engine's texture and bump masks determine how much of it reflects at
+each texel. The path tracer applies that coverage at both normal and grazing incidence, including
+secondary hits. Ray Reconstruction receives the same masked material as the camera ray.
+
 The diffuse lighting per unit albedo and the already-weighted specular radiance occupy separate halves of the light
 image. The final material pass applies albedo, adds specular radiance and surface emission, and applies the game's
 fog and display mapping. Opaque lighting uses fixed exposure in this mode. The painted sky, forward effects, glass
