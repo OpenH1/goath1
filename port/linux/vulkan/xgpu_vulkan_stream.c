@@ -5356,6 +5356,22 @@ static void sky_capture(const struct draw_input *input)
 		prepass.active ||
 		!stream.pipeline_id || !stream.definition || !color || !color->image || !depth || !depth->image)
 		return;
+	/* In pure PT, only water/glass reflections read LT2_IMAGE_SKY (PT uses lt2_sky_tag).
+	Capture on map load / first frame and refresh every 16 frames instead of re-rendering 6
+	cubemap faces + 5 sky map stages every single frame. */
+	if (xgpu_vulkan_pt_sources_only() && xgpu_vulkan_lt_sky_image())
+	{
+		static uint64_t pt_sky_gen, pt_sky_frame = UINT64_MAX;
+		uint64_t gen = xgpu_vulkan_lt2_bake_lamps_generation();
+
+		if (gen != pt_sky_gen)
+		{
+			pt_sky_gen = gen;
+			pt_sky_frame = sky.frame;
+		}
+		else if (sky.frame != pt_sky_frame && (sky.frame & 15u) != 0u)
+			return;
+	}
 	if (stream.samples > 1 || stream.views > 1 || color->multisampled || depth->multisampled)
 	{
 		if (!sky.said)
@@ -8659,13 +8675,14 @@ static void stream_pass_times(void *context, uint32_t frames)
 static void stream_category(void *context, uint32_t category)
 {
 	(void)context;
+	/* (the decals' categories ended: compose once after all decal layers, skipping category == 0
+	between decal layers; flush before traced_glass so glass composites over decals) */
+	if (decal.pending && category != 0 && !decal_categories(category))
+		decal_compose_again();
 	/* (the view's queued transparents begun: its traced glass first) */
 	if (category == TRACED_GLASS_CATEGORY && sky.category != TRACED_GLASS_CATEGORY)
 		traced_glass();
 	sky.category = category;
-	/* (the decals' categories ended: the compose again at their pixels) */
-	if (decal.pending && !decal_categories(category))
-		decal_compose_again();
 	xgpu_vulkan_pass_category(category);
 }
 
@@ -8869,6 +8886,7 @@ static void stream_frame_end(void *context)
 	/* (lt2's effects: this frame's are the next one's) */
 	xgpu_vulkan_lt2_effects_frame_end();
 	material.walk_depth = 0;
+	decal_compose_again();
 	decal_run_end();
 	world_make_some();
 	prepass.twins_made = 0;
