@@ -234,11 +234,6 @@ void main()
             }
 
             vec2 weapon_light = vec2(0.0);
-            if (lt2_lights_at(v.p).y > 0u)
-            {
-                Lt2Vis vis = lt2_vis_read(pixel);
-                v.instance = vis.kind != LT2_VIS_KIND_NONE ? vis.instance : 0xffffffffu;
-            }
             wf_direct_suns_and_changing(v, origin, h, true, diffuse, specular, weapon_light);
 
             if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);

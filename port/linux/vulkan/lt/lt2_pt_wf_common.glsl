@@ -15,6 +15,7 @@
 #define WF_FLAG_SECONDARY_GUIDED 16u
 #define WF_FLAG_SHARC            32u
 #define WF_FLAG_RR_GUIDES        64u
+#define WF_FLAG_LAMP_GRID        128u
 
 // ---------- image slots (unused in PT)
 #define WF_IMG_DI_RES_PREV   (LT2_IMAGE_OWN_DIRECT + 0)
@@ -26,9 +27,17 @@
 #define WF_BUF_COUNTS        (LT2_BUFFER_OWN_DIRECT + 0)
 #define WF_BUF_PIXEL_MAP     (LT2_BUFFER_OWN_DIRECT + 1)
 #define WF_BUF_RAYS          (LT2_BUFFER_OWN_DIRECT + 2)
+#define WF_BUF_LAMP_GRID     (LT2_BUFFER_OWN_MOVERS + 0)
 #define WF_BUF_HITS_BSP      (LT2_BUFFER_OWN_MOVERS + 1)
 #define WF_BUF_HITS_MODEL    (LT2_BUFFER_OWN_REFLECT + 0)
 #define WF_BUF_RESULTS       (LT2_BUFFER_OWN_EFFECTS + 3)
+
+// 3D world-space static-lamp near grid (1-time GPU build per map load; replaces LT2_IMAGE_VIS in DI)
+#define WF_LAMP_GRID_X       32u
+#define WF_LAMP_GRID_Y       32u
+#define WF_LAMP_GRID_Z       16u
+#define WF_LAMP_GRID_NEAR    16u
+#define WF_LAMP_GRID_HEADER  16u
 
 // ---------- shared constants (matching lt2_bake.glsl / lt2_path_hit.glsl / material.glsl)
 #ifndef LT2_LIGHT_FLAG_STILL_COPY
@@ -605,6 +614,54 @@ bool wf_near_list(uint triangle, uint count, out uint at)
     return (wf_lamp_word(at + LT2_BAKE_NEAR - 1u) >> 16) == 65535u;
 }
 
+bool wf_grid_near_list(vec3 p, uint count, out uint at)
+{
+    at = 0u;
+    if (lt2_buffers[WF_BUF_LAMP_GRID].words[3u] != count || count == 0u)
+        return false;
+    vec3 gmin = uintBitsToFloat(uvec3(
+        lt2_buffers[WF_BUF_LAMP_GRID].words[0u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[1u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[2u]));
+    vec3 inv_cell = uintBitsToFloat(uvec3(
+        lt2_buffers[WF_BUF_LAMP_GRID].words[4u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[5u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[6u]));
+    ivec3 c = ivec3(floor((p - gmin) * inv_cell));
+    if (c.x < 0 || c.x >= int(WF_LAMP_GRID_X) || c.y < 0 || c.y >= int(WF_LAMP_GRID_Y) ||
+        c.z < 0 || c.z >= int(WF_LAMP_GRID_Z))
+        return false;
+    uint cell = uint(c.x) + uint(c.y) * WF_LAMP_GRID_X + uint(c.z) * (WF_LAMP_GRID_X * WF_LAMP_GRID_Y);
+    at = WF_LAMP_GRID_HEADER + cell * WF_LAMP_GRID_NEAR;
+    return (lt2_buffers[WF_BUF_LAMP_GRID].words[at + WF_LAMP_GRID_NEAR - 1u] >> 16u) == 65535u;
+}
+
+float wf_grid_near_chance(uint at, uint k)
+{
+    uint below = 0u;
+    for (uint m = 0u; m < WF_LAMP_GRID_NEAR; m++)
+    {
+        uint word = lt2_buffers[WF_BUF_LAMP_GRID].words[at + m], upto = word >> 16u;
+        if ((word & 0xFFFFu) == k)
+            return float(upto - below) * (1.0 / 65535.0);
+        below = upto;
+    }
+    return 0.0;
+}
+
+uint wf_grid_near_draw(uint at, float u, out float chance)
+{
+    uint scaled = min(uint(u * 65535.0), 65534u);
+    uint slot = 0u;
+    for (uint half_step = WF_LAMP_GRID_NEAR / 2u; half_step > 0u; half_step >>= 1u)
+        if ((lt2_buffers[WF_BUF_LAMP_GRID].words[at + slot + half_step - 1u] >> 16u) <= scaled)
+            slot += half_step;
+    uint word = lt2_buffers[WF_BUF_LAMP_GRID].words[at + slot];
+    uint below = slot > 0u ? (lt2_buffers[WF_BUF_LAMP_GRID].words[at + slot - 1u] >> 16u) : 0u;
+    chance = float((word >> 16u) - below) * (1.0 / 65535.0);
+    return word & 0xFFFFu;
+}
+
 float wf_near_chance(uint at, uint k)
 {
     uint below = 0u;
@@ -874,6 +931,7 @@ float pt_lamp_target_ris(PtVertex v, vec3 f, vec3 y, uint lamp)
 
 // ---------- suns + changing lights (exact match to lt2_pt.comp lines 164-232)
 #ifdef WF_NEED_LIGHTS_DIRECT
+#include "scene_records.glsl"
 void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool primary,
     inout vec3 diffuse, inout vec3 specular, inout vec2 weapon_light)
 {
@@ -917,8 +975,25 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
         Lt2Light l = lt2_light_record(row);
         Lt2LightMore m = lt2_light_more(row);
         if (int(l.axis.w + 0.5) == LT2_LIGHT_SUN || (m.unlit != 0u && m.unlit == v.owner) ||
-            (m.emitter != 0u && m.emitter == v.instance + 1u) || (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
+            (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
             continue;
+        if (m.emitter != 0u)
+        {
+            if (v.instance != 0xffffffffu)
+            {
+                if (m.emitter == v.instance + 1u)
+                    continue;
+            }
+            else if (v.owner != 0u)
+            {
+                uint em_inst = min(m.emitter - 1u, SCENE_INSTANCES_MOST - 1u);
+                uint em_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+                    em_inst * SCENE_INSTANCE_WORDS + SCENE_INSTANCE_OBJECT;
+                uint em_obj = table.words[em_at];
+                if (em_obj != 0xffffffffu && (em_obj & 0xFFFFu) + 1u == v.owner)
+                    continue;
+            }
+        }
         vec3 q = lt2_light_point(l, m, l.position.xyz, v.p, wf_random_pair(h));
         vec3 e = lt2_light_unshadowed(l, m, q, v.p, v.face, v.n);
         vec3 to = q - origin;

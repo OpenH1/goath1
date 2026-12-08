@@ -190,8 +190,8 @@ struct pt_wf_args
 static struct
 {
 	int enabled, reference, bounces, samples, no_materials, replay_views;
-	int wavefront, wavefront_logged, sharc_on, sharc_valid;
-	uint64_t sharc_generation;
+	int wavefront, wavefront_logged, sharc_on, sharc_valid, lamp_grid_valid;
+	uint64_t sharc_generation, lamp_grid_generation;
 	uint32_t wf_stripe_rows, wf_stripe_pixels, wf_stripe_rays, wf_model_hits;
 	uint32_t logged_width, logged_height, logged_full_width, logged_full_height;
 	uint32_t number;
@@ -205,7 +205,8 @@ static struct
 	float di_camera[4][4];
 	uint32_t di_width, di_height;
 	int di_scale;
-	struct xgpu_vulkan_buffer *wf_counts, *wf_pixel_map, *wf_rays, *wf_hits_bsp, *wf_hits_model, *wf_results, *sharc;
+	struct xgpu_vulkan_buffer *wf_counts, *wf_pixel_map, *wf_rays, *wf_hits_bsp, *wf_hits_model, *wf_results, *sharc,
+		*lamp_grid;
 	int feedback_mode, feedback_candidates, feedback_valid, feedback_logged;
 	uint64_t feedback_frame, feedback_generation;
 	int32_t feedback_corners[4];
@@ -237,9 +238,11 @@ static void pt_wf_free(void)
 	xgpu_vulkan_lt2_buffer_free(pt.wf_hits_model);
 	xgpu_vulkan_lt2_buffer_free(pt.wf_results);
 	xgpu_vulkan_lt2_buffer_free(pt.sharc);
-	pt.wf_counts = pt.wf_pixel_map = pt.wf_rays = pt.wf_hits_bsp = pt.wf_hits_model = pt.wf_results = pt.sharc = NULL;
+	xgpu_vulkan_lt2_buffer_free(pt.lamp_grid);
+	pt.wf_counts = pt.wf_pixel_map = pt.wf_rays = pt.wf_hits_bsp = pt.wf_hits_model = pt.wf_results = pt.sharc =
+		pt.lamp_grid = NULL;
 	pt.wf_stripe_pixels = pt.wf_stripe_rays = pt.wf_model_hits = 0;
-	pt.di_valid = pt.sharc_valid = 0;
+	pt.di_valid = pt.sharc_valid = pt.lamp_grid_valid = 0;
 }
 
 static int pt_count(const char *name, int fallback, int low, int high)
@@ -1517,6 +1520,7 @@ void xgpu_vulkan_lt2_prepare(void)
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di.comp");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_shade.comp");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_indirect.comp");
+			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_lamp_grid.comp");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_trace.comp");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_bsp.comp");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_model.comp");
@@ -1870,6 +1874,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	const int slot_counts = LT2_BUFFER_OWN_DIRECT + 0;
 	const int slot_pixel_map = LT2_BUFFER_OWN_DIRECT + 1;
 	const int slot_rays = LT2_BUFFER_OWN_DIRECT + 2;
+	const int slot_lamp_grid = LT2_BUFFER_OWN_MOVERS + 0;
 	const int slot_hits_bsp = LT2_BUFFER_OWN_MOVERS + 1;
 	const int slot_hits_model = LT2_BUFFER_OWN_REFLECT + 0;
 	const int slot_results = LT2_BUFFER_OWN_EFFECTS + 3;
@@ -1884,7 +1889,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	uint64_t number = xgpu_vulkan_frame_number(), generation = xgpu_vulkan_lt2_bake_lamps_generation();
 	int di_history = pt_di_continues(frame, number, generation);
 	int prev_idx = pt.di_parity, curr_idx = pt.di_parity ^ 1;
-	int use_secondary = 0, sec_budget = 0, sec_history = 0, use_sharc = 0, fuse_rr_guides = 0, k;
+	int use_secondary = 0, sec_budget = 0, sec_history = 0, use_sharc = 0, use_lamp_grid = 0, fuse_rr_guides = 0, k;
 	struct pt_wf_args wf;
 	uint32_t sharc_groups[3] = { 262144u / 64u, 1u, 1u };
 	uint32_t sharc_params[4] = { 0u, 16u, 32u, 0u };
@@ -1990,6 +1995,13 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			use_sharc = 1;
 		}
 	}
+	if (!pt.lamp_grid)
+		pt.lamp_grid = xgpu_vulkan_lt2_buffer((16u + 32u * 32u * 16u * 16u) * 4u);
+	if (pt.lamp_grid)
+	{
+		xgpu_vulkan_lt2_set_buffer(frame, slot_lamp_grid, pt.lamp_grid);
+		use_lamp_grid = 1;
+	}
 	if (rr && frame->scale == 1)
 	{
 		static const int rr_slots[4] = {
@@ -2028,7 +2040,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	memcpy(wf.full_corners, base->full_corners, sizeof(wf.full_corners));
 	memcpy(wf.read, base->read, sizeof(wf.read));
 	wf.seed[3] |= (rr ? 4u : 0u) | (di_history ? 8u : 0u) | (use_secondary ? 16u : 0u) |
-		(use_sharc ? 32u : 0u) | (fuse_rr_guides ? 64u : 0u);
+		(use_sharc ? 32u : 0u) | (fuse_rr_guides ? 64u : 0u) | (use_lamp_grid ? 128u : 0u);
 	if (fuse_rr_guides)
 		wf.read[1] |= 16; /* LT2_READ_PT_RR */
 	wf.read[2] = use_secondary ? pt.secondary_candidates : 4;
@@ -2057,6 +2069,21 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	writes_combine[4] = LT2_IMAGE_PT_RR_DISTANCE;
 	writes_sharc[0] = LT2_WRITES_BUFFER(slot_sharc);
 
+	if (use_lamp_grid && (!pt.lamp_grid_valid || generation != pt.lamp_grid_generation))
+	{
+		uint32_t g0[3] = { 1u, 1u, 1u }, g1[3] = { (32u * 32u * 16u) / 64u, 1u, 1u };
+		int writes_grid[1] = { LT2_WRITES_BUFFER(slot_lamp_grid) };
+		struct pt_wf_args wf_grid = wf;
+
+		wf_grid.wf[0] = 0u;
+		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_lamp_grid.comp", g0, &wf_grid, sizeof(wf_grid), writes_grid, 1))
+			return 0;
+		wf_grid.wf[0] = 1u;
+		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_lamp_grid.comp", g1, &wf_grid, sizeof(wf_grid), writes_grid, 1))
+			return 0;
+		pt.lamp_grid_valid = 1;
+		pt.lamp_grid_generation = generation;
+	}
 	if (use_sharc && (!pt.sharc_valid || frame->cut || generation != pt.sharc_generation))
 	{
 		sharc_params[0] = 1u;
@@ -2432,9 +2459,13 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	}
 
 	/* the lanes in order: each puts its image in its slot (the effects'
-	structure first, which the reflections read) */
+	structure first, which the reflections read). Pure wavefront PT at scale == 1
+	replaces LT2_IMAGE_VIS with a 1-time 3D static-lamp grid, skipping the 8.3M
+	eye ray queries of lt2_vis.comp completely. */
 	xgpu_vulkan_lt2_effects_draw(&frame);
-	xgpu_vulkan_lt2_vis_draw(&frame);
+	if (!(path_traced && pt.wavefront && !pt.reference && pt.bounces == 1 && frame.scale == 1 &&
+		!pt.feedback_mode && !pt.native_width && pt.samples <= 3))
+		xgpu_vulkan_lt2_vis_draw(&frame);
 	/* (the scale's: each lighting texel's distance made its own ray's to
 	the vis's triangle's plane, so every lane's point from it lies on its
 	triangle: lt/lt2_scale_snap.comp; the scale-down's could not, before the

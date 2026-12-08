@@ -8675,9 +8675,10 @@ static void stream_pass_times(void *context, uint32_t frames)
 static void stream_category(void *context, uint32_t category)
 {
 	(void)context;
-	/* (the decals' categories ended: compose once after all decal layers, skipping category == 0
-	between decal layers; flush before traced_glass so glass composites over decals) */
-	if (decal.pending && category != 0 && !decal_categories(category))
+	/* (the decals' categories ended: compose once after all decal layers, skipping
+	XGPU_STREAM_CATEGORY_NONE between decal layers; flush before traced_glass so glass
+	composites over decals) */
+	if (decal.pending && category != XGPU_STREAM_CATEGORY_NONE && !decal_categories(category))
 		decal_compose_again();
 	/* (the view's queued transparents begun: its traced glass first) */
 	if (category == TRACED_GLASS_CATEGORY && sky.category != TRACED_GLASS_CATEGORY)
