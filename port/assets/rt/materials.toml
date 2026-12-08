@@ -28,6 +28,8 @@
 #                     a self-lit structure surface's; 1 when left out: a
 #                     lamp's is 48), emission_scale on top
 #   reason            a string: why the entry is there (read past)
+#   pt_use_tag_power  true keeps a matched fixture's authored radiosity power
+#                     in source-lit PT. Its texture still depicts the glow.
 #
 # For example:
 #
@@ -88,6 +90,7 @@ reason = "d20's coolant sheen: a see-through effect, not a light"
 
 
 ["levels/c10/shaders/c10light 25paleblue"]
+pt_use_tag_power = true
 glow_light = 75
 emission_scale = 0.3
 reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
@@ -98,11 +101,13 @@ emission_scale = 0.3
 reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
 
 ["levels/c10/shaders/c10light 100paleblue"]
+pt_use_tag_power = true
 glow_light = 75
 emission_scale = 0.3
 reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
 
 ["levels/c10/shaders/c10light 150paleblue"]
+pt_use_tag_power = true
 glow_light = 75
 emission_scale = 0.3
 reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
@@ -170,6 +175,7 @@ glow_light = 75
 reason = "b40's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/b40/shaders/b40_light_25orange"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "b40's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
@@ -182,22 +188,27 @@ glow_light = 75
 reason = "b40's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/c10/shaders/c10light 100blue"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/c10/shaders/c10light bright overhead"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/c10/shaders/c10light bright white"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/c10/shaders/c10light dim white"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/c10/shaders/c10light pin bright"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
@@ -358,14 +369,17 @@ glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
 ["levels/c10/shaders/c10light 100white"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
 ["levels/c10/shaders/c10light 200blue"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
 ["levels/c10/shaders/c10light 200white"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
@@ -374,10 +388,12 @@ glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
 ["levels/c10/shaders/c10light 25white"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
 ["levels/c10/shaders/c10light 300white"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
@@ -386,10 +402,12 @@ glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
 ["levels/c10/shaders/c10light brightspotred"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
 ["levels/c10/shaders/c10lightbrighter"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
@@ -639,6 +657,7 @@ glow_light = 48
 reason = "b40's blue light discs (objects on the walls, the shaft's among them): light sources, at the campaign lamps' x48"
 
 ["levels/c10/shaders/c10light dim blue"]
+pt_use_tag_power = true
 glow_light = 48
 reason = "c10's Covenant light fixtures as objects: light sources, at the campaign lamps' x48"
 

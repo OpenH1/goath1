@@ -27,6 +27,8 @@ void xgpu_vulkan_lt2_materials_frame(struct xgpu_vulkan_lt2_frame *frame);
 float xgpu_vulkan_lt2_material_emission_scale(uint32_t material);
 /* whether its entry sets an emission_scale */
 int xgpu_vulkan_lt2_material_emission_set(uint32_t material);
+/* A matched structure fixture lights the source-traced scene at its tag's radiosity power. */
+int xgpu_vulkan_lt2_material_pt_uses_tag_power(uint32_t material);
 /* an object's glow's emitted radiance over what it draws, before its
 material's emission_scale (lane D's moving glows', the bake's still
 objects'): its entry's glow_light, else XGPU_VULKAN_LT2_OBJECT_GLOW_LIGHT

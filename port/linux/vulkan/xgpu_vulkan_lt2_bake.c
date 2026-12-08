@@ -1423,10 +1423,9 @@ static void lt2_bake_glows_decide(const struct xgpu_vulkan_lt_emitter *emitters,
 			else if (!xgpu_vulkan_lt2_material_emission_set(material))
 				continue;
 		}
-		/* The source-lit integrator samples the authored radiosity lamp directly.
-		Its visible glow can be brighter than the power that lights the room.
-		The anchored hybrid bake accounts for that difference separately. */
-		if ((bake.sources_only && lamp > 0.0f) || !(light > lamp))
+		/* A fixture can depict a bright lamp while lighting the room at its tag's
+		radiosity power. Keep that source when the PT material requests it. */
+		if (!(light > lamp) || (lamp > 0.0f && bake.sources_only && xgpu_vulkan_lt2_material_pt_uses_tag_power(material)))
 			continue;
 		/* (its colour its lamp's where it has one: the level's light colour
 		for the shader; what it draws is clamped at white where it is

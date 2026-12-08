@@ -62,6 +62,7 @@ decorations each lit as a lamp */
 #define MATERIALS_BUFFER (LT2_BUFFER_OWN_EFFECTS + 2)
 #define MATERIALS_WORDS 8u
 #define MATERIALS_FIELDS 7
+#define MATERIALS_PT_TAG_POWER (1u << MATERIALS_FIELDS)
 #define MATERIALS_MOST XGPU_WORLD_RT_MATERIALS
 
 static const char *const materials_fields[MATERIALS_FIELDS] = {
@@ -176,6 +177,21 @@ static int materials_parse(const char *text, const char *source)
 			/* (an entry's reason: why it is there, for its readers alone) */
 			if (!strcmp(key, "reason"))
 				continue;
+			if (!strcmp(key, "pt_use_tag_power"))
+			{
+				char *comment = strchr(value, '#');
+
+				if (comment)
+					*comment = 0;
+				value = materials_trim(value);
+				if (!strcmp(value, "true"))
+					entry->set |= MATERIALS_PT_TAG_POWER;
+				else if (!strcmp(value, "false"))
+					entry->set &= ~MATERIALS_PT_TAG_POWER;
+				else
+					host_logf(HOST_LOG_WARN, "vulkan: lt2 materials: %s:%d: pt_use_tag_power expects true or false", source, number);
+				continue;
+			}
 			/* (an object's glow's light over what it draws: host side) */
 			if (!strcmp(key, "glow_light"))
 			{
@@ -377,6 +393,11 @@ bake.c's lt2_bake_glows_decide) */
 int xgpu_vulkan_lt2_material_emission_set(uint32_t material)
 {
 	return material < MATERIALS_MOST && (materials.words[material * MATERIALS_WORDS] & (1u << 3)) != 0u;
+}
+
+int xgpu_vulkan_lt2_material_pt_uses_tag_power(uint32_t material)
+{
+	return material < MATERIALS_MOST && (materials.words[material * MATERIALS_WORDS] & MATERIALS_PT_TAG_POWER) != 0;
 }
 
 float xgpu_vulkan_lt2_material_glow_light(uint32_t material)
