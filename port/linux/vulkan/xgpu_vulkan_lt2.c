@@ -2250,7 +2250,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		return 0;
 	}
 	cut = pass->history[0] == 0.0f;
-	sky_whole = xgpu_vulkan_pt_sources_only() ? 1 : xgpu_vulkan_lt_sky_frame(1, cut);
+	sky_whole = xgpu_vulkan_lt_sky_frame(1, cut);
 	size = xgpu_vulkan_image_description(inputs);
 	memset(&frame, 0, sizeof(frame));
 	memset(&internal, 0, sizeof(internal));
