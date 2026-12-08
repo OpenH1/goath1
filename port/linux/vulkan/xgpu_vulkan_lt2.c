@@ -201,13 +201,20 @@ int xgpu_vulkan_pt_on(void)
 	{
 		const char *mode = getenv("HALO_PT");
 		const char *reference = getenv("HALO_PT_REFERENCE");
+		const char *samples = getenv("HALO_PT_SPP");
 
 		pt.enabled = mode && !strcmp(mode, "1");
 		pt.announced = 0;
 		pt.reference = reference && !strcmp(reference, "1");
 		pt.bounces = pt_count("HALO_PT_BOUNCES", 1, 1, 8);
-		pt.samples = pt_count("HALO_PT_SPP", 1, 1, 16);
-		if (pt.enabled)
+		/* Zero selects the playable per-material path budget. A reference
+		always uses a fixed count, one unless the caller supplies it. */
+		pt.samples = !pt.reference && (!samples || !strcmp(samples, "auto")) ? 0 :
+			pt_count("HALO_PT_SPP", 1, 1, 16);
+		if (pt.enabled && !pt.samples)
+			host_logf(HOST_LOG_INFO, "vulkan: source-lit path tracing enabled, automatic 1/2/4 samples, %d bounce(s), playable",
+				pt.bounces);
+		else if (pt.enabled)
 			host_logf(HOST_LOG_INFO, "vulkan: source-lit path tracing enabled, %d sample(s), %d bounce(s), %s",
 				pt.samples, pt.bounces, pt.reference ? "raw reference" : "playable");
 	}
@@ -1780,8 +1787,10 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 
 		args.seed[0] = pt.number++;
 		args.seed[1] = (uint32_t)pt.bounces;
-		args.seed[2] = (uint32_t)pt.samples;
-		args.seed[3] = !pt.reference;
+		args.seed[2] = pt.samples ? (uint32_t)pt.samples : 1u;
+		/* lt2_pt.comp: bit 0 keeps the resolve's roughness, bit 1
+		classifies the primary surface for the automatic path budget. */
+		args.seed[3] = (pt.reference ? 0u : 1u) | (pt.samples ? 0u : 2u);
 		if (!pt_model_cubes(&frame))
 			return 0;
 		memcpy(args.full_corners, pass->corners, sizeof(args.full_corners));
