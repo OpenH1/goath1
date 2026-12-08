@@ -765,7 +765,7 @@ static int rr_sets(VkDescriptorSet sets[2])
 }
 
 static void rr_transfer(VkCommandBuffer commands, VkDescriptorSet set, VkImageView source, VkImageView coverage,
-	const struct dlss_output *into, uint32_t encode)
+	VkImageView into, uint32_t width, uint32_t height, uint32_t encode)
 {
 	VkDescriptorImageInfo images[3] = { { 0 } };
 	VkWriteDescriptorSet writes[3] = { { 0 } };
@@ -773,7 +773,7 @@ static void rr_transfer(VkCommandBuffer commands, VkDescriptorSet set, VkImageVi
 
 	images[0].imageView = source;
 	images[1].imageView = coverage;
-	images[2].imageView = into->view;
+	images[2].imageView = into;
 	for (i = 0; i < 3; i++)
 	{
 		images[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -788,7 +788,7 @@ static void rr_transfer(VkCommandBuffer commands, VkDescriptorSet set, VkImageVi
 	dlss.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, dlss.rr.transfer);
 	dlss.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, dlss.rr.layout, 0, 1, &set, 0, NULL);
 	dlss.vkCmdPushConstants(commands, dlss.rr.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(encode), &encode);
-	dlss.vkCmdDispatch(commands, (into->width + 7) / 8, (into->height + 7) / 8, 1);
+	dlss.vkCmdDispatch(commands, (width + 7) / 8, (height + 7) / 8, 1);
 }
 
 static struct openh1_dlss_image rr_image(const struct dlss_output *image)
@@ -853,15 +853,25 @@ static int rr_camera(const struct xgpu_vulkan_fsr_frame *view, struct openh1_dls
 	return 1;
 }
 
+/* The transfer kernel writes rgba16f image2D. Other final targets use the
+   feature's intermediate and the Vulkan blit that converts their format. */
+static int rr_output_storage(const struct xgpu_vulkan_image *image)
+{
+	const struct xgpu_vulkan_image_description *description = xgpu_vulkan_image_description(image);
+	return description->type == XGPU_VULKAN_IMAGE_2D && description->samples <= 1 && description->levels == 1 &&
+		!description->channels && xgpu_vulkan_image_format(image) == VK_FORMAT_R16G16B16A16_SFLOAT &&
+		xgpu_vulkan_image_storage(image) && xgpu_vulkan_image_view(image);
+}
+
 /* Allocate the feature before PT is allowed to bypass its resolve. Resizes
    and cold starts get an ordinary playable frame while this occurs. */
-static int rr_arm(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh)
+static int rr_arm(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int direct)
 {
 	struct openh1_dlss_rr_create create = { { w, h }, { ow, oh }, 0 };
 	VkCommandBuffer commands;
 	int ok;
 	if (dlss.rr.feature && dlss.rr.decoded.width == w && dlss.rr.decoded.height == h &&
-		dlss.rr.encoded.width == ow && dlss.rr.encoded.height == oh)
+		dlss.rr.denoised.width == ow && dlss.rr.denoised.height == oh && (direct || dlss.rr.encoded.image))
 		return 1;
 	if (!dlss.rr.transfer && !rr_prepare())
 		return 0;
@@ -870,7 +880,7 @@ static int rr_arm(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh)
 	commands = xgpu_vulkan_outside_begin(NULL, 0, NULL, 0);
 	ok = image_make(commands, &dlss.rr.decoded, w, h, VK_FORMAT_R16G16B16A16_SFLOAT) &&
 		image_make(commands, &dlss.rr.denoised, ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT) &&
-		image_make(commands, &dlss.rr.encoded, ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT) &&
+		(direct || image_make(commands, &dlss.rr.encoded, ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT)) &&
 		(dlss.rr.feature = dlss.calls->rr_create(commands, &create)) != NULL;
 	xgpu_vulkan_outside_end(commands);
 	dlss.rr.fresh = 1;
@@ -895,7 +905,7 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 	VkDescriptorSet *sets = dlss.rr.sets;
 	VkCommandBuffer commands;
 	unsigned i;
-	int resized, ok;
+	int direct = rr_output_storage(view->destination), resized, ok;
 
 	if (!dlss.rr.pending || dlss.rr.guide_frame != xgpu_vulkan_frame_number())
 		return 0;
@@ -903,7 +913,8 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 	frame.render[0] = render->width;
 	frame.render[1] = render->height;
 	resized = memcmp(view->source, pt->rectangle, sizeof(pt->rectangle)) ||
-		dlss.rr.encoded.width != output->width || dlss.rr.encoded.height != output->height ||
+		dlss.rr.denoised.width != output->width || dlss.rr.denoised.height != output->height ||
+		(!direct && !dlss.rr.encoded.image) ||
 		view->destination_rectangle[0] || view->destination_rectangle[1] ||
 		view->destination_rectangle[2] != (int32_t)output->width ||
 		view->destination_rectangle[3] != (int32_t)output->height;
@@ -916,9 +927,9 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 	dlss.rr.serials[dlss.rr.reserved_pool] = xgpu_vulkan_serial();
 	if (ok)
 	{
-		rr_barrier(commands);
+		/* outside_begin ordered all prior work before the decoder. */
 		rr_transfer(commands, sets[0], xgpu_vulkan_image_view(view->color), xgpu_vulkan_image_view(pt->diffuse_albedo),
-			&dlss.rr.decoded, 0);
+			dlss.rr.decoded.view, render->width, render->height, 0);
 		rr_barrier(commands);
 		frame.color = rr_image(&dlss.rr.decoded);
 		frame.output = rr_image(&dlss.rr.denoised);
@@ -936,18 +947,22 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 	}
 	if (ok)
 	{
-		int32_t whole[4] = { 0, 0, (int32_t)output->width, (int32_t)output->height };
+		VkImageView destination = direct ? xgpu_vulkan_image_view(view->destination) : dlss.rr.encoded.view;
 		rr_barrier(commands);
 		rr_transfer(commands, sets[1], dlss.rr.denoised.view, xgpu_vulkan_image_view(pt->diffuse_albedo),
-			&dlss.rr.encoded, 1);
-		rr_barrier(commands);
-		blit(commands, dlss.rr.encoded.image, whole, xgpu_vulkan_image_handle(view->destination),
-			view->destination_rectangle, VK_FILTER_NEAREST);
+			destination, output->width, output->height, 1);
+		if (!direct)
+		{
+			int32_t whole[4] = { 0, 0, (int32_t)output->width, (int32_t)output->height };
+			rr_barrier(commands);
+			blit(commands, dlss.rr.encoded.image, whole, xgpu_vulkan_image_handle(view->destination),
+				view->destination_rectangle, VK_FILTER_NEAREST);
+		}
 		dlss.rr.last_frame = xgpu_vulkan_frame_number();
 		if (dlss.rr.fresh)
 			host_logf(HOST_LOG_INFO, "vulkan: source-lit PT denoised and upscaled by NVIDIA DLSS Ray Reconstruction "
-				"(%ux%u to %ux%u, runtime %s)", render->width, render->height, output->width, output->height,
-				dlss.rr.version);
+				"(%ux%u to %ux%u, runtime %s)%s", render->width, render->height, output->width, output->height,
+				dlss.rr.version, direct ? ", encoded directly into the destination" : "");
 	}
 	else if (rr_size(view->color, dlss.rr.decoded.width, dlss.rr.decoded.height) && pt->diffuse_albedo)
 	{
@@ -955,7 +970,7 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 		   Halo's ordinary display transfer before SR sees this frame. */
 		rr_barrier(commands);
 		rr_transfer(commands, sets[1], xgpu_vulkan_image_view(view->color), xgpu_vulkan_image_view(pt->diffuse_albedo),
-			&dlss.rr.decoded, 2);
+			dlss.rr.decoded.view, render->width, render->height, 2);
 		rr_barrier(commands);
 		*corrected = &dlss.rr.decoded;
 	}
@@ -993,7 +1008,7 @@ int xgpu_vulkan_dlss_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 			frame->near_plane > 0.0f && frame->far_plane > frame->near_plane &&
 			rr_size(frame->depth, in->width, in->height) && rr_size(frame->motion, in->width, in->height))
 		{
-			if (rr_arm(in->width, in->height, out->width, out->height))
+			if (rr_arm(in->width, in->height, out->width, out->height, rr_output_storage(frame->destination)))
 			{
 				dlss.rr.seen_width = in->width;
 				dlss.rr.seen_height = in->height;

@@ -3,12 +3,15 @@
 #include <assert.h>
 #include "../xgpu_vulkan_dlss.c"
 
-enum frame_case { SUCCESSFUL, NGX_REJECTED, MISSING_MOTION, INVALID_CAMERA, RESIZED };
+enum frame_case {
+	SUCCESSFUL, DIRECT, WRONG_FORMAT, LOST_STORAGE, NGX_REJECTED, MISSING_MOTION, INVALID_CAMERA, RESIZED
+};
 
 struct xgpu_vulkan_image { struct xgpu_vulkan_image_description description; };
 static struct xgpu_vulkan_image scene, destination, motion, depth, normal, diffuse, specular, distance;
 static unsigned transfers[2], transfer_count, evaluations;
 static VkImage blit_source;
+static VkImageView transfer_views[2];
 static enum frame_case current_case;
 
 const struct xgpu_vulkan_image_description *xgpu_vulkan_image_description(const struct xgpu_vulkan_image *image)
@@ -18,7 +21,15 @@ const struct xgpu_vulkan_image_description *xgpu_vulkan_image_description(const 
 
 VkImage xgpu_vulkan_image_handle(const struct xgpu_vulkan_image *image) { return (VkImage)(uintptr_t)image; }
 VkImageView xgpu_vulkan_image_view(const struct xgpu_vulkan_image *image) { return (VkImageView)(uintptr_t)image; }
-VkFormat xgpu_vulkan_image_format(const struct xgpu_vulkan_image *image) { return VK_FORMAT_R16G16B16A16_SFLOAT; }
+VkFormat xgpu_vulkan_image_format(const struct xgpu_vulkan_image *image)
+{
+	return image == &destination && current_case == WRONG_FORMAT ? VK_FORMAT_B8G8R8A8_UNORM :
+		VK_FORMAT_R16G16B16A16_SFLOAT;
+}
+int xgpu_vulkan_image_storage(const struct xgpu_vulkan_image *image)
+{
+	return current_case == DIRECT || current_case == WRONG_FORMAT;
+}
 uint64_t xgpu_vulkan_frame_number(void) { return 63; }
 uint64_t xgpu_vulkan_serial(void) { return 65; }
 
@@ -36,7 +47,11 @@ static void barrier(VkCommandBuffer commands, VkPipelineStageFlags source, VkPip
 	const VkBufferMemoryBarrier *buffers, uint32_t image_count, const VkImageMemoryBarrier *images) {}
 
 static void update(VkDevice device, uint32_t count, const VkWriteDescriptorSet *writes, uint32_t copies,
-	const VkCopyDescriptorSet *copy) {}
+	const VkCopyDescriptorSet *copy)
+{
+	assert(count == 3 && transfer_count < 2 && writes[2].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+	transfer_views[transfer_count] = writes[2].pImageInfo->imageView;
+}
 
 static void bind_pipeline(VkCommandBuffer commands, VkPipelineBindPoint point, VkPipeline pipeline) {}
 static void bind_sets(VkCommandBuffer commands, VkPipelineBindPoint point, VkPipelineLayout layout,
@@ -75,8 +90,10 @@ static void check_frame(enum frame_case which)
 		.normal_roughness = &normal, .diffuse_albedo = &diffuse, .specular_albedo = &specular, .hit_distance = &distance,
 		.rectangle = { 0, 0, 32, 16 }, .camera = { { 1, 2, 3, 1 }, { 0, 0, 1, 0 }, { 1, 0, 0, 0 }, { 0, 1, 0, 0 } }
 	};
+	int succeeds = which == SUCCESSFUL || which == DIRECT || which == WRONG_FORMAT;
 
 	current_case = which;
+	dlss.rr.encoded.image = which == DIRECT || which == LOST_STORAGE ? VK_NULL_HANDLE : (VkImage)(uintptr_t)102;
 	if (which == MISSING_MOTION) frame.motion = NULL;
 	if (which == INVALID_CAMERA) frame.near_plane = 0;
 	if (which == RESIZED) frame.destination_rectangle[2] = 16;
@@ -85,13 +102,15 @@ static void check_frame(enum frame_case which)
 	transfer_count = evaluations = 0;
 	blit_source = VK_NULL_HANDLE;
 
-	assert(rr_upscale(&frame, &corrected) == (which == SUCCESSFUL));
+	assert(rr_upscale(&frame, &corrected) == succeeds);
 	assert(!dlss.rr.pending && dlss.rr.serials[dlss.rr.reserved_pool] == xgpu_vulkan_serial());
-	if (which == SUCCESSFUL)
+	if (succeeds)
 	{
 		/* Decode, evaluate, re-encode and present. */
 		assert(evaluations == 1 && transfer_count == 2 && transfers[0] == 0 && transfers[1] == 1);
-		assert(!corrected && dlss.rr.ready && blit_source == dlss.rr.encoded.image);
+		assert(!corrected && dlss.rr.ready);
+		assert(transfer_views[1] == (which == DIRECT ? xgpu_vulkan_image_view(frame.destination) : dlss.rr.encoded.view));
+		assert(blit_source == (which == DIRECT ? VK_NULL_HANDLE : dlss.rr.encoded.image));
 	}
 	else
 	{
@@ -100,7 +119,7 @@ static void check_frame(enum frame_case which)
 		assert(evaluations == (which == NGX_REJECTED));
 		assert(transfer_count == 1 + evaluations && transfers[transfer_count - 1] == 2);
 		if (evaluations) assert(transfers[0] == 0);
-		assert(corrected == &dlss.rr.decoded && !!dlss.rr.ready == (which == RESIZED));
+		assert(corrected == &dlss.rr.decoded && !!dlss.rr.ready == (which == RESIZED || which == LOST_STORAGE));
 		frame.destination = frame.color;
 		fallback_blit(&frame, corrected);
 		assert(blit_source == dlss.rr.decoded.image);
@@ -114,6 +133,7 @@ int main(void)
 	unsigned i;
 	for (i = 0; i < sizeof(images) / sizeof(images[0]); i++)
 	{
+		images[i]->description.levels = 1;
 		images[i]->description.width = 32;
 		images[i]->description.height = 16;
 	}
@@ -126,9 +146,12 @@ int main(void)
 	dlss.vkCmdDispatch = dispatch;
 	dlss.vkCmdBlitImage = blit_image;
 	dlss.rr.decoded = (struct dlss_output){ .image = (VkImage)(uintptr_t)101, .width = 32, .height = 16 };
-	dlss.rr.encoded = (struct dlss_output){ .image = (VkImage)(uintptr_t)102, .width = 32, .height = 16 };
+	dlss.rr.encoded = (struct dlss_output){ .view = (VkImageView)(uintptr_t)102, .width = 32, .height = 16 };
 	dlss.rr.denoised = (struct dlss_output){ .image = (VkImage)(uintptr_t)103, .width = 32, .height = 16 };
 	check_frame(SUCCESSFUL);
+	check_frame(DIRECT);
+	check_frame(WRONG_FORMAT);
+	check_frame(LOST_STORAGE);
 	check_frame(NGX_REJECTED);
 	check_frame(MISSING_MOTION);
 	check_frame(INVALID_CAMERA);
