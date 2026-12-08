@@ -41,7 +41,7 @@ def host_platform(tmp_path):
     (folder / "xdk_enums.h").write_text("\n".join(pdb[start:end] + d3d8) + "\n")
     return folder
 
-@pytest.mark.parametrize("source", ["passes_test.c", "pt_mean_test.c"])
+@pytest.mark.parametrize("source", ["passes_test.c", "pt_mean_test.c", "lt2_volume_test.c"])
 def test_vulkan_passes(tmp_path, source):
     cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc")
     if not cc or not sys.platform.startswith("linux"):
