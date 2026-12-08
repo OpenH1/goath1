@@ -17,6 +17,7 @@
 #define WF_NEED_RAY_OPS
 #define WF_NEED_LAMPS
 #define WF_NEED_LIGHTS_DIRECT
+#define WF_NO_PRIMARY_VIS
 #include "lt2_pt_wf_common.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;

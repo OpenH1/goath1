@@ -931,7 +931,9 @@ float pt_lamp_target_ris(PtVertex v, vec3 f, vec3 y, uint lamp)
 
 // ---------- suns + changing lights (exact match to lt2_pt.comp lines 164-232)
 #ifdef WF_NEED_LIGHTS_DIRECT
+#ifdef WF_NO_PRIMARY_VIS
 #include "scene_records.glsl"
+#endif
 void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool primary,
     inout vec3 diffuse, inout vec3 specular, inout vec2 weapon_light)
 {
@@ -977,23 +979,20 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
         if (int(l.axis.w + 0.5) == LT2_LIGHT_SUN || (m.unlit != 0u && m.unlit == v.owner) ||
             (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
             continue;
-        if (m.emitter != 0u)
+#ifdef WF_NO_PRIMARY_VIS
+        if (m.emitter != 0u && v.owner != 0u)
         {
-            if (v.instance != 0xffffffffu)
-            {
-                if (m.emitter == v.instance + 1u)
-                    continue;
-            }
-            else if (v.owner != 0u)
-            {
-                uint em_inst = min(m.emitter - 1u, SCENE_INSTANCES_MOST - 1u);
-                uint em_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
-                    em_inst * SCENE_INSTANCE_WORDS + SCENE_INSTANCE_OBJECT;
-                uint em_obj = table.words[em_at];
-                if (em_obj != 0xffffffffu && (em_obj & 0xFFFFu) + 1u == v.owner)
-                    continue;
-            }
+            uint em_inst = min(m.emitter - 1u, SCENE_INSTANCES_MOST - 1u);
+            uint em_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+                em_inst * SCENE_INSTANCE_WORDS + SCENE_INSTANCE_OBJECT;
+            uint em_obj = table.words[em_at];
+            if (em_obj != 0xffffffffu && (em_obj & 0xFFFFu) + 1u == v.owner)
+                continue;
         }
+#else
+        if (m.emitter != 0u && m.emitter == v.instance + 1u)
+            continue;
+#endif
         vec3 q = lt2_light_point(l, m, l.position.xyz, v.p, wf_random_pair(h));
         vec3 e = lt2_light_unshadowed(l, m, q, v.p, v.face, v.n);
         vec3 to = q - origin;
