@@ -293,6 +293,9 @@ enum
 {
 	LT2_BUFFER_FRAME,
 	LT2_BUFFER_OWN_VIS = 1,      /* 2 */
+	/* PT uses visibility's two spare buffer slots for secondary light proposals. */
+	LT2_BUFFER_PT_SECONDARY_READ = LT2_BUFFER_OWN_VIS,
+	LT2_BUFFER_PT_SECONDARY_WRITE = LT2_BUFFER_OWN_VIS + 1,
 	LT2_BUFFER_OWN_STILL = 3,    /* 3: the bake's texels among them */
 	LT2_BUFFER_OWN_LIGHTS = 6,   /* 3 */
 	LT2_BUFFER_OWN_DIRECT = 9,   /* 3 */

@@ -172,6 +172,14 @@ int xgpu_vulkan_lt2_settings_fresh(unsigned *seen)
 	return 1;
 }
 
+enum pt_secondary_mode { PT_SECONDARY_OFF, PT_SECONDARY_GUIDED, PT_SECONDARY_CONTROL, PT_SECONDARY_BUDGET };
+
+struct pt_trace_args
+{
+	uint32_t seed[4];
+	int32_t full_corners[4], read[4];
+};
+
 static struct
 {
 	int enabled, reference, bounces, samples, no_materials, replay_views;
@@ -187,6 +195,9 @@ static struct
 	uint32_t feedback_width, feedback_height;
 	int feedback_scale;
 	struct xgpu_vulkan_image *feedback_samples, *feedback_tiles;
+	enum pt_secondary_mode secondary_mode;
+	int secondary_candidates;
+	struct xgpu_vulkan_buffer *secondary_read, *secondary_write;
 } pt;
 
 static int pt_count(const char *name, int fallback, int low, int high)
@@ -213,11 +224,27 @@ int xgpu_vulkan_pt_on(void)
 		const char *reference = getenv("HALO_PT_REFERENCE");
 		const char *samples = getenv("HALO_PT_SPP");
 		const char *feedback = getenv("HALO_PT_FEEDBACK");
+		const char *secondary = getenv("HALO_PT_SECONDARY");
 
 		pt.enabled = mode && !strcmp(mode, "1");
 		pt.logged_width = 0;
 		pt.reference = reference && !strcmp(reference, "1");
-		pt.feedback_mode = !pt.reference && feedback ? (!strcmp(feedback, "1") ? 2 : !strcmp(feedback, "control")) : 0;
+		pt.secondary_mode = PT_SECONDARY_OFF;
+		if (pt.enabled && !pt.reference && secondary)
+		{
+			if (!strcmp(secondary, "1")) pt.secondary_mode = PT_SECONDARY_GUIDED;
+			else if (!strcmp(secondary, "control")) pt.secondary_mode = PT_SECONDARY_CONTROL;
+			else if (!strcmp(secondary, "budget")) pt.secondary_mode = PT_SECONDARY_BUDGET;
+		}
+		pt.secondary_candidates = pt_count("HALO_PT_SECONDARY_CANDIDATES", 4, 1, 8);
+		if (pt.secondary_mode != PT_SECONDARY_GUIDED && pt.secondary_mode != PT_SECONDARY_CONTROL)
+		{
+			xgpu_vulkan_lt2_buffer_free(pt.secondary_read);
+			xgpu_vulkan_lt2_buffer_free(pt.secondary_write);
+			pt.secondary_read = pt.secondary_write = NULL;
+		}
+		pt.feedback_mode = !pt.reference && !pt.secondary_mode && feedback ?
+			(!strcmp(feedback, "1") ? 2 : !strcmp(feedback, "control")) : 0;
 		pt.feedback_candidates = pt_count("HALO_PT_FEEDBACK_CANDIDATES", 8, 1, 8);
 		pt.feedback_valid = pt.feedback_logged = 0;
 		if (!pt.enabled || !pt.feedback_mode)
@@ -1357,20 +1384,34 @@ int xgpu_vulkan_lt2_dispatch_indirect(struct xgpu_vulkan_lt2_frame *frame, const
 	return lt2_dispatch_any(frame, kernel, NULL, buffer_slot, offset, own, own_bytes, written, written_count);
 }
 
-void xgpu_vulkan_lt2_fill(struct xgpu_vulkan_lt2_frame *frame, int buffer_slot, uint32_t offset, uint32_t size,
-	uint32_t value)
+static int lt2_fill(struct xgpu_vulkan_lt2_frame *frame, int buffer_slot, uint32_t offset, uint32_t size,
+	uint32_t value, const char *timer)
 {
 	struct lt2_internal *internal = frame->internal;
 	struct xgpu_vulkan_buffer *buffer = internal && buffer_slot >= 0 && buffer_slot < LT2_BUFFERS ?
 		internal->buffers[buffer_slot] : NULL;
+	VkBuffer handle;
 	VkCommandBuffer commands;
 
-	if (!buffer || !lt2_make())
-		return;
+	if (!buffer || !lt2_make() || !(handle = xgpu_vulkan_buffer_handle(buffer)))
+		return 0;
 	/* (in the frame's piece, its barrier before the work after it) */
 	commands = lt2_section(frame);
-	lt2.section_kernel = "a buffer's fill";
-	lt2.vkCmdFillBuffer(commands, xgpu_vulkan_buffer_handle(buffer), offset, size ? size : VK_WHOLE_SIZE, value);
+	if (!commands)
+		return 0;
+	lt2.section_kernel = timer ? timer : "a buffer's fill";
+	if (timer)
+		xgpu_vulkan_work_timed(commands, timer, 0);
+	lt2.vkCmdFillBuffer(commands, handle, offset, size ? size : VK_WHOLE_SIZE, value);
+	if (timer)
+		xgpu_vulkan_work_timed(commands, NULL, 1);
+	return 1;
+}
+
+void xgpu_vulkan_lt2_fill(struct xgpu_vulkan_lt2_frame *frame, int buffer_slot, uint32_t offset, uint32_t size,
+	uint32_t value)
+{
+	(void)lt2_fill(frame, buffer_slot, offset, size, value, NULL);
 }
 
 int xgpu_vulkan_lt2_copy(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_buffer *from,
@@ -1416,11 +1457,15 @@ void xgpu_vulkan_lt2_prepare(void)
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_feedback_tiles.comp");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_feedback.comp");
 		}
+		if (pt.secondary_mode)
+			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_secondary.comp");
 		if (!pt.reference && getenv("HALO_PT_RR") && !strcmp(getenv("HALO_PT_RR"), "1"))
 		{
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_rr.comp");
 			if (pt.feedback_mode)
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_rr_feedback.comp");
+			if (pt.secondary_mode)
+				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_rr_secondary.comp");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_guides.comp");
 		}
 	}
@@ -1579,25 +1624,38 @@ static double lt2_seconds(int *game)
 	return xgpu_vulkan_lt2_clock();
 }
 
-/* One sparse visible-light record per 4x4, four proposals per 16x16.
-   The ordered prepass consumes the last frame's records before the current
-   trace overwrites them. Rectangle-local coordinates handle partial tiles. */
-static int pt_build_feedback(struct xgpu_vulkan_lt2_frame *frame, uint32_t seed)
+static int pt_feedback_continues(const struct xgpu_vulkan_lt2_frame *frame, uint64_t number, uint64_t generation)
 {
-	uint32_t width = (uint32_t)(frame->rectangle[2] - frame->rectangle[0]);
-	uint32_t height = (uint32_t)(frame->rectangle[3] - frame->rectangle[1]);
-	uint32_t groups[] = { (width + 15) / 16, (height + 15) / 16, 1 };
-	uint64_t number = xgpu_vulkan_frame_number(), generation = xgpu_vulkan_lt2_bake_lamps_generation();
-	uint32_t params[] = { seed, 0 };
-	int write = LT2_IMAGE_PT_FEEDBACK_TILES;
-
-	params[1] = pt.feedback_valid && generation && generation == pt.feedback_generation && !frame->cut &&
+	return pt.feedback_valid && generation && generation == pt.feedback_generation && !frame->cut &&
 		number == pt.feedback_frame + 1 && pt.feedback_width == frame->full_width &&
 		pt.feedback_height == frame->full_height && pt.feedback_scale == frame->scale &&
 		!memcmp(pt.feedback_corners, frame->pass->corners, sizeof(pt.feedback_corners)) &&
 		!memcmp(pt.feedback_corners, frame->pass->previous_corners, sizeof(pt.feedback_corners)) &&
 		!memcmp(pt.feedback_camera, frame->pass->previous, sizeof(pt.feedback_camera));
-	pt.feedback_valid = 0;
+}
+
+static void pt_feedback_remember(const struct xgpu_vulkan_lt2_frame *frame, uint64_t number, uint64_t generation)
+{
+	pt.feedback_frame = number;
+	pt.feedback_generation = generation;
+	pt.feedback_width = frame->full_width;
+	pt.feedback_height = frame->full_height;
+	pt.feedback_scale = frame->scale;
+	memcpy(pt.feedback_corners, frame->pass->corners, sizeof(pt.feedback_corners));
+	memcpy(pt.feedback_camera, frame->pass->camera, sizeof(pt.feedback_camera));
+}
+
+/* One sparse visible-light record per 4x4, four proposals per 16x16.
+   The ordered prepass consumes the last frame's records before the current
+   trace overwrites them. Rectangle-local coordinates handle partial tiles. */
+static int pt_build_feedback(struct xgpu_vulkan_lt2_frame *frame, uint32_t seed, int history)
+{
+	uint32_t width = (uint32_t)(frame->rectangle[2] - frame->rectangle[0]);
+	uint32_t height = (uint32_t)(frame->rectangle[3] - frame->rectangle[1]);
+	uint32_t groups[] = { (width + 15) / 16, (height + 15) / 16, 1 };
+	uint32_t params[] = { seed, history };
+	int write = LT2_IMAGE_PT_FEEDBACK_TILES;
+
 	pt.feedback_samples = xgpu_vulkan_lt2_image(pt.feedback_samples, XGPU_VULKAN_FORMAT_RGBA32_UINT,
 		(width + 3) / 4, (height + 3) / 4);
 	pt.feedback_tiles = xgpu_vulkan_lt2_image(pt.feedback_tiles, XGPU_VULKAN_FORMAT_RGBA32_UINT, groups[0], groups[1]);
@@ -1606,16 +1664,83 @@ static int pt_build_feedback(struct xgpu_vulkan_lt2_frame *frame, uint32_t seed)
 		return 0;
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_PT_FEEDBACK_SAMPLES, pt.feedback_samples);
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_PT_FEEDBACK_TILES, pt.feedback_tiles);
-	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_feedback_tiles.comp", groups, params, sizeof(params), &write, 1))
+	return xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_feedback_tiles.comp", groups, params, sizeof(params), &write, 1);
+}
+
+/* Each table is 65,536 buckets of four words (lt2_pt_secondary.glsl). The
+   previous dispatch reads the same buffer the fill will clear. lt2_section
+   orders compute and transfer commands on the graphics queue across frames. */
+#define PT_SECONDARY_BYTES (65536u * 4u * sizeof(uint32_t))
+static int pt_secondary_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], int rr, int history,
+	struct pt_trace_args *args)
+{
+	const char *kernel = rr ? "lt2_pt_rr_secondary.comp" : "lt2_pt_secondary.comp";
+	int writes[] = { LT2_IMAGE_FINAL, LT2_WRITES_BUFFER(LT2_BUFFER_PT_SECONDARY_WRITE) };
+	int budget = pt.secondary_mode == PT_SECONDARY_BUDGET;
+
+	if (frame->pass->corners[0] || frame->pass->corners[1] ||
+		frame->pass->corners[2] != (int32_t)frame->full_width || frame->pass->corners[3] != (int32_t)frame->full_height)
 		return 0;
-	pt.feedback_frame = number;
-	pt.feedback_generation = generation;
-	pt.feedback_width = frame->full_width;
-	pt.feedback_height = frame->full_height;
-	pt.feedback_scale = frame->scale;
-	memcpy(pt.feedback_corners, frame->pass->corners, sizeof(pt.feedback_corners));
-	memcpy(pt.feedback_camera, frame->pass->camera, sizeof(pt.feedback_camera));
+	if (!budget)
+	{
+		if (!pt.secondary_read)
+			pt.secondary_read = xgpu_vulkan_lt2_buffer(PT_SECONDARY_BYTES);
+		if (!pt.secondary_write)
+			pt.secondary_write = xgpu_vulkan_lt2_buffer(PT_SECONDARY_BYTES);
+		if (!pt.secondary_read || !pt.secondary_write)
+			return 0;
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_PT_SECONDARY_READ, pt.secondary_read);
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_PT_SECONDARY_WRITE, pt.secondary_write);
+		if (!lt2_fill(frame, LT2_BUFFER_PT_SECONDARY_WRITE, 0, PT_SECONDARY_BYTES, 0, "PT secondary table clear"))
+			return 0;
+	}
+	args->read[2] = pt.secondary_candidates;
+	args->read[3] = budget ? 4 : ((history ? 2 : 0) | (pt.secondary_mode == PT_SECONDARY_GUIDED));
+	if (!xgpu_vulkan_lt2_dispatch(frame, kernel, groups, args, sizeof(*args), writes, budget ? 1 : 2))
+		return 0;
+	if (!budget)
+	{
+		struct xgpu_vulkan_buffer *previous = pt.secondary_read;
+
+		pt.secondary_read = pt.secondary_write;
+		pt.secondary_write = previous;
+	}
+	if (!pt.feedback_logged)
+	{
+		host_logf(HOST_LOG_INFO, "vulkan: PT secondary BSP emitter proposals %s dispatched, %d candidate(s)",
+			budget ? "budget" : pt.secondary_mode == PT_SECONDARY_GUIDED ? "guided" : "control", pt.secondary_candidates);
+		pt.feedback_logged = 1;
+	}
 	return 1;
+}
+
+static int pt_feedback_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], int rr,
+	struct pt_trace_args *args)
+{
+	uint64_t number = xgpu_vulkan_frame_number(), generation = xgpu_vulkan_lt2_bake_lamps_generation();
+	int history = pt_feedback_continues(frame, number, generation);
+
+	pt.feedback_valid = 0;
+	if (pt.secondary_mode)
+		pt.feedback_valid = pt_secondary_trace(frame, groups, rr, history, args);
+	else if (pt_build_feedback(frame, args->seed[0], history))
+	{
+		const char *trace = rr ? "lt2_pt_rr_feedback.comp" : "lt2_pt_feedback.comp";
+		int writes[] = { LT2_IMAGE_FINAL, LT2_IMAGE_PT_FEEDBACK_SAMPLES };
+
+		args->read[2] = pt.feedback_candidates;
+		args->read[3] = pt.feedback_mode == 2;
+		pt.feedback_valid = xgpu_vulkan_lt2_dispatch(frame, trace, groups, args, sizeof(*args), writes, 2);
+		if (pt.feedback_valid && !pt.feedback_logged)
+		{
+			host_logf(HOST_LOG_INFO, "vulkan: PT visible emitter feedback %s dispatched, %d candidate(s) "
+				"on primaries with history", args->read[3] ? "on" : "control", pt.feedback_candidates);
+			pt.feedback_logged = 1;
+		}
+	}
+	if (pt.feedback_valid)
+		pt_feedback_remember(frame, number, generation);
+	return pt.feedback_valid;
 }
 
 /* At the raster size used by NGX, including where lt2 shaded fewer texels.
@@ -1906,11 +2031,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	lt2.light_read.reads[7] = NULL;
 	if (path_traced)
 	{
-		struct
-		{
-			uint32_t seed[4];
-			int32_t full_corners[4], read[4];
-		} args = { 0 };
+		struct pt_trace_args args = { 0 };
 		struct xgpu_vulkan_image *resolved = NULL;
 		int rr = !pt.reference && xgpu_vulkan_dlss_pt_enabled(pass->corners, frame.full_width, frame.full_height);
 
@@ -1925,22 +2046,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		memcpy(args.full_corners, pass->corners, sizeof(args.full_corners));
 		args.read[0] = frame.scale;
 		args.read[1] = 8; /* lt2_light_read.glsl's LT2_READ_PT */
-		if (pt.feedback_mode && pt_build_feedback(&frame, args.seed[0]))
-		{
-			const char *trace = rr ? "lt2_pt_rr_feedback.comp" : "lt2_pt_feedback.comp";
-			int writes[] = { LT2_IMAGE_FINAL, LT2_IMAGE_PT_FEEDBACK_SAMPLES };
-
-			args.read[2] = pt.feedback_candidates;
-			args.read[3] = pt.feedback_mode == 2;
-			pt.feedback_valid = xgpu_vulkan_lt2_dispatch(&frame, trace, groups, &args, sizeof(args), writes, 2);
-			if (pt.feedback_valid && !pt.feedback_logged)
-			{
-				host_logf(HOST_LOG_INFO, "vulkan: PT visible emitter feedback %s dispatched, %d candidate(s) "
-					"on primaries with history", args.read[3] ? "on" : "control", pt.feedback_candidates);
-				pt.feedback_logged = 1;
-			}
-		}
-		if (!pt.feedback_valid)
+		if (!(pt.feedback_mode || pt.secondary_mode) || !pt_feedback_trace(&frame, groups, rr, &args))
 		{
 			if (rr && !xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt_rr.comp", groups, &args, sizeof(args), &written, 1))
 				rr = 0;
