@@ -629,11 +629,14 @@ vec3 lt2_bake_lamps_near_which(
     {
         uint k;
         float listed = 0.0;
+#ifdef LT2_BAKE_PT_LAMPS
+        bool lookup = false;
+#endif
 #ifdef PT_FEEDBACK
         if (use_tile && lt2_bake_random(h) < 0.5)
         {
             k = pt_tile[min(uint(lt2_bake_random(h) * 4.0), 3u)] - 1u;
-            listed = near ? lt2_bake_near_chance(near_at, k) : 0.0;
+            lookup = near;
 #ifdef PT_FEEDBACK_DIAGNOSTICS
             pt_tile_draws += 1.0;
 #endif
@@ -647,10 +650,33 @@ vec3 lt2_bake_lamps_near_which(
             uint bucket = min(uint(lt2_bake_random(h) * float(count)), count - 1u);
             k = lt2_bake_random(h) < lt2_bake_float(alias_at + 2u * bucket) ? bucket :
                 lt2_bake_word(alias_at + 2u * bucket + 1u);
+#ifdef LT2_BAKE_PT_LAMPS
+            lookup = near;
+#else
             listed = near ? lt2_bake_near_chance(near_at, k) : 0.0;
+#endif
         }
         if (k >= count)
             continue;
+#ifndef LT2_BAKE_PT_LAMPS
+        float powered = lt2_bake_float(LT2_BAKE_LAMPS_AT + k * 16u + 15u) / total;
+        float chance = near ? 0.5 * (powered + listed) : powered;
+#endif
+        vec3 y;
+        float density, bound;
+        vec3 f = lt2_bake_lamp(k, p, n, flat_n, vec2(lt2_bake_random(h), lt2_bake_random(h)), y, density, bound);
+        float target = lt2_luminance(f);
+#ifdef LT2_BAKE_PT_LAMPS
+        // The selected sample serves both lobes through one visibility ray. Dividing
+        // by this same target below leaves each lobe's expected RGB unchanged.
+        if (target > 0.0)
+            target = pt_lamp_target(receiver, f, y, k);
+        // Zero-contribution candidates cannot win. A globally or temporally
+        // drawn ID needs its 32-entry local PDF only if it can contribute.
+        if (!(target > 0.0) || !(density > 0.0))
+            continue;
+        if (lookup)
+            listed = lt2_bake_near_chance(near_at, k);
         float powered = lt2_bake_float(LT2_BAKE_LAMPS_AT + k * 16u + 15u) / total;
         float chance = near ? 0.5 * (powered + listed) : powered;
 #ifdef PT_FEEDBACK
@@ -662,17 +688,10 @@ vec3 lt2_bake_lamps_near_which(
             chance = 0.5 * (chance + tile_chance);
         }
 #endif
-        vec3 y;
-        float density, bound;
-        vec3 f = lt2_bake_lamp(k, p, n, flat_n, vec2(lt2_bake_random(h), lt2_bake_random(h)), y, density, bound);
-        float target = lt2_luminance(f), q = chance * density;
-#ifdef LT2_BAKE_PT_LAMPS
-        // The selected sample serves both lobes through one visibility ray. Dividing
-        // by this same target below leaves each lobe's expected RGB unchanged.
-        if (target > 0.0)
-            target = pt_lamp_target(receiver, f, y, k);
+        float q = chance * density;
         float weight = q > 0.0 && target > 0.0 ? target / q : 0.0;
 #else
+        float q = chance * density;
         // (a candidate's estimate of its lamp's light, target / density, never past the most that lamp can give a
         // point (bound): one past it is the sampler's spike, not light (a point beside a lamp drawn by area, its
         // 1 / d^2), which a texel's mean of hundreds keeps for good as a white speck. The light so is a hair low at
