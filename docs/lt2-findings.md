@@ -2222,3 +2222,76 @@ before the fix. Both builds replayed the same 90 camera frames for the pan.
 The hybrid renderer still traced its own glass and reproduced the old hybrid
 frame exactly across all 3840×2160 pixels. At 256 spp the b30 rifle, both cyan
 reflection crops, and the doorway retained their prior mean luminances.
+
+### Sharing primary emitter points on the moving beach and south gate
+
+Experiment `a76959efb` on `rt/primary-emitter-points` built one fresh light reservoir per 2×2
+native pixels. A receiver could draw from its cell, a neighboring cell and two reprojected cells
+from the preceding frame. Each receiver evaluated its own diffuse and glossy response and traced
+its own visibility ray. Secondary lighting used the same four-candidate guided sampler in both runs.
+The 4090 rendered 3840×2160 throughout with the local temporal filter, one bounce, automatic
+1/2/3 paths, fixed exposure and frame generation off.
+
+The same executable ran the scripted b30 combat and hall route with the experiment on and off.
+These numbers cover 960 consecutive rendered frames per scene and setting. Mean FPS is total
+frames divided by elapsed frame time.
+
+| Scene | Sampler | Median frame | p90 frame | Mean FPS |
+| --- | --- | ---: | ---: | ---: |
+| Beach | Preview | 33.30 ms | 43.71 ms | 28.05 |
+| Beach | Shared points | 34.66 ms | 43.67 ms | 27.53 |
+| Hall | Preview | 26.30 ms | 27.77 ms | 38.39 |
+| Hall | Shared points | 26.31 ms | 30.73 ms | 37.27 |
+
+Every measured frame exceeded 8.33 ms. Independent CPU execution of the GLSL on a four-light
+fixture put its estimated RGB integral within 2.19 standard errors of numerical quadrature,
+including receivers with only backfacing donors. The in-game tests measure the estimator's
+variance under a real frame budget.
+
+Across 210 timestamped frames per scene, the main tracing kernel fell from 28.12 to 27.56 ms
+on the beach and from 20.33 to 20.10 ms in the hall. Preparing the reservoirs cost 0.91 and
+0.70 ms respectively.
+
+For the image comparison we captured 48 consecutive rifle frames and 148 consecutive hall frames
+with both samplers. Three poses per crop have separately accumulated 256-spp references for
+the rifle and doorway and 512-spp references for the floor. The near reflection's mean absolute
+display-linear luminance error increased 11.34% and its frame-to-frame error increased 8.18%.
+On the distant strip the errors increased 3.06% and 2.50%. Rifle mean absolute error increased
+0.41%. The playable preview keeps the previous primary sampler.
+
+Selecting the brightest cyan pixels from the distant high-sample reference gave a mean cyan
+intensity of 0.05362 in linear light. The preview reached 0.03684 and the experiment 0.03691.
+The measure uses the lower of green and blue minus red. The full motion comparison is in
+`build/lt2-iterations/014/quality/review/results/`.
+
+### The actual emitter behind the cyan floor reflection
+
+On the 4090, a diagnostic replay labeled each light when the CPU appended it to the sampler.
+At the reflected surface the shader recorded which light its ordinary sampler selected, preserving
+the same light position, visibility test and path weight. In two native 256-spp crops the sum of
+the source classes reproduced the secondary finite-light control. The table reports the fraction
+of that control contributed by each class.
+
+| Source at the reflected hit | Distant floor | Near floor |
+| --- | ---: | ---: |
+| Transparent additive light cards | 93.92% | 98.62% |
+| Of the total, cards using `light dim white` | 92.14% | 95.60% |
+| Full triangles in the ordinary ray-traced BSP | 0.04% | 0.47% |
+| Analytic fixtures | 6.03% | 0.90% |
+
+The source name comes from the retail tag. The renderer measured blue-green emission on these
+cards. Secondary finite lighting supplied 92.9% and 91.8% of the respective raw glossy means.
+The cards also accounted for 98.6% and 96.6% of the measured secondary finite-light variance.
+The measurement describes these two b30 camera positions. The class totals, material totals and
+energy checks are in `build/lt2-iterations/014/follow-up/results/provenance/partition.json`.
+
+Two held-frame omissions checked the visible signal independently. Removing direct finite-light
+specular at the primary surface reduced the brightest tenth of the distant floor by 5.1% and the
+near floor by 3.7%. Removing the primary glossy continuation reduced those pixels by 78.1% and
+46.6%. Those percentages are changes in display-linear luminance after composition.
+
+Halo draws the cards additively. The light table already contains their emitting triangles, while
+the ordinary path intersection skips that geometry. A directional light sampler for the reflected
+surface can use the light table's actual triangle corners and radiance, with a separate visibility
+test against scene geometry. It must retain the transmittance of transparent geometry and account
+for overlapping light cards. Registering the cards as opaque walls would change the level.
