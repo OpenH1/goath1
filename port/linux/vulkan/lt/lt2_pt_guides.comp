@@ -91,12 +91,11 @@ void main()
             roughness = lt2_fetch(LT2_IMAGE_FINAL, q + ivec2(pass.size.x, 0)).a;
             hit = lt2_fetch(LT2_IMAGE_FINAL, q).a * LT2_PT_RR_HIT_SCALE;
         }
-        float override = lt2_material_reflectance(material);
-        vec3 f0 = override >= 0.0 ? vec3(override) : lt2_fetch(LT2_IMAGE_FULL_SPECULAR_ALBEDO, p).rgb;
-        vec3 f90 = override >= 0.0 ? lt2_pt_default_grazing(f0) : lt2_pt_guide_grazing(guide, f0);
+        vec3 f0, f90;
+        lt2_pt_guide_reflectance(material, guide, lt2_fetch(LT2_IMAGE_FULL_SPECULAR_ALBEDO, p).rgb, f0, f90);
         diffuse = vec4(max(albedo.rgb, vec3(0.0)), 1.0);
         nr = vec4(n, clamp(roughness, 0.0, 1.0));
-        specular = rr_specular_albedo(clamp(f0, 0.0, 1.0), f90, nr.w, max(dot(n, -ray), 0.0));
+        specular = rr_specular_albedo(f0, f90, nr.w, max(dot(n, -ray), 0.0));
     }
     imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], p, nr);
     imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], p, diffuse);

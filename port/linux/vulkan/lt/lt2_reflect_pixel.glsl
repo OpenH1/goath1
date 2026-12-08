@@ -298,9 +298,6 @@ float lt2_reflect_shine(Lt2ReflectPixel r, vec3 normal, vec3 n, vec3 v, float al
     return shine;
 }
 
-// (the least reflectance head-on of a conductor: past every clear material's, water 0.02, glass 0.04, diamond 0.17)
-#define LT2_REFLECT_CONDUCTOR 0.2
-
 // the pixel's reflected radiance (what the compose multiplies by the specular albedo); scale its material's
 // reflection scale (lt2_reflect_scale.glsl); shine the narrow suns' highlight, per unit of the specular pass's albedo
 vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)

@@ -282,14 +282,20 @@ uvec4 guide_words(vec3 shaded, bool has_shaded, float roughness, float variance)
 
 // PT's specular image already includes F0. The upsample needs the material and its per-texel mask to avoid
 // carrying a glossy neighbour's radiance onto a coplanar matte surface. The top byte is free in this mode.
-void pt_material_guide(uint index, vec3 f0, vec3 f90)
+void pt_material_guide(uint index, vec3 f0, vec3 grazing_or_mask)
 {
     if (MATERIAL_PT && index != 0u && index < GUIDES_MATERIAL_AUTHORED)
     {
-        // inputs.x already holds the geometric normal duplicated in guides.y. The PT material
-        // pass uses that word for its grazing reflectance, at ten bits per gamma-2 channel.
-        uvec3 q = uvec3(round(sqrt(f90) * 1023.0));
+        // inputs.x holds the geometric normal. PT uses guides.y for a model's F90 or
+        // an environment's reflection coverage, at ten bits per gamma-2 channel.
+        uvec3 q = uvec3(round(sqrt(grazing_or_mask) * 1023.0));
         guides.y = q.r | (q.g << 10u) | (q.b << 20u);
+#ifndef MODEL
+        // Preserve the unmodified endpoint even if a very small F0 rounds to zero in the albedo image.
+        guides.y |= 1u << 30u;
+        if (any(greaterThan(f0, vec3(0.0))))
+            guides.y |= 1u << 31u;
+#endif
         float peak = max(f0.r, max(f0.g, f0.b));
         guides.z = (guides.z & 0x00ff4000u) | GUIDES_MATERIAL_MARK | index | (share_byte(sqrt(peak)) << 24);
     }
@@ -504,7 +510,7 @@ void main()
     diffuse_albedo = vec4(m.diffuse, 1.0);
     specular_albedo = vec4(m.specular, m.mask);
     emission = vec4(m.emission, 1.0);
-    pt_material_guide(index, m.specular, m.grazing);
+    pt_material_guide(index, m.specular, m.environment_mask);
     check = vec4(m.texture_result, m.mask);
     // (the specular pass's albedo, in the fog's place: above)
     {
