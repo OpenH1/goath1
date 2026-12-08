@@ -54,17 +54,17 @@ void main()
 
     vec3 bounce_d = vec3(0.0), bounce_s = vec3(0.0);
     float hit_distance = 0.0;
+    uint stride = own.wf.z;
     for (uint k = 0u; k < ray_count; ++k)
     {
         uint idx = first_ray + k;
-        if (idx >= own.wf.z)
+        if (idx >= stride)
             break;
-        uint base = idx * 4u;
         vec3 rgb = uintBitsToFloat(uvec3(
-            lt2_buffers[WF_BUF_RESULTS].words[base + 0u],
-            lt2_buffers[WF_BUF_RESULTS].words[base + 1u],
-            lt2_buffers[WF_BUF_RESULTS].words[base + 2u]));
-        uint rw = lt2_buffers[WF_BUF_RESULTS].words[base + 3u];
+            lt2_buffers[WF_BUF_RESULTS].words[0u * stride + idx],
+            lt2_buffers[WF_BUF_RESULTS].words[1u * stride + idx],
+            lt2_buffers[WF_BUF_RESULTS].words[2u * stride + idx]));
+        uint rw = lt2_buffers[WF_BUF_RESULTS].words[3u * stride + idx];
         bool is_spec = (rw & 0x80000000u) != 0u;
         uint dist_bits = rw & 0x7FFFFFFFu;
         if (dist_bits != 0u && hit_distance == 0.0)

@@ -345,18 +345,18 @@ vec2 wf_oct_encode(vec3 n)
     return p;
 }
 
-// ---------- WF_BUF_RAYS (8 uints = 32 B per ray, cache-line aligned)
+// ---------- WF_BUF_RAYS (8 uints = 32 B per ray, SoA layout for 100% coalesced 128B warp transactions)
 void wf_ray_write_packed(uint ray_idx, uint ox, uint oy, uint oz, uvec4 r, uint w1)
 {
-    uint at = ray_idx * 8u;
-    lt2_buffers[WF_BUF_RAYS].words[at + 0u] = ox;
-    lt2_buffers[WF_BUF_RAYS].words[at + 1u] = oy;
-    lt2_buffers[WF_BUF_RAYS].words[at + 2u] = oz;
-    lt2_buffers[WF_BUF_RAYS].words[at + 3u] = r.x;
-    lt2_buffers[WF_BUF_RAYS].words[at + 4u] = r.y;
-    lt2_buffers[WF_BUF_RAYS].words[at + 5u] = r.z;
-    lt2_buffers[WF_BUF_RAYS].words[at + 6u] = r.w;
-    lt2_buffers[WF_BUF_RAYS].words[at + 7u] = w1;
+    uint s = own.wf.z;
+    lt2_buffers[WF_BUF_RAYS].words[0u * s + ray_idx] = ox;
+    lt2_buffers[WF_BUF_RAYS].words[1u * s + ray_idx] = oy;
+    lt2_buffers[WF_BUF_RAYS].words[2u * s + ray_idx] = oz;
+    lt2_buffers[WF_BUF_RAYS].words[3u * s + ray_idx] = r.x;
+    lt2_buffers[WF_BUF_RAYS].words[4u * s + ray_idx] = r.y;
+    lt2_buffers[WF_BUF_RAYS].words[5u * s + ray_idx] = r.z;
+    lt2_buffers[WF_BUF_RAYS].words[6u * s + ray_idx] = r.w;
+    lt2_buffers[WF_BUF_RAYS].words[7u * s + ray_idx] = w1;
 }
 
 void wf_ray_write(uint ray_idx, vec3 origin, uint packed_flags, vec3 dir, uint seed_h,
@@ -372,44 +372,44 @@ void wf_ray_write(uint ray_idx, vec3 origin, uint packed_flags, vec3 dir, uint s
 void wf_ray_read(uint ray_idx, out vec3 origin, out uint packed_flags, out vec3 dir, out uint seed_h,
     out vec3 weight, out vec2 cone)
 {
-    uint at = ray_idx * 8u;
+    uint s = own.wf.z;
     origin = uintBitsToFloat(uvec3(
-        lt2_buffers[WF_BUF_RAYS].words[at + 0u],
-        lt2_buffers[WF_BUF_RAYS].words[at + 1u],
-        lt2_buffers[WF_BUF_RAYS].words[at + 2u]));
-    packed_flags = lt2_buffers[WF_BUF_RAYS].words[at + 3u];
-    dir = lt2_unfold(unpackSnorm2x16(lt2_buffers[WF_BUF_RAYS].words[at + 4u]));
-    seed_h = lt2_buffers[WF_BUF_RAYS].words[at + 5u];
-    vec2 w_rg = unpackHalf2x16(lt2_buffers[WF_BUF_RAYS].words[at + 6u]);
-    vec2 w_bc = unpackHalf2x16(lt2_buffers[WF_BUF_RAYS].words[at + 7u]);
+        lt2_buffers[WF_BUF_RAYS].words[0u * s + ray_idx],
+        lt2_buffers[WF_BUF_RAYS].words[1u * s + ray_idx],
+        lt2_buffers[WF_BUF_RAYS].words[2u * s + ray_idx]));
+    packed_flags = lt2_buffers[WF_BUF_RAYS].words[3u * s + ray_idx];
+    dir = lt2_unfold(unpackSnorm2x16(lt2_buffers[WF_BUF_RAYS].words[4u * s + ray_idx]));
+    seed_h = lt2_buffers[WF_BUF_RAYS].words[5u * s + ray_idx];
+    vec2 w_rg = unpackHalf2x16(lt2_buffers[WF_BUF_RAYS].words[6u * s + ray_idx]);
+    vec2 w_bc = unpackHalf2x16(lt2_buffers[WF_BUF_RAYS].words[7u * s + ray_idx]);
     weight = vec3(w_rg, w_bc.x);
     float cx = max(length(pass.camera[0].xyz - origin) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4);
     cone = vec2(cx, w_bc.y);
 }
 
-// ---------- WF_BUF_RESULTS (4 uints = 16 B per ray)
+// ---------- WF_BUF_RESULTS (4 uints = 16 B per ray, SoA layout)
 void wf_result_write(uint ray_idx, vec3 rgb, uint flags_dist)
 {
-    uint at = ray_idx * 4u;
-    lt2_buffers[WF_BUF_RESULTS].words[at + 0u] = floatBitsToUint(rgb.x);
-    lt2_buffers[WF_BUF_RESULTS].words[at + 1u] = floatBitsToUint(rgb.y);
-    lt2_buffers[WF_BUF_RESULTS].words[at + 2u] = floatBitsToUint(rgb.z);
-    lt2_buffers[WF_BUF_RESULTS].words[at + 3u] = flags_dist;
+    uint s = own.wf.z;
+    lt2_buffers[WF_BUF_RESULTS].words[0u * s + ray_idx] = floatBitsToUint(rgb.x);
+    lt2_buffers[WF_BUF_RESULTS].words[1u * s + ray_idx] = floatBitsToUint(rgb.y);
+    lt2_buffers[WF_BUF_RESULTS].words[2u * s + ray_idx] = floatBitsToUint(rgb.z);
+    lt2_buffers[WF_BUF_RESULTS].words[3u * s + ray_idx] = flags_dist;
 }
 
 void wf_result_add(uint ray_idx, vec3 rgb)
 {
     if (any(isnan(rgb)) || any(isinf(rgb)))
         return;
-    uint at = ray_idx * 4u;
+    uint s = own.wf.z;
     vec3 cur = uintBitsToFloat(uvec3(
-        lt2_buffers[WF_BUF_RESULTS].words[at + 0u],
-        lt2_buffers[WF_BUF_RESULTS].words[at + 1u],
-        lt2_buffers[WF_BUF_RESULTS].words[at + 2u]));
+        lt2_buffers[WF_BUF_RESULTS].words[0u * s + ray_idx],
+        lt2_buffers[WF_BUF_RESULTS].words[1u * s + ray_idx],
+        lt2_buffers[WF_BUF_RESULTS].words[2u * s + ray_idx]));
     vec3 sum = cur + rgb;
-    lt2_buffers[WF_BUF_RESULTS].words[at + 0u] = floatBitsToUint(sum.x);
-    lt2_buffers[WF_BUF_RESULTS].words[at + 1u] = floatBitsToUint(sum.y);
-    lt2_buffers[WF_BUF_RESULTS].words[at + 2u] = floatBitsToUint(sum.z);
+    lt2_buffers[WF_BUF_RESULTS].words[0u * s + ray_idx] = floatBitsToUint(sum.x);
+    lt2_buffers[WF_BUF_RESULTS].words[1u * s + ray_idx] = floatBitsToUint(sum.y);
+    lt2_buffers[WF_BUF_RESULTS].words[2u * s + ray_idx] = floatBitsToUint(sum.z);
 }
 
 // ---------- ray footprint & alpha/glass visibility queries

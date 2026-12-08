@@ -2082,8 +2082,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 
 		if (y1 > (uint32_t)frame->rectangle[3])
 			y1 = (uint32_t)frame->rectangle[3];
-		raygen_groups[0] = (rect_w + 15u) / 16u;
-		raygen_groups[1] = (y1 - y0 + 15u) / 16u;
+		raygen_groups[0] = groups[0];
+		raygen_groups[1] = (y1 - y0 + 7u) / 8u;
 		raygen_groups[2] = 1u;
 		combine_groups[0] = (rect_w + 15u) / 16u;
 		combine_groups[1] = (y1 - y0 + 7u) / 8u;

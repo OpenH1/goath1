@@ -3,26 +3,18 @@
 // compacts them into WF_BUF_RAYS, records pixel mapping in WF_BUF_PIXEL_MAP, and zeroes WF_BUF_RESULTS.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
 #include "lt2_common.glsl"
 #include "lt2_material.glsl"
 #include "lt2_pt_wf_common.glsl"
 
-layout(local_size_x = 16, local_size_y = 16) in;
-
-shared uint wg_count;
-shared uint wg_base;
+layout(local_size_x = 8, local_size_y = 8) in;
 
 void main()
 {
-    uint lane = gl_LocalInvocationIndex;
-    if (lane == 0u)
-    {
-        wg_count = 0u;
-        wg_base = 0u;
-    }
-    barrier();
-
     ivec2 pixel = ivec2(int(gl_GlobalInvocationID.x) + pass.rectangle.x,
                         int(gl_GlobalInvocationID.y) + int(own.wf.x));
     bool in_stripe = pixel.x < pass.rectangle.z && pixel.y < int(own.wf.y);
@@ -129,16 +121,17 @@ void main()
         }
     }
 
-    uint local_off = ray_count > 0u ? atomicAdd(wg_count, ray_count) : 0u;
-    barrier();
-    if (lane == 0u && wg_count > 0u)
-        wg_base = atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[3], wg_count);
-    barrier();
+    uint sg_sum = subgroupAdd(ray_count);
+    uint sg_off = subgroupExclusiveAdd(ray_count);
+    uint sg_base = 0u;
+    if (subgroupElect() && sg_sum > 0u)
+        sg_base = atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[3], sg_sum);
+    sg_base = subgroupBroadcastFirst(sg_base);
 
     if (!in_stripe)
         return;
 
-    uint first_ray = wg_base + local_off;
+    uint first_ray = sg_base + sg_off;
     if (first_ray >= own.wf.z)
         ray_count = 0u;
     else if (first_ray + ray_count > own.wf.z)

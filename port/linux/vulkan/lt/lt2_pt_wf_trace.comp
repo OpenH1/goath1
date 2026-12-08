@@ -2,6 +2,8 @@
 // Zero material_environment, zero material_model, zero RIS, zero lights.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
 #include "lt2_common.glsl"
 #include "lt2_material.glsl"
@@ -11,10 +13,7 @@
 #define WF_NEED_RAY_OPS
 #include "lt2_pt_wf_common.glsl"
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
-
-shared uint wg_bsp_count, wg_bsp_base;
-shared uint wg_model_count, wg_model_base;
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 // Minimal helpers needed by lt2_glow_draw.glsl (avoids pulling material.glsl).
 vec4 eval_color(uint word)
@@ -124,17 +123,8 @@ vec3 wf_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone, float nearest_gla
 void main()
 {
     uint lane = gl_LocalInvocationIndex;
-    if (lane == 0u)
-    {
-        wg_bsp_count = 0u;
-        wg_bsp_base = 0u;
-        wg_model_count = 0u;
-        wg_model_base = 0u;
-    }
-    barrier();
-
     uint total_rays = min(lt2_buffers[WF_BUF_COUNTS].words[3], own.wf.z);
-    uint task = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 128u + lane;
+    uint task = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + lane;
     bool active_ray = task < total_rays;
 
     bool push_bsp = false;
@@ -268,18 +258,21 @@ void main()
         }
     }
 
-    uint bsp_off = push_bsp ? atomicAdd(wg_bsp_count, 1u) : 0u;
-    uint model_off = push_model ? atomicAdd(wg_model_count, 1u) : 0u;
-    barrier();
+    uvec4 bsp_ballot = subgroupBallot(push_bsp);
+    uint bsp_sum = subgroupBallotBitCount(bsp_ballot);
+    uint bsp_off = subgroupBallotExclusiveBitCount(bsp_ballot);
+    uint wg_bsp_base = 0u;
+    if (subgroupElect() && bsp_sum > 0u)
+        wg_bsp_base = atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[7], bsp_sum);
+    wg_bsp_base = subgroupBroadcastFirst(wg_bsp_base);
 
-    if (lane == 0u)
-    {
-        if (wg_bsp_count > 0u)
-            wg_bsp_base = atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[7], wg_bsp_count);
-        if (wg_model_count > 0u)
-            wg_model_base = atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[11], wg_model_count);
-    }
-    barrier();
+    uvec4 model_ballot = subgroupBallot(push_model);
+    uint model_sum = subgroupBallotBitCount(model_ballot);
+    uint model_off = subgroupBallotExclusiveBitCount(model_ballot);
+    uint wg_model_base = 0u;
+    if (subgroupElect() && model_sum > 0u)
+        wg_model_base = atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[11], model_sum);
+    wg_model_base = subgroupBroadcastFirst(wg_model_base);
 
     vec3 th = clamp(h_through, vec3(0.0), vec3(65504.0));
     uint th0 = packHalf2x16(th.rg);

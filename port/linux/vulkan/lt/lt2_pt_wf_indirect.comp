@@ -34,7 +34,7 @@ void main()
     if (own.wf.x == 0u)
     {
         uint total_rays = min(lt2_buffers[WF_BUF_COUNTS].words[3], own.wf.z);
-        write_indirect(0u, total_rays, 7u); // 128-wide workgroups for trace.comp
+        write_indirect(0u, total_rays, 6u); // 64-wide workgroups for trace.comp
     }
     else
     {

@@ -103,6 +103,21 @@ void main()
     if (isnan(W_curr) || isinf(W_curr))
         W_curr = 0.0;
 
+    // Unbiased Russian Roulette on tiny static-lamp candidates (e.g. distant indoor lamps
+    // sampled on outdoor beach pixels) to skip useless cross-map shadow rays.
+    if (W_curr > 0.0 && chosen_k != LT2_BAKE_NO_LAMP && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+    {
+        float est = W_curr * chosen_target;
+        if (est < 0.01)
+        {
+            float p_keep = clamp(est * 100.0, 0.02, 1.0);
+            if (wf_random(h) < p_keep)
+                W_curr /= p_keep;
+            else
+                W_curr = 0.0;
+        }
+    }
+
     // Visibility reuse BEFORE temporal merge (RTXDI order): an occluded initial candidate
     // gets W_curr = 0 so it can never assassinate a valid visible 16-frame temporal reservoir.
     bool init_verified_clear = false;
