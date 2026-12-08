@@ -212,7 +212,7 @@ int xgpu_vulkan_pt_on(void)
 		pt.samples = !pt.reference && (!samples || !strcmp(samples, "auto")) ? 0 :
 			pt_count("HALO_PT_SPP", 1, 1, 16);
 		if (pt.enabled && !pt.samples)
-			host_logf(HOST_LOG_INFO, "vulkan: source-lit path tracing enabled, automatic 1/2/4 samples, %d bounce(s), playable",
+			host_logf(HOST_LOG_INFO, "vulkan: source-lit path tracing enabled, automatic 1/2/3 samples, %d bounce(s), playable",
 				pt.bounces);
 		else if (pt.enabled)
 			host_logf(HOST_LOG_INFO, "vulkan: source-lit path tracing enabled, %d sample(s), %d bounce(s), %s",
@@ -1803,8 +1803,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		}
 		if (!pt.announced)
 		{
-			host_logf(HOST_LOG_INFO, "vulkan: source-lit path tracing dispatched at %ux%u (%u spp, %u bounces)",
-				frame.width, frame.height, args.seed[2], args.seed[1]);
+			host_logf(HOST_LOG_INFO, "vulkan: source-lit path tracing dispatched at %ux%u (%u%s spp, %u bounces)",
+				frame.width, frame.height, args.seed[2], pt.samples ? "" : "/2/3", args.seed[1]);
 			pt.announced = 1;
 		}
 		resolved = pt.reference ? xgpu_vulkan_pt_mean(&frame, lt2.final) : xgpu_vulkan_pt_resolve(&frame, lt2.final);
