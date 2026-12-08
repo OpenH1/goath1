@@ -10,11 +10,13 @@
 #include "lt2_lights.glsl"
 #include "lt2_sky_tag.glsl"
 #include "lt2_pt_secondary.glsl"
+#include "lt2_pt_sharc.glsl"
 #include "material.glsl"
 #define WF_NEED_RAY_OPS
 #define WF_NEED_LAMPS
 #define WF_NEED_LIGHTS_DIRECT
 #define WF_USE_PT_SECONDARY
+#define WF_USE_SHARC
 #define WF_NEED_SECONDARY_SHADE
 #include "lt2_pt_wf_common.glsl"
 
@@ -46,13 +48,14 @@ void main()
 
     uint custom = cgf & 0x00FFFFFFu;
     uint geometry = (cgf >> 24u) & 1u;
+    bool specular_path = (cgf & (1u << 25u)) != 0u;
     bool delta = (cgf & (1u << 26u)) != 0u;
 
     vec3 ray_origin, dir, weight;
     vec2 cone;
-    uint packed_flags, ray_seed, primary_owner;
-    wf_ray_read(ray_idx, ray_origin, packed_flags, dir, ray_seed, weight, cone, primary_owner);
-    wf_ray_mask = wf_path_mask(primary_owner);
+    uint packed_flags, ray_seed;
+    wf_ray_read(ray_idx, ray_origin, packed_flags, dir, ray_seed, weight, cone);
+    wf_ray_mask = wf_path_mask_fp((packed_flags & (1u << 31u)) != 0u);
 
     // Static BSP surface reconstruction (identity to_world, no skinning).
     uint mesh = sbt & (HIT_MESHES - 1u);
@@ -121,5 +124,5 @@ void main()
     v.roughness = pt_roughness(material, m.roughness, false);
 
     pt_vote_random = pcg4d(uvec4(ray_idx, own.seed.x, task, 0x564f5445u)).yz;
-    wf_shade_secondary_vertex(v, m.emission, weight * through, ray_idx, h, delta);
+    wf_shade_secondary_vertex(v, m.emission, weight * through, ray_idx, h, delta, specular_path);
 }

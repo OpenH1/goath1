@@ -70,11 +70,10 @@ void main()
         // Quantize to unorm16 so Stage 1A's shadow ray and Stage 1B's shading hit the exact same point.
         vec2 u_uv = unpackUnorm2x16(packUnorm2x16(wf_random_pair(h)));
         vec3 y;
-        float density;
-        vec3 f = pt_wf_lamp_fast(k, v.p, v.n, v.face, u_uv, y, density);
-        float target = wf_luminance(f);
-        if (target > 0.0)
-            target = pt_lamp_target(v, f, y, k);
+        float density, bound;
+        vec3 f = pt_wf_lamp_draw(k, v.p, v.n, v.face, u_uv, true, y, density, bound);
+        float f_lum = wf_luminance(f);
+        float target = f_lum > 0.0 ? pt_lamp_target(v, f, y, k) : 0.0;
         if (!(target > 0.0) || !(density > 0.0))
             continue;
         if (lookup)
@@ -82,7 +81,9 @@ void main()
         float powered = wf_lamp_float(LT2_BAKE_LAMPS_AT + k * 16u + 15u) / total;
         float chance = near ? 0.5 * (powered + listed) : powered;
         float q = chance * density;
-        float w = q > 0.0 ? target / q : 0.0;
+        float brdf_ratio = target / max(f_lum, 1.0e-12);
+        float max_w = (bound * min(brdf_ratio, 8.0)) / max(chance, 1.0e-6);
+        float w = q > 0.0 ? min(target / q, max_w) : 0.0;
         if (!(w > 0.0) || isinf(w))
             continue;
         w_sum += w;
@@ -124,8 +125,8 @@ void main()
                     {
                         vec2 pu = unpackUnorm2x16(prev_res.y);
                         vec3 py;
-                        float pdensity;
-                        vec3 pf = pt_wf_lamp_fast(pk, v.p, v.n, v.face, pu, py, pdensity);
+                        float pdensity, pbound;
+                        vec3 pf = pt_wf_lamp_fast(pk, v.p, v.n, v.face, pu, py, pdensity, pbound);
                         float ptarget = wf_luminance(pf);
                         if (ptarget > 0.0)
                             ptarget = pt_lamp_target(v, pf, py, pk);

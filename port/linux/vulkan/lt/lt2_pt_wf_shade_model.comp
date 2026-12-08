@@ -7,9 +7,11 @@
 #include "lt2_material.glsl"
 #include "lt2_lights.glsl"
 #include "lt2_sky_tag.glsl"
+#include "lt2_pt_sharc.glsl"
 #define WF_NEED_RAY_OPS
 #define WF_NEED_LAMPS
 #define WF_NEED_LIGHTS_DIRECT
+#define WF_USE_SHARC
 #define WF_NEED_SECONDARY_SHADE
 #include "lt2_pt_wf_common.glsl"
 
@@ -73,13 +75,14 @@ void main()
                               lt2_buffers[WF_BUF_HITS_MODEL].words[at + 22u],
                               lt2_buffers[WF_BUF_HITS_MODEL].words[at + 23u])));
 
+    bool specular_path = (cgf & (1u << 25u)) != 0u;
     bool delta = (cgf & (1u << 26u)) != 0u;
 
     vec3 ray_origin, dir, weight;
     vec2 cone;
-    uint packed_flags, ray_seed, primary_owner;
-    wf_ray_read(ray_idx, ray_origin, packed_flags, dir, ray_seed, weight, cone, primary_owner);
-    wf_ray_mask = wf_path_mask(primary_owner);
+    uint packed_flags, ray_seed;
+    wf_ray_read(ray_idx, ray_origin, packed_flags, dir, ray_seed, weight, cone);
+    wf_ray_mask = wf_path_mask_fp((packed_flags & (1u << 31u)) != 0u);
 
     uint material;
     vec2 st, uv[3];
@@ -135,5 +138,5 @@ void main()
     lt2_pt_reflectance(lt2_material_reflectance(material), m.specular, m.grazing, m.environment_mask, v.f0, v.f90);
     v.roughness = pt_roughness(material, m.roughness, false);
 
-    wf_shade_secondary_vertex(v, m.emission, weight * through, ray_idx, h, delta);
+    wf_shade_secondary_vertex(v, m.emission, weight * through, ray_idx, h, delta, specular_path);
 }
