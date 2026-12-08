@@ -853,6 +853,13 @@ static void lt2_bake_still_lights(void)
 	const struct xgpu_vulkan_lt2_light *lights = NULL;
 	int count = xgpu_vulkan_lt2_lights_still(&lights), index;
 
+	/* The CPU snapshot starts with the suns. The shader's lt2_still_row(0)
+	is the first local light; it samples the suns separately. */
+	while (count > 0 && lights->axis[3] == LT2_LIGHT_SUN)
+	{
+		lights++;
+		count--;
+	}
 	for (index = 0; lights && index < count && bake.lamp_count < LT2_BAKE_LAMPS_MOST; index++)
 	{
 		uint32_t at = LT2_BAKE_LAMPS_AT + bake.lamp_count * 16u;
