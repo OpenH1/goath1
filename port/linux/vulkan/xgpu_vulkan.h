@@ -705,6 +705,18 @@ once. A device buffer's (xgpu_vulkan_buffer_create_device) always in the
 stream's order, outside the passes, unused or not: never renamed */
 void xgpu_vulkan_buffer_write(struct xgpu_vulkan_buffer *buffer, uint32_t offset, const void *data, uint32_t size,
 	int unused);
+/* a non-overlapping byte region of a buffer, for xgpu_vulkan_buffer_write_ordered_batch */
+struct xgpu_vulkan_buffer_region
+{
+	uint32_t offset;
+	const void *bytes;
+	uint32_t size;
+};
+/* writes count non-overlapping regions in the stream's order, outside the
+passes (never renames), with one pair of barriers and one vkCmdCopyBuffer per
+staging chunk; 1 on success, 0 on failure */
+int xgpu_vulkan_buffer_write_ordered_batch(struct xgpu_vulkan_buffer *buffer,
+	const struct xgpu_vulkan_buffer_region *regions, uint32_t count);
 
 /* ---------- drawing */
 

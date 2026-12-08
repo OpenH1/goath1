@@ -718,13 +718,13 @@ static void rr_release(void)
 	memset(&dlss.rr.encoded, 0, sizeof(dlss.rr.encoded));
 }
 
-static void rr_barrier(VkCommandBuffer commands)
+static void rr_barrier(VkCommandBuffer commands, VkPipelineStageFlags src_stage, VkAccessFlags src_access,
+	VkPipelineStageFlags dst_stage, VkAccessFlags dst_access)
 {
 	VkMemoryBarrier barrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-	barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
-	barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-	dlss.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-		0, 1, &barrier, 0, NULL, 0, NULL);
+	barrier.srcAccessMask = src_access;
+	barrier.dstAccessMask = dst_access;
+	dlss.vkCmdPipelineBarrier(commands, src_stage, dst_stage, 0, 1, &barrier, 0, NULL, 0, NULL);
 }
 
 /* One pair of sets per submission. Descriptors must remain unchanged until
@@ -930,7 +930,8 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 		/* outside_begin ordered all prior work before the decoder. */
 		rr_transfer(commands, sets[0], xgpu_vulkan_image_view(view->color), xgpu_vulkan_image_view(pt->diffuse_albedo),
 			dlss.rr.decoded.view, render->width, render->height, 0);
-		rr_barrier(commands);
+		rr_barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+			VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 		frame.color = rr_image(&dlss.rr.decoded);
 		frame.output = rr_image(&dlss.rr.denoised);
 		frame.depth = image_of(view->depth, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -948,13 +949,15 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 	if (ok)
 	{
 		VkImageView destination = direct ? xgpu_vulkan_image_view(view->destination) : dlss.rr.encoded.view;
-		rr_barrier(commands);
+		rr_barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 		rr_transfer(commands, sets[1], dlss.rr.denoised.view, xgpu_vulkan_image_view(pt->diffuse_albedo),
 			destination, output->width, output->height, 1);
 		if (!direct)
 		{
 			int32_t whole[4] = { 0, 0, (int32_t)output->width, (int32_t)output->height };
-			rr_barrier(commands);
+			rr_barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
 			blit(commands, dlss.rr.encoded.image, whole, xgpu_vulkan_image_handle(view->destination),
 				view->destination_rectangle, VK_FILTER_NEAREST);
 		}
@@ -968,10 +971,10 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 	{
 		/* The opaque pass already used the reversible HDR shoulder. Restore
 		   Halo's ordinary display transfer before SR sees this frame. */
-		rr_barrier(commands);
+		rr_barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 		rr_transfer(commands, sets[1], xgpu_vulkan_image_view(view->color), xgpu_vulkan_image_view(pt->diffuse_albedo),
 			dlss.rr.decoded.view, render->width, render->height, 2);
-		rr_barrier(commands);
 		*corrected = &dlss.rr.decoded;
 	}
 	dlss.rr.fresh = resized;

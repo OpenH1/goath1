@@ -1041,10 +1041,18 @@ void xgpu_vulkan_lt2_lights_draw(struct xgpu_vulkan_lt2_frame *frame)
 		if (lt2_lights.lists_top)
 			xgpu_vulkan_buffer_write(lt2d.lists, 0, lt2_lights.lists, lt2_lights.lists_top * 4u, 0);
 	}
-	else
+	else if (count > 0)
+	{
+		struct xgpu_vulkan_buffer_region list_regions[LT2_LIST_RUNS_MOST];
+
 		for (index = 0; index < count; index++)
-			xgpu_vulkan_buffer_write(lt2d.lists, runs[index].first * 4u, lt2_lights.lists + runs[index].first,
-				runs[index].count * 4u, 0);
+		{
+			list_regions[index].offset = runs[index].first * 4u;
+			list_regions[index].bytes = lt2_lights.lists + runs[index].first;
+			list_regions[index].size = runs[index].count * 4u;
+		}
+		(void)xgpu_vulkan_buffer_write_ordered_batch(lt2d.lists, list_regions, (uint32_t)count);
+	}
 	count = lt2_lights_regions(&lt2_lights, regions, LT2_REGIONS_MOST);
 	for (index = 0; index < count; index++)
 	{

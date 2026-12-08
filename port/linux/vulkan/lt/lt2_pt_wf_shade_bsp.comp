@@ -1,0 +1,125 @@
+// Wavefront PT Stage 2C-BSP: Secondary hit shading for static BSP triangles.
+// Includes ONLY material_environment (no material_model, no hit_skinned, no instance_colours).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define MATERIAL_PT true
+#define MATERIAL_NO_HITS
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#include "lt2_material.glsl"
+#include "lt2_lights.glsl"
+#include "lt2_sky_tag.glsl"
+#include "lt2_pt_secondary.glsl"
+#include "material.glsl"
+#define WF_NEED_RAY_OPS
+#define WF_NEED_LAMPS
+#define WF_NEED_LIGHTS_DIRECT
+#define WF_USE_PT_SECONDARY
+#define WF_NEED_SECONDARY_SHADE
+#include "lt2_pt_wf_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+    uint total_hits = min(lt2_buffers[WF_BUF_COUNTS].words[7], own.wf.z);
+    uint task = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationIndex;
+    if (task >= total_hits)
+        return;
+
+    uint at = task * 12u;
+    uint ray_idx = lt2_buffers[WF_BUF_HITS_BSP].words[at + 0u];
+    if (ray_idx >= own.wf.z)
+        return;
+    float hit_t = uintBitsToFloat(lt2_buffers[WF_BUF_HITS_BSP].words[at + 1u]);
+    uint primitive = lt2_buffers[WF_BUF_HITS_BSP].words[at + 2u];
+    uint sbt = lt2_buffers[WF_BUF_HITS_BSP].words[at + 3u];
+    uint instance = lt2_buffers[WF_BUF_HITS_BSP].words[at + 4u];
+    uint cgf = lt2_buffers[WF_BUF_HITS_BSP].words[at + 5u];
+    vec2 bary = vec2(
+        uintBitsToFloat(lt2_buffers[WF_BUF_HITS_BSP].words[at + 6u]),
+        uintBitsToFloat(lt2_buffers[WF_BUF_HITS_BSP].words[at + 7u]));
+    vec2 th_rg = unpackHalf2x16(lt2_buffers[WF_BUF_HITS_BSP].words[at + 8u]);
+    vec2 th_b = unpackHalf2x16(lt2_buffers[WF_BUF_HITS_BSP].words[at + 9u]);
+    vec3 through = vec3(th_rg, th_b.x);
+    uint h = lt2_buffers[WF_BUF_HITS_BSP].words[at + 11u];
+
+    uint custom = cgf & 0x00FFFFFFu;
+    uint geometry = (cgf >> 24u) & 1u;
+    bool delta = (cgf & (1u << 26u)) != 0u;
+
+    vec3 ray_origin, dir, weight;
+    vec2 cone;
+    uint packed_flags, ray_seed, primary_owner;
+    wf_ray_read(ray_idx, ray_origin, packed_flags, dir, ray_seed, weight, cone, primary_owner);
+    wf_ray_mask = wf_path_mask(primary_owner);
+
+    // Static BSP surface reconstruction (identity to_world, no skinning).
+    uint mesh = sbt & (HIT_MESHES - 1u);
+    uint record = mesh << 2, attributes = table.words[record + 1u];
+    if (attributes == 0u)
+        return;
+    uint prim = primitive + (geometry == 1u ? table.words[record + 3u] : 0u);
+    uint corners = table.words[record] + prim * 3u;
+    uint material_word = table.words[table.words[record + 2u] + (prim >> 1)];
+    uint material = (material_word >> ((prim & 1u) << 4)) & 0xFFFFu;
+    uint triangles = (attributes - table.words[record]) / 3u;
+    uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
+
+    vec2 uv[3];
+    vec3 position[3], normal[3], tangent[3];
+    float flip = 1.0;
+    for (int corner = 0; corner < 3; corner++)
+    {
+        uint index = table.words[corners + uint(corner)];
+        uint first = attributes + index * 6u;
+        uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
+        normal[corner] = lt2_unfold(unpackSnorm2x16(table.words[first + 2u]));
+        tangent[corner] = lt2_unfold(unpackSnorm2x16(table.words[first + 3u]));
+        if ((table.words[first + 5u] & 1u) != 0u)
+            flip = -1.0;
+        uint where = positions + index * 3u;
+        position[corner] = uintBitsToFloat(uvec3(table.words[where], table.words[where + 1u], table.words[where + 2u]));
+    }
+
+    vec3 bw = vec3(1.0 - bary.x - bary.y, bary);
+    vec2 st = bw.x * uv[0] + bw.y * uv[1] + bw.z * uv[2];
+    vec3 nn = normalize(bw.x * normal[0] + bw.y * normal[1] + bw.z * normal[2]);
+    vec3 tt = bw.x * tangent[0] + bw.y * tangent[1] + bw.z * tangent[2];
+    tt = normalize(tt - nn * dot(nn, tt));
+    mat3 tbn = mat3(tt, cross(nn, tt) * flip, nn);
+
+    vec3 flat_n = cross(position[1] - position[0], position[2] - position[0]);
+    flat_n = dot(flat_n, flat_n) > 0.0 ? normalize(flat_n) : tbn[2];
+    flat_n = dot(flat_n, tbn[2]) < 0.0 ? -flat_n : flat_n;
+    // Sealed structure seen from behind: no light.
+    if (dot(flat_n, dir) > 0.0)
+        return;
+
+    vec3 n = tbn[2] * (dot(tbn[2], flat_n) < 0.0 ? -1.0 : 1.0);
+    float wide = cone.x + cone.y * hit_t;
+    vec2 dx, dy;
+    wf_cone_footprint(dir, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
+    Material m = material_environment(material, st, dx, dy, tbn, dir, pass.owners.y);
+    if (!m.known)
+        return;
+    vec3 bumped = m.normal * (dot(m.normal, flat_n) < 0.0 ? -1.0 : 1.0);
+    if (dot(bumped, bumped) > 0.5)
+        n = normalize(bumped);
+
+    PtVertex v;
+    v.p = bw.x * position[0] + bw.y * position[1] + bw.z * position[2];
+    v.face = flat_n;
+    v.v = -dir;
+    v.n = dot(n, v.v) <= 0.0 ? v.face : n;
+    v.diffuse = max(m.diffuse, vec3(0.0));
+    v.owner = custom;
+    v.instance = instance;
+    v.cone = vec2(wide, 0.0);
+    v.triangle = prim;
+    lt2_pt_reflectance(lt2_material_reflectance(material), m.specular, m.grazing, m.environment_mask, v.f0, v.f90);
+    v.roughness = pt_roughness(material, m.roughness, false);
+
+    pt_vote_random = pcg4d(uvec4(ray_idx, own.seed.x, task, 0x564f5445u)).yz;
+    wf_shade_secondary_vertex(v, m.emission, weight * through, ray_idx, h, delta);
+}

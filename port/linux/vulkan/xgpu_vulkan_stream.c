@@ -5352,7 +5352,8 @@ static void sky_capture(const struct draw_input *input)
 	uint8_t format, depth_format;
 	int face;
 
-	if ((sky.category != SKY_CATEGORY && sky.category != SKY_LIGHT_CATEGORY) || !xgpu_vulkan_lt_mode() || prepass.active ||
+	if ((sky.category != SKY_CATEGORY && sky.category != SKY_LIGHT_CATEGORY) || !xgpu_vulkan_lt_mode() ||
+		xgpu_vulkan_pt_sources_only() || prepass.active ||
 		!stream.pipeline_id || !stream.definition || !color || !color->image || !depth || !depth->image)
 		return;
 	if (stream.samples > 1 || stream.views > 1 || color->multisampled || depth->multisampled)

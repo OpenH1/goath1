@@ -1,0 +1,178 @@
+// Wavefront PT Stage 1A: Primary ReSTIR DI initial + temporal resampling.
+// Runs once per pixel, writing WF_IMG_DI_SURF_CURR and visibility-tested WF_IMG_DI_RES_CURR.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#include "lt2_material.glsl"
+#include "lt2_lights.glsl"
+#include "lt2_pt_reproject.glsl"
+#define WF_NEED_RAY_OPS
+#define WF_NEED_LAMPS
+#include "lt2_pt_wf_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    ivec2 pixel;
+    if (!lt2_pixel(pixel))
+        return;
+
+    PtVertex v;
+    uvec4 words, guide;
+    if (!wf_primary_vertex(pixel, v, words, guide))
+    {
+        imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, uvec4(0u));
+        imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
+        return;
+    }
+
+    uvec4 surf = uvec4(words.x, words.z, words.w, guide.z);
+    imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf);
+
+    uint count = wf_lamp_word(0u);
+    float total = wf_lamp_float(2u);
+    if (count == 0u || !(total > 0.0))
+    {
+        imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
+        return;
+    }
+
+    wf_ray_mask = wf_path_mask(v.owner);
+    uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x4449544du)).x;
+
+    uint alias_at = LT2_BAKE_LAMPS_AT + count * 16u, near_at;
+    bool near = wf_near_list(v.triangle, count, near_at);
+
+    const int WF_DI_CANDIDATES = 4;
+    float w_sum = 0.0, chosen_target = 0.0;
+    uint chosen_k = LT2_BAKE_NO_LAMP;
+    vec2 chosen_u = vec2(0.0);
+    vec3 chosen_y = vec3(0.0);
+
+    for (int m = 0; m < WF_DI_CANDIDATES; ++m)
+    {
+        uint k;
+        float listed = 0.0;
+        bool lookup = false;
+        if (near && wf_random(h) < 0.5)
+            k = wf_near_draw(near_at, wf_random(h), listed);
+        else
+        {
+            uint bucket = min(uint(wf_random(h) * float(count)), count - 1u);
+            k = wf_random(h) < wf_lamp_float(alias_at + 2u * bucket) ? bucket :
+                wf_lamp_word(alias_at + 2u * bucket + 1u);
+            lookup = near;
+        }
+        if (k >= count)
+            continue;
+        // Quantize to unorm16 so Stage 1A's shadow ray and Stage 1B's shading hit the exact same point.
+        vec2 u_uv = unpackUnorm2x16(packUnorm2x16(wf_random_pair(h)));
+        vec3 y;
+        float density;
+        vec3 f = pt_wf_lamp_fast(k, v.p, v.n, v.face, u_uv, y, density);
+        float target = wf_luminance(f);
+        if (target > 0.0)
+            target = pt_lamp_target(v, f, y, k);
+        if (!(target > 0.0) || !(density > 0.0))
+            continue;
+        if (lookup)
+            listed = wf_near_chance(near_at, k);
+        float powered = wf_lamp_float(LT2_BAKE_LAMPS_AT + k * 16u + 15u) / total;
+        float chance = near ? 0.5 * (powered + listed) : powered;
+        float q = chance * density;
+        float w = q > 0.0 ? target / q : 0.0;
+        if (!(w > 0.0) || isinf(w))
+            continue;
+        w_sum += w;
+        if (wf_random(h) * w_sum < w)
+        {
+            chosen_k = k;
+            chosen_u = u_uv;
+            chosen_y = y;
+            chosen_target = target;
+        }
+    }
+
+    uint M_curr = 1u;
+    float W_curr = (chosen_target > 0.0 && w_sum > 0.0) ? (w_sum / (float(WF_DI_CANDIDATES) * chosen_target)) : 0.0;
+    if (isnan(W_curr) || isinf(W_curr))
+        W_curr = 0.0;
+
+    // Temporal reuse against previous frame's visibility-tested reservoir.
+    ivec2 prev;
+    if ((own.seed.w & WF_FLAG_DI_HISTORY) != 0u && pass.size.w == 0 &&
+        previous_pixel(pixel, v.p, v.owner, guide.w, prev))
+    {
+        uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, prev);
+        float depth = uintBitsToFloat(words.z);
+        float expected = lt2_first_person(v.owner) ? depth : length(v.p - pass.previous[0].xyz);
+        if (wf_di_surf_match(surf, prev_surf, expected))
+        {
+            uvec4 prev_res = lt2_fetch_uint(WF_IMG_DI_RES_PREV, prev);
+            uint prev_M = min(prev_res.w & 0xFFFFu, 16u);
+            if (prev_M > 0u)
+            {
+                float comb_sum = W_curr > 0.0 ? chosen_target * W_curr * float(M_curr) : 0.0;
+                uint comb_M = M_curr + prev_M;
+                if (prev_res.x != 0u && prev_res.x <= count)
+                {
+                    uint pk = prev_res.x - 1u;
+                    float pW = uintBitsToFloat(prev_res.z);
+                    if (pW > 0.0 && !isinf(pW) && !isnan(pW))
+                    {
+                        vec2 pu = unpackUnorm2x16(prev_res.y);
+                        vec3 py;
+                        float pdensity;
+                        vec3 pf = pt_wf_lamp_fast(pk, v.p, v.n, v.face, pu, py, pdensity);
+                        float ptarget = wf_luminance(pf);
+                        if (ptarget > 0.0)
+                            ptarget = pt_lamp_target(v, pf, py, pk);
+                        float pw = ptarget * pW * float(prev_M);
+                        if (pw > 0.0 && !isinf(pw))
+                        {
+                            comb_sum += pw;
+                            if (wf_random(h) * comb_sum < pw)
+                            {
+                                chosen_k = pk;
+                                chosen_u = pu;
+                                chosen_y = py;
+                                chosen_target = ptarget;
+                            }
+                        }
+                    }
+                }
+                M_curr = min(comb_M, 16u);
+                W_curr = (chosen_target > 0.0 && comb_sum > 0.0) ? (comb_sum / (chosen_target * float(comb_M))) : 0.0;
+                if (isnan(W_curr) || isinf(W_curr))
+                    W_curr = 0.0;
+            }
+        }
+    }
+
+    // Visibility reuse: test winning sample before storing so occluded lights never bleed spatially.
+    // Keep M_curr intact when zeroing W_curr so visibility rejection remains unbiased.
+    bool had_glass = false;
+    if (W_curr > 0.0 && chosen_k != LT2_BAKE_NO_LAMP)
+    {
+        vec3 origin = v.p + v.face * wf_lift(v.p);
+        vec3 ray = chosen_y - origin;
+        float dist = length(ray);
+        if (dist > 0.0)
+        {
+            vec3 through = wf_visible(origin, ray / dist, dist, v.cone);
+            if (!(wf_luminance(through) > 0.0))
+                W_curr = 0.0;
+            else
+                had_glass = any(greaterThan(abs(through - vec3(1.0)), vec3(0.001)));
+        }
+        else
+            W_curr = 0.0;
+    }
+
+    uint out_id = (W_curr > 0.0 && chosen_k != LT2_BAKE_NO_LAMP) ? (chosen_k + 1u) : 0u;
+    uint out_w = (M_curr & 0xFFFFu) | (had_glass ? 0x80000000u : 0u);
+    imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel,
+        uvec4(out_id, packUnorm2x16(chosen_u), floatBitsToUint(W_curr), out_w));
+}

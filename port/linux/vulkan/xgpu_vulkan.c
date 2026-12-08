@@ -7220,36 +7220,95 @@ has the work after it wait for its copy (lt2's own barriers between its
 dispatches name transfer writes too). Not mapped: nothing to write on the
 CPU's side, "unused" or not */
 #define BUFFER_WRITE_PIECE (16u * 1024 * 1024)
+#define BUFFER_WRITE_BATCH_COPIES 256u
 
-static void buffer_write_ordered(struct xgpu_vulkan_buffer *buffer, uint32_t offset, const void *data, uint32_t size)
+int xgpu_vulkan_buffer_write_ordered_batch(struct xgpu_vulkan_buffer *buffer,
+	const struct xgpu_vulkan_buffer_region *regions, uint32_t count)
 {
-	while (size)
-	{
-		uint32_t piece = size < BUFFER_WRITE_PIECE ? size : BUFFER_WRITE_PIECE;
-		struct xgpu_vulkan_range range;
-		VkBufferCopy copy;
-		VkCommandBuffer commands;
-		void *staging = xgpu_vulkan_upload(piece, 16, &range);
+	uint32_t i, region_done = 0;
 
+	if (!buffer)
+		return 0;
+	if (!count)
+		return 1;
+	if (!regions)
+		return 0;
+	for (i = 0; i < count; i++)
+	{
+		if (!regions[i].size)
+			continue;
+		if (!regions[i].bytes || (uint64_t)regions[i].offset + regions[i].size > buffer->size)
+			return 0;
+	}
+	i = 0;
+	while (i < count)
+	{
+		VkBufferCopy copies[BUFFER_WRITE_BATCH_COPIES];
+		const unsigned char *srcs[BUFFER_WRITE_BATCH_COPIES];
+		struct xgpu_vulkan_range range;
+		VkCommandBuffer commands;
+		void *staging;
+		uint32_t copy_count = 0, chunk_bytes = 0, j = i, done = region_done, k;
+
+		while (j < count && copy_count < BUFFER_WRITE_BATCH_COPIES && chunk_bytes < BUFFER_WRITE_PIECE)
+		{
+			uint32_t remain, room, take;
+
+			if (!regions[j].size)
+			{
+				j++;
+				done = 0;
+				continue;
+			}
+			remain = regions[j].size - done;
+			room = BUFFER_WRITE_PIECE - chunk_bytes;
+			take = remain < room ? remain : room;
+			copies[copy_count].srcOffset = chunk_bytes;
+			copies[copy_count].dstOffset = regions[j].offset + done;
+			copies[copy_count].size = take;
+			srcs[copy_count] = (const unsigned char *)regions[j].bytes + done;
+			chunk_bytes += take;
+			copy_count++;
+			done += take;
+			if (done == regions[j].size)
+			{
+				j++;
+				done = 0;
+			}
+		}
+		if (!copy_count)
+			break;
+		staging = xgpu_vulkan_upload(chunk_bytes, 16, &range);
 		/* (the commands after the upload's room: making room may submit) */
 		if (!staging)
-			return;
-		memcpy(staging, data, piece);
+			return 0;
+		for (k = 0; k < copy_count; k++)
+		{
+			memcpy((unsigned char *)staging + copies[k].srcOffset, srcs[k], (size_t)copies[k].size);
+			copies[k].srcOffset += range.offset;
+		}
 		commands = main_commands();
 		barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
 			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-		memset(&copy, 0, sizeof(copy));
-		copy.srcOffset = range.offset;
-		copy.dstOffset = offset;
-		copy.size = piece;
-		vkCmdCopyBuffer(commands, range.buffer, buffer->buffer, 1, &copy);
+		vkCmdCopyBuffer(commands, range.buffer, buffer->buffer, copy_count, copies);
 		barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 			VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 		buffer->used = vk.serial;
-		data = (const unsigned char *)data + piece;
-		offset += piece;
-		size -= piece;
+		buffer->ordered = vk.serial;
+		i = j;
+		region_done = done;
 	}
+	return 1;
+}
+
+static void buffer_write_ordered(struct xgpu_vulkan_buffer *buffer, uint32_t offset, const void *data, uint32_t size)
+{
+	struct xgpu_vulkan_buffer_region region;
+
+	region.offset = offset;
+	region.bytes = data;
+	region.size = size;
+	(void)xgpu_vulkan_buffer_write_ordered_batch(buffer, &region, 1);
 }
 
 void xgpu_vulkan_buffer_write(struct xgpu_vulkan_buffer *buffer, uint32_t offset, const void *data, uint32_t size,
