@@ -114,7 +114,7 @@ void main()
     vec3 ray = pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y, v = normalize(ray);
     float share = fog_eye_share(fog, eye, own.mode.y);
     vec3 atmospheric = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w), screen_colour = fog_colour(own.screen.w);
-    bool fogged = fog_present(fog), screened = own.screen.z > 0.0;
+    bool fogged = fog_present(fog), screened = fog_screen_present(own.screen);
     vec3 scattered = vec3(0.0), screen_scattered = vec3(0.0), light_before = vec3(1.0), carried = vec3(1.0);
     vec2 before = vec2(0.0);
     float screen_before = 0.0;

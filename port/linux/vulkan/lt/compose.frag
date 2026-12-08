@@ -188,7 +188,7 @@ vec3 fogged_linear(ivec2 pixel, uvec4 words, vec3 linear, vec3 air)
     Fog fog = Fog(texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL, last), 0), texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 1,
         last), 0), texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 2, last), 0));
     vec4 screen_ramp = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 4, last), 0);
-    bool screened = screen_ramp.z > 0.0 && pass.fog_screen_count.x > 0.5;
+    bool screened = fog_screen_present(screen_ramp) && pass.fog_screen_count.x > 0.5;
     if (!fog_present(fog) && !screened)
         return max(seen + air_light, vec3(0.0));
     vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
@@ -251,7 +251,7 @@ vec4 fog_undrawn(ivec2 pixel)
     float far = texelFetch(lt_grid, ivec2(1, last), 0).y;
     vec4 screen_ramp = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 4, last), 0);
     bool clear = pass.fog_screen_count.z > 0.5 && fog_present(fog);
-    bool screened = screen_ramp.z > 0.0 && pass.fog_screen_count.x > 0.5;
+    bool screened = fog_screen_present(screen_ramp) && pass.fog_screen_count.x > 0.5;
     vec4 over = vec4(0.0);
     if (clear)
         over = vec4(pow(fog_colour(fog.planar.z) * fog_light_ratio(far), vec3(1.0 / 2.2)),

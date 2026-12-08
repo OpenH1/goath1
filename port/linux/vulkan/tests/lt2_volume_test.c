@@ -27,7 +27,12 @@ int xgpu_vulkan_lt_fog_now(const float eye[3], float fog[4][4])
 void xgpu_vulkan_lt_fog_screen_now(float ramp[4])
 {
 	memset(ramp, 0, 4 * sizeof(float));
-	ramp[2] = screened;
+	if (screened)
+	{
+		ramp[0] = 1.0f;
+		ramp[1] = 6.0f;
+	}
+	/* This authored screen has zero density at the eye. */
 }
 
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_image(struct xgpu_vulkan_image *image, uint8_t format, uint32_t width,
@@ -93,7 +98,7 @@ int main(void)
 
 	fogged = 0;
 	screened = 1;
-	assert(xgpu_vulkan_lt2_volume_draw(&frame) && last.screen[2] == 1);
+	assert(xgpu_vulkan_lt2_volume_draw(&frame) && last.screen[2] == 0 && last.screen[1] == 6.0f);
 	assert(bound == &images[0] && !xgpu_vulkan_lt2_volume_sun() && pixel_dispatches == 2);
 	fail_grid = 1;
 	assert(!xgpu_vulkan_lt2_volume_draw(&frame) && !bound && !xgpu_vulkan_lt2_volume_sun());
