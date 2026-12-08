@@ -14,6 +14,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define PT_SURFACE_NOW (LT2_IMAGE_OWN_VIS + 3)
 
 #include "lt2_pt_reproject.glsl"
+#include "lt2_pt_light_change.glsl"
 
 
 // The 20-tap filter reads across a two-pixel border around each 8x8 workgroup.
@@ -72,6 +73,10 @@ void main()
         vec3 normal = lt2_unfold(unpackSnorm2x16(guide.x));
         vec3 point = pass.camera[0].xyz + lt2_pixel_ray(p, words.w) * depth;
         bool world = words.w == 0u;
+        // RR supplies a nonnegative hit distance here when its guide pass falls back to this resolve.
+        bool weapon = lt2_first_person(words.w) && pt_change_valid(diffuse.a);
+        vec2 transient = weapon ? pt_change_unpack(diffuse.a) : vec2(0.0);
+        vec2 transient_sum = transient;
         vec3 face = lt2_unfold(unpackSnorm2x16(words.x));
         float plane = dot(face, point - pass.camera[0].xyz);
         vec3 low_d = diffuse.rgb, high_d = diffuse.rgb, low_s = specular.rgb, high_s = specular.rgb;
@@ -119,6 +124,7 @@ void main()
                 low_d = min(low_d, d);
                 high_d = max(high_d, d);
                 sum_d += w * d;
+                if (weapon) transient_sum.x += w * pt_change_unpack(tile_diffuse[ti].a).x;
                 taps += w;
                 float y = dot(d, luma);
                 diffuse_square += w * y * y;
@@ -142,6 +148,7 @@ void main()
             else
                 next_y = max(next_y, y);
             sum_s += w * s.rgb;
+            if (weapon) transient_sum.y += w * pt_change_unpack(tile_diffuse[ti].a).y;
             gloss_taps += w;
             // Reprojection is to the floor or gun, not the reflected light.
             // Use the inner footprint to bound that history at a moving edge.
@@ -161,18 +168,25 @@ void main()
             sum_s -= peak * (peak_weight * max(0.0, 1.0 - cap_y / peak_y));
         }
         specular.rgb = mix(specular.rgb, max(sum_s / gloss_taps, vec3(0.0)), broad);
+        if (weapon)
+        {
+            transient = mix(transient, transient_sum / vec2(taps, gloss_taps), vec2(0.70, broad));
+            diffuse.a = pt_change_pack(transient);
+        }
         ivec2 old;
         if (own.reuse != 0u && previous_pixel(p, point, words.w, guide.w, old))
         {
             uvec4 before = lt2_fetch_uint(PT_SURFACE_BEFORE, old);
-            float expected = length(point - pass.previous[0].xyz);
+            // A first-person receiver and its camera translate together between draws.
+            float expected = weapon ? depth : length(point - pass.previous[0].xyz);
             if ((before.w >> 24u) != 0u && (before.w & 0xffffffu) == identity && before.z == words.w &&
                 abs(uintBitsToFloat(before.y) - expected) < max(0.003, 0.012 * expected) &&
                 dot(normal, lt2_unfold(unpackSnorm2x16(before.x))) > 0.94)
             {
                 uint cap = lt2_first_person(words.w) ? 4u : world ? 24u : 12u;
                 length_frames = min((before.w >> 24u) + 1u, cap);
-                vec3 d = lt2_fetch(PT_LIGHT_BEFORE, old).rgb, s = lt2_fetch(PT_LIGHT_BEFORE, old + gloss).rgb;
+                vec4 previous_d = lt2_fetch(PT_LIGHT_BEFORE, old);
+                vec3 d = previous_d.rgb, s = lt2_fetch(PT_LIGHT_BEFORE, old + gloss).rgb;
                 // Expanding the local range slightly retains low-energy
                 // histories, while bounding a shadow or muzzle flash trail.
                 vec3 pad = 0.15 * (high_d - low_d) + 0.005;
@@ -189,9 +203,21 @@ void main()
                     float change = smoothstep(threshold, 2.0 * threshold, abs(dot(d, luma) - y));
                     diffuse_weight = mix(diffuse_weight, 0.5, change);
                 }
+                float specular_weight = 1.0 / float(min(length_frames, 4u));
+                if (weapon)
+                {
+                    // React to the measured contribution of the changing lamps at this skinned receiver.
+                    // This also releases the previous frame's flash when its illuminating source disappears.
+                    vec2 change = abs(transient - pt_change_unpack(previous_d.a));
+                    vec2 level = vec2(dot(diffuse.rgb + d, luma), dot(specular.rgb + s, luma)) * 0.5;
+                    vec2 relative = change / max(level, vec2(0.0001));
+                    vec2 fresh = smoothstep(vec2(0.015), vec2(0.075), relative);
+                    diffuse_weight = mix(diffuse_weight, 1.0, fresh.x);
+                    specular_weight = mix(specular_weight, 1.0, fresh.y);
+                }
                 diffuse.rgb = mix(clamp(d, low_d - pad, high_d + pad), diffuse.rgb, diffuse_weight);
                 pad = 0.10 * (high_s - low_s) + 0.002;
-                specular.rgb = mix(clamp(s, low_s - pad, high_s + pad), specular.rgb, 1.0 / float(min(length_frames, 4u)));
+                specular.rgb = mix(clamp(s, low_s - pad, high_s + pad), specular.rgb, specular_weight);
             }
         }
     }
