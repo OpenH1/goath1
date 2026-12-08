@@ -242,6 +242,11 @@ int xgpu_vulkan_pt_on(void)
 	return pt.enabled && xgpu_vulkan_lt_mode() != 0;
 }
 
+int xgpu_vulkan_pt_sources_only(void)
+{
+	return xgpu_vulkan_pt_on() && !pt.replay_views;
+}
+
 int xgpu_vulkan_lt2_on(void)
 {
 	static unsigned seen;
@@ -1795,10 +1800,14 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	}
 	xgpu_vulkan_lt2_effects_begin(&frame);
 	xgpu_vulkan_lt2_vis_begin(&frame);
-	xgpu_vulkan_lt2_bake_begin(&frame);
+	/* Static lamp proposals index the current frame's fixture rows. */
 	xgpu_vulkan_lt2_lights_begin(&frame);
+	xgpu_vulkan_lt2_bake_begin(&frame);
 	xgpu_vulkan_lt2_direct_begin(&frame);
-	xgpu_vulkan_lt2_movers_begin(&frame);
+	/* The PT air grid uses sky and live lights. Only hybrid fills the
+	probes, so PT must not read a previous hybrid view's atlas. */
+	if (!path_traced)
+		xgpu_vulkan_lt2_movers_begin(&frame);
 	xgpu_vulkan_lt2_reflect_begin(&frame);
 	/* (the uniforms uploaded once, after every lane's row) */
 	bytes = xgpu_vulkan_upload(sizeof(common), 256, &internal.uniforms);
@@ -1816,6 +1825,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		lt2.whole_frames = 0;
 		xgpu_vulkan_lt2_lights_draw(&frame);
 		xgpu_vulkan_lt2_still_draw(&frame, 0);
+		if (path_traced)
+			(void)xgpu_vulkan_lt2_pt_sources_draw(&frame);
 		return 0;
 	}
 	if (path_traced && !have_materials)
@@ -1859,7 +1870,11 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	xgpu_vulkan_lt2_lights_draw(&frame);
 	xgpu_vulkan_lt2_still_draw(&frame, !path_traced || pt.replay_views);
 	if (path_traced)
+	{
+		if (!xgpu_vulkan_lt2_pt_sources_draw(&frame))
+			return 0;
 		lt2.volume = 0;
+	}
 	else
 	{
 		xgpu_vulkan_lt2_direct_draw(&frame);

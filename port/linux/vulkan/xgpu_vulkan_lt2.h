@@ -70,6 +70,7 @@ Reconstruction's place */
 int xgpu_vulkan_lt2_on(void);
 /* Experimental path tracing, selected by HALO_PT when ray-traced lighting is enabled. */
 int xgpu_vulkan_pt_on(void);
+int xgpu_vulkan_pt_sources_only(void);
 /* HALO_LT2_VIEW (read once): the final light shows one lane's output alone,
 for the checkpoints: LT2_VIEW_* (0 none). Each lane's output must be
 readable in its view */
@@ -442,15 +443,18 @@ the probes') and read the still image (the pixels'):
   dominant direction and share at the pixel (the objects' shadows on it are
   lane G's). */
 void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame);
-/* Maintain the bake and its emitter table. Hybrid lighting and replay
-diagnostics also request the rasterized still-light images. */
+/* Publish the current frame's emitter proposals for PT. False if the GPU
+could not build the proposals for the current lamp table. */
+int xgpu_vulkan_lt2_pt_sources_draw(struct xgpu_vulkan_lt2_frame *frame);
+/* Hybrid irradiance and the still images requested by diagnostics. */
 void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame, int draw_images);
 /* 1 once the bake is whole for the map's structure (its readers read
 nothing before) */
 int xgpu_vulkan_lt2_bake_ready(void);
-/* Generation of the actual emitter table bound for the lighting pass. */
+/* Generation of the active lamp proposals published by pt_sources_draw. */
 uint64_t xgpu_vulkan_lt2_bake_lamps_generation(void);
 /* (debug: the replay's rt_frames "until_baked") 1 once the bake is whole
+(or source-only PT has published its measured emitters)
 and nothing of it is under way: no bake begun again (other lamps, the
 sky), no boxes baked again, no file being read */
 int xgpu_vulkan_lt2_bake_settled(void);
