@@ -730,7 +730,7 @@ static struct
 	struct xgpu_stream_pipeline_define *definitions;
 	struct stream_pipeline *drawing;
 	int making, said;
-	struct xgpu_vulkan_image *layer, *light;
+	struct xgpu_vulkan_image *layer, *cube_ratio;
 	int32_t corners[4];
 	/* (lt2's: the layer known all clear in the submission clean_serial,
 	every texel a draw wrote since taken and cleared by lt2's kernel) */
@@ -4716,12 +4716,6 @@ static struct xgpu_vulkan_image *glass_layer_image(struct xgpu_vulkan_image *ima
 	return image ? image : prepass_image(NULL, XGPU_VULKAN_FORMAT_RGBA32_UINT, width, height);
 }
 
-/* Just before a glass draw (the struct glass above): its layer drawn, its
-mirror rays traced into the light its reflection reads, by lt2
-(xgpu_vulkan_lt2_reflect_glass_ready: drawn since the frame's pre-pass
-began). A map prepared: its layer's variant made with the rest. Where the
-rays cannot be traced, the light cleared: never another draw's rays, never
-a cube map in the rays' place */
 /* the window's colour's storage copy (traced.screen: its format and size),
 made again where it is another; NULL where this device has none */
 static struct xgpu_vulkan_image *traced_screen(const struct xgpu_vulkan_image_description *size)
@@ -4746,6 +4740,32 @@ static struct xgpu_vulkan_image *traced_screen(const struct xgpu_vulkan_image_de
 	return traced.screen && xgpu_vulkan_image_storage(traced.screen) ? traced.screen : NULL;
 }
 
+/* lt_reflection_texel reads alpha 2 as a multiplier on the authored cube.
+Its fetch clamps to the image extent, so one texel serves the whole pane. */
+static struct xgpu_vulkan_image *glass_fallback(uint32_t kind)
+{
+	static const float identity[4] = { 1.0f, 1.0f, 1.0f, 2.0f };
+
+	if (kind != XGPU_RT_REFLECTION_GLASS)
+		return NULL;
+	if (!glass.cube_ratio)
+	{
+		struct xgpu_vulkan_image_description description = { 0 };
+
+		description.type = XGPU_VULKAN_IMAGE_2D;
+		description.format = XGPU_VULKAN_FORMAT_RGBA32F;
+		description.usage = XGPU_VULKAN_USAGE_SAMPLED;
+		description.width = description.height = description.depth_or_layers = description.levels = 1;
+		glass.cube_ratio = xgpu_vulkan_image_create(&description);
+		if (glass.cube_ratio)
+			xgpu_vulkan_image_upload(glass.cube_ratio, 0, 0, 0, 0, 0, 1, 1, 1, identity,
+				sizeof(identity), sizeof(identity));
+	}
+	return glass.cube_ratio;
+}
+
+/* A glass draw reads the reflection traced from its layer. When the current
+view has no such result, its original cube supplies the reflection. */
 static void glass_trace(const struct draw_input *input)
 {
 	struct stream_target *depth;
@@ -4753,6 +4773,7 @@ static void glass_trace(const struct draw_input *input)
 	const struct xgpu_vulkan_image_description *size;
 	static const float zero[4];
 	int32_t whole[1][4], rectangle[4];
+	uint32_t kind;
 	int axis;
 
 	if (!glass_draw())
@@ -4762,29 +4783,31 @@ static void glass_trace(const struct draw_input *input)
 		(void)glass_layer_draw(input);
 		return;
 	}
+	kind = XGPU_RT_REFLECTION_OF(stream.definition->key.pixel.texture_modes);
 	color = target_image(stream.color);
 	depth = target_get(stream.depth);
-	if (!color)
+	if (!color || !depth || !depth->image || depth->multisampled || stream.samples > 1 || stream.views > 1 ||
+		!xgpu_vulkan_lt2_reflect_glass_ready())
+	{
+		xgpu_vulkan_lt_glass_set(glass_fallback(kind));
 		return;
+	}
 	size = xgpu_vulkan_image_description(color);
 	whole[0][0] = whole[0][1] = 0;
 	whole[0][2] = (int32_t)size->width;
 	whole[0][3] = (int32_t)size->height;
-	if (!glass.light || xgpu_vulkan_image_description(glass.light)->width != size->width ||
-		xgpu_vulkan_image_description(glass.light)->height != size->height)
+	if (!glass.layer || xgpu_vulkan_image_description(glass.layer)->width != size->width ||
+		xgpu_vulkan_image_description(glass.layer)->height != size->height)
 	{
-		/* (never one the sets still name) */
-		xgpu_vulkan_lt_glass_set(NULL);
 		glass.layer = glass_layer_image(glass.layer, size->width, size->height);
 		glass.clean = 0;
-		glass.light = prepass_image(glass.light, XGPU_VULKAN_FORMAT_RGBA16F, size->width, size->height);
 	}
-	if (!glass.layer || !glass.light)
+	if (!glass.layer)
 	{
-		xgpu_vulkan_fail("forward glass: its layer's or light's image cannot be made");
+		xgpu_vulkan_lt_glass_set(glass_fallback(kind));
 		return;
 	}
-	xgpu_vulkan_lt_glass_set(glass.light);
+	xgpu_vulkan_lt_glass_set(NULL);
 	/* (the pass's window corners, within the window) */
 	for (axis = 0; axis < 2; axis++)
 	{
@@ -4794,9 +4817,7 @@ static void glass_trace(const struct draw_input *input)
 		rectangle[axis + 2] = glass.corners[axis + 2] < rectangle[axis] ? rectangle[axis] :
 			glass.corners[axis + 2] > extent ? extent : glass.corners[axis + 2];
 	}
-	/* (the glass's own mirror ray is lt2's reflections lane's,
-	xgpu_vulkan_lt2_reflect_glass, lit from lt2's frame; none drawn, the
-	glass's light cleared: no reflection, never a stale one) */
+	/* (the glass's own mirror ray, lit from lt2's current frame) */
 	{
 		struct xgpu_vulkan_image *light = NULL;
 		int keeps_clean = xgpu_vulkan_image_storage(glass.layer);
@@ -4819,8 +4840,7 @@ static void glass_trace(const struct draw_input *input)
 					rectangle[axis + 2] = bound[axis + 2];
 			}
 		}
-		if (xgpu_vulkan_lt2_reflect_glass_ready() && depth && depth->image && !depth->multisampled &&
-			stream.samples <= 1 && stream.views <= 1 && rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1])
+		if (rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1])
 		{
 			xgpu_vulkan_set_target_views(glass.layer, depth->image, 0, 1);
 			/* (cleared whole once a submission: after, lt2's kernel clears each
@@ -4836,7 +4856,6 @@ static void glass_trace(const struct draw_input *input)
 			traced view is classic's own second view) */
 			if (glass_layer_draw(input))
 			{
-				uint32_t kind = XGPU_RT_REFLECTION_OF(stream.definition->key.pixel.texture_modes);
 				struct xgpu_vulkan_image *screen = kind == XGPU_RT_REFLECTION_GLASS && size->samples <= 1 &&
 					size->depth_or_layers <= 1 ? traced_screen(size) : NULL;
 
@@ -4859,15 +4878,7 @@ static void glass_trace(const struct draw_input *input)
 			glass.clean = light && keeps_clean;
 			glass.clean_serial = xgpu_vulkan_serial();
 		}
-		if (light)
-			xgpu_vulkan_lt_glass_set(light);
-		else
-		{
-			xgpu_vulkan_lt_glass_set(glass.light);
-			xgpu_vulkan_set_target_views(glass.light, NULL, 0, 1);
-			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, zero,
-				1.0f, 0);
-		}
+		xgpu_vulkan_lt_glass_set(light ? light : glass_fallback(kind));
 	}
 	targets_bind();
 }
