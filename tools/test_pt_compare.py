@@ -41,7 +41,8 @@ def test_motion_distinguishes_lighting_noise_from_the_recorded_action():
         motion_error(after[0], None, {"outside": (2, 0, 4, 1)})
 
 
-def test_cli_compares_both_playable_builds_against_the_same_deeper_reference(tmp_path, monkeypatch):
+@pytest.mark.parametrize("same_build", [False, True])
+def test_cli_compares_both_playable_paths_against_the_same_deeper_reference(tmp_path, monkeypatch, same_build):
     import json
     import sys
     import pt_compare
@@ -54,9 +55,15 @@ def test_cli_compares_both_playable_builds_against_the_same_deeper_reference(tmp
 
     def replay(binary, recording_path, folder, settings, requests):
         assert recording_path == recording
-        calls.append((binary, settings["HALO_PT"], settings["HALO_PT_BOUNCES"]))
+        sampler = settings.get("HALO_PT_SECONDARY")
+        calls.append((binary, settings["HALO_PT"], settings["HALO_PT_BOUNCES"], sampler))
         folder.mkdir()
-        (folder / "replay.log").write_text("")
+        log = ""
+        if sampler in ("1", "control"):
+            mode = "guided" if sampler == "1" else sampler
+            assert settings["HALO_PT_FEEDBACK"] == "0"
+            log = f"PT secondary BSP emitter proposals {mode} dispatched, {settings['HALO_PT_SECONDARY_CANDIDATES']} candidate(s)"
+        (folder / "replay.log").write_text(log)
         request = requests[-1]
         n = request["n"]
         if request["cmd"] == "rt_frames":
@@ -77,11 +84,17 @@ def test_cli_compares_both_playable_builds_against_the_same_deeper_reference(tmp
 
     out = tmp_path / "result"
     monkeypatch.setattr(pt_compare, "run_mode", replay)
-    monkeypatch.setattr(sys, "argv", ["pt_compare", str(recording), "--replay", str(candidate),
-                        "--previous-replay", str(previous), "--start", "7", "--count", "2", "--plays", "8",
+    compare = ["--compare-secondary", "control", "guided", "--secondary-candidates", "6"] if same_build else ["--previous-replay", str(previous)]
+    monkeypatch.setattr(sys, "argv", ["pt_compare", str(recording), "--replay", str(candidate), *compare,
+                        "--start", "7", "--count", "2", "--plays", "8",
                         "--frame", "7", "--frame", "8", "--reference-bounces", "4", "--out", str(out)])
     pt_compare.main()
-    assert calls == [(previous, "1", "1"), (candidate, "1", "1"), (candidate, "1", "4"), (candidate, "1", "4")]
+    assert calls == [(candidate if same_build else previous, "1", "1", "control" if same_build else None),
+                     (candidate, "1", "1", "1" if same_build else None), (candidate, "1", "4", None), (candidate, "1", "4", None)]
     manifest = json.loads((out / "comparison.json").read_text())
     assert manifest["reference_bounces"] == 4
-    assert manifest["poses"]["8"]["display_linear"]["previous"]["full_frame"]["frame_difference_mae"] == 0
+    if same_build:
+        assert manifest["baseline"]["secondary"] == {"mode": "control", "candidates": 6}
+        assert manifest["candidate"]["secondary"] == {"mode": "guided", "candidates": 6}
+    baseline = "baseline" if same_build else "previous"
+    assert manifest["poses"]["8"]["display_linear"][baseline]["full_frame"]["frame_difference_mae"] == 0

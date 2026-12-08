@@ -62,7 +62,7 @@ def motion_error(current, previous, regions):
     return result
 
 
-def compare_pose(paths, output, samples, baseline_label):
+def compare_pose(paths, output, samples, baseline_label, candidate_label="Playable path tracing"):
     """The full-frame display error and a labeled comparison of the three original PNGs."""
     pictures = []
     for path in paths:
@@ -76,7 +76,7 @@ def compare_pose(paths, output, samples, baseline_label):
     width = min(800, pictures[0].width)
     height = max(1, round(width * pictures[0].height / pictures[0].width))
     sheet = Image.new("RGB", (3 * width, height + 26))
-    labels = [baseline_label, "Playable path tracing", f"Held reference ({samples} spp)"]
+    labels = [baseline_label, candidate_label, f"Held reference ({samples} spp)"]
     for i, (picture, label) in enumerate(zip(pictures, labels)):
         sheet.paste(picture.resize((width, height), Image.Resampling.LANCZOS), (i * width, 26))
         ImageDraw.Draw(sheet).text((i * width + 8, 5), label, fill="white")
@@ -118,6 +118,10 @@ def main():
     parser.add_argument("recording", type=Path)
     parser.add_argument("--replay", type=Path, required=True)
     parser.add_argument("--previous-replay", type=Path, help="compare the previous playable PT build against this build")
+    parser.add_argument("--compare-secondary", nargs=2, choices=("off", "budget", "control", "guided"),
+                        metavar=("BASELINE", "CANDIDATE"), help="compare two secondary BSP samplers in playable PT")
+    parser.add_argument("--secondary-candidates", type=int, choices=range(1, 9),
+                        help="candidate count for both enabled secondary samplers (default 4)")
     parser.add_argument("--region", nargs=5, action="append", default=[],
                         metavar=("NAME", "X0", "Y0", "X1", "Y1"), help="measure an output-pixel rectangle, end exclusive")
     parser.add_argument("--start", type=int, required=True, help="first recorded frame of the moving clip")
@@ -139,6 +143,8 @@ def main():
         parser.error("plays must be a multiple of 8 in [8, 100000] and bounces in [1, 8]")
     if args.pt_render_size and min(args.pt_render_size) < 1:
         parser.error("PT render dimensions must be positive")
+    if args.secondary_candidates and not args.compare_secondary:
+        parser.error("--secondary-candidates requires --compare-secondary")
     recording, replay = args.recording.resolve(strict=True), args.replay.resolve(strict=True)
     reference_bounces = args.reference_bounces or args.bounces
     previous_replay = args.previous_replay.resolve(strict=True) if args.previous_replay else None
@@ -160,16 +166,24 @@ def main():
                 "reference_spp": 16 * args.plays, "playable_spp": args.spp, "poses": {}}
     sequence = list(range(args.start, args.start + args.count))
     moving = {}
-    baseline = "previous" if previous_replay else "lt2"
+    compare_pt = bool(previous_replay or args.compare_secondary)
+    baseline = "lt2"
+    if compare_pt:
+        baseline = "previous" if previous_replay else "baseline"
     if previous_replay:
         metadata["previous_replay_sha256"] = digest(previous_replay)
     metadata["regions"] = regions
-    for name, binary, enabled in [(baseline, previous_replay or replay, "1" if previous_replay else "0"),
+    for name, binary, enabled in [(baseline, previous_replay or replay, "1" if compare_pt else "0"),
                                   ("candidate", replay, "1")]:
         folder = out / name
         request = {"cmd": "rt_frames", "n": args.start, "count": args.count, "warm": -1, "last": 1,
                    "every": 1, "dir": str(folder)}
         settings = {"HALO_PT": enabled, "HALO_PT_SPP": args.spp, "HALO_PT_REFERENCE": "0", "HALO_PT_BOUNCES": str(args.bounces)}
+        if args.compare_secondary:
+            sampler = args.compare_secondary[0 if name == baseline else 1]
+            count = args.secondary_candidates or 4
+            settings.update(HALO_PT_SECONDARY={"off": "0", "guided": "1"}.get(sampler, sampler),
+                            HALO_PT_SECONDARY_CANDIDATES=str(count), HALO_PT_FEEDBACK="0")
         info, frames = run_mode(binary, recording, folder, settings, [{"cmd": "info"}, request])
         if [p["frame"] for p in frames["pictures"]] != sequence:
             raise RuntimeError(f"{name} did not draw every requested frame")
@@ -177,8 +191,20 @@ def main():
             raise RuntimeError(f"{name} missing image")
         moving[name] = {p["frame"]: p["png"] for p in frames["pictures"]}
         metadata[name] = {"width": frames["width"], "height": frames["height"], "build": info.get("build")}
+        if args.compare_secondary:
+            log = (folder / "replay.log").read_text(errors="replace")
+            prefix = "PT secondary BSP emitter proposals "
+            if sampler == "off":
+                if prefix in log:
+                    raise RuntimeError(f"{name} unexpectedly dispatched a secondary sampler")
+            elif f"{prefix}{sampler} dispatched, {count} candidate(s)" not in log:
+                raise RuntimeError(f"{name} did not dispatch {sampler} with {count} candidates. See {folder / 'replay.log'}")
+            metadata[name]["secondary"] = {"mode": sampler, "candidates": 8 if sampler == "off" else count}
         if enabled == "1":
             metadata[name]["pt_dispatch_sizes"] = pt_dimensions(folder, args.pt_render_size if name == "candidate" else None)
+    labels = ["Previous path tracer" if previous_replay else "Shipping lt2", "Playable path tracing"]
+    if args.compare_secondary:
+        labels = [f"{name.capitalize()} PT ({mode})" for name, mode in zip(("baseline", "candidate"), args.compare_secondary)]
     previous_n, prior_residuals = None, [None, None]
     for n in sorted(set(args.frame)):
         folder = out / f"reference-{n}"
@@ -197,7 +223,7 @@ def main():
         metrics["pt_dispatch_sizes"] = pt_dimensions(folder, args.pt_render_size)
         metrics["candidate_vs_reference_display"], residuals = compare_pose(
             (moving[baseline][n], moving["candidate"][n], pictures[-1]["png"]),
-            out / f"frame-{n}.png", args.plays * 16, "Previous path tracer" if previous_replay else "Shipping lt2")
+            out / f"frame-{n}.png", args.plays * 16, *labels)
         metrics["display_linear"] = {
             name: motion_error(residual, prior if previous_n == n - 1 else None, regions)
             for name, residual, prior in zip((baseline, "candidate"), residuals, prior_residuals)

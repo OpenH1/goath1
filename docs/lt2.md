@@ -59,6 +59,8 @@ alongside the tag values.
 | `HALO_PT_SPP` | `auto` or unset assigns one path to ordinary surfaces, three to reflective first-person surfaces, and two to other non-mirror surfaces with perceptual roughness below 0.5 and view-dependent Fresnel reflectance of at least 0.2 in any color channel. A number from 1 through 16 fixes the count for every lit pixel. Held reference mode defaults to one fixed path. |
 | `HALO_PT_FEEDBACK=1` | Samples half of eligible primary static-light candidates from the previous frame's visible contributions. `control` builds and validates the same tables with the same budget and draws all candidates from the usual proposals. Both are experimental and off by default. |
 | `HALO_PT_FEEDBACK_CANDIDATES` | Candidate count from 1 through 8 for primary receivers in tiles with usable history. The default is 8. Secondary hits and empty tiles always draw 8. |
+| `HALO_PT_SECONDARY=1` | Uses visible emitters from the previous frame to guide direct lighting at the first bounce on structure geometry. `budget` draws from the original distributions at the same candidate count. `control` also maintains the two proposal tables. Unset or `0` selects the original eight-candidate tracer. This option takes precedence over primary feedback. |
+| `HALO_PT_SECONDARY_CANDIDATES` | Candidate count from 1 through 8 at an eligible structure hit, including when its history is empty. Defaults to 4. Primary surfaces, object hits and deeper bounces use 8. |
 | `HALO_PT_BOUNCES` | Surface bounces after the primary hit, 1 through 8, default 1. |
 | `HALO_LT2_SCALE` | Lighting divisor, 1 through 4. Source-lit PT defaults to 1 and traces at the full raster input resolution. |
 | `HALO_PT_RR=1` | Requests NVIDIA DLSS Ray Reconstruction for a single view with a floating-point scene buffer (`display.hdr=auto` or `on`). Requires `HALO_TEMPORAL_AA=dlss` and the DLSS add-on. A render scale of 1 uses native input. For a 4K output, `HALO_RENDER_SCALE=0.6666667` uses DLSS Quality from 2560×1440. |
@@ -73,6 +75,16 @@ and near-light probabilities. Changes to the visible emitter table, camera histo
 start a new history. Reference mode always uses its original proposals. To count proposal activity with a
 shader override, compile the feedback trace kernel with `PT_FEEDBACK_DIAGNOSTICS`. The raw diffuse
 RGB channels then contain tile eligibility, the number of actual tile draws and total primary candidates.
+
+Secondary guidance keys a hit by its structure triangle and the outgoing direction in an 8×8
+octahedral map. One path in sixteen can record the emitter it saw, weighted by its visible
+contribution to the material at the hit. Each of the 65,536 buckets can hold three emitter IDs.
+An exact key match lets the next frame draw each occupied slot with probability 1/6. The remaining
+probability goes to the existing power and triangle-local distributions. The sampler accounts for
+repeated IDs in the combined probability. Each hit draws a fresh position on the selected light,
+evaluates its own material and casts its own shadow ray. The two tables occupy 2 MiB in total.
+Camera cuts, missed frames, resolution changes and changes to the emitter list discard history.
+Held references and partial viewports use the original sampler.
 
 `lt2_pt_resolve.comp` reconstructs playable lighting before composition. It reprojects with the raster motion
 vectors (including skinned models), falls back to the previous camera for the BSP, and tests receiver, material,
@@ -118,6 +130,12 @@ specular separately in scene-linear RGB before composition (1,024 samples per pi
 the raw float fields, their tile-level batch error, a three-way image and the playable image's RGB error in display space. A discrepancy that survives increasing the reference's
 sampling budget points to the scene inputs, material conversion or transport model. A discrepancy confined to
 the playable image points to sampling or reconstruction. Use a separate live run for frame-time percentiles.
+
+To compare secondary light sampling in one executable, pass `--compare-secondary off guided --spp auto`.
+Use `--compare-secondary budget guided --secondary-candidates 4` to isolate the effect of guidance at
+the same candidate count. Each pair shares the recorded motion and held references. The manifest records
+both sampler settings and the runner checks that the requested kernels dispatched.
+
 The source-lit PT target on the RTX 4090 is an image close to native 3840×2160 at 120 rendered frames per
 second, with frame generation off. Compare against a native 3840×2160 high-sample reference. Measure native
 4K and DLSS Quality from 2560×1440, tracing at the full input resolution in each (`HALO_LT2_SCALE=1`).
