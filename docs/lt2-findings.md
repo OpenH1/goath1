@@ -1707,6 +1707,15 @@ while the renderer prepared sources. The loading screen released after 0.4 s at 
 the game produced a 4K frame and the designated irradiance-cache directory contained zero files.
 This interval starts after map loading when the game first asks the renderer to hold the screen.
 
+Against the pre-split renderer with the corrected fixtures, three matched b30 PT poses had
+identical displayed RGB. The hybrid pose and explicit bake-coverage image also matched.
+On Keyes, two native 4K poses matched and frame 488 differed by a mean 0.537 on the 0–255
+RGB scale. Repeating the moving frame with matched history gave byte-identical output.
+Holding the pose for 32 further plays also gave identical output across the two builds.
+The original executable's own repeat differed by 0.280 in that held comparison. With RR off,
+the composed 128-spp held reference matched byte-for-byte. The moving 16-spp comparison had
+mean absolute error 0.0205/255 and p99 of 1/255.
+
 ### Cost of lighting a reflected structure surface
 
 Two diagnostic shaders isolated static next-event sampling on a secondary BSP hit. Both used
