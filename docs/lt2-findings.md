@@ -1553,3 +1553,19 @@ at matte secondary hits lowered beach PT kernel time from 11.81 to 11.06 ms at Q
 25.64 ms at native. In the Quality hall it raised the kernel from 15.29 to 15.76 ms. Only 0.22–0.59%
 of static emitter queries there qualified. That makes finite-emitter sampling at primary and glossy
 surfaces a higher priority for this hall.
+
+A guide-only replay at Quality supplied the visible emitter's distance when no sampled primary
+glossy continuation had supplied one. Both raw radiance buffers were byte-identical in the three
+poses. The distant-strip crop already had glossy distances at 75.86% of pixels, and another 21.64%
+received the finite-emitter distance. The crop's mean absolute luma error moved from 11.457 to
+11.468 and its positive-error p99 from 60.68 to 61.12. Near-floor and rifle differences were also
+small. The preview keeps the original distance guide.
+
+A second Quality experiment shared candidate emitter IDs inside each 2×2 group of matching primary
+surfaces. Each receiver sampled its own point on the emitter and traced its own shadow. Over two
+opposite-order runs, the PT kernel rose from 15.29 to 21.05 ms in the hall and 11.82 to 16.26 ms
+on the beach. Mean reference error improved 0.73% on the distant strip, 1.53% on the near strip
+and 0.20% on the rifle. Selecting and scoring the neighboring candidates inside the tracing pass
+cost more than those small image gains. The experiment used only current-frame samples. The
+feedback-guided sampler in NVIDIA's RTXPT prepares its tile distributions before the main trace
+using previous-frame contributions, which remains a separate architectural test.
