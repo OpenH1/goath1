@@ -274,23 +274,32 @@ vec4 lt2_bake_candidate_texel(rayQueryEXT q, vec3 d, vec2 cone, uint at)
     uint record = mesh << 2;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
     uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
-    uint positions = table.words[record + 2u] + ((attributes - table.words[record]) / 3u + 1u) / 2u;
-    mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
+    uvec3 indices = uvec3(table.words[corners], table.words[corners + 1u], table.words[corners + 2u]);
     vec2 uv[3];
-    vec3 position[3];
     for (int corner = 0; corner < 3; corner++)
     {
-        uint index = table.words[corners + uint(corner)], first = attributes + index * 6u, where = positions + index * 3u;
+        uint first = attributes + indices[corner] * 6u;
         uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
-        position[corner] = to_world * vec4(uintBitsToFloat(table.words[where]), uintBitsToFloat(table.words[where + 1u]),
-            uintBitsToFloat(table.words[where + 2u]), 1.0);
     }
     vec2 scale = vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
     vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, false);
     vec2 st = (uv[0] + (uv[1] - uv[0]) * b.x + (uv[2] - uv[0]) * b.y) * scale;
-    vec2 dx, dy;
-    cone_footprint(d, cone.x + cone.y * rayQueryGetIntersectionTEXT(q, false), position[1] - position[0],
-        position[2] - position[0], uv, dx, dy);
+    // A cutout uses zero gradients. Only filtered glass needs its triangle in world space.
+    vec2 dx = vec2(0.0), dy = vec2(0.0);
+    if (any(notEqual(cone, vec2(0.0))))
+    {
+        uint positions = table.words[record + 2u] + ((attributes - table.words[record]) / 3u + 1u) / 2u;
+        mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
+        vec3 position[3];
+        for (int corner = 0; corner < 3; corner++)
+        {
+            uint where = positions + indices[corner] * 3u;
+            position[corner] = to_world * vec4(uintBitsToFloat(table.words[where]), uintBitsToFloat(table.words[where + 1u]),
+                uintBitsToFloat(table.words[where + 2u]), 1.0);
+        }
+        cone_footprint(d, cone.x + cone.y * rayQueryGetIntersectionTEXT(q, false), position[1] - position[0],
+            position[2] - position[0], uv, dx, dy);
+    }
     uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
     return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx * scale, dy * scale);
 }
