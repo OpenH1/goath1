@@ -16,7 +16,7 @@ def program(fault=None):
     decls += "\n" + re.search(r"^#define PT_SECONDARY_BYTES .*", source, re.M)[0]
     code = "\n".join(function(source, name) for name in (
         "pt_count", "xgpu_vulkan_pt_on", "pt_feedback_continues", "pt_feedback_remember",
-        "pt_secondary_trace", "pt_feedback_trace",
+        "pt_native_trace", "pt_secondary_trace", "pt_feedback_trace",
     ))
     if fault:
         code = mutated(code, *fault)

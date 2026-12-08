@@ -3,17 +3,18 @@
 #include <stdint.h>
 #define XGPU_WORLD_RT_TEXTURES 2
 enum { LT2_IMAGE_FINAL = 12, LT2_IMAGE_PT_FEEDBACK_SAMPLES = 16,
-	LT2_BUFFER_PT_SECONDARY_READ = 1, LT2_BUFFER_PT_SECONDARY_WRITE = 2 };
+	LT2_BUFFER_PT_SECONDARY_READ = 1, LT2_BUFFER_PT_SECONDARY_WRITE = 2, LT2_BUFFER_OWN_MOVERS = 12 };
 #define LT2_WRITES_BUFFER(slot) (256 + (slot))
 struct xgpu_vulkan_buffer { int retired; };
 struct xgpu_vulkan_image { int unused; };
 struct view { int32_t corners[4], previous_corners[4]; float camera[4][4], previous[4][4]; };
-struct xgpu_vulkan_lt2_frame { int cut, scale; uint32_t full_width, full_height; struct view *pass; };
+struct xgpu_vulkan_lt2_frame { int cut, scale; uint32_t width, height, full_width, full_height; struct view *pass; };
 #include "decls.inc"
 
 static unsigned settings_generation = 1;
 static uint64_t frame_number = 1, light_generation = 17;
 static int allocations, fail_allocation, fills, fail_fill, dispatches, fail_dispatch, flags;
+static int queue_step, fail_scatter;
 static struct xgpu_vulkan_buffer buffers[16], *read_table, *write_table;
 static uint64_t xgpu_vulkan_frame_number(void) { return frame_number; }
 static uint64_t xgpu_vulkan_lt2_bake_lamps_generation(void) { return light_generation; }
@@ -26,7 +27,7 @@ static int xgpu_vulkan_lt2_settings_fresh(unsigned *seen)
 static int xgpu_vulkan_lt_mode(void) { return 1; }
 static struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_buffer(uint32_t bytes)
 {
-	CHECK(bytes == 1u << 20 && allocations < 16, "unexpected allocation");
+	CHECK((bytes == 1u << 20 || bytes == 16u + 8u * 1920u * 1440u) && allocations < 16, "unexpected allocation");
 	return ++allocations == fail_allocation ? NULL : &buffers[allocations - 1];
 }
 static void xgpu_vulkan_lt2_buffer_free(struct xgpu_vulkan_buffer *b) { if (b) b->retired++; }
@@ -36,13 +37,17 @@ static void xgpu_vulkan_lt2_set_buffer(struct xgpu_vulkan_lt2_frame *f, int slot
 	CHECK(b && !b->retired, "bound retired buffer");
 	if (slot == LT2_BUFFER_PT_SECONDARY_READ) read_table = b;
 	else if (slot == LT2_BUFFER_PT_SECONDARY_WRITE) write_table = b;
-	else CHECK(0, "unexpected binding");
+	else CHECK(slot == LT2_BUFFER_OWN_MOVERS, "unexpected binding");
 }
 static int lt2_fill(struct xgpu_vulkan_lt2_frame *f, int slot, uint32_t offset, uint32_t size,
 	uint32_t value, const char *timer)
 {
+	if (slot == LT2_BUFFER_OWN_MOVERS)
+	{
+		CHECK(offset == 0 && size == 16 && value == 0, "incorrect queue clear"); queue_step = 1; return 1;
+	}
 	CHECK(slot == LT2_BUFFER_PT_SECONDARY_WRITE && offset == 0 && size == PT_SECONDARY_BYTES &&
-		value == 0 && timer != NULL && read_table != write_table, "incorrect cache clear");
+		value == 0 && read_table != write_table, "incorrect cache clear");
 	fills++;
 	return !fail_fill;
 }
@@ -50,12 +55,30 @@ static int xgpu_vulkan_lt2_dispatch(struct xgpu_vulkan_lt2_frame *f, const char 
 	const void *own, size_t bytes, const int *writes, int count)
 {
 	const struct pt_trace_args *args = own;
+	if (!strcmp(kernel, "lt2_pt_native_select.comp"))
+	{
+		CHECK(queue_step == 1 && writes[0] == LT2_WRITES_BUFFER(LT2_BUFFER_OWN_MOVERS), "selection writes");
+		queue_step = 2; return 1;
+	}
+	if (!strcmp(kernel, "lt2_pt_native_scatter.comp"))
+	{
+		CHECK(queue_step == 3 && writes[0] == LT2_IMAGE_FINAL, "scatter out of order");
+		queue_step = 4; return !fail_scatter;
+	}
 	CHECK(bytes == sizeof(*args) && args->read[2] == 4 && !strcmp(kernel, "lt2_pt_rr_secondary.comp"), "wrong trace");
 	CHECK(writes[0] == LT2_IMAGE_FINAL && ((count == 1 && args->read[3] == 4) ||
 		(count == 2 && writes[1] == LT2_WRITES_BUFFER(LT2_BUFFER_PT_SECONDARY_WRITE))), "wrong writes");
 	flags = args->read[3];
 	dispatches++;
 	return !fail_dispatch;
+}
+static int xgpu_vulkan_lt2_dispatch_indirect(struct xgpu_vulkan_lt2_frame *f, const char *kernel,
+	int slot, uint32_t offset, const void *own, size_t bytes, const int *writes, int count)
+{
+	const struct pt_trace_args *args = own;
+	CHECK(queue_step == 2 && slot == LT2_BUFFER_OWN_MOVERS && offset == 0 && count == 2 &&
+		!strcmp(kernel, "lt2_pt_rr_native_trace.comp") && (args->seed[3] >> 2) == 4u, "wrong indirect trace");
+	queue_step = 3; return 1;
 }
 static int pt_build_feedback(struct xgpu_vulkan_lt2_frame *f, uint32_t seed, int history) { return 0; }
 #define host_logf(...) ((void)0)
@@ -74,6 +97,7 @@ int main(void)
 	setenv("HALO_PT_SECONDARY", "1", 1);
 	setenv("HALO_PT_SECONDARY_CANDIDATES", "4", 1);
 	unsetenv("HALO_PT_REFERENCE");
+	unsetenv("HALO_PT_NATIVE_GROUP");
 	CHECK(xgpu_vulkan_pt_on() && pt.secondary_mode == PT_SECONDARY_GUIDED, "guided mode");
 	fail_allocation = 2;
 	CHECK(!TRACE() && !fills && !dispatches && !pt.feedback_valid, "incomplete buffer pair");
@@ -113,7 +137,13 @@ int main(void)
 	setenv("HALO_PT_SECONDARY", "control", 1); settings_generation++; xgpu_vulkan_pt_on();
 	frame_number++; CHECK(TRACE() && flags == 0, "new control history");
 	frame_number++; CHECK(TRACE() && flags == 2, "matched control");
+	f.scale = 1; f.width = f.full_width; f.height = f.full_height;
+	setenv("HALO_PT_NATIVE_GROUP", "8", 1); settings_generation++; xgpu_vulkan_pt_on();
+	frame_number++; CHECK(TRACE() && queue_step == 4 && pt.native_queue && pt.native_width == 4, "native queue skipped");
+	fail_scatter = 1; previous_dispatches = dispatches; previous_fills = fills;
+	frame_number++; CHECK(TRACE() && dispatches == previous_dispatches + 1 && fills == previous_fills + 2,
+		"failed scatter did not clear duplicated votes before full-rate fallback");
 	setenv("HALO_PT_REFERENCE", "1", 1); settings_generation++; xgpu_vulkan_pt_on();
-	CHECK(!pt.secondary_mode && !pt.secondary_read && !pt.secondary_write && !pt.feedback_valid, "reference used cache");
+	CHECK(!pt.secondary_mode && !pt.secondary_read && !pt.secondary_write && !pt.feedback_valid && !pt.native_queue, "reference used cache");
 	return 0;
 }

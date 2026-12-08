@@ -74,7 +74,11 @@ LT2_KERNELS.extend([("lt2_pt_rr_comp_spirv", "lt2_pt.comp", ["PT_RR"]),
                     ("lt2_pt_feedback_comp_spirv", "lt2_pt.comp", ["PT_FEEDBACK"]),
                     ("lt2_pt_rr_feedback_comp_spirv", "lt2_pt.comp", ["PT_RR", "PT_FEEDBACK"]),
                     ("lt2_pt_secondary_comp_spirv", "lt2_pt.comp", ["PT_SECONDARY"]),
-                    ("lt2_pt_rr_secondary_comp_spirv", "lt2_pt.comp", ["PT_RR", "PT_SECONDARY"])])
+                    ("lt2_pt_rr_secondary_comp_spirv", "lt2_pt.comp", ["PT_RR", "PT_SECONDARY"]),
+                    ("lt2_pt_native_select_comp_spirv", "lt2_pt.comp", ["PT_NATIVE_SELECT"]),
+                    ("lt2_pt_native_scatter_comp_spirv", "lt2_pt.comp", ["PT_NATIVE_SCATTER"]),
+                    ("lt2_pt_native_trace_comp_spirv", "lt2_pt.comp", ["PT_SECONDARY", "PT_NATIVE_TRACE"]),
+                    ("lt2_pt_rr_native_trace_comp_spirv", "lt2_pt.comp", ["PT_SECONDARY", "PT_RR", "PT_NATIVE_TRACE"])])
 # (and each one's RADV form, <name>_radv: lt2_common.glsl's LT2_RAY_WALK with its proceed ahead of its initialize
 # (LT_RQ_PROCEED_FIRST), as RADV's lowering of ray queries reads a freed initialize otherwise (Mesa 26.3.1's
 # radv_nir_lower_ray_queries.c, lower_rq_proceed); xgpu_vulkan_lt.c takes them on RADV alone, and a reload's names are
@@ -96,7 +100,13 @@ def kernel_name(source: str, defines=()) -> str:
         stem += "_rr"
     if "PT_FEEDBACK" in defines:
         stem += "_feedback"
-    if "PT_SECONDARY" in defines:
+    if "PT_NATIVE_SELECT" in defines:
+        stem += "_native_select"
+    if "PT_NATIVE_SCATTER" in defines:
+        stem += "_native_scatter"
+    if "PT_NATIVE_TRACE" in defines:
+        stem += "_native_trace"
+    elif "PT_SECONDARY" in defines:
         stem += "_secondary"
     return stem + dot + suffix
 

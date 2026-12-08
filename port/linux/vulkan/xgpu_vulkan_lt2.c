@@ -196,7 +196,9 @@ static struct
 	int feedback_scale;
 	struct xgpu_vulkan_image *feedback_samples, *feedback_tiles;
 	enum pt_secondary_mode secondary_mode;
-	int secondary_candidates;
+	int secondary_candidates, native_width;
+	uint32_t native_pixels;
+	struct xgpu_vulkan_buffer *native_queue;
 	struct xgpu_vulkan_buffer *secondary_read, *secondary_write;
 } pt;
 
@@ -235,6 +237,15 @@ int xgpu_vulkan_pt_on(void)
 			if (!strcmp(secondary, "1")) pt.secondary_mode = PT_SECONDARY_GUIDED;
 			else if (!strcmp(secondary, "control")) pt.secondary_mode = PT_SECONDARY_CONTROL;
 			else if (!strcmp(secondary, "budget")) pt.secondary_mode = PT_SECONDARY_BUDGET;
+		}
+		pt.native_width = pt_count("HALO_PT_NATIVE_GROUP", 0, 0, 16);
+		pt.native_width = pt.native_width == 4 ? 2 : pt.native_width == 8 ? 4 : pt.native_width == 16 ? 8 : 0;
+		if (!pt.enabled || pt.reference || !pt.native_width || !pt.secondary_mode)
+		{
+			pt.native_width = 0;
+			xgpu_vulkan_lt2_buffer_free(pt.native_queue);
+			pt.native_queue = NULL;
+			pt.native_pixels = 0;
 		}
 		pt.secondary_candidates = pt_count("HALO_PT_SECONDARY_CANDIDATES", 4, 1, 8);
 		if (pt.secondary_mode != PT_SECONDARY_GUIDED && pt.secondary_mode != PT_SECONDARY_CONTROL)
@@ -1459,6 +1470,12 @@ void xgpu_vulkan_lt2_prepare(void)
 		}
 		if (pt.secondary_mode)
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_secondary.comp");
+		if (pt.native_width)
+		{
+			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_native_select.comp");
+			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_native_trace.comp");
+			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_native_scatter.comp");
+		}
 		if (!pt.reference && getenv("HALO_PT_RR") && !strcmp(getenv("HALO_PT_RR"), "1"))
 		{
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_rr.comp");
@@ -1466,6 +1483,8 @@ void xgpu_vulkan_lt2_prepare(void)
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_rr_feedback.comp");
 			if (pt.secondary_mode)
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_rr_secondary.comp");
+			if (pt.native_width)
+				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_rr_native_trace.comp");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_guides.comp");
 		}
 	}
@@ -1667,6 +1686,35 @@ static int pt_build_feedback(struct xgpu_vulkan_lt2_frame *frame, uint32_t seed,
 	return xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_feedback_tiles.comp", groups, params, sizeof(params), &write, 1);
 }
 
+/* Each native receiver records a current-frame source pixel. Fresh sources occupy a dense
+   work list after the mapping. A 256-wide indirect dispatch fits Vulkan's per-axis limits. */
+static int pt_native_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], int rr,
+	struct pt_trace_args *args, const int writes[], int write_count)
+{
+	uint64_t area = (uint64_t)frame->width * frame->height;
+	const int slot = LT2_BUFFER_OWN_MOVERS;
+	int list = LT2_WRITES_BUFFER(slot), final = LT2_IMAGE_FINAL;
+	const char *trace = rr ? "lt2_pt_rr_native_trace.comp" : "lt2_pt_native_trace.comp";
+
+	if (frame->scale != 1 || !area || area > (UINT32_MAX - 16u) / 8u)
+		return 0;
+	if (pt.native_pixels < area)
+	{
+		struct xgpu_vulkan_buffer *queue = xgpu_vulkan_lt2_buffer(16u + (uint32_t)area * 8u);
+		if (!queue)
+			return 0;
+		xgpu_vulkan_lt2_buffer_free(pt.native_queue);
+		pt.native_queue = queue;
+		pt.native_pixels = (uint32_t)area;
+	}
+	xgpu_vulkan_lt2_set_buffer(frame, slot, pt.native_queue);
+	args->seed[3] |= (uint32_t)pt.native_width << 2;
+	return lt2_fill(frame, slot, 0, 16, 0, "PT ray queue clear") &&
+		xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_native_select.comp", groups, args, sizeof(*args), &list, 1) &&
+		xgpu_vulkan_lt2_dispatch_indirect(frame, trace, slot, 0, args, sizeof(*args), writes, write_count) &&
+		xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_native_scatter.comp", groups, args, sizeof(*args), &final, 1);
+}
+
 /* Each table is 65,536 buckets of four words (lt2_pt_secondary.glsl). The
    previous dispatch reads the same buffer the fill will clear. lt2_section
    orders compute and transfer commands on the graphics queue across frames. */
@@ -1696,8 +1744,13 @@ static int pt_secondary_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	}
 	args->read[2] = pt.secondary_candidates;
 	args->read[3] = budget ? 4 : ((history ? 2 : 0) | (pt.secondary_mode == PT_SECONDARY_GUIDED));
-	if (!xgpu_vulkan_lt2_dispatch(frame, kernel, groups, args, sizeof(*args), writes, budget ? 1 : 2))
-		return 0;
+	if (!pt.native_width || pt.samples || !pt_native_trace(frame, groups, rr, args, writes, budget ? 1 : 2))
+	{
+		if (pt.native_width && !budget && !lt2_fill(frame, LT2_BUFFER_PT_SECONDARY_WRITE, 0, PT_SECONDARY_BYTES, 0, NULL))
+			return 0;
+		if (!xgpu_vulkan_lt2_dispatch(frame, kernel, groups, args, sizeof(*args), writes, budget ? 1 : 2))
+			return 0;
+	}
 	if (!budget)
 	{
 		struct xgpu_vulkan_buffer *previous = pt.secondary_read;
