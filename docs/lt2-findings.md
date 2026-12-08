@@ -1529,3 +1529,27 @@ contain grain. At the more distant moving floor, the 99th percentile of positive
 49.96 with Quality SR to 66.98 with Quality RR, even as the mean error fell. Average brightness alone
 misses that behavior. Native RR retains finer sand texture and floor edges than Quality RR in the
 full-resolution crops.
+
+The preview at `31dfd00a2` skips the hybrid renderer's still-light, direction and anchor images during
+ordinary PT play. Their emitter preparation still runs. The replay requests the images when measuring
+the bake-coverage mask. Three RGBA16F images cover 199 MB at native 4K. Earlier GPU timestamp blocks
+put that pass at 1.13–1.99 ms at native and 0.52–0.83 ms at Quality. A fresh live run on the same route
+gave the following whole-frame results. Each scene again had 960 rendered frames, all above 8.33 ms.
+Differences between the two live runs also include run-to-run timing variation.
+The three 4K beach and gate pose readbacks and the requested mask were byte-identical before and
+after the pass was removed from play. A separate Keyes run verified full 3840×2160 PT and RR at
+the default lighting scale.
+
+| Input | Beach p50 / p90 / p99 | Hall p50 / p90 / p99 |
+| --- | ---: | ---: |
+| 2560×1440 (Quality) | 21.37 / 25.88 / 29.98 ms | 20.60 / 21.77 / 25.21 ms |
+| 3840×2160 (native) | 42.49 / 52.38 / 63.72 ms | 47.04 / 49.94 / 57.17 ms |
+
+Two shader experiments on the same recordings stayed out of the preview. Skipping a second traversal
+when the first encountered no attenuating transparent material produced identical raw diffuse, raw
+specular and displayed pixels in three b30 and three d20 poses. It saved about 0.4 ms in two timed
+intervals, but the late door turn took longer. Reusing the local emitter distribution more heavily
+at matte secondary hits lowered beach PT kernel time from 11.81 to 11.06 ms at Quality and 27.57 to
+25.64 ms at native. In the Quality hall it raised the kernel from 15.29 to 15.76 ms. Only 0.22–0.59%
+of static emitter queries there qualified. That makes finite-emitter sampling at primary and glossy
+surfaces a higher priority for this hall.

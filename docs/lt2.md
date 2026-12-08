@@ -111,6 +111,24 @@ candidate and reference dispatches. For live timing, advance the game by 1/120 s
 Offscreen runs measure throughput. A 120 Hz display is
 needed to check presentation pacing.
 
+### Reference implementations for the 4090
+
+NVIDIA's RTXPT v1.9 sample uses contribution feedback from the previous frame to choose lights for
+the next frame. It combines global power and feedback with a local sampler per screen tile, reprojected
+using surface depth and motion. Halo already evaluates eight light candidates per shading point, chooses
+one and tests its visibility. A comparison of feedback-guided selection can keep Halo's emitters, GGX
+response, live shadow rays and full-resolution image while changing how those candidates are chosen.
+The moving south-gate strip and the beach rifle exercise two different distributions of glossy light.
+See the [RTXPT lighting pipeline](https://github.com/NVIDIA-RTX/RTXPT/blob/main/Docs/Design.md)
+and the [RTXDI direct-light resampling guide](https://github.com/NVIDIA-RTX/RTXDI/blob/main/Doc/Integration.md).
+
+RTXPT also updates a world-space radiance cache from sparse paths. Nearby surfaces can reuse that
+estimate for indirect illumination. For Halo, compare cache updates around a moving actor, a muzzle
+flash and a door opening against the held reference. Brightness missing from the held reference
+also warrants inspecting the map's authored sources. Quake II RTX documents how its renderer
+identifies emissive surfaces and supplies materials for a game originally presented with lightmaps.
+See the [SHaRC integration guide](https://github.com/NVIDIA-RTX/RTXGI/blob/main/Docs/SharcGuide.md)
+and [Quake II RTX materials](https://github.com/NVIDIA/Q2RTX/blob/master/readme.md).
 
 ## The frame
 
