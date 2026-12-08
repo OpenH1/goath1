@@ -577,6 +577,22 @@ float lt2_bake_near_chance(uint at, uint k)
 // a lamp drawn from a triangle's list by u in [0, 1), and its chance there
 uint lt2_bake_near_draw(uint at, float u, out float chance)
 {
+#ifdef LT2_BAKE_PT_LAMPS
+    // lt2_bake_near_list admits only complete CDFs. Find the first of the 32
+    // cumulative weights strictly above the draw, skipping zero-width intervals.
+    uint scaled = min(uint(u * 65535.0), 65534u);
+    uint slot = 0u;
+    for (uint half_step = LT2_BAKE_NEAR / 2u; half_step > 0u; half_step >>= 1u)
+    {
+        uint upper = lt2_bake_word(at + slot + half_step - 1u) >> 16;
+        if (upper <= scaled)
+            slot += half_step;
+    }
+    uint word = lt2_bake_word(at + slot);
+    uint lower = slot > 0u ? lt2_bake_word(at + slot - 1u) >> 16 : 0u;
+    chance = float((word >> 16) - lower) * (1.0 / 65535.0);
+    return word & 0xFFFFu;
+#else
     uint below = 0u, scaled = min(uint(u * 65535.0), 65534u);
     for (uint m = 0u; m < LT2_BAKE_NEAR; m++)
     {
@@ -590,6 +606,7 @@ uint lt2_bake_near_draw(uint at, float u, out float chance)
     }
     chance = 0.0;
     return LT2_BAKE_NEAR_NONE;
+#endif
 }
 
 // the still lamps' direct light at p (RIS: LT2_BAKE_CANDIDATES drawn half by their power, half from the near lamps of
