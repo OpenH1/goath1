@@ -3762,19 +3762,14 @@ uint32_t xgpu_vulkan_lt2_bake_hold(int screen)
 		bake.holding = 0;
 		return 0u;
 	}
-	if (bake.sources_only && lt2_sources_ready())
-	{
-		bake.holding = bake.hold_scene_waits = 0;
-		return 0u;
-	}
 	if (bake.hold_dropped == bake.made)
 		return 0u;
 	/* (settled: whole, its file unpacked, the still set compared with its
 	own, and its lights and set steady a while: nothing more to bake) */
 	/* (and its file written: a game that quits then, debug.lt2_bake_maps's,
 	keeps it) */
-	if (!bake.sources_only && xgpu_vulkan_lt2_bake_settled() && !bake.differ && bake.steady >= LT2_BAKE_STEADY_SECONDS &&
-		!bake.save_pending && lt2_bake_writer_free())
+	if (xgpu_vulkan_lt2_bake_settled() && (bake.sources_only || (!bake.differ &&
+		bake.steady >= LT2_BAKE_STEADY_SECONDS && !bake.save_pending && lt2_bake_writer_free())))
 	{
 		int light = lt2_bake_hold_light(now);
 
@@ -3831,7 +3826,7 @@ uint32_t xgpu_vulkan_lt2_bake_hold(int screen)
 		bake.hold_dropped = bake.made;
 		bake.holding = 0;
 		bake.hold_scene_waits = 0;
-		return bake.sources_only || lt2_bake_hold_light(now) ? 0u : lt2_bake_hold_letting(now);
+		return lt2_bake_hold_light(now) ? 0u : lt2_bake_hold_letting(now);
 	}
 	/* (the seconds left at the pace so far, once it is known) */
 	left = done > 0.02 && done < 1.0 ? elapsed * (1.0 - done) / done : 0.0;
