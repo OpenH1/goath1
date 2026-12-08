@@ -1517,6 +1517,7 @@ void xgpu_vulkan_lt2_prepare(void)
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di.comp");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_shade.comp");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_raygen.comp");
+			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_indirect.comp");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_trace.comp");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_bsp.comp");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_model.comp");
@@ -2074,29 +2075,43 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	for (y0 = (uint32_t)frame->rectangle[1]; y0 < (uint32_t)frame->rectangle[3]; y0 += stripe_h)
 	{
 		uint32_t y1 = y0 + stripe_h;
-		uint32_t stripe_groups[3];
+		uint32_t raygen_groups[3], combine_groups[3], ind_groups[3] = { 1u, 1u, 1u };
+		int writes_ind[1] = { LT2_WRITES_BUFFER(slot_counts) };
+		struct pt_wf_args wf_ind;
 		int bsp_wc = 1;
 
 		if (y1 > (uint32_t)frame->rectangle[3])
 			y1 = (uint32_t)frame->rectangle[3];
-		stripe_groups[0] = groups[0];
-		stripe_groups[1] = (y1 - y0 + 7u) / 8u;
-		stripe_groups[2] = 1u;
+		raygen_groups[0] = (rect_w + 15u) / 16u;
+		raygen_groups[1] = (y1 - y0 + 15u) / 16u;
+		raygen_groups[2] = 1u;
+		combine_groups[0] = (rect_w + 15u) / 16u;
+		combine_groups[1] = (y1 - y0 + 7u) / 8u;
+		combine_groups[2] = 1u;
 		wf.wf[0] = y0;
 		wf.wf[1] = y1;
 		wf.wf[2] = max_rays;
 		wf.wf[3] = max_models;
+		wf_ind = wf;
 		if (use_sharc)
 			writes_shade_bsp[bsp_wc++] = LT2_WRITES_BUFFER(slot_sharc);
 		if (use_secondary && !sec_budget)
 			writes_shade_bsp[bsp_wc++] = LT2_WRITES_BUFFER(LT2_BUFFER_PT_SECONDARY_WRITE);
 		if (!lt2_fill(frame, slot_counts, 0, 64, 0, NULL))
 			return 0;
-		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_raygen.comp", stripe_groups, &wf, sizeof(wf),
+		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_raygen.comp", raygen_groups, &wf, sizeof(wf),
 			writes_raygen, 3))
+			return 0;
+		wf_ind.wf[0] = 0u;
+		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_indirect.comp", ind_groups, &wf_ind, sizeof(wf_ind),
+			writes_ind, 1))
 			return 0;
 		if (!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_trace.comp", slot_counts, 0, &wf, sizeof(wf),
 			writes_trace, 4))
+			return 0;
+		wf_ind.wf[0] = 1u;
+		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_indirect.comp", ind_groups, &wf_ind, sizeof(wf_ind),
+			writes_ind, 1))
 			return 0;
 		if (!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_shade_bsp.comp", slot_counts, 16, &wf, sizeof(wf),
 			writes_shade_bsp, bsp_wc))
@@ -2104,7 +2119,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		if (!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_shade_model.comp", slot_counts, 32, &wf, sizeof(wf),
 			writes_shade_model, use_sharc ? 2 : 1))
 			return 0;
-		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_combine.comp", stripe_groups, &wf, sizeof(wf),
+		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_combine.comp", combine_groups, &wf, sizeof(wf),
 			writes_combine, fuse_rr_guides ? 5 : 1))
 			return 0;
 	}

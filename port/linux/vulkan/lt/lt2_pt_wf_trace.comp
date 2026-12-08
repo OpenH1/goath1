@@ -11,7 +11,7 @@
 #define WF_NEED_RAY_OPS
 #include "lt2_pt_wf_common.glsl"
 
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 shared uint wg_bsp_count, wg_bsp_base;
 shared uint wg_model_count, wg_model_base;
@@ -134,7 +134,7 @@ void main()
     barrier();
 
     uint total_rays = min(lt2_buffers[WF_BUF_COUNTS].words[3], own.wf.z);
-    uint task = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + lane;
+    uint task = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 128u + lane;
     bool active_ray = task < total_rays;
 
     bool push_bsp = false;
@@ -275,15 +275,9 @@ void main()
     if (lane == 0u)
     {
         if (wg_bsp_count > 0u)
-        {
             wg_bsp_base = atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[7], wg_bsp_count);
-            wf_indirect_update(4u, min(wg_bsp_base + wg_bsp_count, own.wf.z));
-        }
         if (wg_model_count > 0u)
-        {
             wg_model_base = atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[11], wg_model_count);
-            wf_indirect_update(8u, min(wg_model_base + wg_model_count, own.wf.w));
-        }
     }
     barrier();
 

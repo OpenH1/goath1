@@ -271,11 +271,17 @@ float pt_roughness(uint material, float roughness, bool authored)
     return clamp(lt2_material_roughness(material, roughness), 0.0, 1.0);
 }
 
-// Decode primary camera surface vertex and raw G-buffer words (used identically by DI, DI shade, raygen).
-bool wf_primary_vertex(ivec2 pixel, out PtVertex v, out uvec4 words, out uvec4 guide)
+// Decode primary camera surface vertex and raw G-buffer words.
+// Skips the 16-byte/px LT2_IMAGE_VIS fetch when need_vis is false and guide.z already carries the material key.
+bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 words, out uvec4 guide)
 {
     words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
     guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
+    bool present = (words.y & LT2_INPUT_PRESENT) != 0u &&
+        all(greaterThanEqual(pixel, pass.corners.xy)) &&
+        all(lessThan(pixel, pass.corners.zw));
+    if (!present)
+        return false;
     v.face = lt2_unfold(unpackSnorm2x16(words.x));
     v.n = lt2_unfold(unpackSnorm2x16(guide.x));
     if (dot(v.n, v.n) < 0.5 || dot(v.n, v.face) < 0.0)
@@ -283,23 +289,35 @@ bool wf_primary_vertex(ivec2 pixel, out PtVertex v, out uvec4 words, out uvec4 g
     v.owner = words.w;
     float depth = uintBitsToFloat(words.z);
     v.p = pass.camera[0].xyz + lt2_pixel_ray(pixel, v.owner) * depth;
-    bool present = (words.y & LT2_INPUT_PRESENT) != 0u &&
-        all(greaterThanEqual(pixel, pass.corners.xy)) &&
-        all(lessThan(pixel, pass.corners.zw));
-    if (!present)
-        return false;
     v.v = normalize(pass.camera[0].xyz - v.p);
     if (dot(v.face, v.v) < 0.0) v.face = -v.face;
     if (dot(v.n, v.v) <= 0.0 || dot(v.n, v.face) <= 0.0) v.n = v.face;
-    Lt2Vis vis = lt2_vis_read(pixel);
-    v.instance = vis.kind != LT2_VIS_KIND_NONE ? vis.instance : 0xffffffffu;
-    v.triangle = vis.kind == LT2_VIS_KIND_STRUCTURE ? vis.triangle : LT2_BAKE_NO_TRIANGLE;
-    uint material = lt2_surface_material(guide.z, vis);
+    uint key = guide.z & 0x3fffu;
+    bool has_key = (guide.z & 0x8000u) != 0u && key != 0u;
+    uint material;
+    if (need_vis || !has_key)
+    {
+        Lt2Vis vis = lt2_vis_read(pixel);
+        v.instance = vis.kind != LT2_VIS_KIND_NONE ? vis.instance : 0xffffffffu;
+        v.triangle = vis.kind == LT2_VIS_KIND_STRUCTURE ? vis.triangle : LT2_BAKE_NO_TRIANGLE;
+        material = has_key ? (key - 1u) : lt2_surface_material(guide.z, vis);
+    }
+    else
+    {
+        v.instance = 0xffffffffu;
+        v.triangle = LT2_BAKE_NO_TRIANGLE;
+        material = key - 1u;
+    }
     lt2_pt_guide_reflectance(material, guide, lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb, v.f0, v.f90);
     v.roughness = pt_roughness(material, float((guide.z >> 16) & 255u) / 255.0, (guide.z & 0xc000u) == 0xc000u);
     v.diffuse = vec3(1.0);
     v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
     return true;
+}
+
+bool wf_primary_vertex(ivec2 pixel, out PtVertex v, out uvec4 words, out uvec4 guide)
+{
+    return wf_primary_vertex_ex(pixel, true, v, words, guide);
 }
 #endif
 
@@ -328,20 +346,27 @@ vec2 wf_oct_encode(vec3 n)
 }
 
 // ---------- WF_BUF_RAYS (8 uints = 32 B per ray, cache-line aligned)
+void wf_ray_write_packed(uint ray_idx, uint ox, uint oy, uint oz, uvec4 r, uint w1)
+{
+    uint at = ray_idx * 8u;
+    lt2_buffers[WF_BUF_RAYS].words[at + 0u] = ox;
+    lt2_buffers[WF_BUF_RAYS].words[at + 1u] = oy;
+    lt2_buffers[WF_BUF_RAYS].words[at + 2u] = oz;
+    lt2_buffers[WF_BUF_RAYS].words[at + 3u] = r.x;
+    lt2_buffers[WF_BUF_RAYS].words[at + 4u] = r.y;
+    lt2_buffers[WF_BUF_RAYS].words[at + 5u] = r.z;
+    lt2_buffers[WF_BUF_RAYS].words[at + 6u] = r.w;
+    lt2_buffers[WF_BUF_RAYS].words[at + 7u] = w1;
+}
+
 void wf_ray_write(uint ray_idx, vec3 origin, uint packed_flags, vec3 dir, uint seed_h,
     vec3 weight, float cone_y)
 {
-    uint at = ray_idx * 8u;
     vec3 w = clamp(weight, vec3(0.0), vec3(65504.0));
     float cy = clamp(cone_y, 0.0, 65504.0);
-    lt2_buffers[WF_BUF_RAYS].words[at + 0u] = floatBitsToUint(origin.x);
-    lt2_buffers[WF_BUF_RAYS].words[at + 1u] = floatBitsToUint(origin.y);
-    lt2_buffers[WF_BUF_RAYS].words[at + 2u] = floatBitsToUint(origin.z);
-    lt2_buffers[WF_BUF_RAYS].words[at + 3u] = packed_flags;
-    lt2_buffers[WF_BUF_RAYS].words[at + 4u] = packSnorm2x16(wf_oct_encode(dir));
-    lt2_buffers[WF_BUF_RAYS].words[at + 5u] = seed_h;
-    lt2_buffers[WF_BUF_RAYS].words[at + 6u] = packHalf2x16(w.rg);
-    lt2_buffers[WF_BUF_RAYS].words[at + 7u] = packHalf2x16(vec2(w.b, cy));
+    wf_ray_write_packed(ray_idx, floatBitsToUint(origin.x), floatBitsToUint(origin.y), floatBitsToUint(origin.z),
+        uvec4(packed_flags, packSnorm2x16(wf_oct_encode(dir)), seed_h, packHalf2x16(w.rg)),
+        packHalf2x16(vec2(w.b, cy)));
 }
 
 void wf_ray_read(uint ray_idx, out vec3 origin, out uint packed_flags, out vec3 dir, out uint seed_h,
@@ -864,7 +889,9 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
         specular += e * pt_specular(v, l);
     }
     uvec2 range = lt2_lights_at(v.p);
-    uint samples = primary ? 2u : 1u;
+    // In playable mode, 1 RIS changing-light sample + dedicated flashlight keeps dynamic lights
+    // crisp while cutting per-pixel shadow rays in half (DLSS RR denoises the single dynamic sample).
+    uint samples = 1u;
     bool enumerate = (own.seed.w & WF_FLAG_PLAYABLE) == 0u || range.y <= samples + 1u;
     uint flashlight = enumerate ? 0xffffffffu : lt2_changing_flashlight(range);
     uint evaluations = enumerate ? range.y : samples + uint(flashlight != 0xffffffffu);

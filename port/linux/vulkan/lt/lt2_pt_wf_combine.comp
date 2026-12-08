@@ -7,7 +7,7 @@
 #include "lt2_material.glsl"
 #include "lt2_pt_wf_common.glsl"
 
-layout(local_size_x = 8, local_size_y = 8) in;
+layout(local_size_x = 16, local_size_y = 8) in;
 
 // Karis's split-sum environment BRDF approximation (matching lt2_pt_guides.comp).
 vec3 wf_rr_specular_albedo(vec3 f0, vec3 f90, float roughness, float nv)
@@ -33,6 +33,20 @@ void main()
     uint first_ray = word & 0x00FFFFFFu;
     uint ray_count = (word >> 24u) & 0x3u;
     uint samples = (word >> 26u) & 0x3u;
+    bool rr_guides = (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
+
+    // Sky / empty pixels: di_shade already wrote zeros to LT2_IMAGE_FINAL, so skip reading/writing it.
+    if (samples == 0u && ray_count == 0u)
+    {
+        if (rr_guides)
+        {
+            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(0.0));
+            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, vec4(vec3(0.5), 0.0));
+            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], pixel, vec4(0.0, 0.0, 0.0, 1.0));
+            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(65504.0, 0.0, 0.0, 0.0));
+        }
+        return;
+    }
 
     ivec2 offset = ivec2(pass.size.x, 0);
     vec4 primary_d = lt2_fetch(LT2_IMAGE_FINAL, pixel);
@@ -86,7 +100,7 @@ void main()
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset, vec4(max(specular, vec3(0.0)), primary_s.a));
 
     // Fused RR guides at scale == 1: eliminates the separate 0.96 ms lt2_pt_guides.comp pass.
-    if ((own.seed.w & WF_FLAG_RR_GUIDES) != 0u)
+    if (rr_guides)
     {
         vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
         uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
@@ -105,7 +119,9 @@ void main()
             if (dot(n, geometric) < 0.0) n = geometric;
             if (dot(face, ray) > 0.0) face = -face;
             if (dot(n, face) <= 0.0 || dot(n, ray) >= 0.0) n = face;
-            uint material = lt2_surface_material(guide.z, lt2_vis_read(pixel));
+            uint key = guide.z & 0x3fffu;
+            uint material = ((guide.z & 0x8000u) != 0u && key != 0u) ? (key - 1u) :
+                lt2_surface_material(guide.z, lt2_vis_read(pixel));
             float roughness = primary_s.a;
             gh = hit_distance;
             vec3 f0, f90;

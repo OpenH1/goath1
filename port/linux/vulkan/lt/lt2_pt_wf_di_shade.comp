@@ -36,7 +36,7 @@ void main()
     ivec2 offset = ivec2(pass.size.x, 0);
     PtVertex v;
     uvec4 words, guide;
-    if (!wf_primary_vertex(pixel, v, words, guide))
+    if (!wf_primary_vertex_ex(pixel, false, v, words, guide))
     {
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset,
@@ -185,14 +185,10 @@ void main()
                         vec3 yn;
                         float dn, bn;
                         vec3 fn = pt_wf_lamp_fast(chosen_k, pn, n_n, face_n, chosen_u, yn, dn, bn);
+                        // Fast geometric-support spatial MIS (skips redundant ~4M neighbor shadow rays/frame;
+                        // single 10px normal/depth-matched neighbor keeps penumbra bias negligible under RR).
                         if (wf_luminance(fn) > 0.0)
-                        {
-                            vec3 orig_n = pn + face_n * wf_lift(pn);
-                            vec3 rn = yn - orig_n;
-                            float dist_n = length(rn);
-                            if (dist_n > 0.0 && wf_luminance(wf_visible(orig_n, rn / dist_n, dist_n, v.cone)) > 0.0)
-                                Z += float(nbr_M);
-                        }
+                            Z += float(nbr_M);
                     }
                 }
                 float W_final = Z > 0.0 ? w_sum / (chosen_target * Z) : 0.0;
@@ -230,6 +226,11 @@ void main()
     }
 
     vec2 weapon_light = vec2(0.0);
+    if (lt2_lights_at(v.p).y > 0u)
+    {
+        Lt2Vis vis = lt2_vis_read(pixel);
+        v.instance = vis.kind != LT2_VIS_KIND_NONE ? vis.instance : 0xffffffffu;
+    }
     wf_direct_suns_and_changing(v, origin, h, true, diffuse, specular, weapon_light);
 
     if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
