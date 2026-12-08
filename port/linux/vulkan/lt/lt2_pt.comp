@@ -29,6 +29,10 @@ float pt_draws = 0.0, pt_tile_draws = 0.0;
 #endif
 #endif
 
+#ifdef PT_SECONDARY
+#include "lt2_pt_secondary.glsl"
+#endif
+
 float pt_lamp_target(PtVertex v, vec3 f, vec3 y, uint lamp);
 #define LT2_BAKE_PT_LAMPS
 #include "lt2_bake.glsl"
@@ -132,6 +136,15 @@ void pt_direct(PtVertex v, vec3 origin, inout uint h, out vec3 diffuse, out vec3
         uint kind = lt2_bake_word(LT2_BAKE_LAMPS_AT + which * 16u + 3u) & 255u;
         if (!pt_mirror(v) || kind == LT2_BAKE_LAMP_STILL)
             specular = lamp * pt_specular(v, l);
+#ifdef PT_SECONDARY
+        if (pt_secondary_key != 0u)
+        {
+#ifdef PT_SECONDARY_DIAGNOSTICS
+            pt_secondary_writes.z += 1.0;
+#endif
+            pt_secondary_record(which, lt2_luminance(v.diffuse * diffuse + specular));
+        }
+#endif
     }
 #ifdef PT_FEEDBACK
     if (pt_record && pt_primary && which != LT2_BAKE_NO_LAMP)
@@ -207,6 +220,12 @@ void pt_path(PtVertex v, inout uint h, inout vec3 diffuse_sum, inout vec3 specul
         vec3 diffuse, specular;
 #ifdef PT_FEEDBACK
         pt_primary = depth == 0u;
+#endif
+#ifdef PT_SECONDARY
+        if (depth == 1u)
+            pt_secondary_receiver(v.triangle, v.v);
+        else
+            pt_secondary_key = 0u;
 #endif
         pt_direct(v, origin, h, diffuse, specular);
         if (depth == 0u)
@@ -380,7 +399,13 @@ void main()
         }
         for (uint i = 0u; i < samples; ++i)
         {
+#ifdef PT_SECONDARY
+            uvec4 seed = pcg4d(uvec4(uvec2(pixel), own.seed.x, i));
+            uint h = seed.x;
+            pt_vote_random = seed.yz;
+#else
             uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, i)).x;
+#endif
 #ifdef PT_FEEDBACK
             pt_record = sparse && i == 0u;
 #endif
@@ -399,6 +424,10 @@ void main()
 #ifdef PT_FEEDBACK_DIAGNOSTICS
     diffuse = vec3(pt_tile.x != 0u ? 1.0 : 0.0, pt_tile_draws, pt_draws);
 #endif
+#endif
+#ifdef PT_SECONDARY_DIAGNOSTICS
+    diffuse = pt_secondary_reads;
+    specular = pt_secondary_writes;
 #endif
     if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
     if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);

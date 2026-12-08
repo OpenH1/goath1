@@ -622,6 +622,22 @@ vec3 lt2_bake_lamps_near_which(
 #ifdef PT_FEEDBACK_DIAGNOSTICS
     if (pt_primary) pt_draws += float(candidates);
 #endif
+#elif defined(PT_SECONDARY)
+    bool secondary = pt_secondary_key != 0u;
+    int candidates = secondary ? own.read.z : LT2_BAKE_CANDIDATES;
+    uvec3 ids = secondary ? pt_secondary_ids(count) : uvec3(0u);
+    bool use_ids = (own.read.w & 1) != 0 && any(notEqual(ids, uvec3(0u)));
+    // Each occupied slot has probability 1/6. Missing slots draw from the
+    // original proposal. All three slots remain distinct when their IDs repeat.
+    float original_share = 1.0 - dot(vec3(notEqual(ids, uvec3(0u))), vec3(1.0 / 6.0));
+#ifdef PT_SECONDARY_DIAGNOSTICS
+    if (secondary)
+    {
+        pt_secondary_reads.x += 1.0;
+        pt_secondary_reads.y += any(notEqual(ids, uvec3(0u))) ? 1.0 : 0.0;
+        pt_secondary_writes.x += float(candidates);
+    }
+#endif
 #else
     const int candidates = LT2_BAKE_CANDIDATES;
 #endif
@@ -639,6 +655,24 @@ vec3 lt2_bake_lamps_near_which(
             lookup = near;
 #ifdef PT_FEEDBACK_DIAGNOSTICS
             pt_tile_draws += 1.0;
+#endif
+        }
+        else
+#endif
+#ifdef PT_SECONDARY
+        uint id = 0u;
+        if (use_ids)
+        {
+            uint slot = uint(lt2_bake_random(h) * 6.0);
+            if (slot < 3u)
+                id = ids[slot];
+        }
+        if (id != 0u)
+        {
+            k = id - 1u;
+            lookup = near;
+#ifdef PT_SECONDARY_DIAGNOSTICS
+            pt_secondary_reads.z += 1.0;
 #endif
         }
         else
@@ -687,6 +721,10 @@ vec3 lt2_bake_lamps_near_which(
             float tile_chance = dot(vec4(equal(pt_tile, uvec4(k + 1u))), vec4(0.25));
             chance = 0.5 * (chance + tile_chance);
         }
+#endif
+#ifdef PT_SECONDARY
+        if (use_ids)
+            chance = original_share * chance + dot(vec3(equal(ids, uvec3(k + 1u))), vec3(1.0 / 6.0));
 #endif
         float q = chance * density;
         float weight = q > 0.0 && target > 0.0 ? target / q : 0.0;
