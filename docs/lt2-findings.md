@@ -2182,3 +2182,43 @@ The before/after pan replays the same 90 native camera frames in both builds.
 At 256 spp the b30 rifle, distant reflection, near reflection and doorway recovered
 their pre-experiment mean luminances of 0.00884, 0.04333, 0.04449 and 0.07475.
 The live and held scores are in `build/lt2-iterations/012/scoped-check/results/`.
+
+### The two dark panels beside the c10 facility doorway
+
+The green-gray trapezoids at the back of the facility are two layers of
+nonbreakable `c10_glass floor dark` over opaque `metal panels generator`.
+In the captured camera rays, the glass starts about 22 world units from the
+eye and the backing is about 24 units away. The nearby `c10light 300white`
+source is present and faces into the room behind the glass. On the exposed
+backing the 4090 rendered *more* light in PT than in Classic.
+
+The following values are mean display-linear luminance of the left and right
+glass patches. Each draw omission uses the same frame and renderer as its
+control. Source PT here uses a held 4K frame with one bounce and 128 samples.
+
+| Camera-visible surface | Classic left | Classic right | Source PT left | Source PT right |
+| --- | ---: | ---: | ---: | ---: |
+| All glass draws | 0.02870 | 0.01831 | 0.00659 | 0.00709 |
+| Both glass reflection draws omitted | 0.00541 | 0.00544 | 0.00659 | 0.00709 |
+| Both layers of glass entirely omitted | 0.01410 | 0.01406 | 0.02071 | 0.02288 |
+
+Disabling each reflection draw separately also dimmed the Classic frame.
+Increasing the PT path limit to five bounces gave 0.00661 and 0.00710.
+The glass shader still applied its tint and diffuse texture in PT, but sampled
+zero for the reflection. Its Vulkan pass previously cleared a window-sized
+texture to black whenever the hybrid reflection pass had supplied no result
+for the current view. Source PT skips that hybrid pass.
+
+Commit `4e8486a91` binds one constant texel in that case. Its unit RGB and
+alpha of 2 use the existing glass shader's cubemap multiplier. This restores
+the material's authored reflection color and angular response. A completed
+traced result, including a black reflection, still supplies its own radiance.
+The capture, individual draw omissions, and source geometry measurements are
+under `build/lt2-iterations/013/`.
+
+The packaged build reproduced the glass at native 4K with Ray Reconstruction.
+Left and right measured 0.03155 and 0.02140, compared with 0.00653 and 0.00702
+before the fix. Both builds replayed the same 90 camera frames for the pan.
+The hybrid renderer still traced its own glass and reproduced the old hybrid
+frame exactly across all 3840×2160 pixels. At 256 spp the b30 rifle, both cyan
+reflection crops, and the doorway retained their prior mean luminances.
