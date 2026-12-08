@@ -7042,8 +7042,12 @@ kernels write and indirect dispatches read; not mapped, its words as the GPU
 left them (lt2 clears it before its first read) */
 struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_device(uint32_t size)
 {
-	struct xgpu_vulkan_buffer *buffer = calloc(1, sizeof(*buffer));
+	struct xgpu_vulkan_buffer *buffer;
 
+	/* LT2 binds the entire allocation as one storage-buffer descriptor. */
+	if (size > vk.properties.limits.maxStorageBufferRange)
+		return NULL;
+	buffer = calloc(1, sizeof(*buffer));
 	if (!buffer)
 		return NULL;
 	if (!buffer_make(size, BUFFER_USAGE | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, BUFFER_DEVICE, &buffer->buffer,
