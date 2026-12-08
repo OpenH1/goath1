@@ -1873,3 +1873,95 @@ replaced a pass that shared the GPU with a Keyes capture.
 The hybrid renderer reuses the static lighting solution across frames. The PT preview
 samples sources at reflected surfaces and runs Ray Reconstruction. At native 4K the
 two modes differed by 19.93 ms on the beach and 25.18 ms in the hall at their medians.
+
+### The south-gate floor's authored reflection mask
+
+The retail b30 environment tag `levels/b30/shaders/metal plate floor` takes its reflection
+pattern from the base bitmap's alpha. The 256×256 DXT3 top mip has 11 alpha values, from
+68 to 255 with a median of 204. Its fallback detail and micro-detail textures are opaque,
+as are all palette entries used by its bump map. The resulting mean linear coverage over
+the top mip is 0.628. The environment shader filters its texture samples before converting
+the coverage to linear light.
+
+Commit `a8e62a8cd` applies this coverage at both ends of the Fresnel curve on curated
+environment metals. For the floor, head-on reflectance at unfiltered alpha values of
+68, 204 and 255 is now 0.030, 0.337 and 0.550. Previously all three used 0.550.
+Camera shading, reflected-hit shading and Ray Reconstruction use the same material rule.
+The rule uses the existing hybrid conductor threshold of 0.2. Sixteen environment tags
+in the shipped table meet that threshold. This comparison isolates the change to coverage
+across those materials, including other metal surfaces visible in the hall. The floor
+retains its 0.15 roughness and the same light sources.
+
+The packaged before (`e66b79ecb`) and after executables replayed the same 221 consecutive
+source frames (610–830) on the RTX 4090. Play used native 3840×2160, one bounce, the
+adaptive sample count, four guided candidates, Ray Reconstruction and frame generation off.
+The held references use 32 plays of 16 samples per pixel at the recorded pose, without
+reconstruction. Frame 686 faces the cyan strips. Frame 830 looks through the doorway.
+
+At frame 830 the center of the reflected opening covers x=47–53%, y=65–90% of the frame.
+Two comparison bands at the same height cover x=38–44% and x=56–62%. These regions were
+selected from the baseline before reading the candidate. The table gives mean display-linear
+luminance on a scale of 0 to 1.
+
+| Doorway floor at native 4K | Center | Adjacent bands | Difference |
+| --- | ---: | ---: | ---: |
+| Before, 512 spp | 0.0668 | 0.0299 | 0.0369 |
+| After, 512 spp | 0.0558 | 0.0229 | 0.0329 |
+| Before, playable | 0.0696 | 0.0300 | 0.0396 |
+| After, playable | 0.0564 | 0.0228 | 0.0336 |
+
+The central plates show their etched pattern through the reflection. The broad daylight
+reflection remains weak in both the moving and held path-traced views. The mask reduced
+the held center by 16.5% and the center-minus-adjacent difference by 10.8%.
+
+In the retail game, the floor's reflection lookup is a 64×64 RGB565 cubemap named
+`levels/b30/bitmaps/cube map forerunner interiors`. The sky the player sees through the
+doorway comes from `sky/clear afternoon/clear afternoon`. Its model includes the ring
+and distant water as separate regions. `source/render/render_sky.c` draws it relative
+to the camera. A reflection of that same sky through the doorway is a target for the
+new renderer. The original floor tag supplies a prepainted interior reflection.
+
+In the cyan-strip crops, each moving frame was compared to the held reference for its
+own material. At the near strip (frames 685–687), mean held luminance fell from 0.0754
+to 0.0443. At the distant strip (625–627) it fell from 0.0926 to 0.0428. Both strips
+look considerably fainter. Mean absolute error in the change between adjacent frames
+went from 0.0155 to 0.0048 near and from 0.0353 to 0.0110 far. Dividing those errors
+by their respective mean held luminances gives 0.206 to 0.109 near and 0.381 to 0.258
+far. These two short crops include the effects of the material response, the renderer's
+adaptive sample counts and reconstruction at the new reflectance.
+
+The packaged game also ran the same live 960-frame windows at native 4K. The hall median
+went from 39.50 to 33.26 ms and p90 from 41.40 to 34.42 ms. The beach median stayed near
+38.95 ms, while its p99 went from 60.11 to 102.98 ms in this single run per build.
+The adaptive sampler can assign fewer paths to a weakly reflecting texel. These timestamps
+cover the whole frame and do not isolate that mechanism. None of the 1,920 measured
+frames of the masked build met the 8.33 ms target.
+
+### What the floor sees through the doorway
+
+The b30 sky model has an 86-triangle textured ring. Five of the ten retail campaign
+maps explicitly reference sky models with a `20.ring` region: a30, a50, b30, d20 and
+d40. Each map's sky tags select its art. The ring is drawn in the sky pass. Level
+collision geometry and the acceleration structure for world rays omit that backdrop.
+
+At the fixed outward pose, the 4090 traced 512 glossy directions per floor pixel with
+the masked build's normals, roughness, Fresnel response and transmission. All 124,200
+pixels of the central band above belong to the floor tag. Of their valid directions,
+71.1% escaped the world. Those misses accounted for 76.1% of the sampled continuation
+weight, compared with 5.2% in the left band and 3.8% in the right. On those same central
+miss directions, mean incident luminance was 0.0682 from the analytic sky tag and
+0.2878 from the drawn sky capture, weighted by the floor's response.
+
+A temporary shader changed the first glossy ray's miss response to sample the sky image
+along that ray. It retained the tagged sky for diffuse transport, later bounces and
+the analytic sun cone. None of the measured misses fell within the protected sun cone.
+Both builds used the same mask and rendered the same held 512-spp frame. Center-floor
+display-linear luminance (sRGB decoded) rose from 0.0580 to 0.1180, with the average
+of the side bands rising from 0.0232 to 0.0266. The broad daylight reflection reappeared.
+Projecting the sampled sky back into the camera reproduced the ring and cloud band,
+with luminance correlations of 0.893 and 0.909 to the corresponding visible regions.
+
+This sky experiment is separate from the mask preview. Approximately half the captured
+sky map was black at this pose and the forward-rendered water in the visible doorway
+is absent from the captured backdrop. A general environment response needs to handle
+undrawn directions while preserving legitimately dark sky art.
