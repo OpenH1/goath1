@@ -1052,6 +1052,24 @@ void xgpu_vulkan_lt2_lights_draw(struct xgpu_vulkan_lt2_frame *frame)
 		xgpu_vulkan_image_upload(lt2d.grid, 0, 0, region->x, region->y, 0, region->width, region->height, 1,
 			lt2_lights.grid[region->y][region->x], LT2_GRID_WIDTH * 16, LT2_GRID_WIDTH * 16 * region->height);
 	}
+	/* Keep the pixel pass off clear views with no projected beam. The local
+	flashlight lights the fog through the air grid from its gel projector. */
+	for (index = 0; index < lt2_lights.top; index++)
+	{
+		int row = lt2_lights.changing_row + index;
+		const float (*light)[4] = lt2_lights.rows[row];
+		uint32_t flags;
+
+		if (light[2][3] != LT2_SHAPE_SPOT || light[3][1] == 0.0f ||
+			!(light[1][0] > 0.0f || light[1][1] > 0.0f || light[1][2] > 0.0f))
+			continue;
+		memcpy(&flags, &light[4][3], sizeof(flags));
+		if (flags & LT2_LIGHT_FIRST_PERSON)
+			continue;
+		if (!frame->beam_end)
+			frame->beam_first = row;
+		frame->beam_end = row + 1;
+	}
 	frame->lights = lt2d.lights;
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_LIGHTS, lt2d.lights);
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_LIGHTS, lt2d.grid);

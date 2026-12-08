@@ -69,7 +69,7 @@ struct volume_own
 	float screen[4];
 	int32_t corners[4];
 	/* x lane D's stamp of the first sun's visibility this frame (0
-	none: no sun edges) */
+	none: no sun edges), y and z the frame's range of projected beam rows. */
 	int32_t sun[4];
 	/* the sky tag's mean radiance (xgpu_vulkan_lt2_sky_tag_mean; w 0):
 	the open air's light besides the suns, lt/lt2_volume.glsl's L_open */
@@ -118,6 +118,11 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 {
 	uint32_t groups[3];
 	int written[1] = { VOLUME_SUN };
+
+	own->sun[1] = frame->beam_first;
+	own->sun[2] = frame->beam_end;
+	if ((own->sun[0] == 0 || frame->common->lane[LT2_LANE_LIGHTS][0] == 0) && !frame->beam_end)
+		return 0;
 
 	volume.edges = xgpu_vulkan_lt2_image(volume.edges, XGPU_VULKAN_FORMAT_RGBA32_UINT, XGPU_LT_GRID_WIDTH,
 		XGPU_LT_GRID_HEIGHT);

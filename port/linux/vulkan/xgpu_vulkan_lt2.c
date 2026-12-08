@@ -1745,7 +1745,7 @@ static int pt_feedback_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t
 
 /* At the raster size used by NGX, including where lt2 shaded fewer texels.
    A failed allocation or dispatch leaves the normal playable resolve selected. */
-static int pt_pack_rr_guides(struct xgpu_vulkan_lt2_frame *frame)
+static int pt_pack_rr_guides(struct xgpu_vulkan_lt2_frame *frame, int read_flags)
 {
 	struct xgpu_vulkan_dlss_pt_frame guides;
 	struct { int32_t full[4], corners[4], read[4]; } params = { 0 };
@@ -1766,7 +1766,7 @@ static int pt_pack_rr_guides(struct xgpu_vulkan_lt2_frame *frame)
 	memcpy(params.full, frame->full_rectangle, sizeof(params.full));
 	memcpy(params.corners, frame->pass->corners, sizeof(params.corners));
 	params.read[0] = frame->scale;
-	params.read[1] = 8 | 16; /* LT2_READ_PT and LT2_READ_PT_RR */
+	params.read[1] = read_flags | 16; /* LT2_READ_PT_RR */
 	groups[0] = (uint32_t)(params.full[2] - params.full[0] + 7) / 8;
 	groups[1] = (uint32_t)(params.full[3] - params.full[1] + 7) / 8;
 	groups[2] = 1;
@@ -1998,7 +1998,9 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	{
 		if (!xgpu_vulkan_lt2_pt_sources_draw(&frame))
 			return 0;
-		lt2.volume = 0;
+		/* The camera medium uses the window's fog and the air grid already
+		drawn for transparents. PT provides its own surface light. */
+		lt2.volume = xgpu_vulkan_lt2_volume_draw(&frame);
 	}
 	else
 	{
@@ -2045,7 +2047,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 			return 0;
 		memcpy(args.full_corners, pass->corners, sizeof(args.full_corners));
 		args.read[0] = frame.scale;
-		args.read[1] = 8; /* lt2_light_read.glsl's LT2_READ_PT */
+		lt2.light_read.reads[7] = xgpu_vulkan_lt2_volume_sun();
+		args.read[1] = 8 | (lt2.light_read.reads[7] ? 4 : 0); /* LT2_READ_PT, LT2_READ_AIR */
 		if (!(pt.feedback_mode || pt.secondary_mode) || !pt_feedback_trace(&frame, groups, rr, &args))
 		{
 			if (rr && !xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt_rr.comp", groups, &args, sizeof(args), &written, 1))
@@ -2069,7 +2072,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		}
 		if (pt.reference)
 			resolved = xgpu_vulkan_pt_mean(&frame, lt2.final);
-		else if (!rr || !pt_pack_rr_guides(&frame))
+		else if (!rr || !pt_pack_rr_guides(&frame, args.read[1]))
 			resolved = xgpu_vulkan_pt_resolve(&frame, lt2.final);
 		if (resolved)
 			lt2.light_read.light = resolved;

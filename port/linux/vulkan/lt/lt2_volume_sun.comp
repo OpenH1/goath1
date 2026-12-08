@@ -250,8 +250,7 @@ float beam_fog_transmittance(Fog fog, vec3 eye, vec3 unit, float t)
 
 vec3 volume_beams(ivec2 pixel, float seen)
 {
-    uint count = pass.lane[LT2_LANE_LIGHTS].y;
-    if (count == 0u)
+    if (own.sun.y >= own.sun.z)
         return vec3(0.0);
     vec2 low = vec2(own.corners.xy), size = max(vec2(own.corners.zw) - low, vec2(1.0));
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
@@ -261,8 +260,7 @@ vec3 volume_beams(ivec2 pixel, float seen)
     Fog fog = lt2_volume_fog();
     bool fogged = fog_present(fog);
     vec3 sum = vec3(0.0);
-    uint first = LT2_LIGHT_ROW_CHANGING;
-    for (uint row = first; row < first + count; row++)
+    for (uint row = uint(own.sun.y); row < uint(own.sun.z); row++)
     {
         Lt2Light l = lt2_light_record(row);
         if (int(l.axis.w + 0.5) != LT2_LIGHT_SPOT || l.extent.y == 0.0 || !(lt2_luminance(l.colour.rgb) > 0.0))

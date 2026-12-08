@@ -176,6 +176,8 @@ struct xgpu_vulkan_lt2_frame
 	lights' image, direct, movers, reflect (each the lane's own, made by it
 	at the frame's size, formats below, and put in its LT2_IMAGE_* slot) */
 	struct xgpu_vulkan_image *vis, *still, *lights, *direct, *movers, *reflect;
+	/* Half-open range of changing light rows containing projected beams for this view. */
+	int beam_first, beam_end;
 	const struct xgpu_world_ao_pass *pass;
 	/* the game's light grid and block, as the old pass has them */
 	const unsigned char *cells;
