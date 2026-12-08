@@ -615,10 +615,31 @@ vec3 lt2_bake_lamps_near_which(
     float sum = 0.0, chosen_target = 0.0;
     vec3 chosen_f = vec3(0.0), chosen_y = vec3(0.0);
     uint chosen_k = LT2_BAKE_NO_LAMP;
-    for (int m = 0; m < LT2_BAKE_CANDIDATES; m++)
+#ifdef PT_FEEDBACK
+    bool history = pt_primary && pt_tile.x != 0u;
+    bool use_tile = history && own.read.w != 0;
+    int candidates = history ? own.read.z : LT2_BAKE_CANDIDATES;
+#ifdef PT_FEEDBACK_DIAGNOSTICS
+    if (pt_primary) pt_draws += float(candidates);
+#endif
+#else
+    const int candidates = LT2_BAKE_CANDIDATES;
+#endif
+    for (int m = 0; m < candidates; m++)
     {
         uint k;
         float listed = 0.0;
+#ifdef PT_FEEDBACK
+        if (use_tile && lt2_bake_random(h) < 0.5)
+        {
+            k = pt_tile[min(uint(lt2_bake_random(h) * 4.0), 3u)] - 1u;
+            listed = near ? lt2_bake_near_chance(near_at, k) : 0.0;
+#ifdef PT_FEEDBACK_DIAGNOSTICS
+            pt_tile_draws += 1.0;
+#endif
+        }
+        else
+#endif
         if (near && lt2_bake_random(h) < 0.5)
             k = lt2_bake_near_draw(near_at, lt2_bake_random(h), listed);
         else
@@ -632,6 +653,15 @@ vec3 lt2_bake_lamps_near_which(
             continue;
         float powered = lt2_bake_float(LT2_BAKE_LAMPS_AT + k * 16u + 15u) / total;
         float chance = near ? 0.5 * (powered + listed) : powered;
+#ifdef PT_FEEDBACK
+        if (use_tile)
+        {
+            // Conditional on this tile, every slot has mass 1/4. Repeated
+            // IDs add, including when a different technique drew the ID.
+            float tile_chance = dot(vec4(equal(pt_tile, uvec4(k + 1u))), vec4(0.25));
+            chance = 0.5 * (chance + tile_chance);
+        }
+#endif
         vec3 y;
         float density, bound;
         vec3 f = lt2_bake_lamp(k, p, n, flat_n, vec2(lt2_bake_random(h), lt2_bake_random(h)), y, density, bound);
@@ -667,7 +697,7 @@ vec3 lt2_bake_lamps_near_which(
     if (!(length_to > 0.0))
         return vec3(0.0);
     vec3 d = ray / length_to;
-    vec3 e = chosen_f * (sum / (float(LT2_BAKE_CANDIDATES) * chosen_target)) * lt2_bake_visible(origin, d, length_to,
+    vec3 e = chosen_f * (sum / (float(candidates) * chosen_target)) * lt2_bake_visible(origin, d, length_to,
         cone);
     toward = lt2_luminance(e) * normalize(chosen_y - p);
     which = chosen_k;

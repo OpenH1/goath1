@@ -17,6 +17,18 @@ struct PtVertex
     uint triangle, owner, instance;
 };
 
+#ifdef PT_FEEDBACK
+#include "lt2_pt_feedback.glsl"
+uvec4 pt_tile = uvec4(0u);
+bool pt_primary = false, pt_record = false;
+vec3 pt_albedo;
+uint pt_winner = 0u;
+float pt_contribution = 0.0;
+#ifdef PT_FEEDBACK_DIAGNOSTICS
+float pt_draws = 0.0, pt_tile_draws = 0.0;
+#endif
+#endif
+
 float pt_lamp_target(PtVertex v, vec3 f, vec3 y, uint lamp);
 #define LT2_BAKE_PT_LAMPS
 #include "lt2_bake.glsl"
@@ -121,6 +133,17 @@ void pt_direct(PtVertex v, vec3 origin, inout uint h, out vec3 diffuse, out vec3
         if (!pt_mirror(v) || kind == LT2_BAKE_LAMP_STILL)
             specular = lamp * pt_specular(v, l);
     }
+#ifdef PT_FEEDBACK
+    if (pt_record && pt_primary && which != LT2_BAKE_NO_LAMP)
+    {
+        float light = lt2_luminance(pt_albedo * diffuse + specular);
+        if (light > 0.0 && !isinf(light))
+        {
+            pt_winner = which + 1u;
+            pt_contribution = min(light, 65504.0);
+        }
+    }
+#endif
     for (int s = 0; s < lt2_sun_count(); ++s)
     {
         Lt2Light sun = lt2_sun(s);
@@ -181,6 +204,9 @@ void pt_path(PtVertex v, inout uint h, inout vec3 diffuse_sum, inout vec3 specul
     {
         vec3 origin = v.p + v.face * lt2_reference_lift(v.p);
         vec3 diffuse, specular;
+#ifdef PT_FEEDBACK
+        pt_primary = depth == 0u;
+#endif
         pt_direct(v, origin, h, diffuse, specular);
         if (depth == 0u)
         {
@@ -288,6 +314,11 @@ void main()
             imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(4+k,row), pass.camera[k]);
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(8,row), vec4(1.0,1.0,0.0,0.0));
     }
+#ifdef PT_FEEDBACK
+    ivec2 local = pixel - pass.rectangle.xy;
+    bool sparse = all(equal(pixel, pt_feedback_pixel(local / 4, own.seed.x)));
+    uvec4 feedback = uvec4(0u);
+#endif
     PtVertex v;
     float primary_roughness = 0.0;
     vec3 diffuse = vec3(0.0), specular = vec3(0.0);
@@ -301,6 +332,20 @@ void main()
         v.instance = vis.kind != LT2_VIS_KIND_NONE ? vis.instance : 0xffffffffu;
         v.triangle = vis.kind == LT2_VIS_KIND_STRUCTURE ? vis.triangle : LT2_BAKE_NO_TRIANGLE;
         uvec4 guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
+#ifdef PT_FEEDBACK
+        pt_tile = lt2_fetch_uint(PT_FEEDBACK_TILES, local / 16);
+        if (any(equal(pt_tile, uvec4(0u))) || any(greaterThan(pt_tile, uvec4(lt2_bake_word(0u)))))
+            pt_tile = uvec4(0u);
+        if (sparse)
+        {
+            vec2 uv = (vec2(pixel - pass.corners.xy) + 0.5) / vec2(pass.corners.zw - pass.corners.xy);
+            ivec2 full = ivec2(floor(vec2(own.full_corners.xy) + uv * vec2(own.full_corners.zw - own.full_corners.xy)));
+            pt_albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, full).rgb;
+            uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
+            feedback.zw = uvec2(words.x, pt_feedback_surface(words.w, vis.mesh, guide.z));
+            feedback.y = packHalf2x16(vec2(0.0, uintBitsToFloat(words.z)));
+        }
+#endif
         uint material = lt2_surface_material(guide.z, vis);
         pt_parameters(v, material, lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb,
             float((guide.z >> 16) & 255u)/255.0, (guide.z & 0xc000u) == 0xc000u);
@@ -327,11 +372,25 @@ void main()
         for (uint i = 0u; i < samples; ++i)
         {
             uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, i)).x;
+#ifdef PT_FEEDBACK
+            pt_record = sparse && i == 0u;
+#endif
             pt_path(v, h, diffuse, specular);
         }
         diffuse /= float(samples);
         specular /= float(samples);
     }
+#ifdef PT_FEEDBACK
+    if (sparse)
+    {
+        feedback.x = pt_winner;
+        feedback.y |= packHalf2x16(vec2(pt_contribution, 0.0));
+        imageStore(lt2_uint_out[PT_FEEDBACK_SAMPLES], local / 4, feedback);
+    }
+#ifdef PT_FEEDBACK_DIAGNOSTICS
+    diffuse = vec3(pt_tile.x != 0u ? 1.0 : 0.0, pt_tile_draws, pt_draws);
+#endif
+#endif
     if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
     if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);
 #ifdef PT_RR

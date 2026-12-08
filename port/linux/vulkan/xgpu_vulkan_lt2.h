@@ -248,7 +248,10 @@ enum
 	                               lane G's shadows of the objects read it */
 	LT2_IMAGE_PROBES,           /* lane G: its probe grid, read through lt/lt2_movers.glsl's lt2_probe_at */
 	LT2_IMAGE_OWN_VIS = 16,     /* each lane's own: 8 from here */
-	/* PT resolve uses 16–19 after vis. RR packs its full-size guides in 20–23. */
+	/* PT uses 16–17 to collect emitter feedback, then 16–19 for its resolve.
+	RR packs its full-size guides in 20–23. */
+	LT2_IMAGE_PT_FEEDBACK_SAMPLES = 16,
+	LT2_IMAGE_PT_FEEDBACK_TILES = 17,
 	LT2_IMAGE_PT_RR_NORMAL = 20,
 	LT2_IMAGE_PT_RR_DIFFUSE,
 	LT2_IMAGE_PT_RR_SPECULAR,
@@ -445,6 +448,8 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame, int draw_im
 /* 1 once the bake is whole for the map's structure (its readers read
 nothing before) */
 int xgpu_vulkan_lt2_bake_ready(void);
+/* Generation of the actual emitter table bound for the lighting pass. */
+uint64_t xgpu_vulkan_lt2_bake_lamps_generation(void);
 /* (debug: the replay's rt_frames "until_baked") 1 once the bake is whole
 and nothing of it is under way: no bake begun again (other lamps, the
 sky), no boxes baked again, no file being read */

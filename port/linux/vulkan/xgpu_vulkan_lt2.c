@@ -37,7 +37,7 @@ _Static_assert(sizeof(struct xgpu_vulkan_lt2_common) == (15 + 6 + LT2_LANES) * 1
 once the GPU is done with the submission that last used it */
 #define LT2_POOLS 8
 #define LT2_POOL_SETS 256
-#define LT2_KERNELS_MOST 64
+#define LT2_KERNELS_MOST 72
 /* the sets kept by their slots (a frame's dispatches find the frame
 before's): each made once, freed once the GPU is done with it */
 #define LT2_CACHE 128
@@ -180,6 +180,13 @@ static struct
 	struct xgpu_vulkan_buffer *cube_roughness;
 	uint64_t cube_version[XGPU_WORLD_RT_TEXTURES];
 	struct xgpu_vulkan_image *rr_guides[4];
+	int feedback_mode, feedback_candidates, feedback_valid, feedback_logged;
+	uint64_t feedback_frame, feedback_generation;
+	int32_t feedback_corners[4];
+	float feedback_camera[4][4];
+	uint32_t feedback_width, feedback_height;
+	int feedback_scale;
+	struct xgpu_vulkan_image *feedback_samples, *feedback_tiles;
 } pt;
 
 static int pt_count(const char *name, int fallback, int low, int high)
@@ -205,10 +212,14 @@ int xgpu_vulkan_pt_on(void)
 		const char *mode = getenv("HALO_PT");
 		const char *reference = getenv("HALO_PT_REFERENCE");
 		const char *samples = getenv("HALO_PT_SPP");
+		const char *feedback = getenv("HALO_PT_FEEDBACK");
 
 		pt.enabled = mode && !strcmp(mode, "1");
 		pt.logged_width = 0;
 		pt.reference = reference && !strcmp(reference, "1");
+		pt.feedback_mode = !pt.reference && feedback ? (!strcmp(feedback, "1") ? 2 : !strcmp(feedback, "control")) : 0;
+		pt.feedback_candidates = pt_count("HALO_PT_FEEDBACK_CANDIDATES", 8, 1, 8);
+		pt.feedback_valid = pt.feedback_logged = 0;
 		pt.replay_views = pt_count("HALO_LT2_VIEWS", 0, 0, 1);
 		pt.bounces = pt_count("HALO_PT_BOUNCES", 1, 1, 8);
 		/* Zero selects the playable per-material path budget. A reference
@@ -1389,9 +1400,16 @@ void xgpu_vulkan_lt2_prepare(void)
 		xgpu_vulkan_lt2_kernel_prepare("lt2_pt.comp");
 		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_resolve.comp");
 		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_mean.comp");
+		if (pt.feedback_mode)
+		{
+			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_feedback_tiles.comp");
+			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_feedback.comp");
+		}
 		if (!pt.reference && getenv("HALO_PT_RR") && !strcmp(getenv("HALO_PT_RR"), "1"))
 		{
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_rr.comp");
+			if (pt.feedback_mode)
+				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_rr_feedback.comp");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_guides.comp");
 		}
 	}
@@ -1548,6 +1566,45 @@ static double lt2_seconds(int *game)
 		return (double)input * 1.0e-9;
 	*game = 0;
 	return xgpu_vulkan_lt2_clock();
+}
+
+/* One sparse visible-light record per 4x4, four proposals per 16x16.
+   The ordered prepass consumes the last frame's records before the current
+   trace overwrites them. Rectangle-local coordinates handle partial tiles. */
+static int pt_build_feedback(struct xgpu_vulkan_lt2_frame *frame, uint32_t seed)
+{
+	uint32_t width = (uint32_t)(frame->rectangle[2] - frame->rectangle[0]);
+	uint32_t height = (uint32_t)(frame->rectangle[3] - frame->rectangle[1]);
+	uint32_t groups[] = { (width + 15) / 16, (height + 15) / 16, 1 };
+	uint64_t number = xgpu_vulkan_frame_number(), generation = xgpu_vulkan_lt2_bake_lamps_generation();
+	uint32_t params[] = { seed, 0 };
+	int write = LT2_IMAGE_PT_FEEDBACK_TILES;
+
+	params[1] = pt.feedback_valid && generation && generation == pt.feedback_generation && !frame->cut &&
+		number == pt.feedback_frame + 1 && pt.feedback_width == frame->full_width &&
+		pt.feedback_height == frame->full_height && pt.feedback_scale == frame->scale &&
+		!memcmp(pt.feedback_corners, frame->pass->corners, sizeof(pt.feedback_corners)) &&
+		!memcmp(pt.feedback_corners, frame->pass->previous_corners, sizeof(pt.feedback_corners)) &&
+		!memcmp(pt.feedback_camera, frame->pass->previous, sizeof(pt.feedback_camera));
+	pt.feedback_valid = 0;
+	pt.feedback_samples = xgpu_vulkan_lt2_image(pt.feedback_samples, XGPU_VULKAN_FORMAT_RGBA32_UINT,
+		(width + 3) / 4, (height + 3) / 4);
+	pt.feedback_tiles = xgpu_vulkan_lt2_image(pt.feedback_tiles, XGPU_VULKAN_FORMAT_RGBA32_UINT, groups[0], groups[1]);
+	if (!pt.feedback_samples || !pt.feedback_tiles || !xgpu_vulkan_image_storage(pt.feedback_samples) ||
+		!xgpu_vulkan_image_storage(pt.feedback_tiles))
+		return 0;
+	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_PT_FEEDBACK_SAMPLES, pt.feedback_samples);
+	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_PT_FEEDBACK_TILES, pt.feedback_tiles);
+	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_feedback_tiles.comp", groups, params, sizeof(params), &write, 1))
+		return 0;
+	pt.feedback_frame = number;
+	pt.feedback_generation = generation;
+	pt.feedback_width = frame->full_width;
+	pt.feedback_height = frame->full_height;
+	pt.feedback_scale = frame->scale;
+	memcpy(pt.feedback_corners, frame->pass->corners, sizeof(pt.feedback_corners));
+	memcpy(pt.feedback_camera, frame->pass->camera, sizeof(pt.feedback_camera));
+	return 1;
 }
 
 /* At the raster size used by NGX, including where lt2 shaded fewer texels.
@@ -1847,12 +1904,30 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		memcpy(args.full_corners, pass->corners, sizeof(args.full_corners));
 		args.read[0] = frame.scale;
 		args.read[1] = 8; /* lt2_light_read.glsl's LT2_READ_PT */
-		if (rr && !xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt_rr.comp", groups, &args, sizeof(args), &written, 1))
-			rr = 0;
-		if (!rr && !xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt.comp", groups, &args, sizeof(args), &written, 1))
+		if (pt.feedback_mode && pt_build_feedback(&frame, args.seed[0]))
 		{
-			host_logf(HOST_LOG_WARN, "vulkan: source-lit path tracing dispatch failed");
-			return 0;
+			const char *trace = rr ? "lt2_pt_rr_feedback.comp" : "lt2_pt_feedback.comp";
+			int writes[] = { LT2_IMAGE_FINAL, LT2_IMAGE_PT_FEEDBACK_SAMPLES };
+
+			args.read[2] = pt.feedback_candidates;
+			args.read[3] = pt.feedback_mode == 2;
+			pt.feedback_valid = xgpu_vulkan_lt2_dispatch(&frame, trace, groups, &args, sizeof(args), writes, 2);
+			if (pt.feedback_valid && !pt.feedback_logged)
+			{
+				host_logf(HOST_LOG_INFO, "vulkan: PT visible emitter feedback %s dispatched, %d candidate(s) "
+					"on primaries with history", args.read[3] ? "on" : "control", pt.feedback_candidates);
+				pt.feedback_logged = 1;
+			}
+		}
+		if (!pt.feedback_valid)
+		{
+			if (rr && !xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt_rr.comp", groups, &args, sizeof(args), &written, 1))
+				rr = 0;
+			if (!rr && !xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt.comp", groups, &args, sizeof(args), &written, 1))
+			{
+				host_logf(HOST_LOG_WARN, "vulkan: source-lit path tracing dispatch failed");
+				return 0;
+			}
 		}
 		if (pt.logged_width != frame.width || pt.logged_height != frame.height ||
 			pt.logged_full_width != frame.full_width || pt.logged_full_height != frame.full_height)

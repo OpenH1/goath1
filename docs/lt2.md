@@ -52,10 +52,22 @@ alongside the tag values.
 | Launch option | Effect |
 | --- | --- |
 | `HALO_PT_SPP` | `auto` or unset assigns one path to ordinary surfaces, three to reflective first-person surfaces, and two to other non-mirror surfaces with perceptual roughness below 0.5 and view-dependent Fresnel reflectance of at least 0.2 in any color channel. A number from 1 through 16 fixes the count for every lit pixel. Held reference mode defaults to one fixed path. |
+| `HALO_PT_FEEDBACK=1` | Samples half of eligible primary static-light candidates from the previous frame's visible contributions. `control` builds and validates the same tables with the same budget and draws all candidates from the usual proposals. Both are experimental and off by default. |
+| `HALO_PT_FEEDBACK_CANDIDATES` | Candidate count from 1 through 8 for primary receivers in tiles with usable history. The default is 8. Secondary hits and empty tiles always draw 8. |
 | `HALO_PT_BOUNCES` | Surface bounces after the primary hit, 1 through 8, default 1. |
 | `HALO_LT2_SCALE` | Lighting divisor, 1 through 4. Source-lit PT defaults to 1 and traces at the full raster input resolution. |
 | `HALO_PT_RR=1` | Requests NVIDIA DLSS Ray Reconstruction for a single view with a floating-point scene buffer (`display.hdr=auto` or `on`). Requires `HALO_TEMPORAL_AA=dlss` and the DLSS add-on. A render scale of 1 uses native input. For a 4K output, `HALO_RENDER_SCALE=0.6666667` uses DLSS Quality from 2560×1440. |
 | `HALO_PT_REFERENCE=1` | Runs the same estimator with playable filtering disabled. The replay can accumulate its output across held plays. |
+
+Feedback stores one shadow-tested, BRDF-weighted primary contribution per 4×4 pixels.
+Before the next trace, `lt2_pt_feedback_tiles.comp` reprojects those sparse samples with motion, owner,
+mesh, material, normal and depth checks. Each 16×16 tile receives four emitter IDs weighted by their
+observed contribution. The trace samples fresh positions on those emitters, evaluates the receiving
+surface and traces current visibility. Its proposal PDF includes duplicates in the tile and the global
+and near-light probabilities. Changes to the visible emitter table, camera history, viewport or resolution
+start a new history. Reference mode always uses its original proposals. To count proposal activity with a
+shader override, compile the feedback trace kernel with `PT_FEEDBACK_DIAGNOSTICS`. The raw diffuse
+RGB channels then contain tile eligibility, the number of actual tile draws and total primary candidates.
 
 `lt2_pt_resolve.comp` reconstructs playable lighting before composition. It reprojects with the raster motion
 vectors (including skinned models), falls back to the previous camera for the BSP, and tests receiver, material,

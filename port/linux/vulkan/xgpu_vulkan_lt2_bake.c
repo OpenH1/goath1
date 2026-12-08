@@ -426,6 +426,7 @@ static struct
 	uint32_t texels_bytes, lamps_bytes;
 	int shown_held, shown_alpha, shown_power;
 	uint32_t shown_serial;
+	uint64_t shown_lamps_generation;
 	/* the slice by work, not by the GPU's time (HALO_LT2_BAKE_BY_WORK, set by
 	a replay; or lt2's clock stepped): the same frames bake the same */
 	int by_work;
@@ -737,6 +738,7 @@ static void lt2_bake_show(struct xgpu_vulkan_lt2_frame *frame)
 		host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: shown (a bake under way from now on is not, till it is done)");
 	bake.shown_held = 1;
 	bake.shown_serial = bake.serial;
+	bake.shown_lamps_generation = bake.near_wanted;
 	bake.shown_alpha = alpha;
 	bake.shown_power = power;
 }
@@ -3558,6 +3560,11 @@ slice, in _still_draw) is no bake to them until the next frame's) */
 uint32_t xgpu_vulkan_lt2_bake_serial(void)
 {
 	return bake.serial_shown;
+}
+
+uint64_t xgpu_vulkan_lt2_bake_lamps_generation(void)
+{
+	return !bake.present ? 0 : bake.shown_held ? bake.shown_lamps_generation : bake.near_wanted;
 }
 
 int xgpu_vulkan_lt2_bake_lattice(void)
