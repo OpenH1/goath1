@@ -122,6 +122,7 @@ void main()
     v.triangle = prim;
     lt2_pt_reflectance(lt2_material_reflectance(material), m.specular, m.grazing, m.environment_mask, v.f0, v.f90);
     v.roughness = pt_roughness(material, m.roughness, false);
+    v.foliage = false;
 
     pt_vote_random = pcg4d(uvec4(ray_idx, own.seed.x, task, 0x564f5445u)).yz;
     bool sharc_eligible = !specular_path || (!delta && cone.y >= 0.04);

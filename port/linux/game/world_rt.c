@@ -722,10 +722,12 @@ static void world_rt_structure(void)
 
 /* ---------- the meshes as drawn */
 
-/* a map's or an image's texture slot (0: none, or none is left) */
-static unsigned int world_rt_slot(struct world_rt_source_map const *map, unsigned int image)
+/* a map's or an image's texture slot (0: none, or none is left); critical
+(alpha cutouts like tree leaves) may use the final 32 reserved slots so
+multi-BSP lightmaps/detail/eval maps can never starve cutout alpha masks */
+static unsigned int world_rt_slot_ex(struct world_rt_source_map const *map, unsigned int image, int critical)
 {
-	long index;
+	long index, limit = critical ? WORLD_RT_TEXTURES : (WORLD_RT_TEXTURES - 32);
 
 	if ((!map || map->bitmap == -1) && !image)
 		return 0;
@@ -744,7 +746,7 @@ static unsigned int world_rt_slot(struct world_rt_source_map const *map, unsigne
 			!slot->cube && slot->map.bitmap == map->bitmap && slot->map.index == map->index)
 			return (unsigned int)index;
 	}
-	if (world_rt.slot_count >= WORLD_RT_TEXTURES)
+	if (world_rt.slot_count >= limit)
 		return 0;
 	memset(&world_rt.slots[index], 0, sizeof(world_rt.slots[index]));
 	world_rt.slots[index].map.bitmap = -1;
@@ -754,6 +756,11 @@ static unsigned int world_rt_slot(struct world_rt_source_map const *map, unsigne
 		world_rt.slots[index].map = *map;
 	world_rt.slot_count++;
 	return (unsigned int)index;
+}
+
+static unsigned int world_rt_slot(struct world_rt_source_map const *map, unsigned int image)
+{
+	return world_rt_slot_ex(map, image, 0);
 }
 
 /* the textures' slots whose headers changed (or were never sent) sent, each
@@ -783,7 +790,7 @@ static void world_rt_textures_frame(void)
 		if (slot->gone || (!slot->image && slot->sent && slot->header && !evicted))
 			continue;
 		header = slot->image ? NULL : slot->cube ? world_rt_source_cube_texture(&slot->map) :
-			world_rt.preloading && slot->alpha ? world_rt_source_texture_now(&slot->map) :
+			slot->alpha && !slot->header ? world_rt_source_texture_now(&slot->map) :
 			world_rt_source_texture(&slot->map);
 		serial = slot->image ? world_rt_source_image(slot->image) : 0;
 		if (slot->sent && header == slot->header && serial == slot->serial)
@@ -1149,7 +1156,7 @@ static long world_rt_material(struct world_rt_source_material const *source, str
 	made->flags = (unsigned int)source->flags;
 	made->alpha_cutoff = source->alpha_cutoff;
 	made->alpha_map = source->alpha_map >= 0 && source->alpha_map < WORLD_RT_MAPS ?
-		world_rt_slot(&source->maps[source->alpha_map], 0) : 0;
+		world_rt_slot_ex(&source->maps[source->alpha_map], 0, 1) : 0;
 	if (made->alpha_map && world_rt.slots)
 		world_rt.slots[made->alpha_map].alpha = 1;
 	made->alpha_scale[0] = source->alpha_scale[0];
@@ -2739,10 +2746,11 @@ static void world_rt_preload(void)
 				why = "its meshes could not be read";
 			else if (!world_rt_preload_materials(&counted, &mesh))
 				why = "past the materials or textures the scene holds";
+			/* (skinned models use 1 mesh plus at most 1 glow mesh per node;
+			rigid models use at most 2 meshes per node) */
+			meshes += world_rt_blended(mesh.vertices, mesh.vertex_count) ? (1 + (long)nodes) : ((long)nodes * 2);
 			world_rt_source_mesh_free(&mesh);
 			entries++;
-			/* (a mesh a node, and a node's additive parts' at most another) */
-			meshes += (long)nodes * 2;
 			triangles += expected;
 		}
 	}

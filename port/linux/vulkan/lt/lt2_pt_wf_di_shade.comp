@@ -344,10 +344,20 @@ void main()
                     }
                     else
                     {
-                        ray = wf_cosine(v.n, wf_random_pair(rh));
-                        weight = v.diffuse * pt_diffuse_share(v, ray) / (1.0 - chance);
+                        bool transmit = v.foliage && samples == 1u && wf_random(rh) < 0.35;
+                        vec3 hemi_n = transmit ? -v.n : v.n;
+                        ray = wf_cosine(hemi_n, wf_random_pair(rh));
+                        if (transmit)
+                        {
+                            origin = v.p - v.face * wf_lift(v.p);
+                            weight = v.diffuse * pt_diffuse_share(v, -ray) / (1.0 - chance);
+                        }
+                        else
+                            weight = v.diffuse * pt_diffuse_share(v, ray) / (1.0 - chance);
+                        if (dot(transmit ? -v.face : v.face, ray) <= 0.0)
+                            valid = false;
                     }
-                    if (!valid || dot(v.face, ray) <= 0.0 || all(lessThanEqual(weight, vec3(0.0))) ||
+                    if (!valid || (glossy && dot(v.face, ray) <= 0.0) || all(lessThanEqual(weight, vec3(0.0))) ||
                         any(isnan(weight)) || any(isinf(weight)))
                         continue;
 

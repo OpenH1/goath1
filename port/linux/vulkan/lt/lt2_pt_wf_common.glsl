@@ -215,6 +215,7 @@ struct PtVertex
     vec2 cone;
     float roughness;
     uint triangle, owner, instance;
+    bool foliage;
 };
 
 vec3 pt_fresnel(PtVertex v, float cosine)
@@ -280,6 +281,16 @@ float pt_roughness(uint material, float roughness, bool authored)
     return clamp(lt2_material_roughness(material, roughness), 0.0, 1.0);
 }
 
+// Two-sided alpha-tested shader_model surfaces (Halo foliage/leaves: tree_leafy_leaves,
+// tree_leafydense_leaves, ferns) use thin-walled subsurface translucency (~0.35).
+bool wf_is_foliage_material(uint material)
+{
+    if (material >= LT2_MATERIALS_MOST)
+        return false;
+    uint at = HIT_MATERIALS + (material << 4);
+    return table.words[at + 1u] == 4u && (table.words[at + 2u] & 3u) == 3u;
+}
+
 // Decode primary camera surface vertex and raw G-buffer words.
 // Skips the 16-byte/px LT2_IMAGE_VIS fetch when need_vis is false and guide.z already carries the material key.
 bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 words, out uvec4 guide)
@@ -321,6 +332,7 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
     v.roughness = pt_roughness(material, float((guide.z >> 16) & 255u) / 255.0, (guide.z & 0xc000u) == 0xc000u);
     v.diffuse = vec3(1.0);
     v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
+    v.foliage = wf_is_foliage_material(material);
     return true;
 }
 
@@ -942,11 +954,21 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
         Lt2Light sun = lt2_sun(s);
         vec3 l = lt2_sun_direction(s, wf_random_pair(h));
         float nl = dot(v.n, l);
-        if (nl <= 0.0 || dot(v.face, l) <= 0.0)
-            continue;
-        vec3 e = sun.colour.rgb * nl * wf_visible(origin, l, lt2_sun_reach(sun), v.cone);
-        diffuse += e * pt_diffuse_share(v, l);
-        specular += e * pt_specular(v, l);
+        float fl = dot(v.face, l);
+        if (nl > 0.0 && fl > 0.0)
+        {
+            vec3 e = sun.colour.rgb * nl * wf_visible(origin, l, lt2_sun_reach(sun), v.cone);
+            diffuse += e * pt_diffuse_share(v, l);
+            specular += e * pt_specular(v, l);
+        }
+        else if (v.foliage && nl < 0.0 && fl < 0.0)
+        {
+            // Thin-walled foliage subsurface transmission (Halo shader_model translucency = 0.35):
+            // sunlight striking the back of a leaf blade transmits softly through to the front.
+            vec3 back_origin = v.p - v.face * wf_lift(v.p);
+            vec3 e = sun.colour.rgb * (-nl * 0.35) * wf_visible(back_origin, l, lt2_sun_reach(sun), v.cone);
+            diffuse += e * pt_diffuse_share(v, -l);
+        }
     }
     uvec2 range = lt2_lights_at(v.p);
     // In playable mode, 1 RIS changing-light sample + dedicated flashlight keeps dynamic lights
