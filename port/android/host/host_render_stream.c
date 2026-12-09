@@ -2980,7 +2980,9 @@ void host_render_stream_submit(uint32_t flags)
 			render.paced_nanoseconds += monotonic_nanoseconds() - paced;
 			__atomic_store_n(&ring->paced_microseconds, (uint32_t)(render.paced_nanoseconds / 1000u), __ATOMIC_RELEASE);
 		}
-		do_reflex_sleep = !render.display_paced || render.display_paced == HOST_RENDER_DISPLAY_BOUNDED;
+		/* (avoid double-pacing with display_wait when HOST_RENDER_DISPLAY_BOUNDED
+		or another display pacing mode is already active) */
+		do_reflex_sleep = !render.display_paced;
 	}
 	guest_waited(start);
 	/* (VRR's: the frames' waits on the GPU in the last second, written
@@ -3006,7 +3008,15 @@ void host_render_stream_submit(uint32_t flags)
 		host_render_stream_latency_sleep_fn sleep_fn = __atomic_load_n(&render.latency_sleep, __ATOMIC_ACQUIRE);
 
 		if (sleep_fn)
+		{
+			uint64_t sleep_start = monotonic_nanoseconds(), sleep_elapsed;
+
 			sleep_fn(submitted_frame + 1ull, do_reflex_sleep);
+			sleep_elapsed = monotonic_nanoseconds() - sleep_start;
+			ring->wait_nanoseconds += (uint32_t)sleep_elapsed;
+			render.paced_nanoseconds += sleep_elapsed;
+			__atomic_store_n(&ring->paced_microseconds, (uint32_t)(render.paced_nanoseconds / 1000u), __ATOMIC_RELEASE);
+		}
 	}
 }
 

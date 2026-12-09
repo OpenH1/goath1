@@ -104,8 +104,24 @@ vec2 volume_sun_shares(Fog fog, vec3 eye, vec3 ray, int s, float share, float ne
     return fog_shares(fog_coverage(fog, eye, eye + ray * z, z), share);
 }
 
+// Decorrelated 32-bit PCG hash on the volume texel coordinate (and frame index when history
+// is active) so half-res even-stepped pixel coordinates never alias into a Bravais dot grid.
+float volume_hash(ivec2 texel)
+{
+    uint frame_idx = pass.history.z > 0.0 ? uint(pass.history.y) : 0u;
+    uvec3 v = uvec3(uint(texel.x), uint(texel.y), frame_idx) * 1664525u + 1013904223u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    return float(v.z >> 8u) * (1.0 / 16777216.0);
+}
+
 // the difference at the output pixel (its distance seen along its own ray, from the pre-pass)
-vec3 volume_sun(ivec2 pixel, float seen)
+vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen)
 {
     if (own.sun.x <= 0 || own.mode.x <= 0.0 || lt2_sun_count() < 1)
         return vec3(0.0);
@@ -157,11 +173,7 @@ vec3 volume_sun(ivec2 pixel, float seen)
     vec3 relative = min(own.mode.x, 1.0) * 0.25 * power * max(1.0 + 3.0 * own.mode.z * dot(d, unit), 0.0) / open;
     float share = fog_eye_share(fog, eye, own.mode.y);
     vec3 atmospheric = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w);
-    // (where in its last halving an edge is put: interleaved gradient noise, Jimenez 2014, the same every frame)
-    // Golden-ratio temporal jitter over interleaved gradient noise so DLSS RR integrates
-    // volumetric headlight/spotlight cones smoothly instead of sharpening a static dot grid.
-    float frame_phase = pass.history.z > 0.0 ? fract(pass.history.y * 0.61803399) : 0.0;
-    float offset = fract(52.9829189 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))) + frame_phase);
+    float offset = volume_hash(texel);
     vec3 difference_before = vec3(0.0), sum = vec3(0.0), at_base = vec3(0.0), at_last = vec3(0.0);
     // (the fog's shares of its coverage before the steps' ends, slice middle to slice middle: the step into slice s
     // takes its light by after less before, the step out of it by next less after)
@@ -418,7 +430,7 @@ void volume_cull_tile(ivec4 vol_corners, ivec2 group_origin, uint beam_count)
     barrier();
 }
 
-vec3 volume_beams(ivec2 pixel, float seen)
+vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
 {
     uint local_count = min(s_beam_count, BEAM_TILE_MAX);
     if (local_count == 0u || !(seen > 0.0))
@@ -427,10 +439,7 @@ vec3 volume_beams(ivec2 pixel, float seen)
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
     vec3 eye = pass.camera[0].xyz;
     vec3 unit = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
-    // Golden-ratio temporal jitter over interleaved gradient noise so DLSS RR integrates
-    // volumetric headlight/spotlight cones smoothly instead of sharpening a static dot grid.
-    float frame_phase = pass.history.z > 0.0 ? fract(pass.history.y * 0.61803399) : 0.0;
-    float offset = fract(52.9829189 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))) + frame_phase);
+    float offset = volume_hash(texel);
     Fog fog = lt2_volume_fog();
     bool fogged = fog_present(fog);
     vec3 sum = vec3(0.0);
@@ -486,11 +495,11 @@ vec3 volume_beams(ivec2 pixel, float seen)
             float transmittance = 1.0;
             if (fogged)
             {
-                float before = max(t_mid - BEAM_FOG_STEP, 0.0), after = t_mid + BEAM_FOG_STEP;
+                float before = max(t_mid - BEAM_FOG_STEP, pt0), after = min(t_mid + BEAM_FOG_STEP, pt1);
                 float t_before = beam_fog_transmittance(fog, eye, unit, before);
                 float t_after = beam_fog_transmittance(fog, eye, unit, after);
                 transmittance = beam_fog_transmittance(fog, eye, unit, t_mid);
-                sigma += max(log(max(t_before, 1.0e-6)) - log(max(t_after, 1.0e-6)), 0.0) / (after - before) *
+                sigma += max(log(max(t_before, 1.0e-6)) - log(max(t_after, 1.0e-6)), 0.0) / max(after - before, 1.0e-3) *
                     (0.65 * dens_scale);
             }
             vec3 through = vec3(1.0);
@@ -532,7 +541,7 @@ vec3 volume_beams(ivec2 pixel, float seen)
         }
 
         vec3 light_sum = vec3(0.0);
-        int steps = is_flashlight ? BEAM_FLASHLIGHT_STEPS : BEAM_STEPS;
+        int steps = is_flashlight ? BEAM_FLASHLIGHT_STEPS : (has_gel ? 8 : BEAM_STEPS);
         for (int k = 0; k < steps; k++)
         {
             float angle = mix(a0, a1, (float(k) + fract(offset + 0.618034 * float(k))) / float(steps));
@@ -568,12 +577,16 @@ vec3 volume_beams(ivec2 pixel, float seen)
             float sigma = LT2_BEAM_AIR * dens_scale, transmittance = 1.0;
             if (fogged)
             {
-                float before = max(t - BEAM_FOG_STEP, 0.0), after = t + BEAM_FOG_STEP;
-                float t_before = beam_fog_transmittance(fog, eye, unit, before);
-                float t_after = beam_fog_transmittance(fog, eye, unit, after);
+                float ang_lo = mix(a0, a1, float(k) / float(steps));
+                float ang_hi = mix(a0, a1, float(k + 1) / float(steps));
+                float t_lo = clamp(tc + h * tan(ang_lo), t0, t1);
+                float t_hi = clamp(tc + h * tan(ang_hi), t0, t1);
+                float t_before = beam_fog_transmittance(fog, eye, unit, t_lo);
+                float t_after = beam_fog_transmittance(fog, eye, unit, t_hi);
                 transmittance = beam_fog_transmittance(fog, eye, unit, t);
-                sigma += max(log(max(t_before, 1.0e-6)) - log(max(t_after, 1.0e-6)), 0.0) / (after - before) *
-                    (is_flashlight ? 0.65 : (has_gel ? 1.0 : 0.45 * dens_scale));
+                float sigma_fog = max(log(max(t_before, 1.0e-6)) - log(max(t_after, 1.0e-6)), 0.0) /
+                    max(t_hi - t_lo, 1.0e-3);
+                sigma += sigma_fog * (is_flashlight ? 0.65 : (has_gel ? 1.0 : 0.45 * dens_scale));
             }
             // Forward-biased aerosol scattering with gentle isotropic floor so side-viewed beams read cleanly.
             float g = is_flashlight ? 0.25 : (has_gel ? own.mode.z : 0.45);
@@ -627,13 +640,13 @@ void main()
     {
         float seen = uintBitsToFloat(words.z);
         imageStore(lt2_float_out[VOLUME_SUN], texel,
-            vec4(volume_sun(pixel, seen) + volume_beams(pixel, seen), seen));
+            vec4(volume_sun(pixel, texel, seen) + volume_beams(pixel, texel, seen), seen));
     }
     else
     {
         // Sky pixel: trace volumetric spotlight beams out to BEAM_SKY_FAR so upward-aimed
         // canyon spotlights (b40_foglight) extend seamlessly into the night sky.
-        vec3 sky_beams = beam_count > 0u ? volume_beams(pixel, BEAM_SKY_FAR) : vec3(0.0);
+        vec3 sky_beams = beam_count > 0u ? volume_beams(pixel, texel, BEAM_SKY_FAR) : vec3(0.0);
         imageStore(lt2_float_out[VOLUME_SUN], texel, vec4(sky_beams, BEAM_SKY_FAR));
     }
 }

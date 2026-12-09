@@ -1666,7 +1666,7 @@ static short world_rt_permutation_index(long definition, struct model const *mod
 	for (region_index = 0; region_index < MIN(model->regions.count, MAXIMUM_REGIONS_PER_OBJECT); region_index++)
 	{
 		struct model_region const *region = TAG_BLOCK_GET_ELEMENT(&model->regions, region_index, struct model_region);
-		short permutation = object->object.region_permutations[region_index];
+		short permutation = (signed char)object->object.region_permutations[region_index];
 
 		if (permutation == NONE)
 		{

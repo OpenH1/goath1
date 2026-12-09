@@ -802,7 +802,7 @@ reason = "the Covenant ship's narrow trim strips (a50, d20): as the wide ones"
 
 ["levels/b30/shaders/metal plate floor"]
 roughness = 0.15
-reflectance = 0.55
+reflectance = 0.50
 reason = "the Forerunner polished floor plates (b30, a30, b40, c10, c20): glossy metal that mirrors the halls"
 
 ["levels/c20/shaders/metal flat generic-copper"]
@@ -821,31 +821,31 @@ reflectance = 0.5
 reason = "c20's Library generator panels: polished copper-toned metal, a sheen"
 
 ["levels/b30/shaders/metal flat generic"]
-roughness = 0.22
-reflectance = 0.5
-reason = "the Forerunner flat metal walls and floors (b30, a30, b40, c10): polished metal"
+roughness = 0.25
+reflectance = 0.34
+reason = "the Forerunner flat metal walls and floors (b30, a30, b40, c10): brushed/polished metal"
 
 ["levels/b30/shaders/metal panels generic"]
-roughness = 0.25
-reflectance = 0.45
-reason = "the Forerunner wall panels (b30, c20): polished metal, a sheen"
+roughness = 0.28
+reflectance = 0.30
+reason = "the Forerunner wall panels (b30, c20): satin/brushed metal, a sheen"
 
 ["levels/b30/shaders/metal panels generator"]
-roughness = 0.25
-reflectance = 0.45
-reason = "the Forerunner generator panels (b30, b40, c10): polished metal, a sheen"
+roughness = 0.28
+reflectance = 0.30
+reason = "the Forerunner generator panels (b30, b40, c10): satin/brushed metal, a sheen"
 
 ["levels/b30/shaders/metal strips wide"]
-roughness = 0.22
-reflectance = 0.45
-reason = "the Forerunner trim strips (b30, a30, b40, c10, c20): polished metal bands"
+roughness = 0.24
+reflectance = 0.32
+reason = "the Forerunner trim strips (b30, a30, b40, c10, c20): brushed metal bands"
 
 ["levels/b30/shaders/metal strips wide a"]
-roughness = 0.22
-reflectance = 0.45
+roughness = 0.24
+reflectance = 0.32
 reason = "the Forerunner trim strips (second set): as metal strips wide"
 
 ["levels/b30/shaders/metal strips narrow"]
-roughness = 0.22
-reflectance = 0.45
+roughness = 0.24
+reflectance = 0.28
 reason = "the Forerunner narrow trim strips: as metal strips wide"

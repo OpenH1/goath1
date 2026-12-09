@@ -83,6 +83,7 @@
 #define LT2_READ_AIR 4u
 #define LT2_READ_PT_RR 16u // Keep the PT display transfer invertible until Ray Reconstruction.
 #define LT2_READ_PT 8u  // Left RGB is E/pi, right RGB is reflected radiance including the surface BRDF.
+#define LT2_READ_PT_DEFAULT_LIGHT 32u // No BSP lattice (e.g. ui.map skybox): apply model_still_light() fallback.
 #define LT2_READ_PARAMETERS 8
 // (xgpu.h's XGPU_WORLD_AO_INPUT_PRESENT; world_rt.h's WORLD_RT_OWNER_FIRST_PERSON)
 #define LT2_READ_PRESENT 0x400u

@@ -121,7 +121,7 @@ void lt2_pt_guide_reflectance(uint material, uvec4 guide, vec3 specular, out vec
         if ((guide.y & (1u << 30u)) != 0u)
         {
             mask = gamma * gamma;
-            grazing = (guide.y & (1u << 31u)) != 0u ? vec3(1.0) : vec3(0.0);
+            grazing = (guide.y & (1u << 31u)) != 0u ? mask : vec3(0.0);
         }
         else
             grazing = gamma * gamma;

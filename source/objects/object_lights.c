@@ -1234,6 +1234,8 @@ dynamic_lights_brighten); "in all" is over the weapon's copies of that light
 #define LIGHT_PORT_WEAPON_GLOW_HELD_RADIUS 0.3f
 #define LIGHT_PORT_WEAPON_GLOW_CARRIED 0.6f
 #define LIGHT_PORT_WEAPON_GLOW_CARRIED_RADIUS 0.3f
+#define LIGHT_PORT_WEAPON_GLOW_CARRIED_RT 0.90f
+#define LIGHT_PORT_WEAPON_GLOW_CARRIED_RT_RADIUS 0.95f
 #define LIGHT_PORT_WEAPON_GLOW_WORLD 0.85f
 #define LIGHT_PORT_WEAPON_GLOW_WORLD_RADIUS 0.85f
 
@@ -1263,8 +1265,16 @@ static real light_port_weapon_glow(
 	}
 	else if (object->object.parent_object_index != NONE)
 	{
-		scale = LIGHT_PORT_WEAPON_GLOW_CARRIED;
-		*radius = LIGHT_PORT_WEAPON_GLOW_CARRIED_RADIUS;
+		if (lt_lights_pass_on())
+		{
+			scale = LIGHT_PORT_WEAPON_GLOW_CARRIED_RT;
+			*radius = LIGHT_PORT_WEAPON_GLOW_CARRIED_RT_RADIUS;
+		}
+		else
+		{
+			scale = LIGHT_PORT_WEAPON_GLOW_CARRIED;
+			*radius = LIGHT_PORT_WEAPON_GLOW_CARRIED_RADIUS;
+		}
 	}
 	else
 	{

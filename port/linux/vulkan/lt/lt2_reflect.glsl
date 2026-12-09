@@ -491,7 +491,8 @@ vec3 lt2_pt_reflect_lamp_e(uint k, vec3 p, vec3 face, vec3 shaded, out vec3 y)
     const uint LAMPS_BUF = LT2_BUFFER_OWN_STILL + 1;
     const uint LAMPS_AT = 196u;
     uint at = LAMPS_AT + k * 16u;
-    uint kind = lt2_buffers[LAMPS_BUF].words[at + 3u] & 255u;
+    uint kind_word = lt2_buffers[LAMPS_BUF].words[at + 3u];
+    uint kind = kind_word & 255u;
     if (kind == 0u || kind == 1u)
     {
         vec3 p0 = uintBitsToFloat(uvec3(lt2_buffers[LAMPS_BUF].words[at], lt2_buffers[LAMPS_BUF].words[at + 1u],
@@ -510,7 +511,27 @@ vec3 lt2_pt_reflect_lamp_e(uint k, vec3 p, vec3 face, vec3 shaded, out vec3 y)
             y = p0;
             return vec3(0.0);
         }
-        vec3 ln = facing * inversesqrt(f2);
+        float inv_f = inversesqrt(f2);
+        vec3 ln = facing * inv_f;
+        float fixture_fade = 1.0;
+        if (kind == 1u)
+        {
+            vec3 rel = p - p0;
+            float lift = float(kind_word >> 8u) * 1.0e-4;
+            float d_back = dot(rel, ln);
+            float max_back = lift + 0.65;
+            if (d_back < -1.0e-4 || d_back >= max_back)
+            {
+                y = p0;
+                return vec3(0.0);
+            }
+            fixture_fade = 1.0 - smoothstep(lift * 0.5, max_back, d_back);
+            if (!(fixture_fade > 0.0))
+            {
+                y = p0;
+                return vec3(0.0);
+            }
+        }
         y = p0 + (e1 + e2) * (1.0 / 3.0) + ln * 0.002;
         vec3 to = y - p;
         float d2 = dot(to, to);
@@ -521,7 +542,7 @@ vec3 lt2_pt_reflect_lamp_e(uint k, vec3 p, vec3 face, vec3 shaded, out vec3 y)
         if (emitting <= 0.0 || lit <= 0.0 || dot(face, l) <= 0.0)
             return vec3(0.0);
         // Solid angle clamped to 2*pi for very close large panels
-        return rad * (min(area * emitting / (3.14159265 * max(d2, 0.04)), 1.0) * lit);
+        return rad * (fixture_fade * min(area * emitting / (3.14159265 * max(d2, 0.04)), 1.0) * lit);
     }
     uint index = lt2_buffers[LAMPS_BUF].words[at + 4u];
     if (index >= lt2_still_count())
@@ -558,11 +579,11 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
         if (c.x >= 0 && c.x < 64 && c.y >= 0 && c.y < 64 && c.z >= 0 && c.z < 32)
         {
             uint cell = uint(c.x) + uint(c.y) * 64u + uint(c.z) * 4096u;
-            uint at = 16u + cell * 16u;
-            if ((lt2_buffers[GRID_BUF].words[at + 15u] >> 16u) == 65535u)
+            uint at = 16u + cell * 32u;
+            if ((lt2_buffers[GRID_BUF].words[at + 31u] >> 16u) == 65535u)
             {
                 near_at = at;
-                near_len = 16u;
+                near_len = 32u;
                 from_grid = true;
             }
         }
@@ -579,10 +600,11 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
     if (near_len == 0u)
         return vec3(0.0);
     vec3 e = vec3(0.0);
+    vec3 indirect_fill = vec3(0.0);
     vec3 origin = p + face * lt2_ray_lift(wide);
     uint below = 0u;
     int taken = 0;
-    for (uint m = 0u; m < near_len && taken < 6; ++m)
+    for (uint m = 0u; m < near_len && taken < 8; ++m)
     {
         uint word = from_grid ? lt2_buffers[GRID_BUF].words[near_at + m] : lt2_buffers[LAMPS_BUF].words[near_at + m];
         uint upto = word >> 16u;
@@ -595,6 +617,7 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
         vec3 lamp_e = lt2_pt_reflect_lamp_e(k, p, face, shaded, y);
         if (!(lt2_luminance(lamp_e) > 1.0e-4))
             continue;
+        indirect_fill += lamp_e;
         taken++;
         if (taken <= 2)
         {
@@ -605,8 +628,9 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
         }
         e += lamp_e;
     }
-    // Small multi-bounce fill proportional to direct light so uncached hits blend cleanly with SHaRC cells.
-    return e * 1.15;
+    // Small multi-bounce fill proportional to direct light plus bounded room-colored ambient
+    // so shadowed interior walls reflected in glass stay legible instead of crushing black.
+    return e * 1.2 + min(indirect_fill * 0.08, vec3(0.28));
 }
 
 // the reflection's lobe for the miss's sky (lt2_reflect_ray_behind's): set by the trace before its ray, 0 a mirror

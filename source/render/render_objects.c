@@ -502,6 +502,16 @@ void render_object_shadows(
 	profile_enter(render_object_shadows_section);
 	rt_shadows_measure(TRUE); /* port: (HALO_SHADOW_TIMES: rt_shadows.c) */
 
+	/* port: with ray-traced lighting lit live (lt2 / PT), every light's
+	shadows are traced directly; skip the classic shadow atlas, convolve,
+	and receiver pass entirely (port/linux/game/lt_lights.c) */
+	if (lt_lights_pass_on() && lt_lights_real_sky())
+	{
+		rt_shadows_measure(FALSE);
+		profile_exit(render_object_shadows_section);
+		return;
+	}
+
 	/* port: display.shadows "ray_traced": the casters' shadows found by the
 	GPU's ray queries, none of the below (no atlas, blur, receivers' walk
 	or draws: port/linux/game/rt_shadows.c) */

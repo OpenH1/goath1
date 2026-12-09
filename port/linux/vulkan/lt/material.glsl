@@ -350,7 +350,7 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
         if ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u)
             mask *= bump.rgb;
         m.environment_mask = pow(clamp(mask, 0.0, 1.0), vec3(2.2));
-        m.grazing = any(greaterThan(m.specular, vec3(0.0))) ? vec3(1.0) : vec3(0.0);
+        m.grazing = any(greaterThan(m.specular, vec3(0.0))) ? m.environment_mask : vec3(0.0);
     }
     else if ((bits & (EVAL_REFLECTION | EVAL_DYNAMIC_MIRROR)) != 0u)
     {
@@ -486,15 +486,28 @@ Material material_model_at(uint at, uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 c
     m.emission = sign(emission_gamma) * pow(abs(emission_gamma), vec3(2.2));
     if (MATERIAL_PT)
         m.emission = material_pt_emission(at, m.emission);
-    m.specular = pow(clamp(v1.rgb * r1a * factor, 0.0, 1.0), vec3(2.2));
+    if (MATERIAL_PT)
+    {
+        // Linearize shader_model reflection intensity at gamma 2.2 while applying a gentler
+        // chroma power so subtle slate-blue tag tints (e.g. cyborg gloves) don't turn electric
+        // violet outdoors while keeping Covenant hulls and gold visors rich.
+        vec3 s_tint = clamp(v1.rgb, 0.0, 1.0);
+        float s_mx = max(s_tint.r, max(s_tint.g, s_tint.b));
+        vec3 s_lin = s_mx > 1.0e-4 ? pow(s_mx, 2.2) * pow(s_tint / s_mx, vec3(1.35)) : vec3(0.0);
+        m.specular = clamp(s_lin * pow(max(vec3(r1a) * factor, vec3(0.0)), vec3(2.2)), 0.0, 1.0);
+    }
+    else
+        m.specular = pow(clamp(v1.rgb * r1a * factor, 0.0, 1.0), vec3(2.2));
     m.grazing = vec3(0.0);
     m.environment_mask = vec3(-1.0);
     if (MATERIAL_PT)
     {
         // Both endpoints of a shader_model's reflection use the same multipurpose mask and detail.
-        vec3 parallel = eval_color(table.words[at + 23u]).rgb;
+        vec3 parallel = clamp(eval_color(table.words[at + 23u]).rgb, 0.0, 1.0);
         float strength = max(uintBitsToFloat(table.words[at + 25u]), 0.0);
-        m.grazing = pow(clamp(parallel * reg(r1.b * strength) * factor, 0.0, 1.0), vec3(2.2));
+        float g_mx = max(parallel.r, max(parallel.g, parallel.b));
+        vec3 g_lin = g_mx > 1.0e-4 ? pow(g_mx, 2.2) * pow(parallel / g_mx, vec3(1.35)) : vec3(0.0);
+        m.grazing = clamp(g_lin * pow(max(vec3(reg(r1.b * strength)) * factor, vec3(0.0)), vec3(2.2)), 0.0, 1.0);
     }
     m.texture_result = albedo;
     m.mask = r1.b;

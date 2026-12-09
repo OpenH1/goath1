@@ -4805,6 +4805,29 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 					break;
 				}
 			}
+			/* (a held weapon whose own mesh is skinned: its SCENE_INSTANCE_OBJECT
+			differs from its owner (its holder), so resolving its own skinned
+			instance by object ID lets its glow rays pass the weapon itself
+			without ever skipping a skinned body or vehicle like the Shade) */
+			if (job[18] == 0xFFFFFFFFu && rt.facts_known && rt.facts[index][0] != 0xFFFFFFFFu &&
+				((rt.facts[index][0] & 0xFFFFu) + 1u) != given->owner)
+			{
+				for (other = 0; other < rt.given_count; other++)
+				{
+					const struct xgpu_world_ao_instance *part = &rt.given[other];
+
+					if (part->owner == given->owner && part != given && rt.built_of[other] != RT_NOT_BUILT &&
+						part->mesh < XGPU_STREAM_WORLD_AO_MESHES && rt.meshes[part->mesh] &&
+						rt.meshes[part->mesh]->skinned &&
+						(part->kind == XGPU_WORLD_AO_INSTANCE_OBJECT || part->kind == XGPU_WORLD_AO_INSTANCE_PLAYER ||
+							part->kind == XGPU_WORLD_AO_INSTANCE_SHADOWLESS) &&
+						rt.facts[other][0] == rt.facts[index][0])
+					{
+						job[18] = rt.built_of[other];
+						break;
+					}
+				}
+			}
 			job[16] = RT_HIT_GLOWS + rt.glow_copy * RT_GLOW_COPY + (uint32_t)rt.glow_first[index] * XGPU_WORLD_RT_GLOW_WORDS;
 			job[17] = rt.glow_count[index];
 			job[19] = rt.glow_material[index];
@@ -6536,6 +6559,17 @@ static void rt_omm_make(VkCommandBuffer commands)
 
 		if (!mesh || !rt_omm_ready(mesh))
 			continue;
+		/* (budget live gameplay frames so a mid-level BSP switch or spawned
+		batch never stalls a single frame; always allow at least 1 mesh so
+		large meshes still complete, leaving the rest queued for later frames
+		where shader alpha-testing seamlessly covers them) */
+		if (!rt_settling && mesh_count > 0)
+		{
+			if (mesh_count >= 3u || job_count >= 1536u)
+				break;
+			if ((uint64_t)job_count + (uint64_t)(mesh->count - mesh->opaque_count) > 1536u)
+				continue;
+		}
 		for (triangle = mesh->opaque_count; triangle < mesh->count; triangle++)
 		{
 			uint32_t material = mesh->omm_materials[triangle - mesh->opaque_count];

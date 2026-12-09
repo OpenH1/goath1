@@ -292,7 +292,7 @@ void main()
             {
                 if (first_person)
                     samples = 3u;
-                else if (v.roughness > 0.0 && v.roughness < 0.5)
+                else if (v.roughness > 0.0 && v.roughness < 0.62)
                 {
                     vec3 fresnel = pt_fresnel(v, dot(v.n, v.v));
                     if (max(fresnel.r, max(fresnel.g, fresnel.b)) >= 0.2)
@@ -328,17 +328,31 @@ void main()
                     if (glossy)
                     {
                         float alpha = max(v.roughness * v.roughness, 0.001);
-                        vec3 hv = delta ? v.n : pt_visible_normal(v.v, v.n, alpha, wf_random_pair(rh));
+                        vec2 u_spec = wf_random_pair(rh);
+                        vec3 hv = delta ? v.n : pt_visible_normal(v.v, v.n, alpha, u_spec);
                         ray = reflect(-v.v, hv);
-                        float nv = max(dot(v.n, v.v), 0.0), nl = dot(v.n, ray);
-                        if (!(nl > 0.0))
-                            valid = false;
-                        else
+                        vec3 shade_n = v.n;
+                        if (dot(v.face, ray) <= 0.0 || dot(shade_n, ray) <= 0.0)
                         {
-                            float sv = pt_smith(nv, alpha * alpha), sl = pt_smith(nl, alpha * alpha);
-                            float ratio = nl * (nv + sv) / max(nl * sv + nv * sl, 1.0e-9);
-                            weight = pt_fresnel(v, dot(v.v, hv)) * (ratio / chance);
+                            // Bumped-normal reflection pointed below the geometric triangle: fall
+                            // back to reflecting around v.face so bumped metal bevels don't drop
+                            // bounce energy into black cracks.
+                            shade_n = v.face;
+                            hv = delta ? v.face : pt_visible_normal(v.v, v.face, alpha, u_spec);
+                            ray = reflect(-v.v, hv);
+                            if (dot(v.face, ray) <= 0.0)
+                            {
+                                hv = v.face;
+                                ray = reflect(-v.v, v.face);
+                            }
+                            float face_r = dot(v.face, ray);
+                            if (face_r <= 0.01)
+                                ray = normalize(ray + v.face * (0.02 - face_r));
                         }
+                        float nv = max(dot(shade_n, v.v), 1.0e-4), nl = max(dot(shade_n, ray), 1.0e-4);
+                        float sv = pt_smith(nv, alpha * alpha), sl = pt_smith(nl, alpha * alpha);
+                        float ratio = nl * (nv + sv) / max(nl * sv + nv * sl, 1.0e-9);
+                        weight = pt_fresnel(v, max(dot(v.v, hv), 0.0)) * (ratio / chance);
                     }
                     else
                     {

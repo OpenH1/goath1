@@ -103,7 +103,7 @@ enum
 	NUMBER_OF_DETAIL_LEVELS_PER_MODEL, by model_detail.h's three rules, by
 	the choices of permutations its objects use, at most
 	WORLD_RT_DETAIL_PERMUTATIONS: more taken as every region's first) */
-	WORLD_RT_DETAIL_PERMUTATIONS = 16,
+	WORLD_RT_DETAIL_PERMUTATIONS = 64,
 	WORLD_RT_DETAILS = 5 * 3 * WORLD_RT_DETAIL_PERMUTATIONS,
 	/* a material's flags (xgpu_stream.h's XGPU_WORLD_RT_MATERIAL_*) */
 	WORLD_RT_MATERIAL_ALPHA_TESTED = 1,

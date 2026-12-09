@@ -24,6 +24,28 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 #define BLOCK_MOST 16
 
+// Lightweight 5-tap angularly-prefiltered sky lookup around `dir` (center + 4 orthogonal offsets
+// scaled by `cone_ang`), keeping lt2_sky_lobe's SH convolution for rough lobes without redundant
+// SH reads so crisp sky features (Halo ring, clouds) stay clean while ripples stop sparkling.
+vec3 water_sky_filtered(vec3 dir, float alpha, float cone_ang)
+{
+    if (!(cone_ang > 1.0e-3))
+        return lt2_sky_lobe(dir, alpha);
+    vec3 t, b;
+    lt2_frame_about(dir, t, b);
+    vec3 s0 = lt2_sky_radiance(dir);
+    vec3 s_avg = 0.32 * s0 +
+        0.17 * (lt2_sky_radiance(normalize(dir + t * cone_ang)) +
+                lt2_sky_radiance(normalize(dir - t * cone_ang)) +
+                lt2_sky_radiance(normalize(dir + b * cone_ang)) +
+                lt2_sky_radiance(normalize(dir - b * cone_ang)));
+    if (alpha <= 1.0e-2)
+        return s_avg;
+    float kept = exp(-12.0 * alpha * alpha);
+    vec3 lobe = lt2_sky_lobe(dir, alpha);
+    return max(lobe + (s_avg - s0) * kept, vec3(0.0));
+}
+
 void main()
 {
     int side = clamp(own.block.x, 1, BLOCK_MOST);
@@ -44,37 +66,77 @@ void main()
             count += 1.0;
         }
     vec4 light = vec4(0.0);
+    bool sky_miss = false;
+    vec3 l = vec3(0.0, 0.0, 1.0);
+    float dist_eye = 0.0, cone_ang = 0.0, dc_lum = 0.05, met = 0.0;
+    vec4 effects = vec4(0.0, 0.0, 0.0, 1.0);
     if (count > 0.0)
     {
         point /= count;
         float resultant = length(along) / count;
-        vec3 l = length(along) > 1.0e-6 ? normalize(along) : vec3(0.0, 0.0, 1.0);
-        // (the ripples' spread within the block as the lobe; clamp alpha <= 0.12 so 2x2 ripple
-        // variance never smears crisp sky features like the 3D Halo ring & clouds into blurry SH)
+        l = length(along) > 1.0e-6 ? normalize(along) : vec3(0.0, 0.0, 1.0);
+        dist_eye = length(point - pass.camera[0].xyz);
+        float dist_aa = smoothstep(18.0, 110.0, dist_eye);
+        // (the ripples' spread within the block plus distance spread as the lobe, capped at 0.24
+        // so grazing/distant waves prefilter smoothly without smearing near sky features)
         float r = clamp(resultant, 0.0, 0.9999);
         float kappa = r * (3.0 - r * r) / (1.0 - r * r);
-        lt2_reflect_alpha = count > 1.0 ? clamp(sqrt(1.0 / (2.0 * max(kappa, 1.0e-3))), 0.0, 0.12) : 0.0;
+        float block_alpha = count > 1.0 ? clamp(sqrt(1.0 / (2.0 * max(kappa, 1.0e-3))), 0.0, 0.24) : 0.0;
+        lt2_reflect_alpha = clamp(block_alpha + 0.14 * dist_aa, 0.0, 0.24);
         float width = float(own.rectangle.z - own.rectangle.x);
-        float wide = lt2_pixel_angle(width) * float(side) * length(point - pass.camera[0].xyz);
-        float met;
-        vec3 radiance = lt2_reflect_ray(point + l * lt2_ray_lift(wide), l, LT2_MASK_REFLECTIONS,
-            vec2(wide, lt2_pixel_angle(width) * float(side) + 4.0 * lt2_reflect_alpha), pass.lane[LT2_LANE_REFLECT].z,
-            met);
-        // On sky misses, restore sunlit HDR feature contrast (bright 3D Halo ring & sunlit clouds
-        // compressed to <= 1.0 in Halo's SDR sky capture) so they reflect vividly across ocean water.
-        if (met > 0.5 && lt2_reflect_kind.b > 0.5 && textureSize(lt2_float[LT2_IMAGE_SKY], 0).x == 2 * SKY_SIZE)
+        float px_ang = lt2_pixel_angle(width);
+        float wide = px_ang * float(side) * dist_eye;
+        cone_ang = clamp(px_ang * float(side) * 0.75 + lt2_reflect_alpha * 0.45 + 0.035 * dist_aa, 0.0, 0.14);
+        vec3 origin = point + l * lt2_ray_lift(wide);
+        float t_hit;
+        vec3 behind = lt2_reflect_ray_behind(origin, l, LT2_MASK_REFLECTIONS,
+            vec2(wide, px_ang * float(side) + 4.0 * lt2_reflect_alpha), pass.lane[LT2_LANE_REFLECT].z,
+            met, t_hit);
+        effects = lt2_effects_along(origin, l, t_hit);
+        if (lt2_luminance(effects.rgb) > 0.0)
+            met = 1.0;
+        bool has_sky = textureSize(lt2_float[LT2_IMAGE_SKY], 0).x == 2 * SKY_SIZE;
+        sky_miss = has_sky && met > 0.5 &&
+            lt2_reflect_kind.r < 0.5 && lt2_reflect_kind.g < 0.5 && lt2_reflect_kind.b > 0.5;
+        if (sky_miss)
         {
-            vec3 sky_dc = max(texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE, SKY_SH_ROW), 0).rgb * 0.28209479, vec3(0.05));
-            radiance += max(radiance - sky_dc * 1.10, vec3(0.0)) * 1.25;
+            vec3 sky_dc = max(texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE, SKY_SH_ROW), 0).rgb * 0.28209479,
+                vec3(0.05));
+            dc_lum = max(lt2_luminance(sky_dc), 0.05);
         }
-        light = vec4(max(radiance, vec3(0.0)), met);
+        else
+        {
+            vec3 seen = effects.rgb + effects.a * behind;
+            vec3 radiance = any(isnan(seen)) || any(isinf(seen)) ? behind : seen;
+            light = vec4(max(radiance, vec3(0.0)), met);
+        }
     }
+    float far_blend = 0.55 * smoothstep(25.0, 110.0, dist_eye);
     for (int y = first.y; y < last.y; y++)
         for (int x = first.x; x < last.x; x++)
         {
             uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
             bool water = !(words.x == 0u && words.y == 0u && words.z == 0u);
-            imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], ivec2(x, y), water ? light : vec4(0.0));
+            vec4 out_light = vec4(0.0);
+            if (water)
+            {
+                if (sky_miss)
+                {
+                    // Per-pixel sky evaluation eliminates 2x2 block quantization speckles while
+                    // preserving 1 BVH ray per block; blend gently toward block mean at long range.
+                    vec3 l_px = normalize(mix(lt2_unfold(unpackSnorm2x16(words.w)), l, far_blend));
+                    vec3 px_rad = water_sky_filtered(l_px, lt2_reflect_alpha, cone_ang);
+                    float lum = lt2_luminance(px_rad);
+                    px_rad *= 1.0 + 0.45 * smoothstep(0.95, 2.4, lum / dc_lum);
+                    vec3 px_seen = effects.rgb + effects.a * px_rad;
+                    if (any(isnan(px_seen)) || any(isinf(px_seen)))
+                        px_seen = px_rad;
+                    out_light = vec4(max(px_seen, vec3(0.0)), met);
+                }
+                else
+                    out_light = light;
+            }
+            imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], ivec2(x, y), out_light);
             // (taken: cleared for the next draw, where the stream asks, as the glass's)
             if (water && own.block.y != 0)
                 imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));

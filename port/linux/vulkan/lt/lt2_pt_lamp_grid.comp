@@ -3,9 +3,9 @@
 // can eliminate lt2_vis.comp (8.3M eye rays/frame) AND give dynamic models (vehicles/weapons/AI)
 // crisp local static-lamp near lists too.
 //
-// Buffer slot: WF_BUF_LAMP_GRID (LT2_BUFFER_OWN_MOVERS + 0), 16-word header + 64*64*32 * 16 uints (~8 MiB).
+// Buffer slot: WF_BUF_LAMP_GRID (LT2_BUFFER_OWN_MOVERS + 0), 16-word header + 64*64*32 * 32 uints (~16 MiB).
 // own.wf.x == 0: 1 workgroup (64 threads) computes world AABB of all static lamps and writes header.
-// own.wf.x == 1: 2048 workgroups (64 threads = 131,072 cells) builds top-16 visibility-weighted lamp CDF per cell.
+// own.wf.x == 1: 2048 workgroups (64 threads = 131,072 cells) builds top-32 visibility-weighted lamp CDF per cell.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
@@ -17,7 +17,8 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-#define WF_GRID_CANDS 24u
+#define WF_GRID_CANDS 32u
+#define WF_GRID_MAX_FIXTURES 8u
 
 shared vec3 s_min[64];
 shared vec3 s_max[64];
@@ -60,11 +61,13 @@ vec3 lamp_grid_target(uint k)
     return vec3(0.0);
 }
 
-float lamp_cell_bound(uint k, vec3 cmin, vec3 cmax, out float out_dist)
+float lamp_cell_bound(uint k, vec3 cmin, vec3 cmax, out float out_dist, out bool out_is_fixture)
 {
     out_dist = 1.0e20;
+    out_is_fixture = false;
     uint word = LT2_BAKE_LAMPS_AT + k * 16u;
-    uint kind = wf_lamp_word(word + 3u) & 255u;
+    uint kind_word = wf_lamp_word(word + 3u);
+    uint kind = kind_word & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u);
     if (kind == LT2_BAKE_LAMP_TRIANGLE || kind == LT2_BAKE_LAMP_FIXTURE)
     {
         vec4 w0 = wf_lamp_vec4(word);
@@ -72,18 +75,33 @@ float lamp_cell_bound(uint k, vec3 cmin, vec3 cmax, out float out_dist)
         vec4 w2 = wf_lamp_vec4(word + 8u);
         vec4 w3 = wf_lamp_vec4(word + 12u);
         vec3 lit = cross(w1.xyz, w2.xyz);
-        if (!(dot(lit, lit) > 0.0))
+        float f2 = dot(lit, lit);
+        if (!(f2 > 1.0e-24))
             return 0.0;
         vec3 far_corner = mix(cmin, cmax, greaterThan(lit, vec3(0.0)));
         if (dot(far_corner - w0.xyz, lit) <= 0.0)
             return 0.0;
+        float fixture_fade = 1.0;
+        if (kind == LT2_BAKE_LAMP_FIXTURE)
+        {
+            out_is_fixture = true;
+            float lift = float(kind_word >> LT2_BAKE_LAMP_KIND_BITS) * LT2_BAKE_LAMP_LIFT_UNIT;
+            vec3 near_corner = mix(cmin, cmax, lessThan(lit, vec3(0.0)));
+            float near_d = dot(near_corner - w0.xyz, lit) * inversesqrt(f2);
+            float max_back = lift + 0.65;
+            if (near_d >= max_back)
+                return 0.0;
+            fixture_fade = 1.0 - smoothstep(lift * 0.5, max_back, max(near_d, 0.0));
+            if (!(fixture_fade > 0.0))
+                return 0.0;
+        }
         vec3 p0 = w0.xyz, p1 = p0 + w1.xyz, p2 = p0 + w2.xyz;
         vec3 mid = (p0 + p1 + p2) * (1.0 / 3.0);
         float rad = sqrt(max(max(dot(p0 - mid, p0 - mid), dot(p1 - mid, p1 - mid)), dot(p2 - mid, p2 - mid)));
         vec3 closest = clamp(mid, cmin, cmax);
         float d = max(length(mid - closest) - rad, 0.0);
         out_dist = d;
-        return wf_luminance(w3.rgb) * min(1.0, w1.w / (LT2_BAKE_PI * max(d * d, 0.01)));
+        return wf_luminance(w3.rgb) * fixture_fade * min(1.0, w1.w / (LT2_BAKE_PI * max(d * d, 0.01)));
     }
     uint which = wf_lamp_word(word + 4u);
     if (which >= lt2_still_count())
@@ -151,7 +169,7 @@ void main()
             lt2_buffers[WF_BUF_LAMP_GRID].words[0u] = floatBitsToUint(gmin.x);
             lt2_buffers[WF_BUF_LAMP_GRID].words[1u] = floatBitsToUint(gmin.y);
             lt2_buffers[WF_BUF_LAMP_GRID].words[2u] = floatBitsToUint(gmin.z);
-            lt2_buffers[WF_BUF_LAMP_GRID].words[3u] = count;
+            lt2_buffers[WF_BUF_LAMP_GRID].words[3u] = 0u; // Published by own.wf.x == 2u once all Z-slices complete.
             lt2_buffers[WF_BUF_LAMP_GRID].words[4u] = floatBitsToUint(inv_cell.x);
             lt2_buffers[WF_BUF_LAMP_GRID].words[5u] = floatBitsToUint(inv_cell.y);
             lt2_buffers[WF_BUF_LAMP_GRID].words[6u] = floatBitsToUint(inv_cell.z);
@@ -164,7 +182,14 @@ void main()
         return;
     }
 
-    uint cell = gl_GlobalInvocationID.x;
+    if (own.wf.x == 2u)
+    {
+        if (gl_GlobalInvocationID.x == 0u)
+            lt2_buffers[WF_BUF_LAMP_GRID].words[3u] = count;
+        return;
+    }
+
+    uint cell = own.wf.y + gl_GlobalInvocationID.x;
     uint total_cells = WF_LAMP_GRID_X * WF_LAMP_GRID_Y * WF_LAMP_GRID_Z;
     if (cell >= total_cells)
         return;
@@ -212,13 +237,16 @@ void main()
 
     uint top_k[WF_LAMP_GRID_NEAR];
     float top_w[WF_LAMP_GRID_NEAR];
+    bool top_fix[WF_LAMP_GRID_NEAR];
     for (uint i = 0u; i < WF_LAMP_GRID_NEAR; ++i)
     {
         top_k[i] = 0xFFFFu;
         top_w[i] = 0.0;
+        top_fix[i] = false;
     }
     uint top_min_slot = 0u;
     float top_min_w = 0.0;
+    uint fix_count = 0u;
 
     uint far_k[WF_GRID_CANDS];
     float far_w[WF_GRID_CANDS];
@@ -234,10 +262,11 @@ void main()
     for (uint k = 0u; k < count; ++k)
     {
         float dist;
-        float raw = lamp_cell_bound(k, cmin, cmax, dist);
+        bool is_fix;
+        float raw = lamp_cell_bound(k, cmin, cmax, dist, is_fix);
         if (!(raw > 0.0))
             continue;
-        if (dist < 20.0 && raw > top_min_w && local_tested < 192u)
+        if (dist < 20.0 && raw > top_min_w && local_tested < 512u)
         {
             local_tested++;
             vec3 target = lamp_grid_target(k);
@@ -248,23 +277,61 @@ void main()
                     vis += 0.125;
             }
             float score = vis > 0.0 ? raw * vis : raw * 1.0e-4;
-            if (score > top_min_w)
+            if (!is_fix || fix_count < WF_GRID_MAX_FIXTURES)
             {
-                top_k[top_min_slot] = k;
-                top_w[top_min_slot] = score;
-                top_min_w = top_w[0];
-                top_min_slot = 0u;
-                for (uint i = 1u; i < WF_LAMP_GRID_NEAR; ++i)
+                if (score > top_min_w)
                 {
-                    if (top_w[i] < top_min_w)
+                    if (top_fix[top_min_slot] && !is_fix)
+                        fix_count--;
+                    else if (!top_fix[top_min_slot] && is_fix)
+                        fix_count++;
+                    top_k[top_min_slot] = k;
+                    top_w[top_min_slot] = score;
+                    top_fix[top_min_slot] = is_fix;
+                    top_min_w = top_w[0];
+                    top_min_slot = 0u;
+                    for (uint i = 1u; i < WF_LAMP_GRID_NEAR; ++i)
                     {
-                        top_min_w = top_w[i];
-                        top_min_slot = i;
+                        if (top_w[i] < top_min_w)
+                        {
+                            top_min_w = top_w[i];
+                            top_min_slot = i;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                // Cap FIXTURE slots at WF_GRID_MAX_FIXTURES so wall fixtures never evict
+                // primary TRIANGLE/STILL corridor lights from the 32-entry near list.
+                uint fix_slot = WF_LAMP_GRID_NEAR;
+                float fix_min = score;
+                for (uint i = 0u; i < WF_LAMP_GRID_NEAR; ++i)
+                {
+                    if (top_fix[i] && top_w[i] < fix_min)
+                    {
+                        fix_min = top_w[i];
+                        fix_slot = i;
+                    }
+                }
+                if (fix_slot < WF_LAMP_GRID_NEAR)
+                {
+                    top_k[fix_slot] = k;
+                    top_w[fix_slot] = score;
+                    top_min_w = top_w[0];
+                    top_min_slot = 0u;
+                    for (uint i = 1u; i < WF_LAMP_GRID_NEAR; ++i)
+                    {
+                        if (top_w[i] < top_min_w)
+                        {
+                            top_min_w = top_w[i];
+                            top_min_slot = i;
+                        }
                     }
                 }
             }
         }
-        else if (raw > far_min_w)
+        else if (!is_fix && raw > far_min_w)
         {
             far_k[far_min_slot] = k;
             far_w[far_min_slot] = raw;

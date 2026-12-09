@@ -89,15 +89,15 @@ float sharc_cell_size(vec3 p, vec3 cam_pos)
     return SHARC_BASE_CELL * exp2(float(lod));
 }
 
-// Stochastic tangent-plane jitter within +-0.5 cell (NVIDIA SHaRC Eq. 4) to eliminate
-// hard axis-aligned voxel grid boundaries on diffuse and rough-specular cache lookups.
+// Stochastic tangent-plane jitter within +-0.22 cell to soften axis-aligned voxel grid
+// boundaries without leaking bright adjacent-room light through angled panel seams.
 vec3 sharc_jitter_pos(vec3 p, vec3 face, vec3 cam_pos, vec2 xi)
 {
     float cell = sharc_cell_size(p, cam_pos);
     vec3 up = abs(face.z) < 0.99 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
     vec3 t = normalize(cross(up, face));
     vec3 b = cross(face, t);
-    vec2 off = (xi - 0.5) * cell;
+    vec2 off = clamp(xi - 0.5, vec2(-0.5), vec2(0.5)) * (0.44 * cell);
     return p + t * off.x + b * off.y;
 }
 

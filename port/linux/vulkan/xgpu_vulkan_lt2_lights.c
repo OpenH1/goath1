@@ -912,6 +912,11 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 		}
 		return;
 	}
+	if (!xgpu_vulkan_lt2_bake_lattice() && !lt2_lights.suns && !lt2_lights.changing)
+	{
+		xgpu_vulkan_lt_grid_set(NULL);
+		return;
+	}
 	was = lt2d.air;
 	lt2d.air = xgpu_vulkan_lt2_image(lt2d.air, XGPU_VULKAN_FORMAT_RGBA32F, 2 * XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_ROWS);
 	fresh = lt2d.air != was;

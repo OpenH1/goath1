@@ -187,7 +187,7 @@ void main()
                 found_water = true;
             }
         }
-        if (!found_water || best_hdist2 > 10.24)
+        if (!found_water || best_hdist2 > 4.0)
             return;
 
         float dz = p_shore.z - near_water.z;
@@ -197,16 +197,16 @@ void main()
                           0.045 * cos(p_shore.y * 2.3 - p_shore.x * 0.9);
         float swash_phase = pass.time.x * 1.15 + p_shore.x * 0.42 + p_shore.y * 0.31;
         float wave = 0.045 * (0.5 + 0.5 * sin(swash_phase) + 0.25 * sin(swash_phase * 2.1 + 1.4));
-        float max_h = 0.36 + shore_var + wave;
+        float max_h = 0.22 + shore_var * 0.65 + wave * 0.75;
         if (dz < -0.04 || dz > max_h)
             return;
 
         float h_fade = 1.0 - smoothstep(0.0, max_h, dz);
         h_fade = h_fade * h_fade * (3.0 - 2.0 * h_fade);
-        float d_fade = 1.0 - smoothstep(0.25, 3.1, hdist);
+        float d_fade = 1.0 - smoothstep(0.12, 1.85, hdist);
         float slope_fade = smoothstep(0.35, 0.72, n_geom.z);
         float dist_fade = smoothstep(48.0, 20.0, t_surf);
-        float wetness = clamp(h_fade * d_fade * slope_fade * dist_fade, 0.0, 1.0);
+        float wetness = pow(clamp(h_fade * d_fade, 0.0, 1.0), 1.35) * slope_fade * dist_fade;
         if (wetness < 0.01)
             return;
 
@@ -214,7 +214,7 @@ void main()
         // flattens micro-normals toward level water film for crisp puddle reflections.
         float p_noise = 0.5 + 0.28 * sin(p_shore.x * 2.1 + cos(p_shore.y * 1.7)) +
                         0.22 * cos(p_shore.y * 2.9 - p_shore.x * 1.3);
-        float puddle = smoothstep(0.46, 0.74, p_noise) * smoothstep(0.22, 0.60, wetness) *
+        float puddle = smoothstep(0.46, 0.74, p_noise) * smoothstep(0.35, 0.72, wetness) *
                        smoothstep(0.75, 0.94, n_geom.z);
 
         vec4 scr = texelFetch(lt2_float[LT2_WATER_UNDER_SCREEN], pixel, 0);
@@ -228,8 +228,8 @@ void main()
             col = pt_unshoulder(min(col, vec3(0.979)));
 
         // Wet porous sand/mud/rock darkens & deepens in saturation as water fills micro-pores.
-        vec3 darkened = pow(max(col, vec3(1.0e-5)), vec3(1.24)) * 0.45;
-        col = mix(col, darkened, clamp(wetness * 0.88 + puddle * 0.12, 0.0, 0.94));
+        vec3 darkened = col * vec3(0.62, 0.58, 0.52);
+        col = mix(col, darkened, clamp(wetness * 0.72 + puddle * 0.14, 0.0, 0.80));
 
         // Wet water-film Fresnel glint reflecting the sky (Halo ring & clouds) + local dynamic lights
         // (flashlight, plasma bolts, explosions) so dark swamp mudbanks and night shores come alive.
@@ -243,13 +243,13 @@ void main()
         vec3 refl_dir = reflect(ray_s, n_wet);
         refl_dir.z = abs(refl_dir.z);
         vec3 sky_refl = water_sky_radiance(refl_dir);
-        col += sky_refl * (fresnel * wetness * (0.34 * wetness + 0.32 * puddle));
+        col += sky_refl * (fresnel * wetness * (0.20 * wetness + 0.26 * puddle));
 
         // Local dynamic-light wet-film GGX specular (flashlight, plasma fire, explosions, lamps; 0 RT rays).
         uvec2 lrange = lt2_lights_at(p_shore);
         if (lrange.y > 0u)
         {
-            float alpha = mix(0.22, 0.065, puddle);
+            float alpha = mix(0.28, 0.085, puddle);
             float a2 = alpha * alpha;
             uint lscan = min(lrange.y, 4u);
             vec3 wet_spec = vec3(0.0);

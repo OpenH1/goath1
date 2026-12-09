@@ -333,6 +333,12 @@ void main()
     vec3 lit = max(diffuse_light.rgb + decal.rgb, vec3(0.0)) * albedo.rgb, emitted = texelFetch(emission, pixel, 0).rgb;
     if (pass.sizes.y == 1 && (read.flags & LT2_READ_PT) != 0u)
     {
+        if ((read.flags & LT2_READ_PT_DEFAULT_LIGHT) != 0u)
+        {
+            vec4 sp = texelFetch(specular_pass_albedo, pixel, 0);
+            if (sp.a < MODEL_STILL_BELOW)
+                lit = max(diffuse_light.rgb + decal.rgb, pow(max(sp.rgb, vec3(0.0)), vec3(2.2))) * albedo.rgb;
+        }
         // The integrator returns E/pi for the diffuse lobe and outgoing radiance for the glossy lobe.
         // Both lobes, the surface's own light and the intervening medium are combined in scene-linear RGB.
         vec3 radiance = lit + max(reflected_light.rgb, vec3(0.0)) + max(emitted, vec3(0.0));

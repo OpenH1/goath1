@@ -272,11 +272,12 @@ void main()
                         hit_face = -hit_face;
                     vec3 hit_p = origin + dir * hit_t;
                     float cell_sz = sharc_cell_size(hit_p, pass.camera[0].xyz);
-                    bool footprint_ok = !specular_path || (cone.x + cone.y * hit_t) >= cell_sz;
+                    bool footprint_ok = hit_t >= 0.06 && (!specular_path || (cone.x + cone.y * hit_t) >= cell_sz);
                     if (footprint_ok)
                     {
                         uint jseed = h_seed ^ 0x53484A54u;
-                        vec2 jxi = wf_random_pair(jseed);
+                        float jscale = clamp(hit_t / max(cell_sz, 1.0e-4), 0.0, 1.0);
+                        vec2 jxi = mix(vec2(0.5), wf_random_pair(jseed), jscale);
                         vec3 query_p = sharc_jitter_pos(hit_p, hit_face, pass.camera[0].xyz, jxi);
                         vec3 cached_rad;
                         if (sharc_query(query_p, hit_face, pass.camera[0].xyz, cached_rad))

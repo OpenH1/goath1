@@ -36,7 +36,7 @@
 #define WF_LAMP_GRID_X       64u
 #define WF_LAMP_GRID_Y       64u
 #define WF_LAMP_GRID_Z       32u
-#define WF_LAMP_GRID_NEAR    16u
+#define WF_LAMP_GRID_NEAR    32u
 #define WF_LAMP_GRID_HEADER  16u
 
 // ---------- shared constants (matching lt2_bake.glsl / lt2_path_hit.glsl / material.glsl)
@@ -260,7 +260,13 @@ vec3 pt_diffuse_share(PtVertex v, vec3 l)
 {
     if (all(equal(max(v.f0, v.f90), vec3(0.0))))
         return vec3(1.0);
-    return (vec3(1.0) - pt_fresnel(v, dot(v.n, v.v))) * (vec3(1.0) - pt_fresnel(v, dot(v.n, l)));
+    vec3 f90_eff = mix(v.f90, v.f0, v.roughness * v.roughness * 0.65);
+    vec3 h_sum = v.v + l;
+    float h_len2 = dot(h_sum, h_sum);
+    vec3 h = h_len2 > 1.0e-12 ? h_sum * inversesqrt(h_len2) : v.n;
+    float vh = clamp(dot(v.v, h), 0.0, 1.0);
+    vec3 f = v.f0 + (f90_eff - v.f0) * pow(1.0 - vh, 5.0);
+    return clamp(vec3(1.0) - f, vec3(0.18), vec3(1.0));
 }
 
 bool pt_mirror(PtVertex v)
@@ -341,8 +347,13 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
             vec4 ct = unpackUnorm4x8(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[HIT_TEXTURES + cube]);
             if (ct.a > 0.0)
             {
-                v.f0 *= mix(vec3(1.0), ct.rgb, ct.a * 0.90);
-                v.f90 *= mix(vec3(1.0), ct.rgb, ct.a * 0.78);
+                vec3 refl = max(v.f0, v.f90);
+                float r_mx = max(refl.r, max(refl.g, refl.b));
+                float r_mn = min(refl.r, min(refl.g, refl.b));
+                float existing_sat = r_mx > 1.0e-4 ? (r_mx - r_mn) / r_mx : 0.0;
+                float tint_w = ct.a * (1.0 - smoothstep(0.15, 0.45, existing_sat));
+                v.f0 *= mix(vec3(1.0), ct.rgb, tint_w * 0.65);
+                v.f90 *= mix(vec3(1.0), ct.rgb, tint_w * 0.50);
             }
         }
     }
@@ -383,7 +394,7 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
         if (n_var > 0.002)
         {
             float alpha2 = v.roughness * v.roughness;
-            float add_a2 = clamp(n_var * 0.45, 0.0, 0.28);
+            float add_a2 = clamp(n_var * 0.25, 0.0, 0.16);
             v.roughness = sqrt(clamp(alpha2 + add_a2, 0.0, 1.0));
         }
     }
@@ -872,13 +883,19 @@ vec3 pt_wf_lamp_fast(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, o
         if (!(f2 > 1.0e-24))
             return vec3(0.0);
         float inv_f = inversesqrt(f2);
+        float fixture_fade = 1.0;
         if (kind == LT2_BAKE_LAMP_FIXTURE)
         {
             float b1 = dot(cross(rel, e2), facing) / f2;
             float b2 = dot(cross(e1, rel), facing) / f2;
             if (b1 >= 0.0 && b2 >= 0.0 && b1 + b2 <= 1.0)
                 return vec3(0.0);
-            if (dot(rel, facing) * inv_f >= lift - LT2_BAKE_GLOW_FIXTURE_FRONT)
+            float d_back = dot(rel, facing) * inv_f;
+            float max_back = lift + 0.65;
+            if (d_back >= max_back)
+                return vec3(0.0);
+            fixture_fade = 1.0 - smoothstep(lift * 0.5, max_back, d_back);
+            if (!(fixture_fade > 0.0))
                 return vec3(0.0);
         }
         float s = sqrt(xi.x);
@@ -894,8 +911,8 @@ vec3 pt_wf_lamp_fast(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, o
         if (emitting <= 0.0 || lit <= 0.0 || dot(flat_n, l) <= 0.0)
             return vec3(0.0);
         y = wf_offset(y, normal);
-        bound = wf_luminance(w3.rgb) * min(1.0, area / (LT2_BAKE_PI * max(d2, 0.01)));
-        return w3.rgb * (emitting * lit / (LT2_BAKE_PI * d2));
+        bound = wf_luminance(w3.rgb) * fixture_fade * min(1.0, area / (LT2_BAKE_PI * max(d2, 0.01)));
+        return w3.rgb * (fixture_fade * emitting * lit / (LT2_BAKE_PI * d2));
     }
     uint index = wf_lamp_word(at + 4u);
     if (index >= lt2_still_count())
@@ -941,13 +958,19 @@ vec3 pt_wf_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool qu
         if (!(f2 > 1.0e-24))
             return vec3(0.0);
         float inv_f = inversesqrt(f2);
+        float fixture_fade = 1.0;
         if (kind == LT2_BAKE_LAMP_FIXTURE)
         {
             float b1 = dot(cross(rel, e2), facing) / f2;
             float b2 = dot(cross(e1, rel), facing) / f2;
             if (b1 >= 0.0 && b2 >= 0.0 && b1 + b2 <= 1.0)
                 return vec3(0.0);
-            if (dot(rel, facing) * inv_f >= lift - LT2_BAKE_GLOW_FIXTURE_FRONT)
+            float d_back = dot(rel, facing) * inv_f;
+            float max_back = lift + 0.65;
+            if (d_back >= max_back)
+                return vec3(0.0);
+            fixture_fade = 1.0 - smoothstep(lift * 0.5, max_back, d_back);
+            if (!(fixture_fade > 0.0))
                 return vec3(0.0);
         }
         vec3 mid = w0.xyz + (e1 + e2) * (1.0 / 3.0);
@@ -970,8 +993,8 @@ vec3 pt_wf_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool qu
         if (emitting <= 0.0 || lit <= 0.0 || dot(flat_n, l) <= 0.0)
             return vec3(0.0);
         y = wf_offset(y, normal);
-        bound = wf_luminance(w3.rgb) * min(1.0, area / (LT2_BAKE_PI * max(d2, 0.01)));
-        return w3.rgb * (emitting * lit / (LT2_BAKE_PI * d2));
+        bound = wf_luminance(w3.rgb) * fixture_fade * min(1.0, area / (LT2_BAKE_PI * max(d2, 0.01)));
+        return w3.rgb * (fixture_fade * emitting * lit / (LT2_BAKE_PI * d2));
     }
     uint index = wf_lamp_word(at + 4u);
     if (index >= lt2_still_count())
@@ -1021,21 +1044,22 @@ float pt_lamp_target_ris(PtVertex v, vec3 f, vec3 y, uint lamp)
 #ifdef WF_NO_PRIMARY_VIS
 #include "scene_records.glsl"
 #endif
-void wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weight, bool primary,
+bool wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weight, bool primary,
     bool sampled, inout uint h, inout vec3 diffuse, inout vec3 specular, inout vec2 weapon_light)
 {
     Lt2Light l = lt2_light_record(row);
     Lt2LightMore m = lt2_light_more(row);
     if (int(l.axis.w + 0.5) == LT2_LIGHT_SUN || (m.unlit != 0u && m.unlit == v.owner) ||
         (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
-        return;
+        return false;
     // Fast range-sphere reject before emitter lookup and light sampling.
     if (l.position.w > 0.0)
     {
         vec3 dl = v.p - l.position.xyz;
-        float max_r = l.position.w + max(l.extent.x, 0.0);
+        float max_r = l.position.w + max(l.extent.x, 0.0) +
+            (int(l.axis.w + 0.5) == LT2_LIGHT_LINE ? max(l.extent.z, 0.0) : 0.0);
         if (dot(dl, dl) >= max_r * max_r)
-            return;
+            return false;
     }
 #ifdef WF_NO_PRIMARY_VIS
     if (m.emitter != 0u && v.owner != 0u)
@@ -1045,26 +1069,30 @@ void wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weig
             em_inst * SCENE_INSTANCE_WORDS + SCENE_INSTANCE_OBJECT;
         uint em_obj = table.words[em_at];
         if (em_obj != 0xffffffffu && (em_obj & 0xFFFFu) + 1u == v.owner)
-            return;
+            return false;
     }
 #else
     if (m.emitter != 0u && m.emitter == v.instance + 1u)
-        return;
+        return false;
 #endif
     vec3 q = lt2_light_point(l, m, l.position.xyz, v.p, wf_random_pair(h));
     vec3 e = lt2_light_unshadowed(l, m, q, v.p, v.face, v.n);
     vec3 to = q - origin;
     float d = length(to);
     if (!(wf_luminance(e) > 0.0) || !(d > 0.0))
-        return;
+        return false;
     bool carried = m.carrier != 0u && m.emitter == 0u &&
         (m.flags & (LT2_LIGHT_FLAG_FLASHLIGHT | LT2_LIGHT_FLAG_FIRST_PERSON)) == 0u;
     bool projectile = (m.flags & LT2_LIGHT_FLAG_PROJECTILE) != 0u;
     float reach = (m.emitter != 0u || carried || projectile) ? d : d - max(l.extent.x, 0.0);
     if (reach > 0.0)
+    {
         e *= wf_path_visible(origin, to / d, reach, v.cone,
             carried ? uvec3(0u) : uvec3(m.owner, m.carrier, 0u),
             carried ? (WF_EMITTER_OBJECT | m.carrier) : m.emitter);
+        if (!(wf_luminance(e) > 0.0))
+            return false;
+    }
     e *= sample_weight;
     vec3 dynamic_d = e * pt_diffuse_share(v, to / d);
     vec3 dynamic_s = vec3(0.0);
@@ -1104,6 +1132,7 @@ void wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weig
         (own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
         row >= LT2_LIGHT_ROW_CHANGING && (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) == 0u)
         weapon_light += vec2(wf_luminance(dynamic_d), wf_luminance(dynamic_s));
+    return true;
 }
 
 void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool primary,
@@ -1154,11 +1183,13 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
         // Crowded primary combat cells (>4 changing lights, e.g. dropped Needlers, Plasma Pistols/Rifles,
         // shields, or c10's 400+ swamp glows): deterministically evaluate the strongest local light(s)
         // (weight 1.0, zero color-swapping disco blotches under DLSS RR) and unbiasedly RIS-sample all
-        // remaining lights with 1 residual ray, folding dim second lights (<0.025) into the residual pool.
-        uint top0_row = 0xffffffffu, top1_row = 0xffffffffu, res_row = 0xffffffffu;
-        float top0_t = 0.0, top1_t = 0.0, res_t = 0.0, res_wsum = 0.0;
+        // remaining lights (including stratified tail draws past the 48-light scan cap so no cell
+        // boundary ever drops a light). Tracking top2 promotes the 3rd light deterministically when
+        // top0 or top1 is occluded behind an opening blast door.
+        uint top0_row = 0xffffffffu, top1_row = 0xffffffffu, top2_row = 0xffffffffu, res_row = 0xffffffffu;
+        float top0_t = 0.0, top1_t = 0.0, top2_t = 0.0, res_t = 0.0, res_wsum = 0.0;
         vec3 al = max(v.diffuse + v.f0, vec3(0.05));
-        uint scan = min(range.y, 16u);
+        uint scan = min(range.y, 48u);
         for (uint i = 0u; i < scan; ++i)
         {
             uint row = lt2_light_row(range.x + i);
@@ -1173,7 +1204,8 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
             if (l.position.w > 0.0)
             {
                 vec3 dl = v.p - l.position.xyz;
-                float max_r = l.position.w + max(l.extent.x, 0.0);
+                float max_r = l.position.w + max(l.extent.x, 0.0) +
+                    (int(l.axis.w + 0.5) == LT2_LIGHT_LINE ? max(l.extent.z, 0.0) : 0.0);
                 if (dot(dl, dl) >= max_r * max_r)
                     continue;
             }
@@ -1202,14 +1234,21 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
             float drop_t = 0.0;
             if (t_est > top0_t)
             {
-                drop_row = top1_row; drop_t = top1_t;
+                drop_row = top2_row; drop_t = top2_t;
+                top2_row = top1_row; top2_t = top1_t;
                 top1_row = top0_row; top1_t = top0_t;
                 top0_row = row;      top0_t = t_est;
             }
             else if (t_est > top1_t)
             {
-                drop_row = top1_row; drop_t = top1_t;
+                drop_row = top2_row; drop_t = top2_t;
+                top2_row = top1_row; top2_t = top1_t;
                 top1_row = row;      top1_t = t_est;
+            }
+            else if (t_est > top2_t)
+            {
+                drop_row = top2_row; drop_t = top2_t;
+                top2_row = row;      top2_t = t_est;
             }
             else
             {
@@ -1225,23 +1264,118 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
                 }
             }
         }
-        // Fold dim second lights into the single unbiased residual RIS sample to avoid burning
-        // an extra alpha-tested shadow ray on distant ambient glow props (e.g. c10 swamp lights).
-        if (top1_row != 0xffffffffu && top1_t < 0.025)
+        // Unbiased stratified CDF sampling over any tail lights [scan, range.y) so dense
+        // 4.0-unit cells never hard-drop lights at a cell boundary.
+        if (range.y > scan)
         {
-            res_wsum += top1_t;
-            if (wf_random(h) * res_wsum < top1_t)
+            uint cdf = range.x + range.y;
+            uint cdf_start = lt2_buffers[LT2_LISTS_BUFFER].words[cdf + scan - 1u];
+            uint cdf_end = lt2_buffers[LT2_LISTS_BUFFER].words[cdf + range.y - 1u];
+            if (cdf_end > cdf_start)
             {
-                res_row = top1_row;
-                res_t = top1_t;
+                uint tail_mass = cdf_end - cdf_start;
+                for (uint ts = 0u; ts < 2u; ++ts)
+                {
+                    float u_stratum = (float(ts) + wf_random(h)) * 0.5;
+                    uint target_cdf = cdf_start + min(uint(u_stratum * float(tail_mass)), tail_mass - 1u);
+                    uint lo = scan, hi = range.y;
+                    while (lo < hi)
+                    {
+                        uint mid = lo + ((hi - lo) >> 1u);
+                        if (target_cdf < lt2_buffers[LT2_LISTS_BUFFER].words[cdf + mid])
+                            hi = mid;
+                        else
+                            lo = mid + 1u;
+                    }
+                    if (lo >= range.y)
+                        continue;
+                    uint before = lt2_buffers[LT2_LISTS_BUFFER].words[cdf + lo - 1u];
+                    uint mass = lt2_buffers[LT2_LISTS_BUFFER].words[cdf + lo] - before;
+                    if (mass == 0u)
+                        continue;
+                    uint row = lt2_light_row(range.x + lo);
+                    if (row == flashlight)
+                        continue;
+                    Lt2Light l = lt2_light_record(row);
+                    Lt2LightMore m = lt2_light_more(row);
+                    if (int(l.axis.w + 0.5) == LT2_LIGHT_SUN || (m.unlit != 0u && m.unlit == v.owner) ||
+                        (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
+                        continue;
+                    if (l.position.w > 0.0)
+                    {
+                        vec3 dl = v.p - l.position.xyz;
+                        float max_r = l.position.w + max(l.extent.x, 0.0) +
+                            (int(l.axis.w + 0.5) == LT2_LIGHT_LINE ? max(l.extent.z, 0.0) : 0.0);
+                        if (dot(dl, dl) >= max_r * max_r)
+                            continue;
+                    }
+#ifdef WF_NO_PRIMARY_VIS
+                    if (m.emitter != 0u && v.owner != 0u)
+                    {
+                        uint em_inst = min(m.emitter - 1u, SCENE_INSTANCES_MOST - 1u);
+                        uint em_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+                            em_inst * SCENE_INSTANCE_WORDS + SCENE_INSTANCE_OBJECT;
+                        uint em_obj = table.words[em_at];
+                        if (em_obj != 0xffffffffu && (em_obj & 0xFFFFu) + 1u == v.owner)
+                            continue;
+                    }
+#else
+                    if (m.emitter != 0u && m.emitter == v.instance + 1u)
+                        continue;
+#endif
+                    vec3 q0 = lt2_light_nearest(l, v.p);
+                    if (dot(v.face, q0 - v.p) <= 0.0 && l.extent.x > 0.0)
+                        q0 += v.face * l.extent.x;
+                    vec3 e0 = lt2_light_unshadowed(l, m, q0, v.p, v.face, v.n);
+                    float t_est = wf_luminance(e0 * al);
+                    if (!(t_est > 0.0))
+                        continue;
+                    float w_tail = t_est * (float(tail_mass) / (2.0 * float(mass)));
+                    if (w_tail > 0.0 && !isinf(w_tail))
+                    {
+                        res_wsum += w_tail;
+                        if (wf_random(h) * res_wsum < w_tail)
+                        {
+                            res_row = row;
+                            res_t = t_est;
+                        }
+                    }
+                }
             }
-            top1_row = 0xffffffffu;
         }
-        if (top0_row != 0xffffffffu && top0_t >= 0.002)
-            wf_eval_changing_light(v, origin, top0_row, 1.0, true, false, h, diffuse, specular, weapon_light);
+        bool top0_occ = false;
+        if (top0_row != 0xffffffffu && top0_t >= 0.0005)
+            top0_occ = !wf_eval_changing_light(v, origin, top0_row, 1.0, true, false, h, diffuse, specular, weapon_light);
+        bool top1_occ = false;
         if (top1_row != 0xffffffffu)
-            wf_eval_changing_light(v, origin, top1_row, 1.0, true, false, h, diffuse, specular, weapon_light);
-        if (res_row != 0xffffffffu && res_t > 0.0 && res_wsum >= 0.005)
+        {
+            if (top1_t >= 0.025 || (top0_occ && top1_t >= 0.001))
+                top1_occ = !wf_eval_changing_light(v, origin, top1_row, 1.0, true, false, h, diffuse, specular, weapon_light);
+            else
+            {
+                res_wsum += top1_t;
+                if (wf_random(h) * res_wsum < top1_t)
+                {
+                    res_row = top1_row;
+                    res_t = top1_t;
+                }
+            }
+        }
+        if (top2_row != 0xffffffffu)
+        {
+            if (top2_t >= 0.05 || ((top0_occ || top1_occ) && top2_t >= 0.002))
+                wf_eval_changing_light(v, origin, top2_row, 1.0, true, false, h, diffuse, specular, weapon_light);
+            else
+            {
+                res_wsum += top2_t;
+                if (wf_random(h) * res_wsum < top2_t)
+                {
+                    res_row = top2_row;
+                    res_t = top2_t;
+                }
+            }
+        }
+        if (res_row != 0xffffffffu && res_t > 0.0 && res_wsum >= 0.001)
             wf_eval_changing_light(v, origin, res_row, res_wsum / res_t, true, true, h, diffuse, specular, weapon_light);
         return;
     }
@@ -1346,7 +1480,7 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
             chosen_k = k;
         }
     }
-    if (!(chosen_target > 0.0) || ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && sum < 0.002 * float(candidates)))
+    if (!(chosen_target > 0.0) || ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && sum < 0.00025 * float(candidates)))
         return;
     vec3 ray = chosen_y - origin;
     float length_to = length(ray);
@@ -1456,7 +1590,7 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
         if (valid && dot(v.face, b_ray) > 0.0 && any(greaterThan(b_w, vec3(0.0))))
         {
             vec3 sky = want_sky ? lt2_sky_tag(b_ray) : vec3(0.0);
-            bool need_sky_ray = want_sky && wf_luminance(b_w * sky) >= 0.003;
+            bool need_sky_ray = want_sky && wf_luminance(sky) >= 0.002 && wf_luminance(b_w * sky) >= 0.0003;
             bool need_mb_ray = want_multibounce && !glossy;
             if (need_sky_ray || need_mb_ray)
             {
@@ -1489,7 +1623,17 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
                     float bt = rayQueryGetIntersectionTEXT(bq, true);
                     uint bsbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(bq, true));
                     uint bmesh = bsbt & (HIT_MESHES - 1u);
-                    if (bmesh == table.words[LT2_BAKE_HEADER + 1u])
+                    bool b_is_bsp = bmesh == table.words[LT2_BAKE_HEADER + 1u];
+                    bool b_is_still = false;
+                    if (!b_is_bsp)
+                    {
+                        uint binst = uint(rayQueryGetIntersectionInstanceIdEXT(bq, true));
+                        uint binst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+                            min(binst, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
+                        b_is_still = (table.words[binst_at + SCENE_INSTANCE_FLAGS] & SCENE_INSTANCE_STILL_BIT) != 0u &&
+                            table.words[binst_at + SCENE_INSTANCE_SKINNED] == 0u;
+                    }
+                    if (b_is_bsp || b_is_still)
                     {
                         uint rec = bmesh << 2, attrs = table.words[rec + 1u];
                         if (attrs != 0u)
@@ -1506,6 +1650,13 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
                             vec3 bp0 = uintBitsToFloat(uvec3(table.words[w0], table.words[w0 + 1u], table.words[w0 + 2u]));
                             vec3 bp1 = uintBitsToFloat(uvec3(table.words[w1], table.words[w1 + 1u], table.words[w1 + 2u]));
                             vec3 bp2 = uintBitsToFloat(uvec3(table.words[w2], table.words[w2 + 1u], table.words[w2 + 2u]));
+                            if (!b_is_bsp)
+                            {
+                                mat4x3 b_to_world = rayQueryGetIntersectionObjectToWorldEXT(bq, true);
+                                bp0 = b_to_world * vec4(bp0, 1.0);
+                                bp1 = b_to_world * vec4(bp1, 1.0);
+                                bp2 = b_to_world * vec4(bp2, 1.0);
+                            }
                             vec3 bface = cross(bp1 - bp0, bp2 - bp0);
                             float bf2 = dot(bface, bface);
                             bface = bf2 > 0.0 ? bface * inversesqrt(bf2) : -b_ray;
@@ -1514,7 +1665,8 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
                             vec3 bp = origin + b_ray * bt;
                             vec3 bquery = sharc_jitter_pos(bp, bface, pass.camera[0].xyz, wf_random_pair(h));
                             vec3 brad;
-                            if (sharc_query(bquery, bface, pass.camera[0].xyz, brad))
+                            if (sharc_query(bquery, bface, pass.camera[0].xyz, brad) ||
+                                sharc_query_lod(bp, bface, pass.camera[0].xyz, 1, brad))
                             {
                                 vec3 through = nearest_glass <= bt ? wf_transmission(origin, b_ray, bt, b_cone) : vec3(1.0);
                                 // Strict spectral-radius contraction (<= 0.72) prevents multi-bounce energy runaway.

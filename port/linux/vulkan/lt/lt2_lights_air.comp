@@ -296,12 +296,12 @@ void main()
                     if (gc.x >= 0 && gc.x < 64 && gc.y >= 0 && gc.y < 64 && gc.z >= 0 && gc.z < 32)
                     {
                         uint gcell = uint(gc.x) + uint(gc.y) * 64u + uint(gc.z) * 4096u;
-                        uint gat = 16u + gcell * 16u;
-                        if ((lt2_buffers[GRID_BUF].words[gat + 15u] >> 16u) == 65535u)
+                        uint gat = 16u + gcell * 32u;
+                        if ((lt2_buffers[GRID_BUF].words[gat + 31u] >> 16u) == 65535u)
                         {
                             uint below = 0u;
                             int taken = 0;
-                            for (uint li = 0u; li < 16u && taken < 6; ++li)
+                            for (uint li = 0u; li < 32u && taken < 6; ++li)
                             {
                                 uint word = lt2_buffers[GRID_BUF].words[gat + li];
                                 uint upto = word >> 16u;
