@@ -43,6 +43,8 @@ put back after: xgpu_vulkan_lt2_effects_slots); the counts' buffer
 and the buffers of them in turn */
 #define VISIBILITY_MOST 256u
 #define VISIBILITY_BUFFERS 3
+#define PT_BLOOM_MIPS 5
+#define PT_BLOOM_SLOT_BASE (LT2_IMAGE_OWN_EFFECTS + 2)
 
 /* a test as lt2_visibility_rays.comp reads it: the eye and the rectangle's
 width, its first point and the counts' word, a pixel's step across and the
@@ -75,6 +77,10 @@ static struct
 	struct xgpu_vulkan_buffer *sun_buffer;
 	uint64_t sun_frame;
 	int sun_enabled, sun_reset, sun_said;
+	/* 5-mip native-res linear-HDR optical emissive bloom pyramid */
+	struct xgpu_vulkan_image *bloom_mips[PT_BLOOM_MIPS];
+	uint32_t bloom_w[PT_BLOOM_MIPS], bloom_h[PT_BLOOM_MIPS];
+	int bloom_enabled, bloom_said;
 } visibility;
 
 void xgpu_vulkan_lt2_visibility_keep(const struct xgpu_vulkan_lt2_frame *frame)
@@ -180,7 +186,7 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 	int32_t flare_own[8];
 	int vis_written = LT2_WRITES_BUFFER(VISIBILITY_COUNTS);
 	int flare_written = LT2_IMAGE_OWN_EFFECTS + 1;
-	int ok = 0;
+	int sun_ok = 0, bloom_ok = 0, ok = 0, k;
 
 	/* Match by frame number rather than submission serial because DLSS RR submits a
 	 * command buffer right before stream_tone_map(), incrementing xgpu_vulkan_serial(). */
@@ -193,7 +199,13 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 		const char *env = getenv("HALO_PT_SUN_FLARE");
 		visibility.sun_enabled = (!env || env[0] != '0') ? 1 : -1;
 	}
-	if (visibility.sun_enabled < 0)
+	if (!visibility.bloom_enabled)
+	{
+		const char *env = getenv("HALO_PT_BLOOM");
+		const char *ref = getenv("HALO_PT_REFERENCE");
+		visibility.bloom_enabled = ((!env || env[0] != '0') && (!ref || atoi(ref) == 0)) ? 1 : -1;
+	}
+	if (visibility.sun_enabled < 0 && visibility.bloom_enabled < 0)
 		return 0;
 	desc = xgpu_vulkan_image_description(target);
 	if (!desc || !desc->width || !desc->height || !xgpu_vulkan_image_storage(target))
@@ -204,46 +216,148 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 	rect[3] = corners[3] < rect[1] ? rect[1] : corners[3] > (int32_t)desc->height ? (int32_t)desc->height : corners[3];
 	if (rect[2] <= rect[0] || rect[3] <= rect[1])
 		return 0;
-	if (!visibility.sun_buffer)
+
+	/* Prepare 5-mip bloom pyramid images if bloom is enabled. */
+	if (visibility.bloom_enabled > 0)
 	{
-		static const uint32_t zeros[16];
-		visibility.sun_buffer = xgpu_vulkan_buffer_create(sizeof(zeros));
-		if (!visibility.sun_buffer)
-			return 0;
-		xgpu_vulkan_buffer_write(visibility.sun_buffer, 0, zeros, (uint32_t)sizeof(zeros), 1);
-		visibility.sun_reset = 1;
+		uint32_t w = (uint32_t)(rect[2] - rect[0]);
+		uint32_t h = (uint32_t)(rect[3] - rect[1]);
+		int ready = (w >= 4u && h >= 4u);
+
+		for (k = 0; k < PT_BLOOM_MIPS && ready; k++)
+		{
+			w = w > 1u ? (w + 1u) / 2u : 1u;
+			h = h > 1u ? (h + 1u) / 2u : 1u;
+			visibility.bloom_mips[k] = xgpu_vulkan_lt2_image(visibility.bloom_mips[k],
+				XGPU_VULKAN_FORMAT_RGBA16F, w, h);
+			visibility.bloom_w[k] = w;
+			visibility.bloom_h[k] = h;
+			if (!visibility.bloom_mips[k])
+				ready = 0;
+		}
+		bloom_ok = ready;
 	}
-	memset(vis_own, 0, sizeof(vis_own));
-	vis_own[0] = visibility.sun_reset ? 1u : 0u;
-	visibility.sun_reset = 0;
-	memset(flare_own, 0, sizeof(flare_own));
-	memcpy(flare_own, rect, sizeof(rect));
-	flare_groups[0] = (uint32_t)(rect[2] - rect[0] + 7) / 8u;
-	flare_groups[1] = (uint32_t)(rect[3] - rect[1] + 7) / 8u;
-	flare_groups[2] = 1u;
+
+	if (visibility.sun_enabled > 0)
+	{
+		if (!visibility.sun_buffer)
+		{
+			static const uint32_t zeros[16];
+			visibility.sun_buffer = xgpu_vulkan_buffer_create(sizeof(zeros));
+			if (visibility.sun_buffer)
+			{
+				xgpu_vulkan_buffer_write(visibility.sun_buffer, 0, zeros, (uint32_t)sizeof(zeros), 1);
+				visibility.sun_reset = 1;
+			}
+		}
+	}
 
 	xgpu_vulkan_pass_owner("LT2");
-	xgpu_vulkan_lt2_set_buffer(&visibility.kept, VISIBILITY_COUNTS, visibility.sun_buffer);
-	if (xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_sun_vis.comp", vis_groups,
-		vis_own, sizeof(vis_own), &vis_written, 1))
+	/* Bind target and all 5 bloom mips up front so the entire post-process runs in one
+	 * single LT2 descriptor set & compute section with lightweight memory barriers. */
+	xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 1, target);
+	if (bloom_ok)
 	{
-		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 1, target);
+		for (k = 0; k < PT_BLOOM_MIPS; k++)
+			xgpu_vulkan_lt2_set_image(&visibility.kept, PT_BLOOM_SLOT_BASE + k, visibility.bloom_mips[k]);
+	}
+	if (visibility.sun_enabled > 0 && visibility.sun_buffer)
+	{
+		memset(vis_own, 0, sizeof(vis_own));
+		vis_own[0] = visibility.sun_reset ? 1u : 0u;
+		visibility.sun_reset = 0;
+		xgpu_vulkan_lt2_set_buffer(&visibility.kept, VISIBILITY_COUNTS, visibility.sun_buffer);
+		sun_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_sun_vis.comp", vis_groups,
+			vis_own, sizeof(vis_own), &vis_written, 1);
+	}
+
+	if (bloom_ok)
+	{
+		for (k = 0; k < PT_BLOOM_MIPS && bloom_ok; k++)
+		{
+			struct
+			{
+				int32_t src_rect[4];
+				int32_t dst_size[4];
+				uint32_t params[4];
+			} down_own;
+			uint32_t groups[3];
+			int written = PT_BLOOM_SLOT_BASE + k;
+
+			memset(&down_own, 0, sizeof(down_own));
+			if (k == 0)
+				memcpy(down_own.src_rect, rect, sizeof(rect));
+			else
+			{
+				down_own.src_rect[2] = (int32_t)visibility.bloom_w[k - 1];
+				down_own.src_rect[3] = (int32_t)visibility.bloom_h[k - 1];
+			}
+			down_own.dst_size[0] = (int32_t)visibility.bloom_w[k];
+			down_own.dst_size[1] = (int32_t)visibility.bloom_h[k];
+			down_own.params[0] = k == 0 ? 1u : 0u;
+			down_own.params[1] = k == 0 ? (uint32_t)(LT2_IMAGE_OWN_EFFECTS + 1) : (uint32_t)(PT_BLOOM_SLOT_BASE + k - 1);
+			down_own.params[2] = (uint32_t)(PT_BLOOM_SLOT_BASE + k);
+			groups[0] = (visibility.bloom_w[k] + 7u) / 8u;
+			groups[1] = (visibility.bloom_h[k] + 7u) / 8u;
+			groups[2] = 1u;
+			bloom_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_bloom_down.comp", groups,
+				&down_own, sizeof(down_own), &written, 1);
+		}
+		for (k = PT_BLOOM_MIPS - 2; k >= 0 && bloom_ok; k--)
+		{
+			struct
+			{
+				int32_t dst_size[4];
+				uint32_t params[4];
+			} up_own;
+			uint32_t groups[3];
+			int written = PT_BLOOM_SLOT_BASE + k;
+
+			memset(&up_own, 0, sizeof(up_own));
+			up_own.dst_size[0] = (int32_t)visibility.bloom_w[k];
+			up_own.dst_size[1] = (int32_t)visibility.bloom_h[k];
+			up_own.params[0] = (uint32_t)k;
+			up_own.params[1] = (uint32_t)(PT_BLOOM_SLOT_BASE + k + 1);
+			up_own.params[2] = (uint32_t)(PT_BLOOM_SLOT_BASE + k);
+			groups[0] = (visibility.bloom_w[k] + 7u) / 8u;
+			groups[1] = (visibility.bloom_h[k] + 7u) / 8u;
+			groups[2] = 1u;
+			bloom_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_bloom_up.comp", groups,
+				&up_own, sizeof(up_own), &written, 1);
+		}
+	}
+
+	if (sun_ok || bloom_ok)
+	{
+		memset(flare_own, 0, sizeof(flare_own));
+		memcpy(flare_own, rect, sizeof(rect));
+		flare_own[4] = bloom_ok ? 1 : 0;
+		flare_own[5] = sun_ok ? 1 : 0;
+		flare_groups[0] = (uint32_t)(rect[2] - rect[0] + 7) / 8u;
+		flare_groups[1] = (uint32_t)(rect[3] - rect[1] + 7) / 8u;
+		flare_groups[2] = 1u;
 		ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_sun_flare.comp", flare_groups,
 			flare_own, sizeof(flare_own), &flare_written, 1);
-		xgpu_vulkan_lt2_section_end();
-		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 1, NULL);
 	}
-	else
-		xgpu_vulkan_lt2_section_end();
+	xgpu_vulkan_lt2_section_end();
+	xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 1, NULL);
+	for (k = 0; k < PT_BLOOM_MIPS; k++)
+		xgpu_vulkan_lt2_set_image(&visibility.kept, PT_BLOOM_SLOT_BASE + k, NULL);
 	xgpu_vulkan_lt2_effects_slots(&visibility.kept);
 	xgpu_vulkan_pass_owner(NULL);
 	if (ok)
 	{
 		visibility.sun_frame = xgpu_vulkan_frame_number();
-		if (!visibility.sun_said)
+		if (sun_ok && !visibility.sun_said)
 		{
 			visibility.sun_said = 1;
 			host_logf(HOST_LOG_INFO, "vulkan: lt2: procedural HDR optical sun corona & lens flare active");
+		}
+		if (bloom_ok && !visibility.bloom_said)
+		{
+			visibility.bloom_said = 1;
+			host_logf(HOST_LOG_INFO, "vulkan: lt2: native-res linear-HDR optical emissive bloom pyramid active (%d mips)",
+				PT_BLOOM_MIPS);
 		}
 	}
 	return ok;

@@ -91,7 +91,7 @@ static struct
 	uint64_t kept_serial;
 	int kept_valid, kept_pt_mode;
 	struct xgpu_vulkan_image *glass_light, *glass_ratio;
-	int said_glass, said_glass_own, said_water;
+	int said_glass, said_glass_own, said_water, said_water_under;
 	uint32_t said_traced_glass;
 } reflect;
 
@@ -398,6 +398,7 @@ void xgpu_vulkan_lt2_reflect_prepare_glass(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass_add.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_glass.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_water.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_pt_water_under.comp");
 }
 
 void xgpu_vulkan_lt2_reflect_prepare(void)
@@ -654,4 +655,52 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water(struct xgpu_vulkan_image
 	if (light)
 		reflect.said_water = 1;
 	return light;
+}
+
+int xgpu_vulkan_lt2_water_under_on(void)
+{
+	static int enabled;
+	static unsigned seen;
+
+	if (xgpu_vulkan_lt2_settings_fresh(&seen))
+	{
+		const char *caustics = getenv("HALO_PT_WATER_CAUSTICS");
+		const char *ref = getenv("HALO_PT_REFERENCE");
+
+		enabled = (!caustics || caustics[0] != '0') && (!ref || atoi(ref) == 0);
+	}
+	return enabled;
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water_pt(struct xgpu_vulkan_image *layer,
+	const int32_t rectangle[4], struct xgpu_vulkan_image *screen)
+{
+	if (layer && rectangle && screen && xgpu_vulkan_image_storage(screen) &&
+		xgpu_vulkan_lt2_reflect_glass_ready() && xgpu_vulkan_lt2_water_under_on() &&
+		rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1])
+	{
+		uint32_t groups[3];
+		int32_t own[8];
+		int written = LT2_REFLECT_GLASS_RATIO, ok;
+
+		memset(own, 0, sizeof(own));
+		memcpy(own, rectangle, 4 * sizeof(own[0]));
+		own[4] = reflect.kept_pt_mode;
+		groups[0] = ((uint32_t)(rectangle[2] - rectangle[0]) + 7u) / 8u;
+		groups[1] = ((uint32_t)(rectangle[3] - rectangle[1]) + 7u) / 8u;
+		groups[2] = 1;
+		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LAYER, layer);
+		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_RATIO, screen);
+		ok = xgpu_vulkan_lt2_dispatch(&reflect.kept, "lt2_pt_water_under.comp", groups, own, sizeof(own),
+			&written, 1);
+		xgpu_vulkan_lt2_section_end();
+		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LAYER, NULL);
+		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_RATIO, NULL);
+		if (ok && !reflect.said_water_under)
+		{
+			reflect.said_water_under = 1;
+			host_logf(HOST_LOG_INFO, "vulkan: lt2: physical underwater Beer-Lambert absorption & RT-shadowed caustics active");
+		}
+	}
+	return xgpu_vulkan_lt2_reflect_water(layer, rectangle);
 }

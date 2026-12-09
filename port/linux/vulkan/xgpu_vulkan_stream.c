@@ -4855,16 +4855,27 @@ static void glass_trace(const struct draw_input *input)
 			traced view is classic's own second view) */
 			if (glass_layer_draw(input))
 			{
-				struct xgpu_vulkan_image *screen = kind == XGPU_RT_REFLECTION_GLASS && size->samples <= 1 &&
-					size->depth_or_layers <= 1 ? traced_screen(size) : NULL;
+				int water_under = kind == XGPU_RT_REFLECTION_WATER && xgpu_vulkan_pt_on() &&
+					xgpu_vulkan_lt2_water_under_on();
+				struct xgpu_vulkan_image *screen = (kind == XGPU_RT_REFLECTION_GLASS || water_under) &&
+					size->samples <= 1 && size->depth_or_layers <= 1 ? traced_screen(size) : NULL;
 
 				/* (glass's own (shader_transparent_glass): its reflection by
 				glass's Fresnel added to the window here, the draw's own then
-				none: xgpu_vulkan_lt2_reflect_glass_own) */
-				if (screen)
+				none: xgpu_vulkan_lt2_reflect_glass_own; water in pure PT:
+				physical underwater Beer-Lambert absorption + sunlit caustics
+				applied right before water reflections are traced) */
+				if (screen && kind == XGPU_RT_REFLECTION_GLASS)
 				{
 					xgpu_vulkan_image_copy_rectangle(color, 0, screen, rectangle);
 					light = xgpu_vulkan_lt2_reflect_glass_own(glass.layer, rectangle, screen);
+					if (light)
+						xgpu_vulkan_image_copy_rectangle(screen, 0, color, rectangle);
+				}
+				else if (screen && water_under)
+				{
+					xgpu_vulkan_image_copy_rectangle(color, 0, screen, rectangle);
+					light = xgpu_vulkan_lt2_reflect_water_pt(glass.layer, rectangle, screen);
 					if (light)
 						xgpu_vulkan_image_copy_rectangle(screen, 0, color, rectangle);
 				}

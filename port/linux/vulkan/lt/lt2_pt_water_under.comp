@@ -1,0 +1,277 @@
+// LT2_PT_WATER_UNDER.COMP
+//
+// Pure-PT physical underwater light transport: depth-based Beer-Lambert spectral absorption,
+// depth-weighted sky/sunlit water volume in-scattering, and animated sunlit chromatic caustics
+// with real RT sun shadow visibility. Runs in-place on the window colour copy right after
+// Halo's water refraction pass and right before water reflections are traced & composited,
+// preserving screen.a (the water's reflection Fresnel mask) untouched.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#ifdef LT_RQ_PROCEED_FIRST
+#extension GL_EXT_control_flow_attributes : require
+#define LT2_ROLLED
+#endif
+#define LT2_OWN ivec4 rectangle; ivec4 flags;
+#include "lt2_common.glsl"
+#include "lt2_lights.glsl"
+#define LT2_DIRECT_NO_TILES
+#include "lt2_direct.glsl"
+#include "sky.glsl"
+#include "pt_display.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define LT2_WATER_LAYER        (LT2_IMAGE_OWN_REFLECT + 1)
+#define LT2_WATER_UNDER_SCREEN (LT2_IMAGE_OWN_REFLECT + 6)
+// Narrow directional suns/moons (< ~19.5 deg diameter); excludes wide sky fills.
+#define LT2_WATER_SUN_MAX_DIAMETER 0.34
+
+// Zenith sky irradiance (E / pi) from the sky map's SH harmonics row.
+vec3 water_sky_zenith()
+{
+    if (textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
+        return vec3(0.0);
+    const vec3 u = vec3(0.0, 0.0, 1.0);
+    const float band[9] = float[9](1.0, 0.6666667, 0.6666667, 0.6666667, 0.25, 0.25, 0.25, 0.25, 0.25);
+    vec3 irr = vec3(0.0);
+    for (int i = 0; i < 9; ++i)
+        irr += band[i] * texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE + i, SKY_SH_ROW), 0).rgb *
+            sky_sh_basis(i, u);
+    return max(irr, vec3(0.0));
+}
+
+// Seamless integer cell hash for world-space procedural caustics (translation invariant
+// across arbitrary positive and negative BSP coordinates).
+vec2 water_hash2(ivec2 cell)
+{
+    uvec2 u = uvec2(cell) * uvec2(1597334677u, 3812015801u);
+    uint h1 = u.x ^ (u.y * 2246822519u);
+    h1 ^= h1 >> 15;
+    h1 *= 3266489917u;
+    h1 ^= h1 >> 13;
+    uint h2 = (u.y ^ (u.x * 3266489917u)) + 0x9e3779b9u;
+    h2 ^= h2 >> 16;
+    h2 *= 2246822519u;
+    h2 ^= h2 >> 13;
+    return vec2(h1 & 0x00ffffffu, h2 & 0x00ffffffu) * (1.0 / 16777216.0);
+}
+
+// Single organically warped Voronoi (F2 - F1) optical caustic ridge layer.
+float water_caustic_layer(vec2 p, float t)
+{
+    // Gentle liquid domain warp so caustic filaments curve organically instead of straight edges.
+    vec2 w = p + 0.20 * vec2(
+        sin(p.y * 1.85 + t * 1.05) + 0.5 * cos(p.x * 1.15 - t * 0.72),
+        cos(p.x * 1.65 - t * 0.95) + 0.5 * sin(p.y * 1.25 + t * 0.81));
+
+    ivec2 base = ivec2(floor(w));
+    vec2 f = fract(w);
+    float d1 = 8.0;
+    float d2 = 8.0;
+
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            vec2 h = water_hash2(base + ivec2(dx, dy));
+            vec2 site = vec2(float(dx), float(dy)) + 0.5 + 0.37 * sin(t * 1.32 + 6.2831853 * h);
+            float d = length(site - f);
+            if (d < d1)
+            {
+                d2 = d1;
+                d1 = d;
+            }
+            else if (d < d2)
+            {
+                d2 = d;
+            }
+        }
+    }
+    return exp(-6.2 * max(d2 - d1, 0.0));
+}
+
+// Dual-layer animated optical caustic web with subtle RGB refractive chromatic dispersion.
+vec3 water_caustics_rgb(vec2 p_wu, vec2 disp_dir, float depth_wu, float t)
+{
+    // Layer A: primary wave scale (~1.05 m cells in Halo world units)
+    vec2 uv_a = p_wu * 2.85 + vec2(0.17, 0.11) * t;
+    // Layer B: rotated secondary fine ripples (~0.70 m cells)
+    const mat2 rot = mat2(0.7986355, -0.6018150, 0.6018150, 0.7986355);
+    vec2 uv_b = (rot * p_wu) * 4.25 + vec2(-0.15, 0.22) * t;
+
+    float disp = clamp(depth_wu * 0.042, 0.010, 0.055);
+    vec2 d_uv = disp_dir * disp;
+
+    float ra_r = water_caustic_layer(uv_a - d_uv, t);
+    float ra_g = water_caustic_layer(uv_a, t);
+    float ra_b = water_caustic_layer(uv_a + d_uv, t);
+    float rb = water_caustic_layer(uv_b, -t * 0.88 + 3.1);
+
+    vec3 ra = vec3(ra_r, ra_g, ra_b);
+    return 0.42 * ra + 0.26 * vec3(rb) + 0.90 * (ra * rb);
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.rectangle.xy;
+    if (any(greaterThanEqual(pixel, own.rectangle.zw)))
+        return;
+
+    uvec4 water_words = texelFetch(lt2_uint[LT2_WATER_LAYER], pixel, 0);
+    if (water_words.x == 0u && water_words.y == 0u && water_words.z == 0u)
+        return;
+
+    vec3 p_water = uintBitsToFloat(water_words.xyz);
+    if (any(isnan(p_water)) || any(isinf(p_water)))
+        return;
+
+    vec3 eye = pass.camera[0].xyz;
+    vec3 to_water = p_water - eye;
+    float t_water = length(to_water);
+    if (!(t_water > 1.0e-4))
+        return;
+    vec3 view_dir = to_water / t_water;
+
+    // Only apply downward underwater absorption & caustics when the camera is above the
+    // water surface (looking down into the water, not looking up from underwater).
+    if (eye.z < p_water.z - 0.02)
+        return;
+
+    uvec4 in_words = texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], pixel, 0);
+    if ((in_words.y & LT2_INPUT_PRESENT) == 0u)
+        return;
+    if (lt2_first_person(in_words.w))
+        return;
+
+    float t_seabed = uintBitsToFloat(in_words.z);
+    if (!(t_seabed > t_water + 1.0e-3))
+        return;
+
+    vec3 p_seabed = eye + view_dir * t_seabed;
+    float vert_depth = p_water.z - p_seabed.z;
+    if (!(vert_depth > 1.0e-3))
+        return;
+
+    float ray_depth = t_seabed - t_water;
+    // Blend vertical and view-ray path length so grazing shoreline angles stay clean
+    // without a harsh dark band right at the beach edge.
+    float optical_depth = min(mix(vert_depth, ray_depth, 0.65), 8.0);
+
+    vec4 screen = texelFetch(lt2_float[LT2_WATER_UNDER_SCREEN], pixel, 0);
+    if (any(isnan(screen.rgb)) || any(isinf(screen.rgb)))
+        return;
+
+    vec3 behind = pow(max(screen.rgb, vec3(0.0)), vec3(2.2));
+    int pt_mode = own.flags.x;
+    if (pt_mode == 2)
+        behind = pt_unshoulder(behind);
+    else if (pt_mode == 1)
+        behind = pt_unshoulder(min(behind, vec3(0.979)));
+
+    // 1. Physical Beer-Lambert spectral absorption in coastal/stream water (per Halo world unit,
+    // ~3.05 m): red attenuates first, green next, blue deepest.
+    const vec3 sigma = vec3(0.55, 0.16, 0.10);
+    vec3 transmittance = exp(-sigma * optical_depth);
+
+    // Find brightest narrow directional sun/moon for volume illumination and caustics.
+    int best_sun = -1;
+    float best_lum = 0.0;
+    int suns = min(lt2_sun_count(), 8);
+    for (int s = 0; s < suns; ++s)
+    {
+        Lt2Light sun = lt2_sun(s);
+        float lum = lt2_luminance(sun.colour.rgb);
+        if (lum > best_lum && sun.extent.x < LT2_WATER_SUN_MAX_DIAMETER)
+        {
+            best_lum = lum;
+            best_sun = s;
+        }
+    }
+
+    // 2. Depth-weighted water column volume in-scattering, driven by the active sky & sun so
+    // sunny beaches glow rich turquoise while dark swamps/night ponds stay moody and natural.
+    vec3 sky_irr = water_sky_zenith();
+    vec3 water_illum = sky_irr;
+    vec3 sun_dir = vec3(0.0, 0.0, 1.0);
+    vec3 sun_col = vec3(0.0);
+    float sun_reach = LT2_SUN_TOOL_REACH;
+    if (best_sun >= 0)
+    {
+        Lt2Light sun = lt2_sun(best_sun);
+        sun_dir = normalize(sun.axis.xyz);
+        sun_col = max(sun.colour.rgb, vec3(0.0));
+        sun_reach = lt2_sun_reach(sun);
+        water_illum += sun_col * max(sun_dir.z, 0.0) * 0.28;
+    }
+    const vec3 scatter_albedo = vec3(0.022, 0.095, 0.125);
+    vec3 volume_scatter = (vec3(1.0) - transmittance) * scatter_albedo * min(water_illum, vec3(3.5));
+
+    // 3. Animated sunlit underwater caustics with Snell projection, ripple perturbation, and
+    // real RT sun shadow visibility.
+    vec3 caustic_add = vec3(0.0);
+    if (best_sun >= 0 && sun_dir.z > 0.08 && best_lum > 0.02)
+    {
+        vec3 n_geom = lt2_unfold(unpackSnorm2x16(in_words.x));
+        vec3 n_seabed = lt2_unfold(unpackSnorm2x16(texelFetch(lt2_uint[LT2_IMAGE_FULL_GUIDES], pixel, 0).x));
+        if (dot(n_seabed, n_seabed) < 0.5 || dot(n_seabed, n_geom) < 0.0)
+            n_seabed = n_geom;
+
+        float ndotl = max(dot(n_seabed, sun_dir), 0.0);
+        // Smooth focus ramp: waves need a sliver of depth to focus rays, then scatter softens at depth.
+        float depth_env = smoothstep(0.015, 0.18, vert_depth) * exp(-0.42 * vert_depth);
+        // Fade caustics gently at extreme camera distance to avoid sub-pixel aliasing.
+        float dist_fade = smoothstep(48.0, 14.0, t_water);
+        float env = ndotl * depth_env * dist_fade;
+
+        if (env > 0.01)
+        {
+            // Snell refraction of incoming sunlight (air -> water, n1/n2 = 1 / 1.333 = 0.75).
+            vec3 refr_sun = normalize(refract(-sun_dir, vec3(0.0, 0.0, 1.0), 0.75));
+            float t_proj = vert_depth / max(-refr_sun.z, 0.18);
+            vec2 caustic_p = p_seabed.xy + refr_sun.xy * t_proj;
+
+            // Perturb slightly with the real water ripple normal encoded in glass.layer.
+            vec3 refl_dir = lt2_unfold(unpackSnorm2x16(water_words.w));
+            vec3 n_water_raw = refl_dir - view_dir;
+            if (dot(n_water_raw, n_water_raw) > 1.0e-4)
+            {
+                vec3 n_water = normalize(n_water_raw);
+                if (n_water.z > 0.0)
+                    caustic_p += n_water.xy * clamp(vert_depth * 0.22, 0.0, 0.28);
+            }
+
+            vec2 disp_dir = length(refr_sun.xy) > 0.05 ? normalize(refr_sun.xy) : vec2(0.8, 0.6);
+            vec3 c_rgb = water_caustics_rgb(caustic_p, disp_dir, vert_depth, pass.time.x);
+
+            if (max(c_rgb.r, max(c_rgb.g, c_rgb.b)) > 0.04)
+            {
+                // Real RT sun shadow visibility at the seabed point (cliffs, Warthogs, Chief, trees
+                // cast crisp shadows across the underwater caustics).
+                vec3 ray_origin = p_seabed + n_geom * max(0.03, 0.0015 * t_seabed);
+                vec3 sun_vis = max(lt2_through(ray_origin, sun_dir, sun_reach, LT2_MASK_SUN,
+                    uvec3(LT2_SKIP_NONE)), vec3(0.0));
+
+                if (any(greaterThan(sun_vis, vec3(1.0e-4))))
+                {
+                    vec3 albedo = texelFetch(lt2_float[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], pixel, 0).rgb;
+                    if (dot(albedo, vec3(1.0)) < 1.0e-3)
+                        albedo = clamp(behind * 0.5, vec3(0.08), vec3(0.70));
+                    else
+                        albedo = clamp(albedo, vec3(0.05), vec3(0.95));
+
+                    // Attenuate caustic light along both downward sun path and upward view path.
+                    float down_path = vert_depth / max(-refr_sun.z, 0.25);
+                    vec3 caustic_T = exp(-sigma * min(optical_depth + down_path * 0.55, 8.0));
+                    caustic_add = (albedo * (1.0 / 3.14159265)) * sun_col * sun_vis * c_rgb *
+                        caustic_T * env * 1.45;
+                }
+            }
+        }
+    }
+
+    vec3 seen = max(behind * transmittance + volume_scatter + caustic_add, vec3(0.0));
+    if (pt_mode != 0)
+        seen = pt_shoulder(seen, pt_mode == 2);
+    imageStore(lt2_float_out[LT2_WATER_UNDER_SCREEN], pixel,
+        vec4(pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2)), screen.a));
+}

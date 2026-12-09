@@ -699,6 +699,11 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass_own(struct xgpu_vulkan_i
 side, the block's ripples' spread as the lobe, no reflection scale (its cube
 map is the game's sky as it is) */
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water(struct xgpu_vulkan_image *layer, const int32_t rectangle[4]);
+/* pure-PT underwater Beer-Lambert absorption + sunlit animated caustics (lt/lt2_pt_water_under.comp)
+applied to screen in place right before water reflections are traced from layer */
+int xgpu_vulkan_lt2_water_under_on(void);
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water_pt(struct xgpu_vulkan_image *layer,
+	const int32_t rectangle[4], struct xgpu_vulkan_image *screen);
 /* the traced glass (lt/lt2_glass.comp): the structure's breakable panes and
 their fragments (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_GLASS), drawn into
 screen (a copy of the window's colour, its format, a storage image) over
