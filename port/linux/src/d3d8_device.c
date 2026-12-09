@@ -12316,13 +12316,22 @@ static void journal_settings_blind_of(unsigned long words[3], const struct draw_
 		(unsigned long)(of->lights_environment != 0) << 2 | (unsigned long)of->world_span << 3;
 	words[2] |= (unsigned long)(of->soft_group != 0) << 16;
 	words[2] |= (unsigned long)(of->motion_objects != 0) << 17;
+	words[2] |= (unsigned long)(of->rt_reflection & 7u) << 18;
+	words[2] |= (unsigned long)(of->material_shader != 0) << 21;
+	words[2] |= (unsigned long)((unsigned long)of->material_kind & 15u) << 22;
+	words[2] |= (unsigned long)((unsigned long)of->material_pass & 15u) << 26;
+	words[2] |= (unsigned long)(of->sky_light_only != 0) << 30;
 }
 
 static void journal_settings_blind(unsigned long words[3])
 {
 	words[0] = words[1] = words[2] = 0;
-	if (journal_recording || xgpu_manifest_recording())
+	if (journal_recording || xgpu_manifest_recording() || preparation.active)
+	{
 		journal_settings_blind_of(words, &inputs);
+		if (draw_material[0] >= 0.5f)
+			words[2] |= 1UL << 31;
+	}
 }
 
 static void journal_page(unsigned long page)
@@ -12433,7 +12442,10 @@ unsigned int halo_gpu_journal_form(void)
 under (render_prepared.c: its enumeration checked under its own alone) */
 unsigned long long halo_gpu_journal_derivation(unsigned long long hash)
 {
-	return xgpu_manifest_hash(&xgpu_backend_capabilities, sizeof(xgpu_backend_capabilities), hash);
+	uint32_t display_hdr = hdr.display ? 1u : 0u;
+
+	hash = xgpu_manifest_hash(&xgpu_backend_capabilities, sizeof(xgpu_backend_capabilities), hash);
+	return xgpu_manifest_hash(&display_hdr, sizeof(display_hdr), hash);
 }
 
 void halo_gpu_journal_free(unsigned int *words)

@@ -64,6 +64,8 @@ each structure's first sight, every model and effect).
 #include "objects/object_definitions.h"
 #include "objects/object_types.h"
 #include "objects/widgets/glow.h"
+#include "objects/widgets/antenna.h"
+#include "game/players.h"
 #include "objects/widgets/light_volumes.h"
 #include "rasterizer/rasterizer.h"
 #include "rasterizer/rasterizer_cinematics.h"
@@ -1313,9 +1315,14 @@ permutations) */
 static struct model_state const model_states[] =
 {
 	{ FALSE, FALSE, _colours_black, FALSE },
+	{ FALSE, FALSE, _colours_black, TRUE },
 	{ FALSE, FALSE, _colours_white, FALSE },
+	{ FALSE, TRUE, _colours_grey, FALSE },
 	{ FALSE, TRUE, _colours_grey, TRUE },
+	{ TRUE, FALSE, _colours_black, FALSE },
+	{ TRUE, FALSE, _colours_black, TRUE },
 	{ TRUE, FALSE, _colours_white, FALSE },
+	{ TRUE, TRUE, _colours_grey, FALSE },
 	{ TRUE, TRUE, _colours_grey, TRUE },
 };
 
@@ -2014,9 +2021,10 @@ void render_enumerate_effects(void)
 	effect_sprite_emitter = TRUE;
 	glow_port_enumerate(effect_sprite);
 	effect_sprite_emitter = FALSE;
-	/* (rain and snow: lit by the light grid, weather_particle_systems.c) */
+	/* (rain, snow and antennas: lit by the light grid) */
 	effect_sprite_lit = TRUE;
 	weather_particle_systems_port_enumerate(effect_sprite);
+	antenna_port_enumerate(effect_sprite);
 	effect_sprite_lit = FALSE;
 	/* (a contrail's shader is drawn as an effect's: rasterizer_xbox_transparent_geometry.c) */
 	tag_iterator_new(&iterator, CONTRAIL_DEFINITION_TAG);
@@ -2217,8 +2225,15 @@ static void widget_bitmap_draw(void)
 
 void render_enumerate_interface(void)
 {
-	if (!render_enumerating || !enumerate.everything || enumerate.pass != 0 || render.local_player_index == NONE)
+	short saved_player;
+
+	if (!render_enumerating || !enumerate.everything || enumerate.pass != 0)
 		return;
+	if (render.local_player_index == NONE && local_player_get_player_index(0) == NONE)
+		return;
+	saved_player = render.local_player_index;
+	if (render.local_player_index == NONE)
+		render.local_player_index = 0;
 	enumerate.interface_drawn = TRUE;
 	rasterizer_hud_begin();
 	unit_huds_draw();
@@ -2234,6 +2249,7 @@ void render_enumerate_interface(void)
 
 		draw_quad(&bar, 0xff000000);
 	}
+	render.local_player_index = saved_player;
 }
 
 void render_enumerate_screen_flashes(void)

@@ -127,6 +127,7 @@ symbols in this file:
 #include "world_ao.h" /* port: port/linux/game/world_ao.c */
 #include "mod_materials.h" /* port: port/linux/game/mod_materials.c */
 #include "lt_lights.h" /* port: port/linux/game/lt_lights.c, the ray-traced lighting */
+#include "render_enumerate.h" /* port: port/linux/game/render_enumerate.c */
 
 /* (GOAT H1: rt_export.c's, when it is linked) */
 extern void rt_export_note_self_illumination(long unique_identifier, void const *shader,
@@ -2001,6 +2002,8 @@ void _rasterizer_model_draw(
 					shader_model->model.self_illumination_animation_period!=0.0f);
 
 				self_illumination_animation_fraction =
+					(render_enumerating && local_parameters->animation.colors) ?
+						(local_parameters->animation.colors[0].red > 0.0f ? 1.0f : 0.0f) :
 					periodic_function_evaluate(
 						shader_model->model.
 							self_illumination_animation_function,

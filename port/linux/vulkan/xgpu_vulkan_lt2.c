@@ -924,7 +924,7 @@ static int lt2_prepare_batch_finish(int wait)
 	/* (and saved now, once: a game the system ends before its next save, or
 	without a clean exit, keeps them) */
 	if (!lt2_prepare_batch.stop && made)
-		xgpu_vulkan_pipeline_cache_save();
+		xgpu_vulkan_pipeline_cache_save_async();
 	return 1;
 }
 

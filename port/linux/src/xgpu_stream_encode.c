@@ -1475,16 +1475,39 @@ void xgpu_backend_world_rt_textures(const struct xgpu_backend_rt_texture *textur
 		if (textures[index].header)
 		{
 			/* (an Xbox texture's header: its format and size words, as
-			the backend reads them: D3D's Common, Data, Lock, Format, Size) */
+			the backend reads them: D3D's Common, Data, Lock, Format, Size;
+			also resolve high-res / MCC texture replacements so 2D MCC
+			textures bind as XGPU_STREAM_SOURCE_IMAGE instead of invalid
+			0xFFFFFFFF Xbox addresses in RT/PT) */
 			const uint32_t *words = textures[index].header;
+			struct xgpu_texture_description description;
+			const struct xgpu_image *image;
+			unsigned int number;
 
-			stage->source = XGPU_SOURCE_TEXTURE;
-			stage->resource = STREAM_ADDRESS(textures[index].header);
-			stage->resource_format = words[3];
-			stage->resource_size = words[4];
-			/* (a palettized one's texels the palette's indices: the
-			device's, as a draw's stage has it) */
-			stage->palette = palette ? STREAM_ADDRESS(palette) : 0;
+			xgpu_texture_describe(words[3], words[4], &description);
+			number = xgpu_texture_replacement(STREAM_ADDRESS(textures[index].header), &description);
+			if ((image = xgpu_image_get(number)) != NULL)
+			{
+				stage->source = XGPU_STREAM_SOURCE_IMAGE;
+				stage->resource = number;
+				stage->resource_format = (uint32_t)image->format;
+				stage->resource_size = (uint32_t)image->serial;
+				stage->data = STREAM_ADDRESS(image->pixels);
+				stage->width = (uint32_t)image->width;
+				stage->height = (uint32_t)image->height;
+				stage->levels = (uint32_t)image->levels;
+				stage->palette = 0;
+			}
+			else
+			{
+				stage->source = XGPU_SOURCE_TEXTURE;
+				stage->resource = STREAM_ADDRESS(textures[index].header);
+				stage->resource_format = words[3];
+				stage->resource_size = words[4];
+				/* (a palettized one's texels the palette's indices: the
+				device's, as a draw's stage has it) */
+				stage->palette = palette ? STREAM_ADDRESS(palette) : 0;
+			}
 		}
 		else if (textures[index].image)
 		{

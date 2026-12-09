@@ -210,6 +210,9 @@ renamed over it) if pipelines were made since it was last written: after a
 map's preparation, and as the app goes to the background, since Android
 seldom lets an app exit cleanly. Render thread. */
 void xgpu_vulkan_pipeline_cache_save(void);
+/* Same as xgpu_vulkan_pipeline_cache_save, but snapshots and writes on a
+background thread so map preparation never stalls the render thread on disk I/O. */
+void xgpu_vulkan_pipeline_cache_save_async(void);
 
 /* what the front end's descriptions can ask of the device */
 struct xgpu_vulkan_capabilities

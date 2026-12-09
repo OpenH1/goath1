@@ -4681,9 +4681,9 @@ static int glass_layer_draw(const struct draw_input *input)
 	}
 	glass.drawing = &glass.entries[id];
 	glass.making = 1;
-	/* (made now and waited for where the preparation left it out: never a
-	glass whose layer is missing) */
-	stream.world_now = !stream.preparing;
+	/* (made asynchronously on worker threads if a runtime miss occurs, unless
+	exact/replay mode requires waiting: avoids 42-61 ms render-thread stalls) */
+	stream.world_now = !stream.preparing && world_waited();
 	(void)draw_pipeline(input, 0);
 	stream.world_now = 0;
 	glass.making = 0;
@@ -5150,7 +5150,7 @@ static int decal_variant_draw(const struct draw_input *input, int under, int mod
 	decal.drawing = &decal.entries[under][id];
 	decal.making = mode;
 	decal.under = under;
-	stream.world_now = !stream.preparing;
+	stream.world_now = !stream.preparing && world_waited();
 	(void)draw_pipeline(input, 0);
 	stream.world_now = 0;
 	made = decal.entries[under][id].state == XGPU_STREAM_PIPELINE_MADE;
@@ -9152,6 +9152,7 @@ static void stream_prepare(void *context)
 	kernels: the render thread idle, its picture at its own pace) */
 	xgpu_vulkan_preparation_service(host_render_stream_loading_service_waiting);
 	stream.preparing = 1;
+	material.replaces = material_replacing();
 	rt_shadows.preparing = 0;
 	contact_shadows.preparing = 0;
 	stream.prepare_pipelines = xgpu_vulkan_pipeline_count();
@@ -9224,11 +9225,11 @@ static uint32_t stream_prepared(void *context)
 		xgpu_vulkan_pipeline_watch(stream_pipeline_watched);
 		prepass.twins = 0;
 		motion.preparing = 0;
-		/* Only flush the ~126 MB pipeline cache to disk when preparation actually
-		 * created new pipelines (avoids a synchronous ~200 ms stall on mid-level
-		 * BSP switches where 0 pipelines were compiled; exit/background still saves). */
+		/* Offload the ~126 MB pipeline cache disk write to a background thread
+		 * when preparation actually created new pipelines (0 ms render-thread
+		 * I/O stall; exit/suspend still flushes synchronously). */
 		if (made_pipelines > 0)
-			xgpu_vulkan_pipeline_cache_save();
+			xgpu_vulkan_pipeline_cache_save_async();
 	}
 	return started >= 0.0 && finished >= started ? (uint32_t)((finished - started) * 1000.0) : 0;
 }

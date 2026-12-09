@@ -1508,8 +1508,8 @@ static struct
 	when the cache was last written */
 	uint64_t pipelines_made, pipelines_saved;
 	/* pipelines made in the pipeline cache besides the compilers' (lt2's
-	kernels: xgpu_vulkan_pipeline_cache_grew), unsaved */
-	uint64_t pipelines_other;
+	kernels: xgpu_vulkan_pipeline_cache_grew), monotonically counted */
+	uint64_t pipelines_other, pipelines_other_saved;
 	char cache_path[1024];
 	struct pipeline_entry *pipelines[PIPELINE_BUCKETS];
 	/* the pipelines last found, as the render owner looks them up
@@ -16060,19 +16060,198 @@ void xgpu_vulkan_pipeline_cache_grew(unsigned made)
 	vk.pipelines_other += made;
 }
 
-void xgpu_vulkan_pipeline_cache_save(void)
+static struct
 {
-	size_t size = 0;
+	pthread_mutex_t lock;
+	pthread_cond_t changed;
+	pthread_t thread;
+	int started, stop, writing;
 	void *data;
+	size_t size;
+	char path[1024];
+	uint64_t pending_made, pending_other;
+	uint64_t saved_made, saved_other;
+} cache_saver = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER };
+
+static int pipeline_cache_write_file(const char *path, const void *data, size_t size)
+{
 	char temporary[1100];
 	FILE *file;
 	int saved = 0;
 
+	/* (written whole under another name, then renamed over the old
+	one: a process killed while it writes leaves the old file) */
+	snprintf(temporary, sizeof(temporary), "%s.tmp", path);
+	file = fopen(temporary, "wb");
+	if (file)
+	{
+		int written = fwrite(data, 1, size, file) == size;
+
+		if (!fclose(file) && written && !rename(temporary, path))
+			saved = 1;
+		else
+			remove(temporary);
+	}
+	if (saved)
+		host_logf(HOST_LOG_INFO, "vulkan: the pipeline cache's %lu bytes written to %s", (unsigned long)size, path);
+	return saved;
+}
+
+static void *pipeline_cache_writer_main(void *unused)
+{
+	(void)unused;
+	for (;;)
+	{
+		void *data;
+		size_t size;
+		char path[1024];
+		uint64_t made, other;
+		int ok;
+
+		pthread_mutex_lock(&cache_saver.lock);
+		while (!cache_saver.data && !cache_saver.stop)
+			pthread_cond_wait(&cache_saver.changed, &cache_saver.lock);
+		if (!cache_saver.data && cache_saver.stop)
+		{
+			pthread_mutex_unlock(&cache_saver.lock);
+			return NULL;
+		}
+		data = cache_saver.data;
+		size = cache_saver.size;
+		memcpy(path, cache_saver.path, sizeof(path));
+		made = cache_saver.pending_made;
+		other = cache_saver.pending_other;
+		cache_saver.data = NULL;
+		cache_saver.size = 0;
+		cache_saver.writing = 1;
+		pthread_mutex_unlock(&cache_saver.lock);
+
+		ok = pipeline_cache_write_file(path, data, size);
+		free(data);
+
+		pthread_mutex_lock(&cache_saver.lock);
+		cache_saver.writing = 0;
+		if (ok)
+		{
+			if (made > cache_saver.saved_made)
+				cache_saver.saved_made = made;
+			if (other > cache_saver.saved_other)
+				cache_saver.saved_other = other;
+		}
+		pthread_cond_broadcast(&cache_saver.changed);
+		pthread_mutex_unlock(&cache_saver.lock);
+	}
+}
+
+static void pipeline_cache_save_flush(void)
+{
+	pthread_mutex_lock(&cache_saver.lock);
+	while (cache_saver.data || cache_saver.writing)
+		pthread_cond_wait(&cache_saver.changed, &cache_saver.lock);
+	if (cache_saver.saved_made > vk.pipelines_saved)
+		vk.pipelines_saved = cache_saver.saved_made;
+	if (cache_saver.saved_other > vk.pipelines_other_saved)
+		vk.pipelines_other_saved = cache_saver.saved_other;
+	pthread_mutex_unlock(&cache_saver.lock);
+}
+
+static void pipeline_cache_save_stop(void)
+{
+	int started;
+
+	pthread_mutex_lock(&cache_saver.lock);
+	started = cache_saver.started;
+	if (started)
+	{
+		cache_saver.stop = 1;
+		pthread_cond_broadcast(&cache_saver.changed);
+	}
+	pthread_mutex_unlock(&cache_saver.lock);
+	if (started)
+	{
+		pthread_join(cache_saver.thread, NULL);
+		pthread_mutex_lock(&cache_saver.lock);
+		cache_saver.started = 0;
+		cache_saver.stop = 0;
+		cache_saver.saved_made = 0;
+		cache_saver.saved_other = 0;
+		cache_saver.pending_made = 0;
+		cache_saver.pending_other = 0;
+		pthread_mutex_unlock(&cache_saver.lock);
+	}
+}
+
+void xgpu_vulkan_pipeline_cache_save_async(void)
+{
+	size_t size = 0;
+	void *data;
+	uint64_t known_made, known_other;
+	int queued = 0;
+
 	if (!vk.pipeline_cache || !vk.cache_path[0])
 		return;
+	pthread_mutex_lock(&cache_saver.lock);
+	if (cache_saver.saved_made > vk.pipelines_saved)
+		vk.pipelines_saved = cache_saver.saved_made;
+	if (cache_saver.saved_other > vk.pipelines_other_saved)
+		vk.pipelines_other_saved = cache_saver.saved_other;
+	known_made = cache_saver.pending_made > vk.pipelines_saved ? cache_saver.pending_made : vk.pipelines_saved;
+	known_other = cache_saver.pending_other > vk.pipelines_other_saved ? cache_saver.pending_other : vk.pipelines_other_saved;
+	pthread_mutex_unlock(&cache_saver.lock);
+	if (vk.pipelines_made <= known_made && vk.pipelines_other <= known_other)
+		return;
+	if (vkGetPipelineCacheData(vk.device, vk.pipeline_cache, &size, NULL) != VK_SUCCESS || !size)
+		return;
+	data = malloc(size);
+	if (!data)
+		return;
+	if (vkGetPipelineCacheData(vk.device, vk.pipeline_cache, &size, data) != VK_SUCCESS)
+	{
+		free(data);
+		return;
+	}
+	pthread_mutex_lock(&cache_saver.lock);
+	if (!cache_saver.started)
+	{
+		cache_saver.stop = 0;
+		if (pthread_create(&cache_saver.thread, NULL, pipeline_cache_writer_main, NULL) == 0)
+			cache_saver.started = 1;
+	}
+	if (cache_saver.started)
+	{
+		free(cache_saver.data);
+		cache_saver.data = data;
+		cache_saver.size = size;
+		snprintf(cache_saver.path, sizeof(cache_saver.path), "%s", vk.cache_path);
+		cache_saver.pending_made = vk.pipelines_made;
+		cache_saver.pending_other = vk.pipelines_other;
+		pthread_cond_signal(&cache_saver.changed);
+		queued = 1;
+	}
+	pthread_mutex_unlock(&cache_saver.lock);
+	if (!queued)
+	{
+		if (pipeline_cache_write_file(vk.cache_path, data, size))
+		{
+			vk.pipelines_saved = vk.pipelines_made;
+			vk.pipelines_other_saved = vk.pipelines_other;
+		}
+		free(data);
+	}
+}
+
+void xgpu_vulkan_pipeline_cache_save(void)
+{
+	size_t size = 0;
+	void *data;
+	int saved = 0;
+
+	if (!vk.pipeline_cache || !vk.cache_path[0])
+		return;
+	pipeline_cache_save_flush();
 	/* (with the compilers' pipelines in it: those a draw in play asked for) */
 	pipeline_wait(NULL, 0);
-	if (vk.pipelines_saved == vk.pipelines_made && !vk.pipelines_other)
+	if (vk.pipelines_saved == vk.pipelines_made && vk.pipelines_other_saved == vk.pipelines_other)
 		return;
 	if (vkGetPipelineCacheData(vk.device, vk.pipeline_cache, &size, NULL) != VK_SUCCESS || !size)
 		return;
@@ -16080,28 +16259,12 @@ void xgpu_vulkan_pipeline_cache_save(void)
 	if (!data)
 		return;
 	if (vkGetPipelineCacheData(vk.device, vk.pipeline_cache, &size, data) == VK_SUCCESS)
-	{
-		/* (written whole under another name, then renamed over the old
-		one: a process killed while it writes leaves the old file) */
-		snprintf(temporary, sizeof(temporary), "%s.tmp", vk.cache_path);
-		file = fopen(temporary, "wb");
-		if (file)
-		{
-			int written = fwrite(data, 1, size, file) == size;
-
-			if (!fclose(file) && written && !rename(temporary, vk.cache_path))
-				saved = 1;
-			else
-				remove(temporary);
-		}
-	}
+		saved = pipeline_cache_write_file(vk.cache_path, data, size);
 	free(data);
 	if (saved)
 	{
 		vk.pipelines_saved = vk.pipelines_made;
-		vk.pipelines_other = 0;
-		host_logf(HOST_LOG_INFO, "vulkan: the pipeline cache's %lu bytes written to %s", (unsigned long)size,
-			vk.cache_path);
+		vk.pipelines_other_saved = vk.pipelines_other;
 	}
 }
 
@@ -16464,6 +16627,7 @@ void xgpu_vulkan_shutdown(void)
 	readbacks_stop();
 	xgpu_vulkan_pacing_stop();
 	xgpu_vulkan_pipeline_cache_save();
+	pipeline_cache_save_stop();
 	if (vk.validation)
 		host_logf(HOST_LOG_INFO, "vulkan: %u validation messages", vk.validation_messages);
 }
