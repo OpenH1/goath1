@@ -638,6 +638,8 @@ bool wf_path_skip(uint custom, uint instance, uvec3 skip, uint emitter)
 
 vec3 wf_path_visible(vec3 origin, vec3 d, float t_max, vec2 cone, uvec3 skip, uint emitter)
 {
+    if (skip.x == 0u && skip.y == 0u && skip.z == 0u && emitter == 0u)
+        return wf_visible(origin, d, t_max, cone);
     vec3 through = vec3(1.0);
     rayQueryEXT q;
     for (uint walk = 0u; walk < 2u; walk++)
@@ -1125,18 +1127,23 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
                 diffuse, specular, weapon_light);
         return;
     }
-    uint flashlight = lt2_changing_flashlight(range);
-    if (flashlight != 0xffffffffu)
-        wf_eval_changing_light(v, origin, flashlight, 1.0, primary, false, h, diffuse, specular, weapon_light);
+    uint flashlight = 0xffffffffu;
+    if (primary || dot(v.p - pass.camera[0].xyz, v.p - pass.camera[0].xyz) < 324.0)
+    {
+        flashlight = lt2_changing_flashlight(range);
+        if (flashlight != 0xffffffffu)
+            wf_eval_changing_light(v, origin, flashlight, 1.0, primary, false, h, diffuse, specular, weapon_light);
+    }
     if (primary)
     {
         // Crowded primary combat cells (>4 changing lights, e.g. dropped Needlers, Plasma Pistols/Rifles,
-        // shields): deterministically evaluate the 2 locally strongest lights (weight 1.0, zero color-swapping
-        // disco blotches under DLSS RR) and unbiasedly RIS-sample all remaining lights with 1 residual ray.
+        // shields, or c10's 400+ swamp glows): deterministically evaluate the strongest local light(s)
+        // (weight 1.0, zero color-swapping disco blotches under DLSS RR) and unbiasedly RIS-sample all
+        // remaining lights with 1 residual ray, folding dim second lights (<0.025) into the residual pool.
         uint top0_row = 0xffffffffu, top1_row = 0xffffffffu, res_row = 0xffffffffu;
         float top0_t = 0.0, top1_t = 0.0, res_t = 0.0, res_wsum = 0.0;
         vec3 al = max(v.diffuse + v.f0, vec3(0.05));
-        uint scan = min(range.y, 24u);
+        uint scan = min(range.y, 16u);
         for (uint i = 0u; i < scan; ++i)
         {
             uint row = lt2_light_row(range.x + i);
@@ -1195,11 +1202,23 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
                 }
             }
         }
-        if (top0_row != 0xffffffffu)
+        // Fold dim second lights into the single unbiased residual RIS sample to avoid burning
+        // an extra alpha-tested shadow ray on distant ambient glow props (e.g. c10 swamp lights).
+        if (top1_row != 0xffffffffu && top1_t < 0.025)
+        {
+            res_wsum += top1_t;
+            if (wf_random(h) * res_wsum < top1_t)
+            {
+                res_row = top1_row;
+                res_t = top1_t;
+            }
+            top1_row = 0xffffffffu;
+        }
+        if (top0_row != 0xffffffffu && top0_t >= 0.002)
             wf_eval_changing_light(v, origin, top0_row, 1.0, true, false, h, diffuse, specular, weapon_light);
         if (top1_row != 0xffffffffu)
             wf_eval_changing_light(v, origin, top1_row, 1.0, true, false, h, diffuse, specular, weapon_light);
-        if (res_row != 0xffffffffu && res_t > 0.0 && res_wsum > 0.0)
+        if (res_row != 0xffffffffu && res_t > 0.0 && res_wsum >= 0.005)
             wf_eval_changing_light(v, origin, res_row, res_wsum / res_t, true, true, h, diffuse, specular, weapon_light);
         return;
     }
@@ -1304,7 +1323,7 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
             chosen_k = k;
         }
     }
-    if (!(chosen_target > 0.0))
+    if (!(chosen_target > 0.0) || ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && sum < 0.002 * float(candidates)))
         return;
     vec3 ray = chosen_y - origin;
     float length_to = length(ray);
@@ -1357,7 +1376,7 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
         candidates = 4;
     }
 #else
-    candidates = 4;
+    candidates = ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && lt2_sun_count() > 0 && !delta) ? 2 : 4;
 #endif
     wf_secondary_static_lamps(v, origin, h, candidates, diffuse, specular, winner);
 #ifdef WF_USE_PT_SECONDARY
@@ -1414,14 +1433,17 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
         if (valid && dot(v.face, b_ray) > 0.0 && any(greaterThan(b_w, vec3(0.0))))
         {
             vec3 sky = want_sky ? lt2_sky_tag(b_ray) : vec3(0.0);
-            bool need_sky_ray = want_sky && wf_luminance(sky) > 0.0;
+            bool need_sky_ray = want_sky && wf_luminance(b_w * sky) >= 0.003;
             bool need_mb_ray = want_multibounce && !glossy;
             if (need_sky_ray || need_mb_ray)
             {
                 vec2 b_cone = vec2(v.cone.x, glossy ? v.roughness * v.roughness : wf_cone_spread(1.0 / LT2_BAKE_PI));
                 rayQueryEXT bq;
                 float nearest_glass = uintBitsToFloat(0x7f800000u);
-                LT2_RAY_WALK(bq, rayQueryInitializeEXT(bq, scene, 0u, wf_ray_mask, origin, 0.0, b_ray, LT2_BAKE_REACH))
+                // When only checking sky visibility (all model hits & non-SHaRC paths), terminate on
+                // the first opaque blocker instead of doing a full closest-hit BVH traversal.
+                uint b_flags = need_mb_ray ? 0u : gl_RayFlagsTerminateOnFirstHitEXT;
+                LT2_RAY_WALK(bq, rayQueryInitializeEXT(bq, scene, b_flags, wf_ray_mask, origin, 0.0, b_ray, LT2_BAKE_REACH))
                 {
                     uint glass;
                     if (wf_blocks(bq, b_ray, glass))

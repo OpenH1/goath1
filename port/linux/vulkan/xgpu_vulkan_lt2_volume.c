@@ -156,7 +156,7 @@ static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_
 		float lum, score;
 
 		/* Behind camera or too far to contribute visibly. */
-		if (along + bound_r < 0.0f || d2 > (75.0f + bound_r) * (75.0f + bound_r))
+		if (along + bound_r < 0.0f || d2 > (55.0f + bound_r) * (55.0f + bound_r))
 			continue;
 		lum = 0.2126f * s->color[0] + 0.7152f * s->color[1] + 0.0722f * s->color[2];
 		score = lum / (d2 + 4.0f);

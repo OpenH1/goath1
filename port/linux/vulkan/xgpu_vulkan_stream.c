@@ -4558,7 +4558,21 @@ static void draw_input(const struct draw_input *input)
 	if (decal.pending && !decal_categories(sky.category))
 		decal_compose_again();
 	/* (M3: a structure pass the compose lit, left out; M7: and not
-	prepared, its pipeline nor its twin) */
+	prepared, its pipeline nor its twin — except diffuse texture passes
+	during preparation, which prepare MATERIAL_KIND_STRUCTURE's material_draw
+	pipeline for every single/double-sided BSP shader before play) */
+	if (material_preparing() &&
+		(int)(stream.uniforms.material[1] + 0.5f) == (int)XGPU_WORLD_RT_PASS_DIFFUSE_TEXTURE)
+	{
+		float saved_m0 = stream.uniforms.material[0], saved_m2 = stream.uniforms.material[2];
+
+		stream.uniforms.material[0] = 1.0f;
+		stream.uniforms.material[2] = (float)MATERIAL_KIND_STRUCTURE;
+		(void)material_draw(input);
+		stream.uniforms.material[0] = saved_m0;
+		stream.uniforms.material[2] = saved_m2;
+		return;
+	}
 	if (compose_skips() || (material_preparing() && compose_pass()))
 		return;
 	/* (the fog pass, in a view the material pass owns: the light pass's

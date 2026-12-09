@@ -153,6 +153,12 @@ void main()
     v.roughness = pt_roughness(material, m.roughness, false);
     v.foliage = wf_is_foliage_material(material);
 
-    // Dynamic models (characters, doors, vehicles, weapons) never populate static SHaRC cells.
-    wf_shade_secondary_vertex(v, m.emission, weight * through, ray_idx, h, delta, false);
+    // Static STILL scenery (trees, rocks, boulders, ferns) populates SHaRC on diffuse/rough
+    // bounce hits just like BSP; dynamic models (characters, vehicles, doors, weapons) stay live.
+    uint inst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+        min(instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
+    bool is_still_scenery = (table.words[inst_at + SCENE_INSTANCE_FLAGS] & SCENE_INSTANCE_STILL_BIT) != 0u &&
+        table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
+    bool sharc_eligible = is_still_scenery && (!specular_path || (!delta && cone.y >= 0.25));
+    wf_shade_secondary_vertex(v, m.emission, weight * through, ray_idx, h, delta, sharc_eligible);
 }

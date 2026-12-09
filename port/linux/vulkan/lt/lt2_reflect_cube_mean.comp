@@ -129,6 +129,14 @@ void main()
     }
     float alpha = angle / 1.665 / 1.41421356;
     float roughness = variance > 1.0e-6 ? clamp(sqrt(alpha), 0.0, 1.0) : 1.0;
+    if (own.cube.y != 0u && variance > 1.0e-6)
+    {
+        // Halo 1's 32x32/64x64 painted sky/room cubemaps have inherently smooth gradients,
+        // inflating angular-correlation roughness to ~0.35-0.48 even on polished chrome,
+        // visors, weapons, and Covenant hulls. Sharpen glossy PT model cubemaps smoothly
+        // toward crisp metallic reflections while leaving matte/satin cubemaps unchanged.
+        roughness = mix(roughness * 0.42, roughness, smoothstep(0.15, 0.72, roughness));
+    }
     // (0 is "not measured": a measured mirror is the least above it)
     SCALE[(own.cube.y != 0u ? 0u : LT2_SCALE_CUBE_BLURS) + slot] = floatBitsToUint(max(roughness, 1.0e-3));
     if (own.cube.y != 0u)
