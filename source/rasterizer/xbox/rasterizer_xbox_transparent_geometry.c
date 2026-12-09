@@ -173,6 +173,7 @@ symbols in this file:
 #include "view_fov.h" /* port: port/linux/game/view_fov.c */
 #include "draw_bounds.h" /* port: port/linux/game/draw_bounds.c */
 int lt_lights_pass_on(void); /* port: port/linux/game/lt_lights.h, the ray-traced lighting on */
+int lt_lights_skip_fake_volume_cone(void const *shader); /* port: port/linux/game/lt_lights.c */
 /* port: a static BSP glass or water group's bounds (below) */
 static boolean transparent_structure_bounds(struct transparent_geometry_group const *group, real bounds[2][3]);
 
@@ -1716,6 +1717,10 @@ void rasterizer_transparent_geometry_group_draw(
 						TEST_FLAG(group->geometry_flags, _rasterizer_geometry_first_person_bit),
 						TEST_FLAG(group->geometry_flags, _rasterizer_geometry_sky_bit),
 						group->shader->base.type == _shader_type_transparent_water);
+					/* port: skip old unshadowed 2D fake spotlight cone meshes when PT volumetric cones are active */
+					if (group->shader->base.type != _shader_type_environment &&
+						lt_lights_skip_fake_volume_cone(group->shader))
+						continue;
 					switch (group->shader->base.type)
 					{
 						case _shader_type_model:

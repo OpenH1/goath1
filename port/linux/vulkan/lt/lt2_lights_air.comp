@@ -265,6 +265,120 @@ void main()
             lamps += w * lt2_luminance(probed) * (l0 > 0.0 ? clamp(probe_lamps / l0, 0.0, 1.0) : 0.0);
             e1 += w * 0.5 * vec3(lt2_luminance(px - nx), lt2_luminance(py - ny), lt2_luminance(pz - nz));
         }
+        else if ((own.air.y & 1u) != 0u)
+        {
+            // Pure-PT air lighting (probes disabled):
+            // 1. Deterministic upward sky-occlusion ray so indoor tunnels/rooms do not glow
+            //    with outdoor sky ambient while open snow canyons keep crisp sky lighting.
+            uint sh = uint(column) * 73856093u ^ uint(row) * 19349663u ^ uint(slice) * 83492791u;
+            float ox = (float(sh & 255u) / 255.0 - 0.5) * 0.65;
+            float oy = (float((sh >> 8u) & 255u) / 255.0 - 0.5) * 0.65;
+            vec3 sky_dir = normalize(vec3(ox, oy, 0.90));
+            vec3 sky_vis = lt2_through(p, sky_dir, 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+            still *= mix(vec3(0.08), vec3(1.0), sky_vis);
+
+            // 2. Top static emissive lamps & fixtures from the 64x64x32 PT lamp grid so snow,
+            //    smoke, and fog catch nearby Forerunner wall/floor lights accurately.
+            if ((own.air.y & 2u) != 0u)
+            {
+                const uint LAMPS_BUF = LT2_BUFFER_OWN_STILL + 1;
+                const uint GRID_BUF = LT2_BUFFER_OWN_MOVERS + 0;
+                const uint LAMPS_AT = 196u;
+                uint count = lt2_buffers[LAMPS_BUF].words[0u];
+                if (count > 0u && count <= 65535u && lt2_buffers[GRID_BUF].words[3u] == count)
+                {
+                    vec3 gmin = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[0u],
+                        lt2_buffers[GRID_BUF].words[1u], lt2_buffers[GRID_BUF].words[2u]));
+                    vec3 inv_cell = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[4u],
+                        lt2_buffers[GRID_BUF].words[5u], lt2_buffers[GRID_BUF].words[6u]));
+                    ivec3 gc = ivec3(floor((p - gmin) * inv_cell));
+                    if (gc.x >= 0 && gc.x < 64 && gc.y >= 0 && gc.y < 64 && gc.z >= 0 && gc.z < 32)
+                    {
+                        uint gcell = uint(gc.x) + uint(gc.y) * 64u + uint(gc.z) * 4096u;
+                        uint gat = 16u + gcell * 16u;
+                        if ((lt2_buffers[GRID_BUF].words[gat + 15u] >> 16u) == 65535u)
+                        {
+                            uint below = 0u;
+                            int taken = 0;
+                            for (uint li = 0u; li < 16u && taken < 6; ++li)
+                            {
+                                uint word = lt2_buffers[GRID_BUF].words[gat + li];
+                                uint upto = word >> 16u;
+                                uint k = word & 0xFFFFu;
+                                bool valid = upto > below && k < count;
+                                below = upto;
+                                if (!valid)
+                                    continue;
+                                uint at = LAMPS_AT + k * 16u;
+                                uint kind = lt2_buffers[LAMPS_BUF].words[at + 3u] & 255u;
+                                vec3 power = vec3(0.0);
+                                vec3 ly = p;
+                                vec3 ldir = vec3(0.0, 0.0, 1.0);
+                                float ldist = 0.0;
+                                if (kind == 0u || kind == 1u)
+                                {
+                                    vec3 p0 = uintBitsToFloat(uvec3(lt2_buffers[LAMPS_BUF].words[at + 0u],
+                                        lt2_buffers[LAMPS_BUF].words[at + 1u], lt2_buffers[LAMPS_BUF].words[at + 2u]));
+                                    vec3 e1v = uintBitsToFloat(uvec3(lt2_buffers[LAMPS_BUF].words[at + 4u],
+                                        lt2_buffers[LAMPS_BUF].words[at + 5u], lt2_buffers[LAMPS_BUF].words[at + 6u]));
+                                    float area = uintBitsToFloat(lt2_buffers[LAMPS_BUF].words[at + 7u]);
+                                    vec3 e2v = uintBitsToFloat(uvec3(lt2_buffers[LAMPS_BUF].words[at + 8u],
+                                        lt2_buffers[LAMPS_BUF].words[at + 9u], lt2_buffers[LAMPS_BUF].words[at + 10u]));
+                                    vec3 rad = uintBitsToFloat(uvec3(lt2_buffers[LAMPS_BUF].words[at + 12u],
+                                        lt2_buffers[LAMPS_BUF].words[at + 13u], lt2_buffers[LAMPS_BUF].words[at + 14u]));
+                                    vec3 facing = cross(e1v, e2v);
+                                    float f2 = dot(facing, facing);
+                                    if (f2 > 1.0e-24 && area > 0.0)
+                                    {
+                                        vec3 ln = facing * inversesqrt(f2);
+                                        ly = p0 + (e1v + e2v) * (1.0 / 3.0) + ln * 0.002;
+                                        vec3 to = ly - p;
+                                        float d2 = dot(to, to);
+                                        if (d2 > 1.0e-4)
+                                        {
+                                            ldist = sqrt(d2);
+                                            ldir = to / ldist;
+                                            float em = dot(ln, -ldir);
+                                            if (em > 0.0)
+                                                power = rad * min(area * em / max(d2, 0.09), 2.5);
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    uint idx = lt2_buffers[LAMPS_BUF].words[at + 4u];
+                                    if (idx < lt2_still_count())
+                                    {
+                                        uint srow = lt2_still_row(idx);
+                                        Lt2Light sl = lt2_light_record(srow);
+                                        Lt2LightMore sm = lt2_light_more(srow);
+                                        ly = sl.position.xyz;
+                                        vec3 to = ly - p;
+                                        float d2 = dot(to, to);
+                                        if (d2 > 1.0e-4)
+                                        {
+                                            ldist = sqrt(d2);
+                                            ldir = to / ldist;
+                                            power = lt2_light_unshadowed(sl, sm, ly, p, ldir, ldir);
+                                        }
+                                    }
+                                }
+                                if (!(lt2_luminance(power) > 1.0e-4))
+                                    continue;
+                                taken++;
+                                if (taken <= 2 && ldist > 0.05)
+                                    power *= lt2_through(p, ldir, ldist - 0.02, LT2_MASK_SHADOW, uvec3(LT2_SKIP_NONE));
+                                if (lt2_luminance(power) > 1.0e-4)
+                                {
+                                    air_add(e0, e1, power, ldir);
+                                    lamps += 0.25 * lt2_luminance(max(power, vec3(0.0)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         e0 += still;
     }
     // (the changing lights, unshadowed, from each one's middle; the view's flashlight from where the game projects it,
@@ -293,6 +407,15 @@ void main()
             continue;
         vec3 d = to * inversesqrt(d2);
         vec3 power = lt2_light_unshadowed(l, m, from, p, d, d);
+        // In pure PT, shadow the player's flashlight in the air grid so snow/smoke behind
+        // walls and pillars does not catch the flashlight beam.
+        if ((own.air.y & 1u) != 0u && (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u &&
+            lt2_luminance(power) > 0.005)
+        {
+            float dist = sqrt(d2);
+            if (dist > 0.1)
+                power *= lt2_through(p, d, dist - 0.05, LT2_MASK_SHADOW, uvec3(LT2_SKIP_NONE));
+        }
         air_add(e0, e1, power, d);
         lamps += 0.25 * lt2_luminance(max(power, vec3(0.0)));
     }

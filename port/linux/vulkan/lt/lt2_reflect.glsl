@@ -807,7 +807,12 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
         if (sharc_query_lod(p, n, pass.camera[0].xyz, 0, cached_rad) ||
             sharc_query_lod(p, n, pass.camera[0].xyz, 1, cached_rad))
         {
-            vec3 radiance = max(cached_rad, vec3(0.0)) * through;
+            // Preserve direct surface emission (not stored in non-delta SHaRC cells) and add
+            // responsive live changing-light glow (Needler bolts, plasma, explosions) without
+            // waiting 16 frames for SHaRC history.
+            vec3 live = (flags & LT2_REFLECT_LIGHTS) != 0u ?
+                albedo * lt2_changing_at(p, n, shaded, uint(c.custom), wide, false) * 0.5 : vec3(0.0);
+            vec3 radiance = (emission + max(cached_rad, vec3(0.0)) + live) * through;
             return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
         }
         uint bsp_tri = 0xFFFFFFFFu;

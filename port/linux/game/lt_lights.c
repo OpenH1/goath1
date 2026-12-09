@@ -3026,3 +3026,59 @@ boolean lt_lights_sun_shadow(long object_index)
 	}
 	return FALSE;
 }
+
+/* In pure PT (HALO_PT=1), real ray-traced shadowed volumetric spotlight cones replace
+ * Halo's flat unshadowed 2D billboard cone meshes (b40_foglamp, b40_volumelight, etc.).
+ * Cached once per map so per-draw checks are O(1) pointer comparisons. */
+int lt_lights_skip_fake_volume_cone(void const *shader)
+{
+	static int pt_state = 0;
+	static void const *cached_map = NULL;
+	static void const *skip_ptrs[5];
+	static int skip_count = 0;
+	int i;
+
+	if (!shader || !lt_lights_pass_on())
+		return 0;
+	if (!pt_state)
+	{
+		char const *pt = getenv("HALO_PT");
+		char const *spots = getenv("HALO_PT_VOLUME_SPOTS");
+
+		pt_state = (pt && pt[0] == '1' && pt[1] == '\0' && (!spots || spots[0] != '0')) ? 1 : -1;
+	}
+	if (pt_state < 0)
+		return 0;
+	if (cached_map != (void const *)global_scenario_get())
+	{
+		static char const *const names[5] = {
+			"levels\\b40\\shaders\\b40_foglamp",
+			"levels\\b40\\shaders\\b40_foglamp_fake",
+			"levels\\b40\\shaders\\b40_volumelight",
+			"levels\\b30\\devices\\light fixtures\\shaders\\light fixture vol",
+			"levels\\a10\\shaders\\volume light hot"
+		};
+		static tag const groups[3] = { 'schi', 'sotr', 'scex' };
+		int g;
+
+		cached_map = (void const *)global_scenario_get();
+		skip_count = 0;
+		for (i = 0; i < 5; i++)
+		{
+			for (g = 0; g < 3; g++)
+			{
+				long idx = tag_loaded(groups[g], names[i]);
+
+				if (idx != NONE)
+				{
+					skip_ptrs[skip_count++] = tag_get(groups[g], idx);
+					break;
+				}
+			}
+		}
+	}
+	for (i = 0; i < skip_count; i++)
+		if (skip_ptrs[i] == shader)
+			return 1;
+	return 0;
+}

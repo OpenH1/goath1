@@ -339,6 +339,11 @@ int xgpu_vulkan_pt_sources_only(void)
 	return xgpu_vulkan_pt_on() && !pt.replay_views;
 }
 
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_lamp_grid(void)
+{
+	return pt.lamp_grid_valid ? pt.lamp_grid : NULL;
+}
+
 int xgpu_vulkan_lt2_on(void)
 {
 	static unsigned seen;

@@ -448,6 +448,9 @@ static struct
 	count, hash, and what they were made from (the emitters' set's number,
 	lane D's still lights' hash, the suns' hash) */
 	uint32_t lamp_used, lamp_count;
+	/* static volumetric spotlight cones clustered from emissive lamp lenses and still spot fixtures */
+	struct xgpu_vulkan_lt2_volume_spot volume_spots[256];
+	int volume_spot_count;
 	/* the lamps' buffer's room for the triangles' near lamps (triangles),
 	and the near lamps wanted and made (each lamps' upload or lattice one
 	more wanted: lt2_bake_near makes them before the bake's next pass) */
@@ -1843,6 +1846,217 @@ static void lt2_bake_object_glows(struct xgpu_vulkan_lt2_frame *frame)
 	bake.object_glow_readback = 1;
 }
 
+/* Match emissive lamp lens materials that emit real volumetric spotlight cones
+ * (b40_foglight, b40_spotlight, b30 area lights) and return cone parameters. */
+static int lt2_bake_volume_spot_material(uint32_t material, float *outer_cos, float *inner_cos,
+	float *range, float *density)
+{
+	const char *name = xgpu_vulkan_lt2_material_name(material);
+
+	if (!name || !*name)
+		return 0;
+	if (strstr(name, "b40_foglampsource"))
+	{
+		*outer_cos = 0.875f; /* ~29 deg half-angle */
+		*inner_cos = 0.975f; /* ~13 deg */
+		*range = 18.0f;
+		*density = 1.65f;
+		return 1;
+	}
+	if (strstr(name, "b40_smalllightsource"))
+	{
+		*outer_cos = 0.895f; /* ~26 deg half-angle */
+		*inner_cos = 0.980f; /* ~11 deg */
+		*range = 15.0f;
+		*density = 1.45f;
+		return 1;
+	}
+	if (strstr(name, "b40_flashlight") || strstr(name, "b40_foglamp_50a"))
+	{
+		*outer_cos = 0.870f;
+		*inner_cos = 0.970f;
+		*range = 16.0f;
+		*density = 1.30f;
+		return 1;
+	}
+	if (strstr(name, "light fixtures/shaders/area lights"))
+	{
+		*outer_cos = 0.820f; /* ~35 deg half-angle */
+		*inner_cos = 0.955f;
+		*range = 14.0f;
+		*density = 1.15f;
+		return 1;
+	}
+	return 0;
+}
+
+static void lt2_bake_volume_spot_accum(struct xgpu_vulkan_lt2_volume_spot *spots, float *weights, int *count,
+	const float c0[3], const float e1[3], const float e2[3], const float radiance[3],
+	float outer_cos, float inner_cos, float range, float density)
+{
+	float cr[3], len, area, nx, ny, nz, cx, cy, cz, flux, lum;
+	int i, k;
+
+	cr[0] = e1[1] * e2[2] - e1[2] * e2[1];
+	cr[1] = e1[2] * e2[0] - e1[0] * e2[2];
+	cr[2] = e1[0] * e2[1] - e1[1] * e2[0];
+	len = sqrtf(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]);
+	if (!(len > 1.0e-7f))
+		return;
+	area = 0.5f * len;
+	nx = cr[0] / len;
+	ny = cr[1] / len;
+	nz = cr[2] / len;
+	lum = 0.2126f * radiance[0] + 0.7152f * radiance[1] + 0.0722f * radiance[2];
+	flux = lum * area;
+	if (!(flux > 1.0e-4f))
+		return;
+	cx = c0[0] + (e1[0] + e2[0]) * (1.0f / 3.0f);
+	cy = c0[1] + (e1[1] + e2[1]) * (1.0f / 3.0f);
+	cz = c0[2] + (e1[2] + e2[2]) * (1.0f / 3.0f);
+
+	for (i = 0; i < *count; i++)
+	{
+		float w = weights[i];
+		float px = spots[i].pos[0] / w, py = spots[i].pos[1] / w, pz = spots[i].pos[2] / w;
+		float dx = cx - px, dy = cy - py, dz = cz - pz;
+		float ax = spots[i].axis[0], ay = spots[i].axis[1], az = spots[i].axis[2];
+		float alen = sqrtf(ax * ax + ay * ay + az * az);
+		if (dx * dx + dy * dy + dz * dz < 2.25f && alen > 1.0e-6f &&
+			(ax * nx + ay * ny + az * nz) / alen > 0.65f)
+		{
+			spots[i].pos[0] += cx * flux;
+			spots[i].pos[1] += cy * flux;
+			spots[i].pos[2] += cz * flux;
+			spots[i].axis[0] += nx * area;
+			spots[i].axis[1] += ny * area;
+			spots[i].axis[2] += nz * area;
+			for (k = 0; k < 3; k++)
+				spots[i].color[k] += radiance[k] * area;
+			weights[i] += flux;
+			return;
+		}
+	}
+	if (*count >= 256)
+		return;
+	i = (*count)++;
+	memset(&spots[i], 0, sizeof(spots[i]));
+	spots[i].pos[0] = cx * flux;
+	spots[i].pos[1] = cy * flux;
+	spots[i].pos[2] = cz * flux;
+	spots[i].range = range;
+	for (k = 0; k < 3; k++)
+		spots[i].color[k] = radiance[k] * area;
+	spots[i].outer_cos = outer_cos;
+	spots[i].axis[0] = nx * area;
+	spots[i].axis[1] = ny * area;
+	spots[i].axis[2] = nz * area;
+	spots[i].inner_cos = inner_cos;
+	spots[i].radius = 0.25f;
+	spots[i].density_scale = density;
+	spots[i].t_near = 0.08f;
+	spots[i].meta = 0xFFFFu;
+	weights[i] = flux;
+}
+
+static void lt2_bake_volume_spots_build(void)
+{
+	float weights[256];
+	int count = 0, i, k;
+	int index;
+	const struct xgpu_vulkan_lt2_light *still = NULL;
+	int still_count;
+
+	for (index = 0; bake.remaster && bake.glows_measured && index < bake.glow_count; index++)
+	{
+		uint32_t mat;
+		float oc, ic, rg, dn;
+		if (!glow_lit[index])
+			continue;
+		memcpy(&mat, &glow_list[index][11], sizeof(mat));
+		if (lt2_bake_volume_spot_material(mat, &oc, &ic, &rg, &dn))
+			lt2_bake_volume_spot_accum(bake.volume_spots, weights, &count,
+				glow_list[index], glow_list[index] + 4, glow_list[index] + 8, glow_light[index],
+				oc, ic, rg, dn);
+	}
+	for (index = 0; bake.remaster && bake.object_glows_measured && index < bake.object_glow_count; index++)
+	{
+		const float *one = object_glow_list[index];
+		uint32_t word;
+		float oc, ic, rg, dn, scale, rad[3];
+		if (!(object_glow_drawn[index][3] > 0.0f))
+			continue;
+		memcpy(&word, one + 14, sizeof(word));
+		if (!lt2_bake_volume_spot_material(word & 0xFFFFu, &oc, &ic, &rg, &dn))
+			continue;
+		scale = xgpu_vulkan_lt2_material_glow_light(word & 0xFFFFu) *
+			xgpu_vulkan_lt2_material_emission_scale(word & 0xFFFFu);
+		for (k = 0; k < 3; k++)
+			rad[k] = object_glow_drawn[index][k] * scale;
+		lt2_bake_volume_spot_accum(bake.volume_spots, weights, &count, one, one + 4, one + 8, rad,
+			oc, ic, rg, dn);
+	}
+	for (i = 0; i < count; i++)
+	{
+		float w = weights[i];
+		float ax = bake.volume_spots[i].axis[0], ay = bake.volume_spots[i].axis[1], az = bake.volume_spots[i].axis[2];
+		float alen = sqrtf(ax * ax + ay * ay + az * az);
+		float lum;
+		if (!(w > 0.0f) || !(alen > 1.0e-6f))
+			continue;
+		ax /= alen; ay /= alen; az /= alen;
+		bake.volume_spots[i].axis[0] = ax;
+		bake.volume_spots[i].axis[1] = ay;
+		bake.volume_spots[i].axis[2] = az;
+		bake.volume_spots[i].pos[0] = bake.volume_spots[i].pos[0] / w + ax * 0.06f;
+		bake.volume_spots[i].pos[1] = bake.volume_spots[i].pos[1] / w + ay * 0.06f;
+		bake.volume_spots[i].pos[2] = bake.volume_spots[i].pos[2] / w + az * 0.06f;
+		lum = 0.2126f * bake.volume_spots[i].color[0] + 0.7152f * bake.volume_spots[i].color[1] +
+			0.0722f * bake.volume_spots[i].color[2];
+		if (lum > 40.0f)
+		{
+			float s = 40.0f / lum;
+			for (k = 0; k < 3; k++)
+				bake.volume_spots[i].color[k] *= s;
+		}
+	}
+	still_count = xgpu_vulkan_lt2_lights_still(&still);
+	for (i = 0; i < still_count && count < 256; i++)
+	{
+		const struct xgpu_vulkan_lt2_light *l = &still[i];
+		struct xgpu_vulkan_lt2_volume_spot *s;
+		float lum;
+		if ((int)(l->axis[3] + 0.5f) != LT2_LIGHT_SPOT || !(l->colour[3] > 0.05f))
+			continue;
+		lum = 0.2126f * l->colour[0] + 0.7152f * l->colour[1] + 0.0722f * l->colour[2];
+		if (!(lum > 0.05f))
+			continue;
+		s = &bake.volume_spots[count++];
+		memset(s, 0, sizeof(*s));
+		for (k = 0; k < 3; k++)
+		{
+			s->pos[k] = l->position[k];
+			s->color[k] = l->colour[k];
+			s->axis[k] = l->axis[k];
+		}
+		s->range = l->position[3] > 0.0f ? (l->position[3] < 48.0f ? l->position[3] : 48.0f) : 24.0f;
+		s->outer_cos = l->colour[3];
+		s->inner_cos = l->extent[3] > s->outer_cos ? l->extent[3] : (s->outer_cos + (1.0f - s->outer_cos) * 0.5f);
+		s->radius = l->extent[0] > 0.05f ? l->extent[0] : 0.12f;
+		s->density_scale = 1.25f;
+		s->t_near = 0.05f;
+		s->meta = 0xFFFFu;
+	}
+	bake.volume_spot_count = count;
+}
+
+int xgpu_vulkan_lt2_bake_volume_spots(const struct xgpu_vulkan_lt2_volume_spot **spots)
+{
+	if (spots)
+		*spots = bake.volume_spot_count > 0 ? bake.volume_spots : NULL;
+	return bake.present ? bake.volume_spot_count : 0;
+}
+
 /* the lamps' words made again from what they come from, their hash; then
 each glow marked (word 11, after the hash: lt/lt2_bake_power.comp's, which
 the bake does not read) */
@@ -1953,6 +2167,7 @@ static void lt2_bake_lamps_make(void)
 	}
 	marks[1] = bake.lamp_count;
 	lt2_bake_still_lights();
+	lt2_bake_volume_spots_build();
 	marks[2] = bake.lamp_count;
 	lt2_bake_list_suns();
 	bake.parts[0] = marks[0];
@@ -3655,6 +3870,11 @@ uint32_t xgpu_vulkan_lt2_bake_serial(void)
 uint64_t xgpu_vulkan_lt2_bake_lamps_generation(void)
 {
 	return bake.present ? bake.near_made : 0;
+}
+
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_bake_lamps(void)
+{
+	return bake.present ? bake.lamps : NULL;
 }
 
 int xgpu_vulkan_lt2_bake_lattice(void)

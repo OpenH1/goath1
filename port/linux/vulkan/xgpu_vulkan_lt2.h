@@ -458,7 +458,23 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame, int draw_im
 nothing before) */
 int xgpu_vulkan_lt2_bake_ready(void);
 /* Generation of the active lamp proposals published by pt_sources_draw. */
+/* Compact GPU-ready volumetric spotlight cone (64 bytes, uploaded to LT2_BUFFER_FRAME). */
+struct xgpu_vulkan_lt2_volume_spot
+{
+	float pos[3], range;
+	float color[3], outer_cos;
+	float axis[3], inner_cos;
+	float radius, density_scale;
+	float t_near;
+	uint32_t meta; /* bits 0..15: LT2_IMAGE_LIGHTS row (0xFFFF = static fixture), bit 16: has_gel */
+};
+_Static_assert(sizeof(struct xgpu_vulkan_lt2_volume_spot) == 64, "lt2_volume_spot 64 bytes");
+int xgpu_vulkan_lt2_bake_volume_spots(const struct xgpu_vulkan_lt2_volume_spot **spots);
+int xgpu_vulkan_lt2_lights_changing_beams(struct xgpu_vulkan_lt2_volume_spot *out, int capacity);
+
 uint64_t xgpu_vulkan_lt2_bake_lamps_generation(void);
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_bake_lamps(void);
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_lamp_grid(void);
 /* (debug: the replay's rt_frames "until_baked") 1 once the bake is whole
 (or source-only PT has published its measured emitters)
 and nothing of it is under way: no bake begun again (other lamps, the

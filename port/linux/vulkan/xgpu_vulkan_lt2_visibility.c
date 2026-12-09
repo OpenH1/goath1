@@ -71,6 +71,10 @@ static struct
 	uint32_t count, most;
 	struct xgpu_vulkan_buffer *buffers[VISIBILITY_BUFFERS];
 	uint64_t used[VISIBILITY_BUFFERS];
+	/* persistent 64-byte sun-flare visibility & temporal-smoothing buffer */
+	struct xgpu_vulkan_buffer *sun_buffer;
+	uint64_t sun_serial;
+	int sun_enabled, sun_reset;
 } visibility;
 
 void xgpu_vulkan_lt2_visibility_keep(const struct xgpu_vulkan_lt2_frame *frame)
@@ -78,6 +82,8 @@ void xgpu_vulkan_lt2_visibility_keep(const struct xgpu_vulkan_lt2_frame *frame)
 	visibility.kept = *frame;
 	visibility.kept_serial = xgpu_vulkan_serial();
 	visibility.kept_valid = 1;
+	if (frame->cut)
+		visibility.sun_reset = 1;
 }
 
 static int visibility_ready(void)
@@ -161,4 +167,71 @@ int xgpu_vulkan_lt2_visibility_flush(void)
 	/* (those not traced count 0: their glows hidden) */
 	visibility.count = visibility.most = 0;
 	return drawn;
+}
+
+int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t corners[4])
+{
+	const struct xgpu_vulkan_image_description *desc;
+	int32_t rect[4];
+	uint32_t vis_groups[3] = { 1u, 1u, 1u };
+	uint32_t flare_groups[3];
+	uint32_t vis_own[4];
+	int32_t flare_own[8];
+	int vis_written = LT2_WRITES_BUFFER(VISIBILITY_COUNTS);
+	int flare_written = LT2_IMAGE_OWN_EFFECTS + 1;
+	int ok = 0;
+
+	if (!target || !corners || !visibility.kept_valid || visibility.kept_serial != xgpu_vulkan_serial())
+		return 0;
+	if (visibility.sun_serial == xgpu_vulkan_serial())
+		return 0;
+	if (!visibility.sun_enabled)
+	{
+		const char *env = getenv("HALO_PT_SUN_FLARE");
+		visibility.sun_enabled = (!env || env[0] != '0') ? 1 : -1;
+	}
+	if (visibility.sun_enabled < 0)
+		return 0;
+	desc = xgpu_vulkan_image_description(target);
+	if (!desc || !desc->width || !desc->height || !xgpu_vulkan_image_storage(target))
+		return 0;
+	rect[0] = corners[0] < 0 ? 0 : corners[0] > (int32_t)desc->width ? (int32_t)desc->width : corners[0];
+	rect[1] = corners[1] < 0 ? 0 : corners[1] > (int32_t)desc->height ? (int32_t)desc->height : corners[1];
+	rect[2] = corners[2] < rect[0] ? rect[0] : corners[2] > (int32_t)desc->width ? (int32_t)desc->width : corners[2];
+	rect[3] = corners[3] < rect[1] ? rect[1] : corners[3] > (int32_t)desc->height ? (int32_t)desc->height : corners[3];
+	if (rect[2] <= rect[0] || rect[3] <= rect[1])
+		return 0;
+	if (!visibility.sun_buffer)
+	{
+		static const uint32_t zeros[16];
+		visibility.sun_buffer = xgpu_vulkan_buffer_create(sizeof(zeros));
+		if (!visibility.sun_buffer)
+			return 0;
+		xgpu_vulkan_buffer_write(visibility.sun_buffer, 0, zeros, (uint32_t)sizeof(zeros), 1);
+		visibility.sun_reset = 1;
+	}
+	memset(vis_own, 0, sizeof(vis_own));
+	vis_own[0] = visibility.sun_reset ? 1u : 0u;
+	visibility.sun_reset = 0;
+	memset(flare_own, 0, sizeof(flare_own));
+	memcpy(flare_own, rect, sizeof(rect));
+	flare_groups[0] = (uint32_t)(rect[2] - rect[0] + 7) / 8u;
+	flare_groups[1] = (uint32_t)(rect[3] - rect[1] + 7) / 8u;
+	flare_groups[2] = 1u;
+
+	xgpu_vulkan_pass_owner("LT2");
+	xgpu_vulkan_lt2_set_buffer(&visibility.kept, VISIBILITY_COUNTS, visibility.sun_buffer);
+	if (xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_sun_vis.comp", vis_groups,
+		vis_own, sizeof(vis_own), &vis_written, 1))
+	{
+		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 1, target);
+		ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_sun_flare.comp", flare_groups,
+			flare_own, sizeof(flare_own), &flare_written, 1);
+		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 1, NULL);
+	}
+	xgpu_vulkan_lt2_effects_slots(&visibility.kept);
+	xgpu_vulkan_pass_owner(NULL);
+	if (ok)
+		visibility.sun_serial = xgpu_vulkan_serial();
+	return ok;
 }

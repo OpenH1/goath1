@@ -2596,7 +2596,7 @@ static unsigned int lt_forward_add(struct module *m, struct pixel_state *state, 
 static void lt_grid_declare(struct module *m, struct pixel_state *state);
 static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, unsigned int normal, unsigned int *live,
 	unsigned int *fog);
-static unsigned int lt_light_combiners(struct module *m, struct pixel_state *state, BOOL affine);
+static unsigned int lt_light_combiners(struct module *m, struct pixel_state *state, int mode);
 static int lt_grid_view(void);
 static unsigned int lt_grid_view_colour(struct module *m, unsigned int light, unsigned int live);
 static unsigned int lt_forward_light(struct module *m, struct pixel_state *state, unsigned int p, unsigned int n,
@@ -6732,12 +6732,15 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	if (lt_shader_on && program->dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID && options->lt_vertex_light &&
 		!world_inputs && !occluder && !lt_forward && !self_illuminated)
 		lt_light = xgpu_spirv_pixel_light(program, &lt_light_stage, &lt_light_why);
-	/* (a draw the game left unlit for the grid: its colour v0's own, no
-	texture its light) */
+	/* (a draw the game left unlit for the grid: detail objects tint in v0,
+	while shader_effect snow/rain/smoke particles tint in v1; when v0 is not
+	read, lt_light = 2 modulates the combiner output linearly by the grid) */
 	else if (lt_shader_on && program->dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID_LIT && options->lt_lit_colour &&
 		!world_inputs && !occluder && !self_illuminated)
 	{
 		lt_light = xgpu_spirv_pixel_light(program, &lt_light_stage, &lt_light_why);
+		if (lt_light == 0)
+			lt_light = 2;
 		lt_light_stage = -1;
 	}
 
@@ -7153,7 +7156,7 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		state.r1 = r1;
 	}
 	if (lt_light)
-		result = lt_light_combiners(&m, &state, lt_light > 0);
+		result = lt_light_combiners(&m, &state, lt_light);
 	else
 		result = combiners(&m, &state);
 	/* (... and the light its self-illumination adds past white, toward its
@@ -11204,7 +11207,7 @@ the classic light multiplied it in). As GLSL:
 E = grid(n);  f0 = program(v0.rgb = 0, lightmap = 0);  f1 = program(v0.rgb = lit_colour ? v0.rgb : 1, lightmap = 0);
 rgb = live ? pow(pow(max(f0, 0), 2.2) + pow(max(f1 - f0, 0), 2.2) * max(E, 0), 1 / 2.2)
            : lit_colour ? f1 : f0 + (f1 - f0) * v0.rgb;   alpha = f1.a */
-static unsigned int lt_light_combiners(struct module *m, struct pixel_state *state, BOOL affine)
+static unsigned int lt_light_combiners(struct module *m, struct pixel_state *state, int mode)
 {
 	static const unsigned int rgb_a[4] = { 4, 5, 6, 3 };
 	unsigned int v0 = state->v0, v1 = state->v1, t[4], r0 = state->r0, r1 = state->r1;
@@ -11220,7 +11223,23 @@ static unsigned int lt_light_combiners(struct module *m, struct pixel_state *sta
 	}
 	light = lt_grid_light(m, state, normal, &live, NULL);
 	memcpy(t, state->t, sizeof(t));
-	if (!affine)
+	if (mode == 2)
+	{
+		/* shader_effect lit particles (snow, rain, smoke, dust): tinted via v1,
+		 * run combiners once and modulate linearly by the clamped light-grid irradiance. */
+		unsigned int clamped_light = ext3(m, GLSL_F_CLAMP, m->t_v3, light,
+			constant_splat(m, 3, 0.0f), constant_splat(m, 3, 8.0f));
+
+		f1 = combiners(m, state);
+		if (lt_grid_view())
+			return vec4_of(m, lt_grid_view_colour(m, light, live), extract(m, f1, 3));
+		if (lt_light_view())
+			return vec4_of(m, constant_vector(m, 3, (const float[]){ 1.0f, 0.0f, 1.0f }), extract(m, f1, 3));
+		lit = ext2(m, GLSL_POW, m->t_v3, fmul(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, f1), 0.0f),
+			constant_splat(m, 3, 2.2f)), clamped_light), constant_splat(m, 3, 1.0f / 2.2f));
+		return vec4_of(m, select_n(m, 3, live, lit, xyz(m, f1)), extract(m, f1, 3));
+	}
+	if (mode < 0)
 	{
 		unsigned int substituted = ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, light, 0.0f),
 			constant_splat(m, 3, 1.0f / 2.2f));

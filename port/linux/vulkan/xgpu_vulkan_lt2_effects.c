@@ -175,7 +175,7 @@ static struct
 
 static int effects_on(void)
 {
-	return xgpu_vulkan_lt2_on() && !xgpu_vulkan_pt_sources_only();
+	return xgpu_vulkan_lt2_on();
 }
 
 static int effects_set_room(struct effects_set *set)
@@ -760,7 +760,7 @@ void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)
 	effects.chosen = NULL;
 	effects.slot = -1;
 	effects.frame_number++;
-	if (frame->cut || xgpu_vulkan_pt_sources_only() || !effects_make())
+	if (frame->cut || !effects_make())
 		return;
 	/* (the frame before's set of this window: its eye's the nearest) */
 	for (k = 0; k < effects.set_counts[effects.current ^ 1]; k++)
@@ -836,8 +836,6 @@ void xgpu_vulkan_lt2_effects_draw(struct xgpu_vulkan_lt2_frame *frame)
 
 	/* (the frame kept for the visibility tests' rays drawn after it) */
 	xgpu_vulkan_lt2_visibility_keep(frame);
-	if (xgpu_vulkan_pt_sources_only())
-		return;
 	/* (a reload's atlas kernel drawn from now: every tile copied again with
 	it, found again as its texture is next used) */
 	{
@@ -885,8 +883,8 @@ void xgpu_vulkan_lt2_effects_debug(struct xgpu_vulkan_lt2_frame *frame)
 void xgpu_vulkan_lt2_effects_prepare(void)
 {
 	xgpu_vulkan_lt2_kernel_prepare("lt2_visibility_rays.comp");
-	if (xgpu_vulkan_pt_sources_only())
-		return;
+	xgpu_vulkan_lt2_kernel_prepare("lt2_pt_sun_vis.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_pt_sun_flare.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_effects_atlas.comp");
 	if (effects_debug() > 0)
 		xgpu_vulkan_lt2_kernel_prepare("lt2_effects_debug.comp");

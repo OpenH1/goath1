@@ -104,64 +104,76 @@ void main()
                     }
                 }
 
-                // Spatial reuse over 1 deterministic-jittered neighbor within 10-pixel radius.
-                bool nbr_valid = false;
-                ivec2 nbr_pixel = ivec2(0);
-                uvec4 nbr_surf = uvec4(0u);
-                uint nbr_M = 0u;
-                uint nbr_guide_x = 0u;
+                // Spatial reuse over 3 stratified angular neighbors within a 14-pixel radius
+                // (zero extra shadow rays; crushes multi-lamp ReSTIR color blotches in dense corridors).
+                const int SPATIAL_TAPS = 3;
+                bool nbr_valid[SPATIAL_TAPS];
+                ivec2 nbr_pixel[SPATIAL_TAPS];
+                uvec4 nbr_surf[SPATIAL_TAPS];
+                uint nbr_M[SPATIAL_TAPS];
+                uint nbr_guide_x[SPATIAL_TAPS];
+                for (int si = 0; si < SPATIAL_TAPS; ++si)
+                {
+                    nbr_valid[si] = false;
+                    nbr_pixel[si] = ivec2(0);
+                    nbr_surf[si] = uvec4(0u);
+                    nbr_M[si] = 0u;
+                    nbr_guide_x[si] = 0u;
+                }
 
                 if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
                 {
-                    float angle = wf_random(h) * (2.0 * LT2_BAKE_PI);
-                    float radius = 1.5 + 8.5 * sqrt(wf_random(h));
-                    ivec2 q = pixel + ivec2(round(vec2(cos(angle), sin(angle)) * radius));
-                    if (!all(equal(q, pixel)) && inside(q, pass.rectangle) && inside(q, pass.corners))
+                    float base_angle = wf_random(h) * (2.0 * LT2_BAKE_PI);
+                    for (int si = 0; si < SPATIAL_TAPS; ++si)
                     {
+                        float angle = base_angle + float(si) * (2.0 * LT2_BAKE_PI / float(SPATIAL_TAPS)) +
+                            (wf_random(h) - 0.5) * 0.7;
+                        float radius = 2.0 + 12.0 * sqrt(wf_random(h));
+                        ivec2 q = pixel + ivec2(round(vec2(cos(angle), sin(angle)) * radius));
+                        if (all(equal(q, pixel)) || !inside(q, pass.rectangle) || !inside(q, pass.corners))
+                            continue;
                         uvec4 sn = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
-                        if (wf_di_surf_match(surf0, sn, depth0))
-                        {
-                            uint gx = lt2_fetch_uint(LT2_IMAGE_GUIDES, q).x;
-                            vec3 ng = lt2_unfold(unpackSnorm2x16(gx));
-                            bool bump_ok = v.roughness >= 0.35 || dot(ng, ng) < 0.5 || dot(v.n, ng) > 0.75;
-                            uvec4 rn = bump_ok ? lt2_fetch_uint(WF_IMG_DI_RES_CURR, q) : uvec4(0u);
-                            uint Mn = min(rn.w & 0xFFFFu, 16u);
-                            if (Mn > 0u)
-                            {
-                                float Wn = uintBitsToFloat(rn.z);
-                                if (isnan(Wn) || isinf(Wn) || !(Wn > 0.0))
-                                    Wn = 0.0;
-                                nbr_valid = true;
-                                nbr_pixel = q;
-                                nbr_surf = sn;
-                                nbr_M = Mn;
-                                nbr_guide_x = gx;
+                        if (!wf_di_surf_match(surf0, sn, depth0))
+                            continue;
+                        uint gx = lt2_fetch_uint(LT2_IMAGE_GUIDES, q).x;
+                        vec3 ng = lt2_unfold(unpackSnorm2x16(gx));
+                        bool bump_ok = v.roughness >= 0.35 || dot(ng, ng) < 0.5 || dot(v.n, ng) > 0.75;
+                        uvec4 rn = bump_ok ? lt2_fetch_uint(WF_IMG_DI_RES_CURR, q) : uvec4(0u);
+                        uint Mn = min(rn.w & 0xFFFFu, 16u);
+                        if (Mn == 0u)
+                            continue;
+                        float Wn = uintBitsToFloat(rn.z);
+                        if (isnan(Wn) || isinf(Wn) || !(Wn > 0.0))
+                            Wn = 0.0;
+                        nbr_valid[si] = true;
+                        nbr_pixel[si] = q;
+                        nbr_surf[si] = sn;
+                        nbr_M[si] = Mn;
+                        nbr_guide_x[si] = gx;
 
-                                if (rn.x != 0u && rn.x <= count && Wn > 0.0)
+                        if (rn.x != 0u && rn.x <= count && Wn > 0.0)
+                        {
+                            uint kn = rn.x - 1u;
+                            vec2 un = unpackUnorm2x16(rn.y);
+                            vec3 yn;
+                            float dn, bn;
+                            vec3 fn = pt_wf_lamp_fast(kn, v.p, v.n, v.face, un, yn, dn, bn);
+                            float tn = wf_luminance(fn);
+                            if (tn > 0.0)
+                                tn = pt_lamp_target_ris(v, fn, yn, kn);
+                            float wn = tn * Wn * float(Mn);
+                            if (wn > 0.0 && !isinf(wn))
+                            {
+                                w_sum += wn;
+                                if (wf_random(h) * w_sum < wn)
                                 {
-                                    uint kn = rn.x - 1u;
-                                    vec2 un = unpackUnorm2x16(rn.y);
-                                    vec3 yn;
-                                    float dn, bn;
-                                    vec3 fn = pt_wf_lamp_fast(kn, v.p, v.n, v.face, un, yn, dn, bn);
-                                    float tn = wf_luminance(fn);
-                                    if (tn > 0.0)
-                                        tn = pt_lamp_target_ris(v, fn, yn, kn);
-                                    float wn = tn * Wn * float(Mn);
-                                    if (wn > 0.0 && !isinf(wn))
-                                    {
-                                        w_sum += wn;
-                                        if (wf_random(h) * w_sum < wn)
-                                        {
-                                            chosen_k = kn;
-                                            chosen_u = un;
-                                            chosen_f = fn;
-                                            chosen_y = yn;
-                                            chosen_target = tn;
-                                            chosen_bound = bn;
-                                            chosen_src = 1;
-                                        }
-                                    }
+                                    chosen_k = kn;
+                                    chosen_u = un;
+                                    chosen_f = fn;
+                                    chosen_y = yn;
+                                    chosen_target = tn;
+                                    chosen_bound = bn;
+                                    chosen_src = si + 1;
                                 }
                             }
                         }
@@ -184,25 +196,27 @@ void main()
                     if (wf_luminance(through) > 0.0)
                     {
                         float Z = float(M0);
-                        if (nbr_valid)
+                        for (int si = 0; si < SPATIAL_TAPS; ++si)
                         {
-                            if (chosen_src == 1)
-                                Z += float(nbr_M);
+                            if (!nbr_valid[si])
+                                continue;
+                            if (chosen_src == si + 1)
+                                Z += float(nbr_M[si]);
                             else
                             {
-                                vec3 pn = pass.camera[0].xyz + lt2_pixel_ray(nbr_pixel, nbr_surf.z) * uintBitsToFloat(nbr_surf.y);
+                                vec3 pn = pass.camera[0].xyz + lt2_pixel_ray(nbr_pixel[si], nbr_surf[si].z) * uintBitsToFloat(nbr_surf[si].y);
                                 vec3 view_n = pass.camera[0].xyz - pn;
-                                vec3 face_n = lt2_unfold(unpackSnorm2x16(nbr_surf.x));
+                                vec3 face_n = lt2_unfold(unpackSnorm2x16(nbr_surf[si].x));
                                 if (dot(face_n, view_n) < 0.0)
                                     face_n = -face_n;
-                                vec3 n_n = lt2_unfold(unpackSnorm2x16(nbr_guide_x));
+                                vec3 n_n = lt2_unfold(unpackSnorm2x16(nbr_guide_x[si]));
                                 if (dot(n_n, n_n) < 0.5 || dot(n_n, view_n) <= 0.0 || dot(n_n, face_n) <= 0.0)
                                     n_n = face_n;
                                 vec3 yn;
                                 float dn, bn;
                                 vec3 fn = pt_wf_lamp_fast(chosen_k, pn, n_n, face_n, chosen_u, yn, dn, bn);
                                 if (wf_luminance(fn) > 0.0)
-                                    Z += float(nbr_M);
+                                    Z += float(nbr_M[si]);
                             }
                         }
                         float W_final = Z > 0.0 ? w_sum / (chosen_target * Z) : 0.0;

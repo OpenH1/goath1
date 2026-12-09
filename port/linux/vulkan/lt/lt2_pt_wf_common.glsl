@@ -1061,7 +1061,7 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
         return;
     // Reference mode or small cells: enumerate every changing light deterministically (zero variance).
     bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
-    if (!playable || range.y <= (primary ? 4u : 2u))
+    if (!playable || range.y <= 4u)
     {
         for (uint i = 0u; i < range.y; ++i)
             wf_eval_changing_light(v, origin, lt2_light_row(range.x + i), 1.0, primary, false, h,

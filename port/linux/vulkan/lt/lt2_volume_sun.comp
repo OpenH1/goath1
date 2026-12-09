@@ -232,12 +232,138 @@ vec3 volume_sun(ivec2 pixel, float seen)
 // sigma: 2.5e-3 a world unit)
 #define LT2_BEAM_AIR 0.0025
 #endif
-#define BEAM_STEPS 12
+#define BEAM_STEPS 6
 // (a light listed with no range reaches as far as the lights' lists take it: xgpu_vulkan_lt2_lights_grid.h's
 // LT2_RANGE_MOST)
 #define BEAM_RANGE_MOST 48.0
 // the step either side of a point over which the fog's extinction there is taken (world units)
 #define BEAM_FOG_STEP 0.25
+#define BEAM_SKY_FAR  128.0
+#define BEAM_TILE_MAX 16u
+
+shared uint s_beams[BEAM_TILE_MAX];
+shared uint s_beam_count;
+
+// Read one 64-byte unified volumetric spotlight beam from LT2_BUFFER_FRAME (slot 0).
+void beam_load(uint idx, out vec4 p_range, out vec4 c_outer, out vec4 a_inner, out vec4 r_dens_near_meta)
+{
+    uint at = idx * 16u;
+    p_range = uintBitsToFloat(uvec4(
+        lt2_buffers[LT2_BUFFER_FRAME].words[at + 0u], lt2_buffers[LT2_BUFFER_FRAME].words[at + 1u],
+        lt2_buffers[LT2_BUFFER_FRAME].words[at + 2u], lt2_buffers[LT2_BUFFER_FRAME].words[at + 3u]));
+    c_outer = uintBitsToFloat(uvec4(
+        lt2_buffers[LT2_BUFFER_FRAME].words[at + 4u], lt2_buffers[LT2_BUFFER_FRAME].words[at + 5u],
+        lt2_buffers[LT2_BUFFER_FRAME].words[at + 6u], lt2_buffers[LT2_BUFFER_FRAME].words[at + 7u]));
+    a_inner = uintBitsToFloat(uvec4(
+        lt2_buffers[LT2_BUFFER_FRAME].words[at + 8u], lt2_buffers[LT2_BUFFER_FRAME].words[at + 9u],
+        lt2_buffers[LT2_BUFFER_FRAME].words[at + 10u], lt2_buffers[LT2_BUFFER_FRAME].words[at + 11u]));
+    r_dens_near_meta = uintBitsToFloat(uvec4(
+        lt2_buffers[LT2_BUFFER_FRAME].words[at + 12u], lt2_buffers[LT2_BUFFER_FRAME].words[at + 13u],
+        lt2_buffers[LT2_BUFFER_FRAME].words[at + 14u], lt2_buffers[LT2_BUFFER_FRAME].words[at + 15u]));
+}
+
+// Exact analytic ray-cone intersection clipped to [0, seen], forward half-space >= t_near,
+// and bounding sphere of radius `reach`. Rays outside the cone exit with 0 shadow rays.
+bool beam_ray_cone_intersect(vec3 eye, vec3 unit, vec3 apex, vec3 axis, float outer_cos,
+    float reach, float t_near, float seen, out float t0, out float t1)
+{
+    vec3 co = eye - apex;
+    float b_sph = dot(co, unit);
+    float c_sph = dot(co, co) - reach * reach;
+    float disc_sph = b_sph * b_sph - c_sph;
+    if (!(disc_sph > 0.0))
+        return false;
+    float root_sph = sqrt(disc_sph);
+    t0 = max(-b_sph - root_sph, 0.0);
+    t1 = min(-b_sph + root_sph, seen);
+    if (!(t1 > t0))
+        return false;
+
+    // Clip to forward half-space: dot(eye + t*unit - apex, axis) >= t_near.
+    float s0 = dot(co, axis) - t_near;
+    float sd = dot(unit, axis);
+    if (abs(sd) < 1.0e-6)
+    {
+        if (!(s0 > 0.0))
+            return false;
+    }
+    else if (sd > 0.0)
+        t0 = max(t0, -s0 / sd);
+    else
+        t1 = min(t1, -s0 / sd);
+    if (!(t1 > t0))
+        return false;
+
+    // Exact cone clip when outer_cos > 0.08: (dot(x - apex, axis))^2 >= outer_cos^2 * |x - apex|^2
+    // (slightly padded by 1.5% on outer_cos so soft cone edges never hard-clip).
+    float oc = max(outer_cos - 0.015, 0.0);
+    if (oc > 0.08)
+    {
+        float c2 = oc * oc;
+        float dv = dot(unit, axis);
+        float cov = dot(co, axis);
+        float A = dv * dv - c2;
+        float B = dv * cov - c2 * dot(co, unit);
+        float C = cov * cov - c2 * dot(co, co);
+        float disc = B * B - A * C;
+        if (abs(A) < 1.0e-6)
+        {
+            if (abs(B) < 1.0e-6)
+            {
+                if (C < 0.0)
+                    return false;
+            }
+            else
+            {
+                float tr = -C / (2.0 * B);
+                if (B > 0.0)
+                    t0 = max(t0, tr);
+                else
+                    t1 = min(t1, tr);
+            }
+        }
+        else if (disc < 0.0)
+        {
+            // Entire ray is either inside (A > 0) or outside (A < 0) the double cone.
+            if (A < 0.0)
+                return false;
+        }
+        else
+        {
+            float sq = sqrt(max(disc, 0.0));
+            float r0 = (-B - sq) / A;
+            float r1 = (-B + sq) / A;
+            if (r0 > r1) { float tmp = r0; r0 = r1; r1 = tmp; }
+            if (A < 0.0)
+            {
+                // Finite interval [r0, r1] inside cone.
+                t0 = max(t0, r0);
+                t1 = min(t1, r1);
+            }
+            else
+            {
+                // Outside [r0, r1] is inside the double cone; pick the sub-interval in the forward half-space.
+                float mid = 0.5 * (t0 + t1);
+                bool left_ok = r0 > t0 && (dot(co + unit * min(r0, t1), axis) >= t_near);
+                bool right_ok = r1 < t1 && (dot(co + unit * max(r1, t0), axis) >= t_near);
+                if (left_ok && !right_ok)
+                    t1 = min(t1, r0);
+                else if (right_ok && !left_ok)
+                    t0 = max(t0, r1);
+                else if (left_ok && right_ok)
+                {
+                    if (mid < 0.5 * (r0 + r1))
+                        t1 = min(t1, r0);
+                    else
+                        t0 = max(t0, r1);
+                }
+                else
+                    return false;
+            }
+        }
+    }
+    return t1 > t0;
+}
 
 // the fog's transmittance from the eye to its ray's point at t
 float beam_fog_transmittance(Fog fog, vec3 eye, vec3 unit, float t)
@@ -248,9 +374,49 @@ float beam_fog_transmittance(Fog fog, vec3 eye, vec3 unit, float t)
     return fog_transmittance(fog, eye, x, max(z, 0.0));
 }
 
+// Workgroup 8x8 tile culling: each thread tests 1 beam against the tile's bounding ray cone.
+void volume_cull_tile(ivec4 vol_corners, ivec2 group_origin, uint beam_count)
+{
+    uint tid = gl_LocalInvocationIndex;
+    if (tid == 0u)
+        s_beam_count = 0u;
+    barrier();
+
+    if (tid < beam_count && beam_count > 0u)
+    {
+        vec4 p_range, c_outer, a_inner, r_meta;
+        beam_load(tid, p_range, c_outer, a_inner, r_meta);
+        vec3 eye = pass.camera[0].xyz;
+        vec2 inv_vp = 2.0 / max(vec2(vol_corners.zw - vol_corners.xy), vec2(1.0));
+        vec2 mid_sc = (vec2(group_origin) + 4.0 - vec2(vol_corners.xy)) * inv_vp - 1.0;
+        vec2 c0_sc = (vec2(group_origin) - vec2(vol_corners.xy)) * inv_vp - 1.0;
+        vec3 tile_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, mid_sc, 1.0));
+        vec3 corner_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, c0_sc, 1.0));
+        float tile_sin = sqrt(max(1.0 - dot(tile_dir, corner_dir) * dot(tile_dir, corner_dir), 0.0)) + 0.02;
+
+        // Bounding sphere centered halfway down the cone.
+        float half_r = p_range.w * 0.5;
+        vec3 center = p_range.xyz + a_inner.xyz * half_r;
+        float bound_r = half_r * 1.15 + 0.5;
+        vec3 to_c = center - eye;
+        float along = dot(to_c, tile_dir);
+        float d2 = dot(to_c, to_c);
+        float perp2 = max(d2 - along * along, 0.0);
+        float max_r = bound_r + max(along, 0.0) * tile_sin;
+        if (along + bound_r > 0.0 && perp2 <= max_r * max_r)
+        {
+            uint slot = atomicAdd(s_beam_count, 1u);
+            if (slot < BEAM_TILE_MAX)
+                s_beams[slot] = tid;
+        }
+    }
+    barrier();
+}
+
 vec3 volume_beams(ivec2 pixel, float seen)
 {
-    if (own.sun.y >= own.sun.z)
+    uint local_count = min(s_beam_count, BEAM_TILE_MAX);
+    if (local_count == 0u || !(seen > 0.0))
         return vec3(0.0);
     vec2 low = vec2(own.corners.xy), size = max(vec2(own.corners.zw) - low, vec2(1.0));
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
@@ -260,40 +426,43 @@ vec3 volume_beams(ivec2 pixel, float seen)
     Fog fog = lt2_volume_fog();
     bool fogged = fog_present(fog);
     vec3 sum = vec3(0.0);
-    for (uint row = uint(own.sun.y); row < uint(own.sun.z); row++)
+
+    for (uint bi = 0u; bi < local_count; ++bi)
     {
-        Lt2Light l = lt2_light_record(row);
-        if (int(l.axis.w + 0.5) != LT2_LIGHT_SPOT || l.extent.y == 0.0 || !(lt2_luminance(l.colour.rgb) > 0.0))
+        vec4 p_range, c_outer, a_inner, r_meta;
+        beam_load(s_beams[bi], p_range, c_outer, a_inner, r_meta);
+        vec3 lamp = p_range.xyz, axis = a_inner.xyz;
+        float reach = min(p_range.w, BEAM_RANGE_MOST);
+        float outer_cos = c_outer.w, inner_cos = a_inner.w;
+        float radius = r_meta.x, dens_scale = r_meta.y, t_near = r_meta.z;
+        uint meta = floatBitsToUint(r_meta.w);
+        bool has_gel = (meta & 0x10000u) != 0u;
+        uint row = meta & 0xFFFFu;
+
+        float t0, t1;
+        if (!beam_ray_cone_intersect(eye, unit, lamp, axis, outer_cos, reach, t_near, seen, t0, t1))
             continue;
-        Lt2LightMore m = lt2_light_more(row);
-        if ((m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u)
-            continue;
-        vec3 lamp = l.position.xyz, axis = l.axis.xyz;
-        float reach = l.position.w > 0.0 ? min(l.position.w, BEAM_RANGE_MOST) : BEAM_RANGE_MOST;
-        // (the ray's part inside the reach's sphere, before the surface)
+
+        // Equiangular sampling inside the exact ray-cone segment [t0, t1].
         vec3 from_lamp = eye - lamp;
-        float b = dot(from_lamp, unit), c = dot(from_lamp, from_lamp) - reach * reach, disc = b * b - c;
-        if (!(disc > 0.0))
-            continue;
-        float root = sqrt(disc), t0 = max(-b - root, 0.0), t1 = min(-b + root, seen);
-        // (and in front of the lamp, where its spot shines: dot(x - lamp, axis) > 0)
-        float s0 = dot(from_lamp, axis), sd = dot(unit, axis);
-        if (abs(sd) < 1.0e-6)
-        {
-            if (!(s0 > 0.0))
-                continue;
-        }
-        else if (sd > 0.0)
-            t0 = max(t0, -s0 / sd);
-        else
-            t1 = min(t1, -s0 / sd);
-        if (!(t1 > t0))
-            continue;
-        // (equiangular: the angle at the lamp from the ray's nearest point)
-        float tc = -b, h = max(length(from_lamp + unit * tc), 1.0e-3);
+        float tc = -dot(from_lamp, unit);
+        float h = max(length(from_lamp + unit * tc), 0.15);
         float a0 = atan((t0 - tc) / h), a1 = atan((t1 - tc) / h);
         if (!(a1 > a0))
             continue;
+
+        Lt2Light l;
+        Lt2LightMore m;
+        uvec3 skip = uvec3(LT2_SKIP_NONE);
+        uint emitter = 0u;
+        if (has_gel && row < 65535u)
+        {
+            l = lt2_light_record(row);
+            m = lt2_light_more(row);
+            skip = uvec3(m.owner, m.carrier, LT2_SKIP_NONE);
+            emitter = m.emitter;
+        }
+
         vec3 light_sum = vec3(0.0);
         for (int k = 0; k < BEAM_STEPS; k++)
         {
@@ -301,26 +470,44 @@ vec3 volume_beams(ivec2 pixel, float seen)
             float along = tan(angle), t = tc + h * along;
             vec3 x = eye + unit * t, to = lamp - x;
             float d = length(to);
-            if (!(d > 1.0e-4))
+            if (!(d > max(radius * 0.5, 0.05)))
                 continue;
             vec3 dir = to / d;
-            vec3 e = lt2_light_unshadowed(l, m, lamp, x, dir, dir);
-            if (!(lt2_luminance(e) > 0.0))
+            vec3 e;
+            if (has_gel && row < 65535u)
+                e = lt2_light_unshadowed(l, m, lamp, x, dir, dir);
+            else
+            {
+                float cos_a = dot(axis, -dir);
+                if (cos_a <= outer_cos)
+                    continue;
+                float cone = lt2_cone_ramp(cos_a, inner_cos, outer_cos);
+                // Smooth quadratic cone roll-off for silky natural volumetric spotlight edges.
+                cone *= cone;
+                float win = lt2_range_window(d, reach);
+                e = c_outer.rgb * (cone * cos_a * win / max(d * d, radius * radius + 0.35));
+            }
+            if (!(lt2_luminance(e) > 1.0e-5))
                 continue;
-            // (the air's scattering at x and the fog's transmittance to it)
-            float sigma = LT2_BEAM_AIR, transmittance = 1.0;
+
+            float sigma = LT2_BEAM_AIR * dens_scale, transmittance = 1.0;
             if (fogged)
             {
                 float before = max(t - BEAM_FOG_STEP, 0.0), after = t + BEAM_FOG_STEP;
                 float t_before = beam_fog_transmittance(fog, eye, unit, before);
                 float t_after = beam_fog_transmittance(fog, eye, unit, after);
                 transmittance = beam_fog_transmittance(fog, eye, unit, t);
-                sigma += max(log(max(t_before, 1.0e-6)) - log(max(t_after, 1.0e-6)), 0.0) / (after - before);
+                sigma += max(log(max(t_before, 1.0e-6)) - log(max(t_after, 1.0e-6)), 0.0) / (after - before) *
+                    (has_gel ? 1.0 : 0.45 * dens_scale);
             }
-            float phase = max(1.0 + 3.0 * own.mode.z * dot(dir, unit), 0.0);
-            vec3 through = lt2_through(x, dir, d - max(l.extent.x, 0.0), LT2_MASK_SHADOW,
-                uvec3(m.owner, m.carrier, LT2_SKIP_NONE), m.emitter);
-            // (over the density h / ((a1 - a0) (h^2 + (t - tc)^2)): times (a1 - a0) (1 + along^2) h)
+            // Forward-biased aerosol scattering with gentle isotropic floor so side-viewed beams read cleanly.
+            float g = has_gel ? own.mode.z : 0.45;
+            float cos_v = dot(dir, unit);
+            float phase = has_gel ? max(1.0 + 3.0 * g * cos_v, 0.0) :
+                (0.65 + 0.55 * (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * cos_v, 0.12), 1.5));
+            float shadow_d = max(d - max(radius, 0.08), 0.0);
+            vec3 through = shadow_d > 0.02 ?
+                lt2_through(x, dir, shadow_d, LT2_MASK_SHADOW, skip, emitter) : vec3(1.0);
             light_sum += e * through * (sigma * transmittance * phase * h * (1.0 + along * along));
         }
         sum += 0.25 * light_sum * ((a1 - a0) / float(BEAM_STEPS));
@@ -334,23 +521,40 @@ void main()
     ivec4 vol_rect = ivec4(
         pass.rectangle.xy / vol_scale,
         (pass.rectangle.zw + vol_scale - 1) / vol_scale);
-    ivec2 texel = ivec2(gl_GlobalInvocationID.xy) + vol_rect.xy;
-    if (any(greaterThanEqual(texel, vol_rect.zw)))
-        return;
-    // (the output pixel under the texel's middle, lt/lt2_scale_down.comp's, and its own distance along its own ray: not
-    // the lighting inputs', which scale_down measures again along the texel's ray to that pixel's plane, a point far
-    // off the surface where the ray grazes it at a silhouette, and its air a long reach of fog the pixel's stops short
-    // of: bright ticks along b40's rock edges)
     ivec4 vol_corners = ivec4(
         pass.corners.xy / vol_scale,
         (pass.corners.zw + vol_scale - 1) / vol_scale);
+    ivec2 group_origin = ivec2(gl_WorkGroupID.xy * 8u) + vol_rect.xy;
+    uint beam_count = min(pass.lane[LT2_LANE_VOLUME].x, 64u);
+    volume_cull_tile(vol_corners, group_origin, beam_count);
+
+    ivec2 texel = ivec2(gl_GlobalInvocationID.xy) + vol_rect.xy;
+    if (any(greaterThanEqual(texel, vol_rect.zw)))
+        return;
+
     vec2 screen = (vec2(texel) + 0.5 - vec2(vol_corners.xy)) * 2.0 /
         max(vec2(vol_corners.zw - vol_corners.xy), vec2(1.0)) - 1.0;
     ivec2 pixel = clamp(ivec2(floor(vec2(own.corners.xy) + (screen + 1.0) * 0.5 * vec2(own.corners.zw -
         own.corners.xy))), own.corners.xy, own.corners.zw - 1);
     uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
-    bool present = (words.y & LT2_INPUT_PRESENT) != 0u && !lt2_first_person(words.w);
-    float seen = present ? uintBitsToFloat(words.z) : 0.0;
-    imageStore(lt2_float_out[VOLUME_SUN], texel,
-        vec4(present ? volume_sun(pixel, seen) + volume_beams(pixel, seen) : vec3(0.0), seen));
+    bool surface_present = (words.y & LT2_INPUT_PRESENT) != 0u;
+    bool first_person = surface_present && lt2_first_person(words.w);
+    if (first_person)
+    {
+        imageStore(lt2_float_out[VOLUME_SUN], texel, vec4(0.0));
+        return;
+    }
+    if (surface_present)
+    {
+        float seen = uintBitsToFloat(words.z);
+        imageStore(lt2_float_out[VOLUME_SUN], texel,
+            vec4(volume_sun(pixel, seen) + volume_beams(pixel, seen), seen));
+    }
+    else
+    {
+        // Sky pixel: trace volumetric spotlight beams out to BEAM_SKY_FAR so upward-aimed
+        // canyon spotlights (b40_foglight) extend seamlessly into the night sky.
+        vec3 sky_beams = beam_count > 0u ? volume_beams(pixel, BEAM_SKY_FAR) : vec3(0.0);
+        imageStore(lt2_float_out[VOLUME_SUN], texel, vec4(sky_beams, BEAM_SKY_FAR));
+    }
 }

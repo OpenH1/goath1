@@ -293,8 +293,23 @@ void main()
     if (albedo.a < 0.5 || (words.y & INPUT_PRESENT) == 0u)
     {
         // (no surface of the compose's: the clear's fog and the fog screen over it, blended, fog_undrawn; not again
-        // at the decals' pixels)
+        // at the decals' pixels; plus volumetric spotlight beams extending into the sky)
         vec4 over = pass.sizes.x == 1 ? vec4(0.0) : fog_undrawn(pixel);
+        if (pass.sizes.x == 0 && pass.sizes.y == 1)
+        {
+            Lt2Read sky_read = lt2_read_parameters();
+            vec3 sky_air = lt2_read_sky_air(sky_read, pixel);
+            if (any(greaterThan(sky_air, vec3(1.0e-5))))
+            {
+                vec3 beam = sky_air * sky_read.exposure;
+                if ((sky_read.flags & LT2_READ_PT) != 0u)
+                    beam = pt_shoulder(beam, (sky_read.flags & LT2_READ_PT_RR) != 0u);
+                vec3 over_lin = over.a > 0.0 ? pow(max(over.rgb, vec3(0.0)), vec3(2.2)) : vec3(0.0);
+                over.rgb = pow(max(over_lin + beam, vec3(0.0)), vec3(1.0 / 2.2));
+                result = over;
+                return;
+            }
+        }
         if (!(over.a > 0.0))
             discard;
         result = over;

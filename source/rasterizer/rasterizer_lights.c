@@ -1374,6 +1374,31 @@ void rasterizer_lens_flares_submit_occlusion_tests(
 	return;
 }
 
+/* port: in pure PT (HALO_PT=1), replace Halo's low-res 2001 sun BMP lens flare and glow
+ * with the Vulkan host's procedural native-resolution HDR optical sun corona & lens flare,
+ * while leaving all non-sun lamp/weapon flares intact. */
+static boolean pt_sun_flare_replaces_classic(void)
+{
+	static int state = 0;
+
+	if (!lt_lights_pass_on())
+		return FALSE;
+	if (!state)
+	{
+		char const *pt = getenv("HALO_PT");
+		char const *sun = getenv("HALO_PT_SUN_FLARE");
+
+		state = (pt && pt[0] == '1' && pt[1] == '\0' && (!sun || sun[0] != '0')) ? 1 : -1;
+	}
+	return state > 0;
+}
+
+static boolean lens_flare_is_sun(struct lens_flare_definition const *definition)
+{
+	return definition && (definition->occlusion_radius == 50.0f ||
+		TEST_FLAG(definition->flags, _lens_flare_sun_bit));
+}
+
 void rasterizer_lens_flares_draw(
 	void)
 {
@@ -1411,7 +1436,8 @@ void rasterizer_lens_flares_draw(
 
 				if (lens_flare_parameters->internal__occlusion_pixels > 0 &&
 					LENS_FLARE_LIGHT_COLOR_ALPHA(lens_flare_parameters->compressed_light_color) > 0 &&
-					definition->reflections.count > 0)
+					definition->reflections.count > 0 &&
+					!(pt_sun_flare_replaces_classic() && lens_flare_is_sun(definition)))
 				{
 					real_point3d corona_position = lens_flare_parameters->position;
 					real_vector3d eye_to_corona_vector;
@@ -1669,7 +1695,8 @@ void rasterizer_lens_flares_draw(
 
 		/* port: (the sun's glow, depth tested, in the view) */
 		if (rasterizer_debug_options.lens_flare_sun_glow_enabled &&
-			lens_flares_port_part != RASTERIZER_LENS_FLARES_PORT_OVER_VIEW)
+			lens_flares_port_part != RASTERIZER_LENS_FLARES_PORT_OVER_VIEW &&
+			!pt_sun_flare_replaces_classic())
 		{
 			for (lens_flare_index = 0; lens_flare_index < local_lens_flare_count; lens_flare_index++)
 			{

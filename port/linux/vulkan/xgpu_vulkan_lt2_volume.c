@@ -40,6 +40,7 @@ leaves it out (the grid's fog alone, the comparison).
 #include "host.h"
 #include "xgpu.h"
 
+#include <math.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -85,6 +86,9 @@ static struct
 	/* the share last said in the log (-1 none yet) */
 	float said_lit;
 	struct xgpu_vulkan_image *grid, *edges, *sun;
+	/* unified per-frame volumetric spotlight beams buffer (LT2_BUFFER_FRAME, up to 64 beams) */
+	struct xgpu_vulkan_buffer *beams;
+	int spots_on;
 	/* the sun's image made this frame */
 	int sun_now;
 	int said;
@@ -93,7 +97,7 @@ static struct
 static void volume_settings(void)
 {
 	const char *lit = getenv("HALO_LT2_VOLUME_LIT"), *g = getenv("HALO_LT2_VOLUME_G");
-	const char *sun = getenv("HALO_LT2_VOLUME_SUN");
+	const char *sun = getenv("HALO_LT2_VOLUME_SUN"), *spots = getenv("HALO_PT_VOLUME_SPOTS");
 
 	static unsigned seen;
 
@@ -106,25 +110,113 @@ static void volume_settings(void)
 	if (!(volume.lit >= 0.0f))
 		volume.lit = -1.0f;
 	volume.sun_on = !(sun && sun[0] == '0');
+	volume.spots_on = !(spots && spots[0] == '0');
 	volume.g = g ? (float)atof(g) : VOLUME_G;
 	if (!(volume.g >= 0.0f && volume.g <= 1.0f / 3.0f))
 		volume.g = VOLUME_G;
 }
 
+#define VOLUME_BEAMS_MOST 64
+
+/* Gather frustum-visible volumetric spotlight cones (dynamic gel beams + static emissive/fixture cones). */
+static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_lt2_volume_spot *out)
+{
+	int count = xgpu_vulkan_lt2_lights_changing_beams(out, VOLUME_BEAMS_MOST);
+	const struct xgpu_vulkan_lt2_volume_spot *statics = NULL;
+	int static_count, i;
+	float scores[VOLUME_BEAMS_MOST];
+
+	if (!xgpu_vulkan_pt_on() || !volume.spots_on || !frame->pass)
+		return count;
+	static_count = xgpu_vulkan_lt2_bake_volume_spots(&statics);
+	if (static_count <= 0 || !statics)
+		return count;
+
+	const float *eye = frame->pass->camera[0];
+	const float *fwd = frame->pass->camera[1];
+	float flen = sqrtf(fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]);
+	float fx = flen > 1.0e-6f ? fwd[0] / flen : 1.0f;
+	float fy = flen > 1.0e-6f ? fwd[1] / flen : 0.0f;
+	float fz = flen > 1.0e-6f ? fwd[2] / flen : 0.0f;
+
+	for (i = 0; i < count; i++)
+		scores[i] = 1.0e9f; /* always keep dynamic gel headlights/sirens */
+
+	for (i = 0; i < static_count; i++)
+	{
+		const struct xgpu_vulkan_lt2_volume_spot *s = &statics[i];
+		/* Bounding sphere centered halfway down the cone. */
+		float half_r = s->range * 0.5f;
+		float cx = s->pos[0] + s->axis[0] * half_r - eye[0];
+		float cy = s->pos[1] + s->axis[1] * half_r - eye[1];
+		float cz = s->pos[2] + s->axis[2] * half_r - eye[2];
+		float bound_r = half_r * 1.15f + 0.5f;
+		float along = cx * fx + cy * fy + cz * fz;
+		float d2 = cx * cx + cy * cy + cz * cz;
+		float lum, score;
+
+		/* Behind camera or too far to contribute visibly. */
+		if (along + bound_r < 0.0f || d2 > (75.0f + bound_r) * (75.0f + bound_r))
+			continue;
+		lum = 0.2126f * s->color[0] + 0.7152f * s->color[1] + 0.0722f * s->color[2];
+		score = lum / (d2 + 4.0f);
+		if (count < VOLUME_BEAMS_MOST)
+		{
+			out[count] = *s;
+			scores[count] = score;
+			count++;
+		}
+		else
+		{
+			int worst = 0, j;
+			for (j = 1; j < VOLUME_BEAMS_MOST; j++)
+				if (scores[j] < scores[worst])
+					worst = j;
+			if (score > scores[worst])
+			{
+				out[worst] = *s;
+				scores[worst] = score;
+			}
+		}
+	}
+	return count;
+}
+
 /* the pixel kernel (lt/lt2_volume_sun.comp): the first sun in the fog where
-the grid's cells do not agree, and the projectors' beams in the air (every
-spot light with a gel), whether or not the window has fog; 1 dispatched */
+the grid's cells do not agree, and the unified volumetric spotlight beams
+(dynamic gel spots + static emissive/fixture cones), whether or not the window has fog; 1 dispatched */
 static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own *own)
 {
+	struct xgpu_vulkan_lt2_volume_spot beams[VOLUME_BEAMS_MOST];
 	uint32_t groups[3], vol_w, vol_h;
 	int32_t rx0, ry0, rx1, ry1;
-	int vol_scale;
+	int vol_scale, beam_count;
 	int written[1] = { VOLUME_SUN };
 
+	beam_count = volume_gather_beams(frame, beams);
+	frame->common->lane[LT2_LANE_VOLUME][0] = (uint32_t)beam_count;
+	frame->common->lane[LT2_LANE_VOLUME][1] = xgpu_vulkan_pt_on() ? 1u : 0u;
 	own->sun[1] = frame->beam_first;
 	own->sun[2] = frame->beam_end;
-	if ((own->sun[0] == 0 || frame->common->lane[LT2_LANE_LIGHTS][0] == 0) && !frame->beam_end)
+	if ((own->sun[0] == 0 || frame->common->lane[LT2_LANE_LIGHTS][0] == 0) && !beam_count)
 		return 0;
+
+	if (beam_count > 0)
+	{
+		if (!volume.beams)
+			volume.beams = xgpu_vulkan_lt2_buffer(VOLUME_BEAMS_MOST * sizeof(beams[0]));
+		if (!volume.beams)
+		{
+			frame->common->lane[LT2_LANE_VOLUME][0] = 0u;
+			if (own->sun[0] == 0 || frame->common->lane[LT2_LANE_LIGHTS][0] == 0)
+				return 0;
+		}
+		else
+		{
+			xgpu_vulkan_buffer_write(volume.beams, 0, beams, (uint32_t)beam_count * (uint32_t)sizeof(beams[0]), 1);
+			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_FRAME, volume.beams);
+		}
+	}
 
 	/* Pure PT runs at scale 1 (full 4K); trace sun-in-fog / volumetric beams at half-res
 	when > 1080p (matching the original hybrid scale-2 budget) and bilateral-upsample in read. */

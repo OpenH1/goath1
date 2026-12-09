@@ -2565,10 +2565,9 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 		}
 	}
 	/* (... and a draw the game left unlit for the grid, HALO_HDR_KIND_LIT:
-	a particle, a detail object; its colour v0's, which the grid's light
-	multiplies) */
-	else if (variant->light_transport && !lighting && pixel.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID_LIT &&
-		xgpu_spirv_pixel_light(&pixel, &light_stage, &light_why) != 0)
+	a particle (shader_effect, tinted in v1), a detail object (tinted in v0);
+	the grid's light multiplies its colour linearly) */
+	else if (variant->light_transport && !lighting && pixel.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID_LIT)
 	{
 		entry->lt_light = 1;
 		options.lt_lit_colour = TRUE;
@@ -7114,7 +7113,28 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 	if (record->phase == XGPU_MOTION_NONE && record->pad == XGPU_MOTION_NONE_VIEW_DRAWN)
 	{
 		if (!stream.preparing && target && !target->depth && !target->multisampled)
+		{
+			/* Fallback for SDR (when stream_tone_map did not run): apply procedural PT sun flare once. */
+			if (xgpu_vulkan_pt_on() && stream.samples <= 1 && stream.views <= 1)
+			{
+				const struct xgpu_vulkan_image_description *desc = xgpu_vulkan_image_description(target->image);
+				int32_t full_rect[4] = { 0, 0, (int32_t)desc->width, (int32_t)desc->height };
+				if (xgpu_vulkan_image_storage(target->image))
+					xgpu_vulkan_lt2_sun_flare(target->image, full_rect);
+				else
+				{
+					struct xgpu_vulkan_image *scratch = traced_screen(desc);
+					if (scratch)
+					{
+						xgpu_vulkan_image_copy_rectangle(target->image, 0, scratch, full_rect);
+						if (xgpu_vulkan_lt2_sun_flare(scratch, full_rect))
+							xgpu_vulkan_image_copy_rectangle(scratch, 0, target->image, full_rect);
+					}
+				}
+				targets_bind();
+			}
 			xgpu_vulkan_framegen_view_redrawn(target->image);
+		}
 		return;
 	}
 	/* (the previous frame's registers this frame's, from the first: the
@@ -8783,6 +8803,25 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 	target->written++;
 	if (color_image == target->multisampled)
 		target->unresolved = 1;
+	/* Pure-PT procedural HDR optical sun corona & lens flare: composited at native output
+	 * resolution in linear HDR right before tone mapping so highlights roll off cleanly on
+	 * both HDR and SDR displays without temporal DLSS smearing. */
+	if (xgpu_vulkan_pt_on() && color_image == target->image && stream.samples <= 1 && stream.views <= 1)
+	{
+		if (xgpu_vulkan_image_storage(color_image))
+			xgpu_vulkan_lt2_sun_flare(color_image, record->corners);
+		else
+		{
+			const struct xgpu_vulkan_image_description *desc = xgpu_vulkan_image_description(color_image);
+			struct xgpu_vulkan_image *scratch = traced_screen(desc);
+			if (scratch)
+			{
+				xgpu_vulkan_image_copy_rectangle(color_image, 0, scratch, record->corners);
+				if (xgpu_vulkan_lt2_sun_flare(scratch, record->corners))
+					xgpu_vulkan_image_copy_rectangle(scratch, 0, color_image, record->corners);
+			}
+		}
+	}
 	/* (paper white's nits: the encoding's units' (scRGB's 1.0 80 cd/m^2, PQ's
 	1.0 10000); an SDR frame's, BT.1886's reference white) */
 	xgpu_vulkan_post_tone_map(color_image, depth_image, record->corners, hdr,

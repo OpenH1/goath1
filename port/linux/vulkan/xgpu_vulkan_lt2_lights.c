@@ -969,6 +969,22 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 	with; 0 without the history's images) */
 	if (lt2d.air_sun[0] && lt2d.air_sun[1])
 		own.air[0] = lt2d.air_frames;
+	/* In pure PT (where probes are disabled), give the air grid direct access to
+	 * static lamps + the 64x64x32 lamp grid so snow, smoke, and fog receive real
+	 * static lamp lighting and sky occlusion instead of flat unoccluded sky ambient. */
+	if (xgpu_vulkan_pt_on())
+	{
+		struct xgpu_vulkan_buffer *lamps = xgpu_vulkan_lt2_bake_lamps();
+		struct xgpu_vulkan_buffer *lamp_grid = xgpu_vulkan_lt2_pt_lamp_grid();
+
+		own.air[1] = 1u;
+		if (lamps && lamp_grid)
+		{
+			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 1, lamps);
+			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS + 0, lamp_grid);
+			own.air[1] |= 2u;
+		}
+	}
 	xgpu_vulkan_lt2_sky_tag_mean(own.sky);
 	written[1] = LT2_AIR_SUN_NOW;
 	if (!xgpu_vulkan_lt2_dispatch_indirect(frame, LT2_AIR_KERNEL, LT2_BUFFER_OWN_LIGHTS, 0, &own, sizeof(own), written,
@@ -1093,6 +1109,47 @@ int xgpu_vulkan_lt2_lights_still(const struct xgpu_vulkan_lt2_light **lights)
 {
 	*lights = lt2d.still_count ? lt2d.still : NULL;
 	return lt2d.still_count;
+}
+
+int xgpu_vulkan_lt2_lights_changing_beams(struct xgpu_vulkan_lt2_volume_spot *out, int capacity)
+{
+	int index, count = 0;
+
+	if (!lt2d.made || !lt2_lights.rows || !out || capacity <= 0)
+		return 0;
+	for (index = 0; index < lt2_lights.top && count < capacity; index++)
+	{
+		int row = lt2_lights.changing_row + index;
+		const float (*light)[4] = lt2_lights.rows[row];
+		uint32_t flags;
+		struct xgpu_vulkan_lt2_volume_spot *b;
+
+		if (light[2][3] != LT2_SHAPE_SPOT || light[3][1] == 0.0f ||
+			!(light[1][0] > 0.0f || light[1][1] > 0.0f || light[1][2] > 0.0f))
+			continue;
+		memcpy(&flags, &light[4][3], sizeof(flags));
+		if (flags & LT2_LIGHT_FIRST_PERSON)
+			continue;
+		b = &out[count++];
+		memset(b, 0, sizeof(*b));
+		b->pos[0] = light[0][0];
+		b->pos[1] = light[0][1];
+		b->pos[2] = light[0][2];
+		b->range = light[0][3] > 0.0f ? (light[0][3] < 48.0f ? light[0][3] : 48.0f) : 48.0f;
+		b->color[0] = light[1][0];
+		b->color[1] = light[1][1];
+		b->color[2] = light[1][2];
+		b->outer_cos = light[1][3] > 0.05f ? light[1][3] : 0.5f;
+		b->axis[0] = light[2][0];
+		b->axis[1] = light[2][1];
+		b->axis[2] = light[2][2];
+		b->inner_cos = light[3][3] > b->outer_cos ? light[3][3] : b->outer_cos;
+		b->radius = light[3][0] > 0.0f ? light[3][0] : 0.05f;
+		b->density_scale = 1.0f;
+		b->t_near = 0.0f;
+		b->meta = ((uint32_t)row & 0xFFFFu) | 0x10000u; /* has_gel */
+	}
+	return count;
 }
 
 int xgpu_vulkan_lt2_lights_still_whole(void)

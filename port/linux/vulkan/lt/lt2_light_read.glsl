@@ -458,6 +458,39 @@ Lt2ReadSum lt2_read_fallback(Lt2Read r, Lt2ReadPixel g, ivec2 base, vec2 f, floa
 
 // both halves of lt2's light at the output's pixel (gl_FragCoord's), as the old full light image held them; and air,
 // lane V's sun in the fog at the pixel (what the compose adds to the grid's fog; 0 where it drew none)
+// Read volumetric spotlight beams traced over sky pixels (dist == BEAM_SKY_FAR = 128.0).
+vec3 lt2_read_sky_air(Lt2Read r, ivec2 pixel)
+{
+    if ((r.flags & LT2_READ_AIR) == 0u)
+        return vec3(0.0);
+    ivec2 air_size = textureSize(lt2_read_air, 0);
+    if (r.scale <= 1 && air_size.x >= r.width)
+        return max(texelFetch(lt2_read_air, pixel, 0).rgb, vec3(0.0));
+    vec2 screen = lt2_read_to_screen(vec2(pixel) + 0.5, r.full_corners);
+    ivec4 air_corners = r.scale <= 1 ? ivec4(r.corners.xy / 2, (r.corners.zw + 1) / 2) : r.corners;
+    vec2 at = lt2_read_from_screen(screen, air_corners) - 0.5;
+    ivec2 base = ivec2(floor(at));
+    vec2 f = clamp(at - vec2(base), vec2(0.0), vec2(1.0));
+    vec3 air_sum = vec3(0.0), air_any = vec3(0.0);
+    float w_sum = 0.0, w_any = 0.0;
+    for (int k = 0; k < 4; ++k)
+    {
+        ivec2 o = ivec2(k & 1, k >> 1);
+        ivec2 tc = clamp(base + o, air_corners.xy, air_corners.zw - 1);
+        vec4 s = texelFetch(lt2_read_air, tc, 0);
+        vec2 d = vec2(o) - f;
+        float wb = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y));
+        air_any += wb * max(s.rgb, vec3(0.0));
+        w_any += wb;
+        if (s.a > 100.0)
+        {
+            air_sum += wb * max(s.rgb, vec3(0.0));
+            w_sum += wb;
+        }
+    }
+    return w_sum > 1.0e-5 ? air_sum / w_sum : (w_any > 1.0e-5 ? air_any / w_any : vec3(0.0));
+}
+
 void lt2_light_both(Lt2Read r, ivec2 pixel, out vec4 left, out vec4 right, out vec3 air)
 {
     left = vec4(0.0, 0.0, 0.0, lt2_highlight_pack(vec3(0.0)));
