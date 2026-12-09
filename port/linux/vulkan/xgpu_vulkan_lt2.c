@@ -1895,8 +1895,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	struct pt_wf_args wf;
 	uint32_t sharc_groups[3] = { 262144u / 64u, 1u, 1u };
 	uint32_t sharc_params[4] = { 0u, 16u, 32u, 0u };
-	int writes_di[2];
-	int writes_di_raygen[7];
+	int writes_di[5];
+	int writes_di_raygen[4];
 	int writes_trace[4];
 	int writes_shade_bsp[3];
 	int writes_shade_model[2];
@@ -1998,7 +1998,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		}
 	}
 	if (!pt.lamp_grid)
-		pt.lamp_grid = xgpu_vulkan_lt2_buffer((16u + 32u * 32u * 16u * 16u) * 4u);
+		pt.lamp_grid = xgpu_vulkan_lt2_buffer((16u + 64u * 64u * 32u * 16u) * 4u);
 	if (pt.lamp_grid)
 	{
 		xgpu_vulkan_lt2_set_buffer(frame, slot_lamp_grid, pt.lamp_grid);
@@ -2051,13 +2051,13 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 
 	writes_di[0] = img_res_curr;
 	writes_di[1] = img_surf_curr;
+	writes_di[2] = LT2_IMAGE_PT_RR_NORMAL;
+	writes_di[3] = LT2_IMAGE_PT_RR_DIFFUSE;
+	writes_di[4] = LT2_IMAGE_PT_RR_SPECULAR;
 	writes_di_raygen[0] = LT2_IMAGE_FINAL;
 	writes_di_raygen[1] = LT2_WRITES_BUFFER(slot_counts);
 	writes_di_raygen[2] = LT2_WRITES_BUFFER(slot_pixel_map);
 	writes_di_raygen[3] = LT2_WRITES_BUFFER(slot_rays);
-	writes_di_raygen[4] = LT2_IMAGE_PT_RR_NORMAL;
-	writes_di_raygen[5] = LT2_IMAGE_PT_RR_DIFFUSE;
-	writes_di_raygen[6] = LT2_IMAGE_PT_RR_SPECULAR;
 	writes_trace[0] = LT2_WRITES_BUFFER(slot_counts);
 	writes_trace[1] = LT2_WRITES_BUFFER(slot_hits_bsp);
 	writes_trace[2] = LT2_WRITES_BUFFER(slot_hits_model);
@@ -2073,7 +2073,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 
 	if (use_lamp_grid && (!pt.lamp_grid_valid || generation != pt.lamp_grid_generation))
 	{
-		uint32_t g0[3] = { 1u, 1u, 1u }, g1[3] = { (32u * 32u * 16u) / 64u, 1u, 1u };
+		uint32_t g0[3] = { 1u, 1u, 1u }, g1[3] = { (64u * 64u * 32u) / 64u, 1u, 1u };
 		int writes_grid[1] = { LT2_WRITES_BUFFER(slot_lamp_grid) };
 		struct pt_wf_args wf_grid = wf;
 
@@ -2095,7 +2095,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		pt.sharc_valid = 1;
 		pt.sharc_generation = generation;
 	}
-	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_di.comp", groups, &wf, sizeof(wf), writes_di, 2))
+	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_di.comp", groups, &wf, sizeof(wf),
+		writes_di, fuse_rr_guides ? 5 : 2))
 		return 0;
 	for (y0 = (uint32_t)frame->rectangle[1]; y0 < (uint32_t)frame->rectangle[3]; y0 += stripe_h)
 	{
@@ -2125,7 +2126,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		if (!lt2_fill(frame, slot_counts, 0, 64, 0, NULL))
 			return 0;
 		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_di_shade.comp", raygen_groups, &wf, sizeof(wf),
-			writes_di_raygen, fuse_rr_guides ? 7 : 4))
+			writes_di_raygen, 4))
 			return 0;
 		wf_ind.wf[0] = 0u;
 		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_indirect.comp", ind_groups, &wf_ind, sizeof(wf_ind),

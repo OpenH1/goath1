@@ -677,6 +677,10 @@ reason = "a Shade's ring is a coil's glow, not a lamp: at x48 it lit a50's clear
 glow_light = 12
 reason = "a field generator's shield is a wide energy dome, not a lamp: at x48 its area lit a50's whole cliff wall purple, 3 to 5 times Classic; at x12 a soft pool at its foot, the wall near Classic"
 
+["characters/jackal/shaders/jackal shield"]
+glow_light = 14
+reason = "a Jackal's energy shield casts a visible blue/orange glow on its body and nearby ground/rocks; x1 is invisible (especially under Rec.709 blue luminance reach), while x14 matches generator shield without washing out a50's night"
+
 # ---------- Reflections (lane H): surfaces whose reflection is the real material's
 # (reflectance: F0, the share reflected head-on, Schlick's Fresnel toward 1 at grazing angles; the reflection is then
 # traced, unanchored, in the place of classic's cube map. roughness: GGX, perceptual, in the place of classic's

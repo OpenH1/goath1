@@ -471,7 +471,43 @@ void lt2_light_both(Lt2Read r, ivec2 pixel, out vec4 left, out vec4 right, out v
         left = texelFetch(lt2_read_light, pixel, 0);
         right = texelFetch(lt2_read_light, pixel + ivec2(r.width, 0), 0);
         if ((r.flags & LT2_READ_AIR) != 0u)
-            air = texelFetch(lt2_read_air, pixel, 0).rgb;
+        {
+            ivec2 air_size = textureSize(lt2_read_air, 0);
+            if (air_size.x < r.width)
+            {
+                uvec4 w = texelFetch(lt2_read_full_inputs, pixel, 0);
+                if ((w.y & LT2_READ_PRESENT) != 0u && (w.w & 0xFFFFu) != LT2_READ_FIRST_PERSON)
+                {
+                    float dist = uintBitsToFloat(w.z);
+                    vec2 screen = lt2_read_to_screen(vec2(pixel) + 0.5, r.full_corners);
+                    ivec4 air_corners = ivec4(r.corners.xy / 2, (r.corners.zw + 1) / 2);
+                    vec2 at = lt2_read_from_screen(screen, air_corners) - 0.5;
+                    ivec2 base = ivec2(floor(at));
+                    vec2 f = clamp(at - vec2(base), vec2(0.0), vec2(1.0));
+                    vec3 air_sum = vec3(0.0), air_near = vec3(0.0);
+                    float w_sum = 0.0, best_apart = 1.0e30;
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        ivec2 o = ivec2(k & 1, k >> 1);
+                        ivec2 tc = clamp(base + o, air_corners.xy, air_corners.zw - 1);
+                        vec4 sample_air = texelFetch(lt2_read_air, tc, 0);
+                        float apart = abs(sample_air.a - dist) / (0.05 * dist + 1.0e-4);
+                        vec2 d = vec2(o) - f;
+                        float wb = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y)) * exp(-apart * apart);
+                        air_sum += wb * sample_air.rgb;
+                        w_sum += wb;
+                        if (apart < best_apart)
+                        {
+                            best_apart = apart;
+                            air_near = sample_air.rgb;
+                        }
+                    }
+                    air = w_sum > 1.0e-6 ? air_sum / w_sum : air_near;
+                }
+            }
+            else
+                air = texelFetch(lt2_read_air, pixel, 0).rgb;
+        }
         return;
     }
     uvec4 words = texelFetch(lt2_read_full_inputs, pixel, 0);

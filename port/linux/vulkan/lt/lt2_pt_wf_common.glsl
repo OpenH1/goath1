@@ -33,9 +33,9 @@
 #define WF_BUF_RESULTS       (LT2_BUFFER_OWN_EFFECTS + 3)
 
 // 3D world-space static-lamp near grid (1-time GPU build per map load; replaces LT2_IMAGE_VIS in DI)
-#define WF_LAMP_GRID_X       32u
-#define WF_LAMP_GRID_Y       32u
-#define WF_LAMP_GRID_Z       16u
+#define WF_LAMP_GRID_X       64u
+#define WF_LAMP_GRID_Y       64u
+#define WF_LAMP_GRID_Z       32u
 #define WF_LAMP_GRID_NEAR    16u
 #define WF_LAMP_GRID_HEADER  16u
 
@@ -563,9 +563,20 @@ vec3 wf_transmission(vec3 origin, vec3 d, float t_max, vec2 cone)
     return through;
 }
 
+#include "scene_records.glsl"
+#define WF_EMITTER_OBJECT 0x80000000u
+
 bool wf_path_skip(uint custom, uint instance, uvec3 skip, uint emitter)
 {
-    return lt2_walk_skipped(custom, skip) || instance + 1u == emitter;
+    if (lt2_walk_skipped(custom, skip))
+        return true;
+    if ((emitter & WF_EMITTER_OBJECT) == 0u)
+        return instance + 1u == emitter;
+    uint em_inst = min(instance, SCENE_INSTANCES_MOST - 1u);
+    uint at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+        em_inst * SCENE_INSTANCE_WORDS + SCENE_INSTANCE_OBJECT;
+    uint obj = table.words[at];
+    return obj != 0xffffffffu && (obj & 0xFFFFu) + 1u == (emitter & ~WF_EMITTER_OBJECT);
 }
 
 vec3 wf_path_visible(vec3 origin, vec3 d, float t_max, vec2 cone, uvec3 skip, uint emitter)
@@ -971,9 +982,9 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
         }
     }
     uvec2 range = lt2_lights_at(v.p);
-    // In playable mode, 1 RIS changing-light sample + dedicated flashlight keeps dynamic lights
-    // crisp while cutting per-pixel shadow rays in half (DLSS RR denoises the single dynamic sample).
-    uint samples = 1u;
+    // In playable mode, use 2 RIS changing-light samples on crowded primary tiles (>3 dynamic lights,
+    // e.g. a50 night-time floodlights) and 1 sample elsewhere, plus dedicated flashlight.
+    uint samples = (primary && range.y > 3u) ? 2u : 1u;
     bool enumerate = (own.seed.w & WF_FLAG_PLAYABLE) == 0u || range.y <= samples + 1u;
     uint flashlight = enumerate ? 0xffffffffu : lt2_changing_flashlight(range);
     uint evaluations = enumerate ? range.y : samples + uint(flashlight != 0xffffffffu);
@@ -1021,22 +1032,39 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
         float d = length(to);
         if (!(wf_luminance(e) > 0.0) || !(d > 0.0))
             continue;
-        float reach = m.emitter == 0u ? d - max(l.extent.x, 0.0) : d;
+        bool carried = m.carrier != 0u && m.emitter == 0u &&
+            (m.flags & (LT2_LIGHT_FLAG_FLASHLIGHT | LT2_LIGHT_FLAG_FIRST_PERSON)) == 0u;
+        bool projectile = (m.flags & LT2_LIGHT_FLAG_PROJECTILE) != 0u;
+        float reach = (m.emitter != 0u || carried || projectile) ? d : d - max(l.extent.x, 0.0);
         if (reach > 0.0)
-            e *= wf_path_visible(origin, to / d, reach, v.cone, uvec3(m.owner, m.carrier, 0u), m.emitter);
+            e *= wf_path_visible(origin, to / d, reach, v.cone,
+                carried ? uvec3(0u) : uvec3(m.owner, m.carrier, 0u),
+                carried ? (WF_EMITTER_OBJECT | m.carrier) : m.emitter);
         e *= sample_weight;
         vec3 dynamic_d = e * pt_diffuse_share(v, to / d);
         vec3 dynamic_s = vec3(0.0);
         if ((m.flags & LT2_LIGHT_FLAG_NO_SPECULAR) == 0u && (!pt_mirror(v) || m.emitter == 0u))
             dynamic_s = e * pt_specular(v, to / d);
-        if (!primary && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+        if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
         {
-            float dlum = wf_luminance(v.diffuse * dynamic_d + dynamic_s);
-            if (dlum > 12.0)
+            if (!primary)
             {
-                float s = 12.0 / dlum;
-                dynamic_d *= s;
-                dynamic_s *= s;
+                float dlum = wf_luminance(v.diffuse * dynamic_d + dynamic_s);
+                if (dlum > 12.0)
+                {
+                    float s = 12.0 / dlum;
+                    dynamic_d *= s;
+                    dynamic_s *= s;
+                }
+            }
+            else if (!enumerate && sample_weight > 1.0)
+            {
+                float ddlum = wf_luminance(dynamic_d);
+                if (ddlum > 16.0)
+                    dynamic_d *= 16.0 / ddlum;
+                float dslum = wf_luminance(dynamic_s);
+                if (dslum > 8.0)
+                    dynamic_s *= 8.0 / dslum;
             }
         }
         diffuse += dynamic_d;
@@ -1062,7 +1090,13 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
     if (count == 0u || !(total > 0.0))
         return;
     uint alias_at = LT2_BAKE_LAMPS_AT + count * 16u, near_at;
+    bool use_grid_near = false;
     bool near = wf_near_list(v.triangle, count, near_at);
+    if (!near && (own.seed.w & WF_FLAG_LAMP_GRID) != 0u)
+    {
+        near = wf_grid_near_list(v.p, count, near_at);
+        use_grid_near = near;
+    }
 #ifdef WF_USE_PT_SECONDARY
     bool secondary = pt_secondary_key != 0u;
     uvec3 ids = secondary ? pt_secondary_ids(count) : uvec3(0u);
@@ -1093,7 +1127,7 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
         else
 #endif
         if (near && wf_random(h) < 0.5)
-            k = wf_near_draw(near_at, wf_random(h), listed);
+            k = use_grid_near ? wf_grid_near_draw(near_at, wf_random(h), listed) : wf_near_draw(near_at, wf_random(h), listed);
         else
         {
             uint bucket = min(uint(wf_random(h) * float(count)), count - 1u);
@@ -1112,7 +1146,7 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
         if (!(target > 0.0) || !(density > 0.0))
             continue;
         if (lookup)
-            listed = wf_near_chance(near_at, k);
+            listed = use_grid_near ? wf_grid_near_chance(near_at, k) : wf_near_chance(near_at, k);
         float powered = wf_lamp_float(LT2_BAKE_LAMPS_AT + k * 16u + 15u) / total;
         float chance = near ? 0.5 * (powered + listed) : powered;
 #ifdef WF_USE_PT_SECONDARY
@@ -1241,7 +1275,14 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
     }
 #ifdef WF_USE_SHARC
     if (sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u)
+    {
         sharc_accumulate(v.p, v.face, pass.camera[0].xyz, rad);
+        // On 1/32 refresh rays, return the smooth converged SHaRC radiance if the cell is already
+        // warm so refresh pixels don't pop as single-pixel sparkles against 31/32 cached neighbors.
+        vec3 cached_rad;
+        if (sharc_query(v.p, v.face, pass.camera[0].xyz, cached_rad))
+            rad = cached_rad;
+    }
 #endif
     wf_result_add(ray_idx, total_weight * rad);
 }

@@ -3,9 +3,9 @@
 // can eliminate lt2_vis.comp (8.3M eye rays/frame) AND give dynamic models (vehicles/weapons/AI)
 // crisp local static-lamp near lists too.
 //
-// Buffer slot: WF_BUF_LAMP_GRID (LT2_BUFFER_OWN_MOVERS + 0), 16-word header + 32*32*16 * 16 uints (~1 MiB).
-// own.wf.x == 0: 1 workgroup (256 threads) computes world AABB of all static lamps and writes header.
-// own.wf.x == 1: 256 workgroups (64 threads = 16,384 cells) builds top-16 lamp CDF per cell.
+// Buffer slot: WF_BUF_LAMP_GRID (LT2_BUFFER_OWN_MOVERS + 0), 16-word header + 64*64*32 * 16 uints (~8 MiB).
+// own.wf.x == 0: 1 workgroup (64 threads) computes world AABB of all static lamps and writes header.
+// own.wf.x == 1: 2048 workgroups (64 threads = 131,072 cells) builds top-16 visibility-weighted lamp CDF per cell.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
@@ -17,7 +17,7 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-#define WF_GRID_CANDS 32u
+#define WF_GRID_CANDS 24u
 
 shared vec3 s_min[64];
 shared vec3 s_max[64];
@@ -60,8 +60,9 @@ vec3 lamp_grid_target(uint k)
     return vec3(0.0);
 }
 
-float lamp_cell_bound(uint k, vec3 cmin, vec3 cmax)
+float lamp_cell_bound(uint k, vec3 cmin, vec3 cmax, out float out_dist)
 {
+    out_dist = 1.0e20;
     uint word = LT2_BAKE_LAMPS_AT + k * 16u;
     uint kind = wf_lamp_word(word + 3u) & 255u;
     if (kind == LT2_BAKE_LAMP_TRIANGLE || kind == LT2_BAKE_LAMP_FIXTURE)
@@ -81,6 +82,7 @@ float lamp_cell_bound(uint k, vec3 cmin, vec3 cmax)
         float rad = sqrt(max(max(dot(p0 - mid, p0 - mid), dot(p1 - mid, p1 - mid)), dot(p2 - mid, p2 - mid)));
         vec3 closest = clamp(mid, cmin, cmax);
         float d = max(length(mid - closest) - rad, 0.0);
+        out_dist = d;
         return wf_luminance(w3.rgb) * min(1.0, w1.w / (LT2_BAKE_PI * max(d * d, 0.01)));
     }
     uint which = wf_lamp_word(word + 4u);
@@ -90,6 +92,7 @@ float lamp_cell_bound(uint k, vec3 cmin, vec3 cmax)
     float rad = max(l.extent.x, 0.0);
     vec3 closest = clamp(l.position.xyz, cmin, cmax);
     float d = max(length(l.position.xyz - closest) - rad, 0.0);
+    out_dist = d;
     if (l.position.w > 0.0 && d >= l.position.w)
         return 0.0;
     return wf_luminance(l.colour.rgb) / max(d * d, max(rad * rad, LT2_BAKE_LAMP_NEAREST2));
@@ -190,45 +193,16 @@ void main()
     vec3 cmin = gmin + vec3(float(cx), float(cy), float(cz)) * cell_size;
     vec3 cmax = cmin + cell_size;
 
-    // Stage 1: gather top-32 candidate lamps by unoccluded geometric bound.
-    uint cand_k[WF_GRID_CANDS];
-    float cand_w[WF_GRID_CANDS];
-    for (uint i = 0u; i < WF_GRID_CANDS; ++i)
-    {
-        cand_k[i] = 0xFFFFu;
-        cand_w[i] = 0.0;
-    }
-    uint min_slot = 0u;
-    float min_w = 0.0;
-
-    for (uint k = 0u; k < count; ++k)
-    {
-        float score = lamp_cell_bound(k, cmin, cmax);
-        if (score > min_w)
-        {
-            cand_k[min_slot] = k;
-            cand_w[min_slot] = score;
-            min_w = cand_w[0];
-            min_slot = 0u;
-            for (uint i = 1u; i < WF_GRID_CANDS; ++i)
-            {
-                if (cand_w[i] < min_w)
-                {
-                    min_w = cand_w[i];
-                    min_slot = i;
-                }
-            }
-        }
-    }
-
-    // Stage 2: 4-ray cell-to-lamp visibility weighting (penalizing lamps behind walls by 0.05x)
-    // so dark indoor rooms get visible local lamps at the top of their CDF instead of bright
-    // lamps occluded behind walls in adjacent rooms. Runs once per map load (0 ms/frame).
+    // Two-pass local-first visibility-aware top-16 lamp selection:
+    // Pass 1 evaluates local lamps within 20 world units FIRST (4 stratified visibility probes)
+    // so gigantic off-room emitters behind walls (e.g. b40_shaftenergy at 92% of map power) can
+    // never evict visible corridor lamps from the candidate pool. Pass 2 then considers top-24
+    // distant lamps (>= 20 units) with the same 4-probe visibility test (1e-4 penalty if occluded).
     vec3 probes[4];
-    probes[0] = mix(cmin, cmax, vec3(0.25, 0.25, 0.30));
-    probes[1] = mix(cmin, cmax, vec3(0.75, 0.25, 0.70));
-    probes[2] = mix(cmin, cmax, vec3(0.25, 0.75, 0.70));
-    probes[3] = mix(cmin, cmax, vec3(0.75, 0.75, 0.30));
+    probes[0] = mix(cmin, cmax, vec3(0.25, 0.25, 0.15));
+    probes[1] = mix(cmin, cmax, vec3(0.75, 0.25, 0.40));
+    probes[2] = mix(cmin, cmax, vec3(0.25, 0.75, 0.65));
+    probes[3] = mix(cmin, cmax, vec3(0.75, 0.75, 0.85));
 
     uint top_k[WF_LAMP_GRID_NEAR];
     float top_w[WF_LAMP_GRID_NEAR];
@@ -240,21 +214,82 @@ void main()
     uint top_min_slot = 0u;
     float top_min_w = 0.0;
 
+    uint far_k[WF_GRID_CANDS];
+    float far_w[WF_GRID_CANDS];
+    for (uint i = 0u; i < WF_GRID_CANDS; ++i)
+    {
+        far_k[i] = 0xFFFFu;
+        far_w[i] = 0.0;
+    }
+    uint far_min_slot = 0u;
+    float far_min_w = 0.0;
+
+    uint local_tested = 0u;
+    for (uint k = 0u; k < count; ++k)
+    {
+        float dist;
+        float raw = lamp_cell_bound(k, cmin, cmax, dist);
+        if (!(raw > 0.0))
+            continue;
+        if (dist < 20.0 && raw > top_min_w && local_tested < 48u)
+        {
+            local_tested++;
+            vec3 target = lamp_grid_target(k);
+            float vis = 0.0;
+            for (int p = 0; p < 4; ++p)
+            {
+                if (lamp_grid_ray_clear(probes[p], target))
+                    vis += 0.25;
+            }
+            float score = vis > 0.0 ? raw * vis : raw * 1.0e-4;
+            if (score > top_min_w)
+            {
+                top_k[top_min_slot] = k;
+                top_w[top_min_slot] = score;
+                top_min_w = top_w[0];
+                top_min_slot = 0u;
+                for (uint i = 1u; i < WF_LAMP_GRID_NEAR; ++i)
+                {
+                    if (top_w[i] < top_min_w)
+                    {
+                        top_min_w = top_w[i];
+                        top_min_slot = i;
+                    }
+                }
+            }
+        }
+        else if (raw > far_min_w)
+        {
+            far_k[far_min_slot] = k;
+            far_w[far_min_slot] = raw;
+            far_min_w = far_w[0];
+            far_min_slot = 0u;
+            for (uint i = 1u; i < WF_GRID_CANDS; ++i)
+            {
+                if (far_w[i] < far_min_w)
+                {
+                    far_min_w = far_w[i];
+                    far_min_slot = i;
+                }
+            }
+        }
+    }
+
     for (uint c = 0u; c < WF_GRID_CANDS; ++c)
     {
-        if (cand_k[c] == 0xFFFFu || !(cand_w[c] > 0.0))
+        if (far_k[c] == 0xFFFFu || !(far_w[c] > top_min_w))
             continue;
-        vec3 target = lamp_grid_target(cand_k[c]);
+        vec3 target = lamp_grid_target(far_k[c]);
         float vis = 0.0;
         for (int p = 0; p < 4; ++p)
         {
             if (lamp_grid_ray_clear(probes[p], target))
                 vis += 0.25;
         }
-        float score = cand_w[c] * (0.05 + 0.95 * vis);
+        float score = vis > 0.0 ? far_w[c] * vis : far_w[c] * 1.0e-4;
         if (score > top_min_w)
         {
-            top_k[top_min_slot] = cand_k[c];
+            top_k[top_min_slot] = far_k[c];
             top_w[top_min_slot] = score;
             top_min_w = top_w[0];
             top_min_slot = 0u;

@@ -22,17 +22,6 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-// Karis's split-sum environment BRDF approximation (matching lt2_pt_guides.comp).
-vec3 wf_rr_specular_albedo(vec3 f0, vec3 f90, float roughness, float nv)
-{
-    if (all(equal(max(f0, f90), vec3(0.0))))
-        return vec3(0.0);
-    vec4 r = roughness * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
-    float a = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
-    vec2 ab = vec2(-1.04, 1.04) * a + r.zw;
-    return clamp(f0 * ab.x + f90 * ab.y, 0.0, 1.0);
-}
-
 void main()
 {
     ivec2 pixel = ivec2(int(gl_GlobalInvocationID.x) + pass.rectangle.x,
@@ -60,7 +49,6 @@ void main()
         }
 
         ivec2 offset = ivec2(pass.size.x, 0);
-        bool rr_guides = (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
         PtVertex v;
         uvec4 words, guide;
         if (!wf_primary_vertex_ex(pixel, false, v, words, guide))
@@ -68,12 +56,6 @@ void main()
             imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
             imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset,
                 vec4(0.0, 0.0, 0.0, (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 0.0 : 1.0));
-            if (rr_guides)
-            {
-                imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(0.0));
-                imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, vec4(vec3(0.5), 0.0));
-                imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], pixel, vec4(0.0, 0.0, 0.0, 1.0));
-            }
         }
         else
         {
@@ -127,6 +109,7 @@ void main()
                 ivec2 nbr_pixel = ivec2(0);
                 uvec4 nbr_surf = uvec4(0u);
                 uint nbr_M = 0u;
+                uint nbr_guide_x = 0u;
 
                 if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
                 {
@@ -138,7 +121,10 @@ void main()
                         uvec4 sn = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
                         if (wf_di_surf_match(surf0, sn, depth0))
                         {
-                            uvec4 rn = lt2_fetch_uint(WF_IMG_DI_RES_CURR, q);
+                            uint gx = lt2_fetch_uint(LT2_IMAGE_GUIDES, q).x;
+                            vec3 ng = lt2_unfold(unpackSnorm2x16(gx));
+                            bool bump_ok = v.roughness >= 0.35 || dot(ng, ng) < 0.5 || dot(v.n, ng) > 0.75;
+                            uvec4 rn = bump_ok ? lt2_fetch_uint(WF_IMG_DI_RES_CURR, q) : uvec4(0u);
                             uint Mn = min(rn.w & 0xFFFFu, 16u);
                             if (Mn > 0u)
                             {
@@ -149,6 +135,7 @@ void main()
                                 nbr_pixel = q;
                                 nbr_surf = sn;
                                 nbr_M = Mn;
+                                nbr_guide_x = gx;
 
                                 if (rn.x != 0u && rn.x <= count && Wn > 0.0)
                                 {
@@ -208,7 +195,7 @@ void main()
                                 vec3 face_n = lt2_unfold(unpackSnorm2x16(nbr_surf.x));
                                 if (dot(face_n, view_n) < 0.0)
                                     face_n = -face_n;
-                                vec3 n_n = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_GUIDES, nbr_pixel).x));
+                                vec3 n_n = lt2_unfold(unpackSnorm2x16(nbr_guide_x));
                                 if (dot(n_n, n_n) < 0.5 || dot(n_n, view_n) <= 0.0 || dot(n_n, face_n) <= 0.0)
                                     n_n = face_n;
                                 vec3 yn;
@@ -223,7 +210,7 @@ void main()
                         {
                             if ((own.seed.w & (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY)) != 0u)
                             {
-                                float max_contrib = max(8.0 * chosen_bound, 32.0);
+                                float max_contrib = clamp(4.0 * chosen_bound, 0.5, 16.0);
                                 if (W_final * chosen_target > max_contrib)
                                     W_final = max_contrib / chosen_target;
                             }
@@ -239,7 +226,7 @@ void main()
                                     ls = lamp_e * pt_specular(v, l);
                                 if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
                                 {
-                                    float spec_cap = max(6.0 * chosen_bound, 12.0);
+                                    float spec_cap = clamp(3.0 * chosen_bound, 0.25, 6.0);
                                     float ls_lum = wf_luminance(ls);
                                     if (ls_lum > spec_cap)
                                         ls *= spec_cap / ls_lum;
@@ -265,26 +252,6 @@ void main()
 
             imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(max(diffuse, vec3(0.0)), d_alpha));
             imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset, vec4(max(specular, vec3(0.0)), s_alpha));
-
-            // Write DLSS RR material guides directly from registers (saves 3 full-res G-buffer reads in combine).
-            if (rr_guides)
-            {
-                vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
-                if (albedo.a >= 0.5)
-                {
-                    float nr_w = clamp(s_alpha, 0.0, 1.0);
-                    vec3 gs = wf_rr_specular_albedo(v.f0, v.f90, nr_w, max(dot(v.n, v.v), 0.0));
-                    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(v.n, nr_w));
-                    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, vec4(max(albedo.rgb, vec3(0.0)), 1.0));
-                    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], pixel, vec4(gs, 1.0));
-                }
-                else
-                {
-                    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(0.0));
-                    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, vec4(vec3(0.5), 0.0));
-                    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], pixel, vec4(0.0, 0.0, 0.0, 1.0));
-                }
-            }
 
             // Fused bounce ray generation using the PtVertex v and origin already in registers.
             samples = clamp(own.seed.z, 1u, 3u);

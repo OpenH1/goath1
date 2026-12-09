@@ -330,14 +330,22 @@ vec3 volume_beams(ivec2 pixel, float seen)
 
 void main()
 {
-    ivec2 texel;
-    if (!lt2_pixel(texel))
+    int vol_scale = max(own.sun.w, 1);
+    ivec4 vol_rect = ivec4(
+        pass.rectangle.xy / vol_scale,
+        (pass.rectangle.zw + vol_scale - 1) / vol_scale);
+    ivec2 texel = ivec2(gl_GlobalInvocationID.xy) + vol_rect.xy;
+    if (any(greaterThanEqual(texel, vol_rect.zw)))
         return;
     // (the output pixel under the texel's middle, lt/lt2_scale_down.comp's, and its own distance along its own ray: not
     // the lighting inputs', which scale_down measures again along the texel's ray to that pixel's plane, a point far
     // off the surface where the ray grazes it at a silhouette, and its air a long reach of fog the pixel's stops short
     // of: bright ticks along b40's rock edges)
-    vec2 screen = (vec2(texel) + 0.5 - vec2(pass.corners.xy)) * 2.0 / vec2(pass.corners.zw - pass.corners.xy) - 1.0;
+    ivec4 vol_corners = ivec4(
+        pass.corners.xy / vol_scale,
+        (pass.corners.zw + vol_scale - 1) / vol_scale);
+    vec2 screen = (vec2(texel) + 0.5 - vec2(vol_corners.xy)) * 2.0 /
+        max(vec2(vol_corners.zw - vol_corners.xy), vec2(1.0)) - 1.0;
     ivec2 pixel = clamp(ivec2(floor(vec2(own.corners.xy) + (screen + 1.0) * 0.5 * vec2(own.corners.zw -
         own.corners.xy))), own.corners.xy, own.corners.zw - 1);
     uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);

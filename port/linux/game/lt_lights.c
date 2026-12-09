@@ -2567,6 +2567,7 @@ static void lt_glows_contrails(void)
 							int channel, piece = (int)((along + 0.5f * span) / length * (real)pieces);
 							struct lt_glow *glow;
 							real area = span * (before_width + width);
+							real tube = 0.5f * (before_width + width);
 							real_point3d middle;
 							double w;
 
@@ -2589,7 +2590,11 @@ static void lt_glows_contrails(void)
 								glow->middle[2] += w * middle.z;
 								glow->weight += w;
 								glow->now_any = TRUE;
-								glow->now_radius = 0.5f * length / (real)pieces;
+								/* (a projectile's plasma trail is a thin glowing core, not a 4-unit
+								sphere: keep its emitter radius to the ribbon's cross-section so
+								nearby Grunts and Elites still cast crisp shadows from passing bolts) */
+								glow->now_radius = projectile ? MIN(MAX(tube, 0.05f), 0.20f) :
+									0.5f * length / (real)pieces;
 								glow->object = object;
 								glow->owner = owner;
 								glow->projectile |= projectile;

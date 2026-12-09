@@ -116,7 +116,9 @@ the grid's cells do not agree, and the projectors' beams in the air (every
 spot light with a gel), whether or not the window has fog; 1 dispatched */
 static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own *own)
 {
-	uint32_t groups[3];
+	uint32_t groups[3], vol_w, vol_h;
+	int32_t rx0, ry0, rx1, ry1;
+	int vol_scale;
 	int written[1] = { VOLUME_SUN };
 
 	own->sun[1] = frame->beam_first;
@@ -124,15 +126,26 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 	if ((own->sun[0] == 0 || frame->common->lane[LT2_LANE_LIGHTS][0] == 0) && !frame->beam_end)
 		return 0;
 
+	/* Pure PT runs at scale 1 (full 4K); trace sun-in-fog / volumetric beams at half-res
+	when > 1080p (matching the original hybrid scale-2 budget) and bilateral-upsample in read. */
+	vol_scale = (frame->scale == 1 && (uint64_t)frame->width * frame->height > 1920u * 1080u) ? 2 : 1;
+	vol_w = (frame->width + (uint32_t)vol_scale - 1u) / (uint32_t)vol_scale;
+	vol_h = (frame->height + (uint32_t)vol_scale - 1u) / (uint32_t)vol_scale;
+	rx0 = frame->rectangle[0] / vol_scale;
+	ry0 = frame->rectangle[1] / vol_scale;
+	rx1 = (frame->rectangle[2] + vol_scale - 1) / vol_scale;
+	ry1 = (frame->rectangle[3] + vol_scale - 1) / vol_scale;
+	own->sun[3] = vol_scale;
+
 	volume.edges = xgpu_vulkan_lt2_image(volume.edges, XGPU_VULKAN_FORMAT_RGBA32_UINT, XGPU_LT_GRID_WIDTH,
 		XGPU_LT_GRID_HEIGHT);
-	volume.sun = xgpu_vulkan_lt2_image(volume.sun, XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
+	volume.sun = xgpu_vulkan_lt2_image(volume.sun, XGPU_VULKAN_FORMAT_RGBA16F, vol_w, vol_h);
 	if (!volume.edges || !volume.sun)
 		return 0;
 	xgpu_vulkan_lt2_set_image(frame, VOLUME_EDGES, volume.edges);
 	xgpu_vulkan_lt2_set_image(frame, VOLUME_SUN, volume.sun);
-	groups[0] = (uint32_t)(frame->rectangle[2] - frame->rectangle[0] + 7) / 8;
-	groups[1] = (uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8;
+	groups[0] = (uint32_t)(rx1 - rx0 + 7) / 8;
+	groups[1] = (uint32_t)(ry1 - ry0 + 7) / 8;
 	groups[2] = 1;
 	return xgpu_vulkan_lt2_dispatch(frame, "lt2_volume_sun.comp", groups, own, sizeof(*own), written, 1);
 }
