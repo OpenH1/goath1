@@ -22,6 +22,7 @@ void main()
     uint first_ray = word & 0x00FFFFFFu;
     uint ray_count = (word >> 24u) & 0x3u;
     uint samples = (word >> 26u) & 0x3u;
+    bool first_person = (word & (1u << 28u)) != 0u;
     bool rr_guides = (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
 
     // Sky / empty pixels: di_shade already wrote zeros to LT2_IMAGE_FINAL and RR material guides.
@@ -72,7 +73,7 @@ void main()
         float bd_lum = wf_luminance(bd);
         if (bd_lum > 4.0)
             bd *= 4.0 / bd_lum;
-        float bs_cap = primary_s.a < 0.08 ? 16.0 : 6.0;
+        float bs_cap = first_person ? 2.2 : (primary_s.a < 0.08 ? 16.0 : 6.0);
         float bs_lum = wf_luminance(bs);
         if (bs_lum > bs_cap)
             bs *= bs_cap / bs_lum;

@@ -136,6 +136,20 @@ void main()
     v.triangle = structure ? (c.primitive + (c.geometry == 1 ? table.words[(mesh << 2) + 3u] : 0u)) :
         LT2_BAKE_NO_TRIANGLE;
     lt2_pt_reflectance(lt2_material_reflectance(material), m.specular, m.grazing, m.environment_mask, v.f0, v.f90);
+    if (material < LT2_MATERIALS_MOST)
+    {
+        uint ev_at = HIT_EVALS + material * 32u;
+        uint cube = table.words[ev_at + 8u];
+        if ((table.words[ev_at + 1u] & 15u) == EVAL_CLASS_MODEL && cube > 0u && cube < HIT_TEXTURES)
+        {
+            vec4 ct = unpackUnorm4x8(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[HIT_TEXTURES + cube]);
+            if (ct.a > 0.0)
+            {
+                v.f0 *= mix(vec3(1.0), ct.rgb, ct.a * 0.90);
+                v.f90 *= mix(vec3(1.0), ct.rgb, ct.a * 0.78);
+            }
+        }
+    }
     v.roughness = pt_roughness(material, m.roughness, false);
     v.foliage = wf_is_foliage_material(material);
 

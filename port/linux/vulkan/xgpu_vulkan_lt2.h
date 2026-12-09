@@ -71,6 +71,7 @@ int xgpu_vulkan_lt2_on(void);
 /* Experimental path tracing, selected by HALO_PT when ray-traced lighting is enabled. */
 int xgpu_vulkan_pt_on(void);
 int xgpu_vulkan_pt_sources_only(void);
+int xgpu_vulkan_pt_wavefront(void);
 /* HALO_LT2_VIEW (read once): the final light shows one lane's output alone,
 for the checkpoints: LT2_VIEW_* (0 none). Each lane's output must be
 readable in its view */

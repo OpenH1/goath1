@@ -163,6 +163,7 @@ meanwhile; a full bake when there are too many.
 
 /* (xgpu_vulkan_rt.c's rt_store_* section: lane C's) */
 uint32_t xgpu_vulkan_rt_store_lattice(uint32_t most, uint64_t *made);
+uint32_t xgpu_vulkan_rt_store_metadata_only(uint64_t *made);
 int xgpu_vulkan_rt_store_dump(const char *path, const uint32_t *lamps, uint32_t lamp_count_words);
 int xgpu_vulkan_rt_store_info(uint32_t *mesh, uint32_t *triangles, uint64_t hash[2]);
 int xgpu_vulkan_rt_store_emitters(float (*out)[16], int most);
@@ -3476,7 +3477,11 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SKY, sky);
 	/* (no lattice this frame (no structure in its scene: a load's frames):
 	the bake kept as it is, unread, till it is back) */
-	texels = xgpu_vulkan_rt_store_lattice(bake.texels_most, &made);
+	/* Pure wavefront PT never reads the 2M-texel bake lattice or lt2_bake_near:
+	 * bind only the BSP mesh metadata in O(1) to eliminate the ~500 ms BSP-switch stall. */
+	texels = (bake.sources_only && xgpu_vulkan_pt_wavefront()) ?
+		xgpu_vulkan_rt_store_metadata_only(&made) :
+		xgpu_vulkan_rt_store_lattice(bake.texels_most, &made);
 	bake.have_lattice = texels != 0;
 	if (!texels)
 		return;

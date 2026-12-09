@@ -30,6 +30,7 @@ void main()
 
     uint ray_count = 0u;
     uint samples = 0u;
+    bool is_fp_pixel = false;
     vec3 origin = vec3(0.0);
     uvec4 r0 = uvec4(0u), r1 = uvec4(0u), r2 = uvec4(0u);
     uint r0_w1 = 0u, r1_w1 = 0u, r2_w1 = 0u;
@@ -128,12 +129,17 @@ void main()
                     {
                         float angle = base_angle + float(si) * (2.0 * LT2_BAKE_PI / float(SPATIAL_TAPS)) +
                             (wf_random(h) - 0.5) * 0.7;
-                        float radius = 2.0 + 12.0 * sqrt(wf_random(h));
+                        float radius = 1.5 + 8.5 * sqrt(wf_random(h));
                         ivec2 q = pixel + ivec2(round(vec2(cos(angle), sin(angle)) * radius));
                         if (all(equal(q, pixel)) || !inside(q, pass.rectangle) || !inside(q, pass.corners))
                             continue;
                         uvec4 sn = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
                         if (!wf_di_surf_match(surf0, sn, depth0))
+                            continue;
+                        // Reject neighbors across parallel wall seams / doorway steps (prevents
+                        // light leaking & flickering where two surfaces meet at a corner).
+                        vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.z) * uintBitsToFloat(sn.y);
+                        if (abs(dot(pq - v.p, v.face)) > max(0.06, 0.012 * depth0))
                             continue;
                         uint gx = lt2_fetch_uint(LT2_IMAGE_GUIDES, q).x;
                         vec3 ng = lt2_unfold(unpackSnorm2x16(gx));
@@ -240,7 +246,9 @@ void main()
                                     ls = lamp_e * pt_specular(v, l);
                                 if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
                                 {
-                                    float spec_cap = clamp(8.0 * chosen_bound, 0.10, 6.0);
+                                    float spec_cap = lt2_first_person(v.owner)
+                                        ? clamp(3.5 * chosen_bound, 0.10, 2.2)
+                                        : clamp(8.0 * chosen_bound, 0.10, 6.0);
                                     float ls_lum = wf_luminance(ls);
                                     if (ls_lum > spec_cap)
                                         ls *= spec_cap / ls_lum;
@@ -271,6 +279,7 @@ void main()
             samples = clamp(own.seed.z, 1u, 3u);
             bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
             bool first_person = lt2_first_person(v.owner);
+            is_fp_pixel = first_person;
             if ((own.seed.w & WF_FLAG_AUTO_SPP) != 0u && glossy_surface)
             {
                 if (first_person)
@@ -383,7 +392,8 @@ void main()
     uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
         uint(pixel.x - pass.rectangle.x);
     lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx] =
-        (first_ray & 0x00FFFFFFu) | ((ray_count & 0x3u) << 24u) | ((samples & 0x3u) << 26u);
+        (first_ray & 0x00FFFFFFu) | ((ray_count & 0x3u) << 24u) | ((samples & 0x3u) << 26u) |
+        (is_fp_pixel ? (1u << 28u) : 0u);
 
     if (ray_count > 0u)
     {

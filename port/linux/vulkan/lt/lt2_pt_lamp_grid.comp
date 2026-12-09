@@ -198,11 +198,17 @@ void main()
     // so gigantic off-room emitters behind walls (e.g. b40_shaftenergy at 92% of map power) can
     // never evict visible corridor lamps from the candidate pool. Pass 2 then considers top-24
     // distant lamps (>= 20 units) with the same 4-probe visibility test (1e-4 penalty if occluded).
-    vec3 probes[4];
-    probes[0] = mix(cmin, cmax, vec3(0.25, 0.25, 0.15));
-    probes[1] = mix(cmin, cmax, vec3(0.75, 0.25, 0.40));
-    probes[2] = mix(cmin, cmax, vec3(0.25, 0.75, 0.65));
-    probes[3] = mix(cmin, cmax, vec3(0.75, 0.75, 0.85));
+    // 8 stratified corner-inset visibility probes so cells straddling walls or doorways
+    // still accurately score visible corridor lamps and suppress occluded off-room emitters.
+    vec3 probes[8];
+    probes[0] = mix(cmin, cmax, vec3(0.20, 0.20, 0.20));
+    probes[1] = mix(cmin, cmax, vec3(0.80, 0.20, 0.20));
+    probes[2] = mix(cmin, cmax, vec3(0.20, 0.80, 0.20));
+    probes[3] = mix(cmin, cmax, vec3(0.80, 0.80, 0.20));
+    probes[4] = mix(cmin, cmax, vec3(0.20, 0.20, 0.80));
+    probes[5] = mix(cmin, cmax, vec3(0.80, 0.20, 0.80));
+    probes[6] = mix(cmin, cmax, vec3(0.20, 0.80, 0.80));
+    probes[7] = mix(cmin, cmax, vec3(0.80, 0.80, 0.80));
 
     uint top_k[WF_LAMP_GRID_NEAR];
     float top_w[WF_LAMP_GRID_NEAR];
@@ -231,15 +237,15 @@ void main()
         float raw = lamp_cell_bound(k, cmin, cmax, dist);
         if (!(raw > 0.0))
             continue;
-        if (dist < 20.0 && raw > top_min_w && local_tested < 96u)
+        if (dist < 20.0 && raw > top_min_w && local_tested < 192u)
         {
             local_tested++;
             vec3 target = lamp_grid_target(k);
             float vis = 0.0;
-            for (int p = 0; p < 4; ++p)
+            for (int p = 0; p < 8; ++p)
             {
                 if (lamp_grid_ray_clear(probes[p], target))
-                    vis += 0.25;
+                    vis += 0.125;
             }
             float score = vis > 0.0 ? raw * vis : raw * 1.0e-4;
             if (score > top_min_w)
@@ -281,10 +287,10 @@ void main()
             continue;
         vec3 target = lamp_grid_target(far_k[c]);
         float vis = 0.0;
-        for (int p = 0; p < 4; ++p)
+        for (int p = 0; p < 8; ++p)
         {
             if (lamp_grid_ray_clear(probes[p], target))
-                vis += 0.25;
+                vis += 0.125;
         }
         float score = vis > 0.0 ? far_w[c] * vis : far_w[c] * 1.0e-4;
         if (score > top_min_w)

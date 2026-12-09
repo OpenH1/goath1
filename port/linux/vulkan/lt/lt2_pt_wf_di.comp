@@ -143,7 +143,7 @@ void main()
     if (!near && v.owner == 0u && !use_grid)
         near = wf_near_list(v.triangle, count, near_at);
 
-    int cand_count = (has_prev && prev_M >= 4u) ? (near ? 4 : 6) : (near ? 8 : (use_grid ? 8 : 10));
+    int cand_count = (has_prev && prev_M >= 4u) ? (near ? 6 : 8) : (near ? 10 : 10);
     float near_mix = 0.75;
     float w_sum = 0.0, chosen_target = 0.0, chosen_bound = 0.0;
     uint chosen_k = LT2_BAKE_NO_LAMP;

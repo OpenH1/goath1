@@ -2419,11 +2419,12 @@ static int64_t rt_store_edges(const uint32_t *corners, const uint32_t *positions
 	return stitched;
 }
 
+static uint64_t rt_store_making;
+
 /* the lattice made for at most most texels (xgpu_vulkan_rt_store_lattice:
 lt2's bake, whose texels are its own buffer's) */
 static uint32_t rt_store_make(uint32_t most, uint64_t *made)
 {
-	static uint64_t making;
 	uint32_t id, count, t, *words, *edges, header[4];
 	float *longest, *texel;
 	double low = 1.0e-4, high = 1.0e5;
@@ -2431,7 +2432,7 @@ static uint32_t rt_store_make(uint32_t most, uint64_t *made)
 	int64_t stitched = -1;
 	int step, by_lightmap = 0;
 
-	*made = making;
+	*made = rt_store_making;
 	if (!rt.ready)
 		return 0;
 	/* (none wanted: one made let go of, its header none) */
@@ -2525,7 +2526,7 @@ static uint32_t rt_store_make(uint32_t most, uint64_t *made)
 	rt.store_most = most;
 	rt.store_by_lightmap = by_lightmap;
 	rt.hit_version++;
-	*made = ++making;
+	*made = ++rt_store_making;
 	host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: lattice of mesh %u, %u triangles, %u texels, %.4f %s, %lld edges "
 		"stitched", id, count, rt.store_texels, high, by_lightmap ? "of each triangle's lightmap texel's side" :
 		"world units a texel (the lightmap's sizes not known)", (long long)stitched);
@@ -2540,6 +2541,7 @@ subdivisions in the hit table, its header at RT_STORE_HEADER), its texels
 lt2's own buffer (lt/lt2_bake.glsl). Declared in xgpu_vulkan_lt2_bake.c,
 whose alone they are */
 uint32_t xgpu_vulkan_rt_store_lattice(uint32_t most, uint64_t *made);
+uint32_t xgpu_vulkan_rt_store_metadata_only(uint64_t *made);
 int xgpu_vulkan_rt_store_info(uint32_t *mesh, uint32_t *triangles, uint64_t hash[2]);
 int xgpu_vulkan_rt_store_emitters(float (*out)[16], int most);
 uint32_t xgpu_vulkan_rt_store_texels_in(const float (*boxes)[2][3], int count, uint32_t *list, uint32_t most);
@@ -2548,6 +2550,41 @@ void xgpu_vulkan_rt_store_lightmaps(uint32_t *pages, uint32_t *loaded);
 uint32_t xgpu_vulkan_rt_store_lattice(uint32_t most, uint64_t *made)
 {
 	return rt_store_make(most, made);
+}
+
+/* Lightweight metadata-only structure bind for pure wavefront PT (which never reads
+ * the 2M-texel bake lattice or per-triangle edge stitch table): publishes the active
+ * BSP mesh id in RT_STORE_HEADER and bumps *made in O(1) without a ~500 ms BSP-switch stall. */
+uint32_t xgpu_vulkan_rt_store_metadata_only(uint64_t *made)
+{
+	uint32_t id, count, header[4];
+
+	*made = rt_store_making;
+	if (!rt.ready)
+		return 0;
+	id = rt_store_structure();
+	if (!id)
+		return 0;
+	if (id == rt.store_mesh && rt.store_texels)
+	{
+		rt_store_header_write(1u, &id, 1u);
+		return rt.store_texels;
+	}
+	if (rt.store_mesh)
+		rt_store_forget();
+	count = rt.meshes[id]->count;
+	header[0] = 0u;
+	header[1] = id;
+	header[2] = count;
+	header[3] = 1u;
+	rt_store_header_write(0u, header, 4u);
+	rt.store_mesh = id;
+	rt.store_texels = 1u;
+	rt.store_most = 1u;
+	rt.store_by_lightmap = 1;
+	rt.hit_version++;
+	*made = ++rt_store_making;
+	return rt.store_texels;
 }
 
 /* the bake audit's (xgpu_vulkan_lt2_bake.c's lt2_bake_audit_dump,

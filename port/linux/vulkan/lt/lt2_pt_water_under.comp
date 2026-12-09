@@ -90,8 +90,8 @@ float water_caustic_layer(vec2 p, float t)
     return exp(-6.2 * max(d2 - d1, 0.0));
 }
 
-// Dual-layer animated optical caustic web with subtle RGB refractive chromatic dispersion.
-vec3 water_caustics_rgb(vec2 p_wu, vec2 disp_dir, float depth_wu, float t)
+// Dual-layer animated optical caustic web (2x9 taps total) with subtle refractive chromatic dispersion.
+vec3 water_caustics_rgb(vec2 p_wu, float depth_wu, float t)
 {
     // Layer A: primary wave scale (~1.05 m cells in Halo world units)
     vec2 uv_a = p_wu * 2.85 + vec2(0.17, 0.11) * t;
@@ -99,16 +99,14 @@ vec3 water_caustics_rgb(vec2 p_wu, vec2 disp_dir, float depth_wu, float t)
     const mat2 rot = mat2(0.7986355, -0.6018150, 0.6018150, 0.7986355);
     vec2 uv_b = (rot * p_wu) * 4.25 + vec2(-0.15, 0.22) * t;
 
-    float disp = clamp(depth_wu * 0.042, 0.010, 0.055);
-    vec2 d_uv = disp_dir * disp;
-
-    float ra_r = water_caustic_layer(uv_a - d_uv, t);
-    float ra_g = water_caustic_layer(uv_a, t);
-    float ra_b = water_caustic_layer(uv_a + d_uv, t);
+    float ra = water_caustic_layer(uv_a, t);
     float rb = water_caustic_layer(uv_b, -t * 0.88 + 3.1);
+    float base = 0.42 * ra + 0.26 * rb + 0.90 * (ra * rb);
 
-    vec3 ra = vec3(ra_r, ra_g, ra_b);
-    return 0.42 * ra + 0.26 * vec3(rb) + 0.90 * (ra * rb);
+    // Subtle RGB dispersion along filament boundaries without extra Voronoi evaluations.
+    float disp = clamp(depth_wu * 0.22, 0.04, 0.18) * (ra - rb);
+    vec3 chroma = clamp(vec3(1.0 + disp, 1.0, 1.0 - disp), vec3(0.82), vec3(1.18));
+    return base * chroma;
 }
 
 void main()
@@ -206,10 +204,33 @@ void main()
     const vec3 scatter_albedo = vec3(0.022, 0.095, 0.125);
     vec3 volume_scatter = (vec3(1.0) - transmittance) * scatter_albedo * min(water_illum, vec3(3.5));
 
+    // Interactive player wading ripples: concentric animated rings radiating outward when
+    // Master Chief stands or wades in shallow water, warping caustics & adding surface crests.
+    float player_dz = eye.z - p_water.z;
+    vec2 wake_warp = vec2(0.0);
+    vec3 wake_add = vec3(0.0);
+    if (player_dz > 0.04 && player_dz < 1.35)
+    {
+        vec2 from_player = p_water.xy - eye.xy;
+        float pr = length(from_player);
+        if (pr > 0.06 && pr < 2.8)
+        {
+            float dt = max(pass.time.y, 1.0 / 240.0);
+            float move_speed = pass.size.w == 0 ? length(eye.xy - pass.previous[0].xy) / dt : 0.0;
+            float activity = clamp(0.36 + 0.64 * smoothstep(0.08, 1.4, move_speed), 0.36, 1.20);
+            float env_r = smoothstep(0.06, 0.22, pr) * exp(-pr * 1.15) * smoothstep(1.35, 0.50, player_dz);
+            float w1 = sin(pr * 18.0 - pass.time.x * 10.5);
+            float w2 = sin(pr * 29.0 - pass.time.x * 15.0 + 1.3) * 0.45;
+            wake_warp = (from_player / pr) * ((w1 + w2) * env_r * activity * 0.12);
+            float crest = pow(max(0.5 * (w1 + 1.0), 0.0), 4.0) * env_r * activity;
+            wake_add = vec3(0.68, 0.92, 1.0) * (crest * 0.15) * min(water_illum + vec3(0.20), vec3(2.4));
+        }
+    }
+
     // 3. Animated sunlit underwater caustics with Snell projection, ripple perturbation, and
-    // real RT sun shadow visibility.
+    // real RT sun shadow visibility (skipped on deep/distant ocean where caustics have decayed).
     vec3 caustic_add = vec3(0.0);
-    if (best_sun >= 0 && sun_dir.z > 0.08 && best_lum > 0.02)
+    if (best_sun >= 0 && sun_dir.z > 0.08 && best_lum > 0.02 && vert_depth < 2.25 && t_water < 34.0)
     {
         vec3 n_geom = lt2_unfold(unpackSnorm2x16(in_words.x));
         vec3 n_seabed = lt2_unfold(unpackSnorm2x16(texelFetch(lt2_uint[LT2_IMAGE_FULL_GUIDES], pixel, 0).x));
@@ -218,17 +239,17 @@ void main()
 
         float ndotl = max(dot(n_seabed, sun_dir), 0.0);
         // Smooth focus ramp: waves need a sliver of depth to focus rays, then scatter softens at depth.
-        float depth_env = smoothstep(0.015, 0.18, vert_depth) * exp(-0.42 * vert_depth);
-        // Fade caustics gently at extreme camera distance to avoid sub-pixel aliasing.
-        float dist_fade = smoothstep(48.0, 14.0, t_water);
+        float depth_env = smoothstep(0.015, 0.18, vert_depth) * exp(-0.46 * vert_depth);
+        // Fade caustics gently at distance to avoid sub-pixel aliasing and distant RT rays.
+        float dist_fade = smoothstep(34.0, 12.0, t_water);
         float env = ndotl * depth_env * dist_fade;
 
-        if (env > 0.01)
+        if (env > 0.025)
         {
             // Snell refraction of incoming sunlight (air -> water, n1/n2 = 1 / 1.333 = 0.75).
             vec3 refr_sun = normalize(refract(-sun_dir, vec3(0.0, 0.0, 1.0), 0.75));
             float t_proj = vert_depth / max(-refr_sun.z, 0.18);
-            vec2 caustic_p = p_seabed.xy + refr_sun.xy * t_proj;
+            vec2 caustic_p = p_seabed.xy + refr_sun.xy * t_proj + wake_warp;
 
             // Perturb slightly with the real water ripple normal encoded in glass.layer.
             vec3 refl_dir = lt2_unfold(unpackSnorm2x16(water_words.w));
@@ -240,10 +261,9 @@ void main()
                     caustic_p += n_water.xy * clamp(vert_depth * 0.22, 0.0, 0.28);
             }
 
-            vec2 disp_dir = length(refr_sun.xy) > 0.05 ? normalize(refr_sun.xy) : vec2(0.8, 0.6);
-            vec3 c_rgb = water_caustics_rgb(caustic_p, disp_dir, vert_depth, pass.time.x);
+            vec3 c_rgb = water_caustics_rgb(caustic_p, vert_depth, pass.time.x);
 
-            if (max(c_rgb.r, max(c_rgb.g, c_rgb.b)) > 0.04)
+            if (max(c_rgb.r, max(c_rgb.g, c_rgb.b)) > 0.05)
             {
                 // Real RT sun shadow visibility at the seabed point (cliffs, Warthogs, Chief, trees
                 // cast crisp shadows across the underwater caustics).
@@ -269,7 +289,7 @@ void main()
         }
     }
 
-    vec3 seen = max(behind * transmittance + volume_scatter + caustic_add, vec3(0.0));
+    vec3 seen = max(behind * transmittance + volume_scatter + caustic_add + wake_add, vec3(0.0));
     if (pt_mode != 0)
         seen = pt_shoulder(seen, pt_mode == 2);
     imageStore(lt2_float_out[LT2_WATER_UNDER_SCREEN], pixel,

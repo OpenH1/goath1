@@ -341,6 +341,11 @@ int xgpu_vulkan_pt_sources_only(void)
 	return xgpu_vulkan_pt_on() && !pt.replay_views;
 }
 
+int xgpu_vulkan_pt_wavefront(void)
+{
+	return xgpu_vulkan_pt_on() && pt.wavefront;
+}
+
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_lamp_grid(void)
 {
 	return pt.lamp_grid_valid ? pt.lamp_grid : NULL;
@@ -1627,11 +1632,11 @@ static int pt_model_cubes(struct xgpu_vulkan_lt2_frame *frame)
 
 	if (!pt.cube_roughness)
 	{
-		pt.cube_roughness = xgpu_vulkan_lt2_buffer(XGPU_WORLD_RT_TEXTURES * sizeof(float));
+		pt.cube_roughness = xgpu_vulkan_lt2_buffer(2u * XGPU_WORLD_RT_TEXTURES * sizeof(uint32_t));
 		if (!pt.cube_roughness)
 			return 0;
 		xgpu_vulkan_lt2_set_buffer(frame, buffer, pt.cube_roughness);
-		xgpu_vulkan_lt2_fill(frame, buffer, 0, XGPU_WORLD_RT_TEXTURES * sizeof(float), 0);
+		xgpu_vulkan_lt2_fill(frame, buffer, 0, 2u * XGPU_WORLD_RT_TEXTURES * sizeof(uint32_t), 0);
 	}
 	xgpu_vulkan_lt2_set_buffer(frame, buffer, pt.cube_roughness);
 	for (slot = 1; slot < XGPU_WORLD_RT_TEXTURES; slot++)
@@ -1642,7 +1647,10 @@ static int pt_model_cubes(struct xgpu_vulkan_lt2_frame *frame)
 		if (version == pt.cube_version[slot])
 			continue;
 		if (!version)
-			xgpu_vulkan_lt2_fill(frame, buffer, slot * sizeof(float), sizeof(float), 0);
+		{
+			xgpu_vulkan_lt2_fill(frame, buffer, slot * sizeof(uint32_t), sizeof(uint32_t), 0);
+			xgpu_vulkan_lt2_fill(frame, buffer, (XGPU_WORLD_RT_TEXTURES + slot) * sizeof(uint32_t), sizeof(uint32_t), 0);
+		}
 		else if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_reflect_cube_mean.comp", groups, cube, sizeof(cube), &written, 1))
 			return 0;
 		pt.cube_version[slot] = version;

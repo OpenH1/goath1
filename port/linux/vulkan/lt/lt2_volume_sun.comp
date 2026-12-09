@@ -158,7 +158,10 @@ vec3 volume_sun(ivec2 pixel, float seen)
     float share = fog_eye_share(fog, eye, own.mode.y);
     vec3 atmospheric = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w);
     // (where in its last halving an edge is put: interleaved gradient noise, Jimenez 2014, the same every frame)
-    float offset = fract(52.9829189 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))));
+    // Golden-ratio temporal jitter over interleaved gradient noise so DLSS RR integrates
+    // volumetric headlight/spotlight cones smoothly instead of sharpening a static dot grid.
+    float frame_phase = pass.history.z > 0.0 ? fract(pass.history.y * 0.61803399) : 0.0;
+    float offset = fract(52.9829189 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))) + frame_phase);
     vec3 difference_before = vec3(0.0), sum = vec3(0.0), at_base = vec3(0.0), at_last = vec3(0.0);
     // (the fog's shares of its coverage before the steps' ends, slice middle to slice middle: the step into slice s
     // takes its light by after less before, the step out of it by next less after)
@@ -232,7 +235,7 @@ vec3 volume_sun(ivec2 pixel, float seen)
 // sigma: 2.5e-3 a world unit)
 #define LT2_BEAM_AIR 0.0025
 #endif
-#define BEAM_STEPS 6
+#define BEAM_STEPS 12
 // (a light listed with no range reaches as far as the lights' lists take it: xgpu_vulkan_lt2_lights_grid.h's
 // LT2_RANGE_MOST)
 #define BEAM_RANGE_MOST 48.0
@@ -422,7 +425,10 @@ vec3 volume_beams(ivec2 pixel, float seen)
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
     vec3 eye = pass.camera[0].xyz;
     vec3 unit = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
-    float offset = fract(52.9829189 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))));
+    // Golden-ratio temporal jitter over interleaved gradient noise so DLSS RR integrates
+    // volumetric headlight/spotlight cones smoothly instead of sharpening a static dot grid.
+    float frame_phase = pass.history.z > 0.0 ? fract(pass.history.y * 0.61803399) : 0.0;
+    float offset = fract(52.9829189 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))) + frame_phase);
     Fog fog = lt2_volume_fog();
     bool fogged = fog_present(fog);
     vec3 sum = vec3(0.0);
@@ -489,6 +495,9 @@ vec3 volume_beams(ivec2 pixel, float seen)
             }
             if (!(lt2_luminance(e) > 1.0e-5))
                 continue;
+            // Soft near-lens ramp prevents discrete marching bands right at vehicle headlights.
+            if (has_gel)
+                e *= smoothstep(0.06, 0.42, d);
 
             float sigma = LT2_BEAM_AIR * dens_scale, transmittance = 1.0;
             if (fogged)

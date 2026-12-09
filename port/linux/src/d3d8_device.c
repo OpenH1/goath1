@@ -2626,8 +2626,14 @@ struct xgpu_render_target *xgpu_render_target_find(unsigned long data)
 			continue;
 		/* (in a VR pass, the screen's targets of its own pass: the eyes' have
 		a layer for each eye, the HUD's and the scope's one, each at its
-		pass's scale) */
-		if (entry->target.data == data && !entry->target.depth && (!best || entry->last_rendered > best->last_rendered)
+		pass's scale; with display.render_scale < 1.0, both the render-scale
+		and display-scale back buffers share data and last_rendered in the
+		same frame, so break same-frame ties by target.written so post-upscale
+		screen effects sample the denoised/upscaled display-scale target) */
+		if (entry->target.data == data && !entry->target.depth &&
+			(!best || entry->last_rendered > best->last_rendered ||
+				(entry->last_rendered == best->last_rendered &&
+					(long)(entry->target.written - best->target.written) > 0))
 #ifdef HALO_VR
 			&& (vr_gl.pass == HALO_VR_PASS_NONE || entry->kind != _render_target_screen ||
 				((entry->target.layers > 1) == (vr_gl.pass == HALO_VR_PASS_EYES) &&
@@ -10152,6 +10158,8 @@ void halo_screen_tone_map(short x0, short y0, short x1, short y1)
 	corners[2] = scaled_pixel(x1, target->target.scale[0]);
 	corners[3] = scaled_pixel(y1, target->target.scale[1]);
 	xgpu_backend_tone_map(target->target.number, corners);
+	target->target.written = ++render_target_write_serial;
+	target->last_rendered = device.frame + 1;
 }
 
 /* ---------- extra views (above, "extra views") */

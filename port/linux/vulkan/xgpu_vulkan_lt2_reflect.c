@@ -646,6 +646,11 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water(struct xgpu_vulkan_image
 		uint32_t window = xgpu_vulkan_image_description(layer)->width;
 
 		block = (window + reflect.kept.width / 2u) / reflect.kept.width;
+		/* Pure PT lights at scale 1 (full render res), where tracing 1x1 water
+		 * reflections across a half-screen ocean adds ~2M extra full-material rays.
+		 * Rippled water reflections at 2x2 look identical and save ~5-7 ms at 4K. */
+		if (reflect.kept_pt_mode && window >= 1920u && block < 2u)
+			block = 2u;
 	}
 	if (given)
 		block = (uint32_t)given;

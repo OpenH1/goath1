@@ -330,6 +330,63 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
     }
     lt2_pt_guide_reflectance(material, guide, lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb, v.f0, v.f90);
     v.roughness = pt_roughness(material, float((guide.z >> 16) & 255u) / 255.0, (guide.z & 0xc000u) == 0xc000u);
+    // Preserve authentic Covenant metallic hues (Ghost, Banshee, Wraith, Covenant hulls) whose
+    // Halo CE color came from a strongly chromatic reflection cubemap rather than base_map.
+    if (material < LT2_MATERIALS_MOST)
+    {
+        uint ev_at = HIT_EVALS + material * 32u;
+        uint cube = table.words[ev_at + 8u];
+        if ((table.words[ev_at + 1u] & 15u) == EVAL_CLASS_MODEL && cube > 0u && cube < HIT_TEXTURES)
+        {
+            vec4 ct = unpackUnorm4x8(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[HIT_TEXTURES + cube]);
+            if (ct.a > 0.0)
+            {
+                v.f0 *= mix(vec3(1.0), ct.rgb, ct.a * 0.90);
+                v.f90 *= mix(vec3(1.0), ct.rgb, ct.a * 0.78);
+            }
+        }
+    }
+    // Specular normal-derivative anti-aliasing (Toksvig / Kaplanyan-Hill): widens GGX roughness
+    // strictly on sharp 1-pixel bump-mapped bevels and curved metallic ridges (Forerunner wall
+    // trims, Needler shell) to stop microfacet strobing while leaving flat mirrors untouched.
+    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness < 0.65)
+    {
+        float n_var = 0.0;
+        ivec2 p_rx = pixel + ivec2(1, 0);
+        if (p_rx.x < pass.corners.z)
+        {
+            uvec4 wx = lt2_fetch_uint(LT2_IMAGE_INPUTS, p_rx);
+            if ((wx.y & LT2_INPUT_PRESENT) != 0u && wx.w == words.w)
+            {
+                vec3 nx = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_GUIDES, p_rx).x));
+                if (dot(nx, nx) > 0.5 && dot(nx, v.face) > 0.0)
+                {
+                    vec3 d = nx - v.n;
+                    n_var = max(n_var, dot(d, d));
+                }
+            }
+        }
+        ivec2 p_ry = pixel + ivec2(0, 1);
+        if (p_ry.y < pass.corners.w)
+        {
+            uvec4 wy = lt2_fetch_uint(LT2_IMAGE_INPUTS, p_ry);
+            if ((wy.y & LT2_INPUT_PRESENT) != 0u && wy.w == words.w)
+            {
+                vec3 ny = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_GUIDES, p_ry).x));
+                if (dot(ny, ny) > 0.5 && dot(ny, v.face) > 0.0)
+                {
+                    vec3 d = ny - v.n;
+                    n_var = max(n_var, dot(d, d));
+                }
+            }
+        }
+        if (n_var > 0.002)
+        {
+            float alpha2 = v.roughness * v.roughness;
+            float add_a2 = clamp(n_var * 0.45, 0.0, 0.28);
+            v.roughness = sqrt(clamp(alpha2 + add_a2, 0.0, 1.0));
+        }
+    }
     v.diffuse = vec3(1.0);
     v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
     v.foliage = wf_is_foliage_material(material);

@@ -9212,19 +9212,24 @@ static uint32_t stream_prepared(void *context)
 	}
 	/* Clearing the preparation service drains queued native descriptions.
 	The reply follows compilation of every requested layout and target. */
-	host_logf(HOST_LOG_INFO, "vulkan: map preparation made %llu pipelines (%llu total)",
-		(unsigned long long)(xgpu_vulkan_pipeline_count() - stream.prepare_pipelines),
-		(unsigned long long)xgpu_vulkan_pipeline_count());
-	stream.preparing = 0;
-	stream.prepared = 1;
-	xgpu_vulkan_pipelines_in_play(1);
-	xgpu_vulkan_pipeline_watch(stream_pipeline_watched);
-	prepass.twins = 0;
-	motion.preparing = 0;
-	/* (the pipelines just made kept, where they are new: Android seldom
-	lets the app exit cleanly, which also saves them; lt2's kernels too,
-	which are no compiler's: the save writes nothing where none are new) */
-	xgpu_vulkan_pipeline_cache_save();
+	{
+		uint64_t made_pipelines = xgpu_vulkan_pipeline_count() - stream.prepare_pipelines;
+
+		host_logf(HOST_LOG_INFO, "vulkan: map preparation made %llu pipelines (%llu total)",
+			(unsigned long long)made_pipelines,
+			(unsigned long long)xgpu_vulkan_pipeline_count());
+		stream.preparing = 0;
+		stream.prepared = 1;
+		xgpu_vulkan_pipelines_in_play(1);
+		xgpu_vulkan_pipeline_watch(stream_pipeline_watched);
+		prepass.twins = 0;
+		motion.preparing = 0;
+		/* Only flush the ~126 MB pipeline cache to disk when preparation actually
+		 * created new pipelines (avoids a synchronous ~200 ms stall on mid-level
+		 * BSP switches where 0 pipelines were compiled; exit/background still saves). */
+		if (made_pipelines > 0)
+			xgpu_vulkan_pipeline_cache_save();
+	}
 	return started >= 0.0 && finished >= started ? (uint32_t)((finished - started) * 1000.0) : 0;
 }
 
