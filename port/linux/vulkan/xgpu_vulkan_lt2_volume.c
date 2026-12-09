@@ -193,9 +193,12 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 	int vol_scale, beam_count;
 	int written[1] = { VOLUME_SUN };
 
+	uint32_t beam_count_u32;
+
 	beam_count = volume_gather_beams(frame, beams);
-	frame->common->lane[LT2_LANE_VOLUME][0] = (uint32_t)beam_count;
-	frame->common->lane[LT2_LANE_VOLUME][1] = xgpu_vulkan_pt_on() ? 1u : 0u;
+	beam_count_u32 = (uint32_t)beam_count;
+	/* Pass beam_count via own->mode[3] push constant (common uniforms were already uploaded earlier). */
+	memcpy(&own->mode[3], &beam_count_u32, sizeof(beam_count_u32));
 	own->sun[1] = frame->beam_first;
 	own->sun[2] = frame->beam_end;
 	if ((own->sun[0] == 0 || frame->common->lane[LT2_LANE_LIGHTS][0] == 0) && !beam_count)
@@ -207,7 +210,8 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 			volume.beams = xgpu_vulkan_lt2_buffer(VOLUME_BEAMS_MOST * sizeof(beams[0]));
 		if (!volume.beams)
 		{
-			frame->common->lane[LT2_LANE_VOLUME][0] = 0u;
+			beam_count_u32 = 0u;
+			memcpy(&own->mode[3], &beam_count_u32, sizeof(beam_count_u32));
 			if (own->sun[0] == 0 || frame->common->lane[LT2_LANE_LIGHTS][0] == 0)
 				return 0;
 		}

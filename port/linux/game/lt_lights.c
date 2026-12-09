@@ -3034,7 +3034,7 @@ int lt_lights_skip_fake_volume_cone(void const *shader)
 {
 	static int pt_state = 0;
 	static void const *cached_map = NULL;
-	static void const *skip_ptrs[5];
+	static void const *skip_ptrs[6];
 	static int skip_count = 0;
 	int i;
 
@@ -3051,10 +3051,11 @@ int lt_lights_skip_fake_volume_cone(void const *shader)
 		return 0;
 	if (cached_map != (void const *)global_scenario_get())
 	{
-		static char const *const names[5] = {
+		static char const *const names[6] = {
 			"levels\\b40\\shaders\\b40_foglamp",
 			"levels\\b40\\shaders\\b40_foglamp_fake",
 			"levels\\b40\\shaders\\b40_volumelight",
+			"levels\\b40\\shaders\\b40_invisconelight",
 			"levels\\b30\\devices\\light fixtures\\shaders\\light fixture vol",
 			"levels\\a10\\shaders\\volume light hot"
 		};
@@ -3063,13 +3064,13 @@ int lt_lights_skip_fake_volume_cone(void const *shader)
 
 		cached_map = (void const *)global_scenario_get();
 		skip_count = 0;
-		for (i = 0; i < 5; i++)
+		for (i = 0; i < 6; i++)
 		{
 			for (g = 0; g < 3; g++)
 			{
 				long idx = tag_loaded(groups[g], names[i]);
 
-				if (idx != NONE)
+				if (idx != NONE && skip_count < 6)
 				{
 					skip_ptrs[skip_count++] = tag_get(groups[g], idx);
 					break;

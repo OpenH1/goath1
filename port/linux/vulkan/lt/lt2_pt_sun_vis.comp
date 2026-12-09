@@ -39,7 +39,7 @@ void main()
     {
         Lt2Light sun = lt2_sun(s);
         float lum = lt2_luminance(sun.colour.rgb);
-        if (lum > best_lum && sun.extent.x > 0.0 && sun.extent.x < LT2_SUN_FLARE_MAX_DIAMETER)
+        if (lum > best_lum && sun.extent.x < LT2_SUN_FLARE_MAX_DIAMETER)
         {
             best_lum = lum;
             best = s;

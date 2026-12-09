@@ -9,6 +9,7 @@ the counts of a sparse pass's launch the GPU's own (an indirect dispatch).
 */
 
 #include "xgpu_vulkan_lt2.h"
+#include "xgpu_vulkan_lt2_visibility.h"
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_exposure.h"
 #include "xgpu_vulkan_pt_resolve.h"
@@ -2488,6 +2489,9 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		(void)xgpu_vulkan_lt2_dispatch(&frame, "lt2_scale_snap.comp", groups, NULL, 0, &snapped, 1);
 	}
 	xgpu_vulkan_lt2_lights_draw(&frame);
+	/* Refresh visibility.kept now that LT2_IMAGE_LIGHTS is bound, so post-DLSS
+	 * procedural PT sun flare visibility queries read the live sun records. */
+	xgpu_vulkan_lt2_visibility_keep(&frame);
 	xgpu_vulkan_lt2_still_draw(&frame, !path_traced || pt.replay_views);
 	if (path_traced)
 	{

@@ -1860,7 +1860,7 @@ static int lt2_bake_volume_spot_material(uint32_t material, float *outer_cos, fl
 		*outer_cos = 0.875f; /* ~29 deg half-angle */
 		*inner_cos = 0.975f; /* ~13 deg */
 		*range = 18.0f;
-		*density = 1.65f;
+		*density = 4.50f;
 		return 1;
 	}
 	if (strstr(name, "b40_smalllightsource"))
@@ -1868,7 +1868,7 @@ static int lt2_bake_volume_spot_material(uint32_t material, float *outer_cos, fl
 		*outer_cos = 0.895f; /* ~26 deg half-angle */
 		*inner_cos = 0.980f; /* ~11 deg */
 		*range = 15.0f;
-		*density = 1.45f;
+		*density = 3.50f;
 		return 1;
 	}
 	if (strstr(name, "b40_flashlight") || strstr(name, "b40_foglamp_50a"))
@@ -1876,7 +1876,7 @@ static int lt2_bake_volume_spot_material(uint32_t material, float *outer_cos, fl
 		*outer_cos = 0.870f;
 		*inner_cos = 0.970f;
 		*range = 16.0f;
-		*density = 1.30f;
+		*density = 2.80f;
 		return 1;
 	}
 	if (strstr(name, "light fixtures/shaders/area lights"))
@@ -1884,7 +1884,7 @@ static int lt2_bake_volume_spot_material(uint32_t material, float *outer_cos, fl
 		*outer_cos = 0.820f; /* ~35 deg half-angle */
 		*inner_cos = 0.955f;
 		*range = 14.0f;
-		*density = 1.15f;
+		*density = 2.20f;
 		return 1;
 	}
 	return 0;
@@ -2048,6 +2048,8 @@ static void lt2_bake_volume_spots_build(void)
 		s->meta = 0xFFFFu;
 	}
 	bake.volume_spot_count = count;
+	if (count > 0)
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 volume: %d static volumetric spotlight cones clustered", count);
 }
 
 int xgpu_vulkan_lt2_bake_volume_spots(const struct xgpu_vulkan_lt2_volume_spot **spots)

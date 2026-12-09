@@ -525,7 +525,7 @@ void main()
         pass.corners.xy / vol_scale,
         (pass.corners.zw + vol_scale - 1) / vol_scale);
     ivec2 group_origin = ivec2(gl_WorkGroupID.xy * 8u) + vol_rect.xy;
-    uint beam_count = min(pass.lane[LT2_LANE_VOLUME].x, 64u);
+    uint beam_count = min(floatBitsToUint(own.mode.w), 64u);
     volume_cull_tile(vol_corners, group_origin, beam_count);
 
     ivec2 texel = ivec2(gl_GlobalInvocationID.xy) + vol_rect.xy;
