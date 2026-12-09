@@ -139,6 +139,6 @@ void main()
     v.roughness = pt_roughness(material, m.roughness, false);
     v.foliage = wf_is_foliage_material(material);
 
-    bool sharc_eligible = !specular_path || (!delta && cone.y >= 0.01);
-    wf_shade_secondary_vertex(v, m.emission, weight * through, ray_idx, h, delta, sharc_eligible);
+    // Dynamic models (characters, doors, vehicles, weapons) never populate static SHaRC cells.
+    wf_shade_secondary_vertex(v, m.emission, weight * through, ray_idx, h, delta, false);
 }

@@ -1354,10 +1354,11 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
     if (sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u)
     {
         sharc_accumulate(v.p, v.face, pass.camera[0].xyz, rad);
-        // On 1/32 refresh rays, return the smooth converged SHaRC radiance if the cell is already
+        // On 1/32 refresh rays, return the smooth jittered SHaRC radiance if the cell is already
         // warm so refresh pixels don't pop as single-pixel sparkles against 31/32 cached neighbors.
+        vec3 query_p = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));
         vec3 cached_rad;
-        if (sharc_query(v.p, v.face, pass.camera[0].xyz, cached_rad))
+        if (sharc_query(query_p, v.face, pass.camera[0].xyz, cached_rad))
             rad = cached_rad;
     }
 #endif

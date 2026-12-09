@@ -81,6 +81,26 @@ uvec3 sharc_hash_key_lod(vec3 p, vec3 face, vec3 cam_pos, int lod_bias)
     return uvec3(key_lo, key_hi, base_idx);
 }
 
+float sharc_cell_size(vec3 p, vec3 cam_pos)
+{
+    float dist = length(p - cam_pos);
+    float target_cell = max(SHARC_BASE_CELL, dist * SHARC_DIST_SCALE);
+    int lod = clamp(int(floor(log2(target_cell / SHARC_BASE_CELL))), 0, SHARC_MAX_LOD);
+    return SHARC_BASE_CELL * exp2(float(lod));
+}
+
+// Stochastic tangent-plane jitter within +-0.5 cell (NVIDIA SHaRC Eq. 4) to eliminate
+// hard axis-aligned voxel grid boundaries on diffuse and rough-specular cache lookups.
+vec3 sharc_jitter_pos(vec3 p, vec3 face, vec3 cam_pos, vec2 xi)
+{
+    float cell = sharc_cell_size(p, cam_pos);
+    vec3 up = abs(face.z) < 0.99 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 t = normalize(cross(up, face));
+    vec3 b = cross(face, t);
+    vec2 off = (xi - 0.5) * cell;
+    return p + t * off.x + b * off.y;
+}
+
 uvec3 sharc_hash_key(vec3 p, vec3 face, vec3 cam_pos)
 {
     return sharc_hash_key_lod(p, face, cam_pos, 0);

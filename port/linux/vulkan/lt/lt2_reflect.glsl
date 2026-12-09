@@ -798,23 +798,13 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
         lit = true;
         lt2_reflect_kind = c.custom == 0 ? vec3(0.0, 0.5, 0.0) : vec3(0.0, 1.0, 1.0);
     }
-    // In pure PT (no bake/probes), query SHaRC (exact LOD first, then coarser LOD +1 to bridge sparse
-    // behind-camera cells). On a true cache miss, evaluate nearby static lamps deterministically plus
-    // sky ambient + live suns + changing lights below so glass reflections never drop to pitch black.
+    // In pure PT (no bake/probes), shade mirror/glass/water reflection hits live with exact
+    // textured albedo, deterministic nearby static lamps (top-6 with shadowed top-2), sky
+    // ambient, live suns, and live changing lights below. Never short-circuit mirror reflections
+    // with raw SHaRC voxel cells (0.30-2.4m flat cubes), which caused blocky "8-bit" pixelation
+    // in glass reflections and flickering reflections of moving characters (Master Chief).
     if (!lit && (flags & LT2_REFLECT_PT_SHARC) != 0u)
     {
-        vec3 cached_rad;
-        if (sharc_query_lod(p, n, pass.camera[0].xyz, 0, cached_rad) ||
-            sharc_query_lod(p, n, pass.camera[0].xyz, 1, cached_rad))
-        {
-            // Preserve direct surface emission (not stored in non-delta SHaRC cells) and add
-            // responsive live changing-light glow (Needler bolts, plasma, explosions) without
-            // waiting 16 frames for SHaRC history.
-            vec3 live = (flags & LT2_REFLECT_LIGHTS) != 0u ?
-                albedo * lt2_changing_at(p, n, shaded, uint(c.custom), wide, false) * 0.5 : vec3(0.0);
-            vec3 radiance = (emission + max(cached_rad, vec3(0.0)) + live) * through;
-            return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
-        }
         uint bsp_tri = 0xFFFFFFFFu;
         bool is_bsp = false;
         if (c.custom == 0)
