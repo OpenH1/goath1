@@ -548,16 +548,7 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
         return vec3(0.0);
     bool from_grid = false;
     uint near_at = 0u, near_len = 0u;
-    if (is_bsp && triangle < table.words[LT2_BAKE_HEADER + 2u])
-    {
-        uint at = LAMPS_AT + count * 18u + triangle * 32u;
-        if ((lt2_buffers[LAMPS_BUF].words[at + 31u] >> 16u) == 65535u)
-        {
-            near_at = at;
-            near_len = 32u;
-        }
-    }
-    if (near_len == 0u && lt2_buffers[GRID_BUF].words[3u] == count)
+    if (lt2_buffers[GRID_BUF].words[3u] == count)
     {
         vec3 gmin = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[0u], lt2_buffers[GRID_BUF].words[1u],
             lt2_buffers[GRID_BUF].words[2u]));
@@ -574,6 +565,15 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
                 near_len = 16u;
                 from_grid = true;
             }
+        }
+    }
+    if (near_len == 0u && is_bsp && triangle < table.words[LT2_BAKE_HEADER + 2u])
+    {
+        uint at = LAMPS_AT + count * 18u + triangle * 32u;
+        if ((lt2_buffers[LAMPS_BUF].words[at + 31u] >> 16u) == 65535u)
+        {
+            near_at = at;
+            near_len = 32u;
         }
     }
     if (near_len == 0u)

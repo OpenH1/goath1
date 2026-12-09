@@ -3756,8 +3756,10 @@ static void lt2_bake_power(struct xgpu_vulkan_lt2_frame *frame)
 }
 
 /* Live PT sees the same fixtures as the current light grid, even while a
-diagnostic still image shows the previous completed bake. */
-int xgpu_vulkan_lt2_pt_sources_draw(struct xgpu_vulkan_lt2_frame *frame)
+diagnostic still image shows the previous completed bake. When pure wavefront PT
+uses the 64x64x32 world-space lamp grid (need_near == 0), skip the ~40ms per-triangle
+lt2_bake_near.comp rebuild completely. */
+int xgpu_vulkan_lt2_pt_sources_draw(struct xgpu_vulkan_lt2_frame *frame, int need_near)
 {
 	if (!bake.present)
 		return !bake.have_lattice && lt2_bake_lights_bound(frame);
@@ -3766,6 +3768,13 @@ int xgpu_vulkan_lt2_pt_sources_draw(struct xgpu_vulkan_lt2_frame *frame)
 	{
 		lt2_bake_glows(frame);
 		lt2_bake_object_glows(frame);
+	}
+	if (!need_near)
+	{
+		if (!lt2_bake_lights_bound(frame))
+			return 0;
+		bake.near_made = bake.near_wanted;
+		return 1;
 	}
 	return lt2_bake_near(frame);
 }

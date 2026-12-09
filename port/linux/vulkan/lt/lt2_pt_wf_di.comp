@@ -133,16 +133,15 @@ void main()
     uint alias_at = LT2_BAKE_LAMPS_AT + count * 16u, near_at;
     bool near_from_grid = false;
     bool near = false;
-    if (v.owner == 0u)
-    {
-        uint tri = use_grid ? wf_bsp_triangle(v.p, v.face, uintBitsToFloat(words.z)) : v.triangle;
-        near = wf_near_list(tri, count, near_at);
-    }
-    if (!near && use_grid)
+    // Prefer the 64x64x32 world-space lamp grid directly in pure wavefront PT, eliminating
+    // millions of primary-pixel wf_bsp_triangle ray queries per frame and the 40ms bake_near pass.
+    if (use_grid)
     {
         near = wf_grid_near_list(v.p, count, near_at);
         near_from_grid = near;
     }
+    if (!near && v.owner == 0u && !use_grid)
+        near = wf_near_list(v.triangle, count, near_at);
 
     int cand_count = (has_prev && prev_M >= 4u) ? (near ? 4 : 6) : (near ? 8 : (use_grid ? 8 : 10));
     float near_mix = 0.75;

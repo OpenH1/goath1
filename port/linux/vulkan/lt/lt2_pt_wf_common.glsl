@@ -1168,12 +1168,14 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
         return;
     uint alias_at = LT2_BAKE_LAMPS_AT + count * 16u, near_at;
     bool use_grid_near = false;
-    bool near = wf_near_list(v.triangle, count, near_at);
-    if (!near && (own.seed.w & WF_FLAG_LAMP_GRID) != 0u)
+    bool near = false;
+    if ((own.seed.w & WF_FLAG_LAMP_GRID) != 0u)
     {
         near = wf_grid_near_list(v.p, count, near_at);
         use_grid_near = near;
     }
+    if (!near && (own.seed.w & WF_FLAG_LAMP_GRID) == 0u)
+        near = wf_near_list(v.triangle, count, near_at);
 #ifdef WF_USE_PT_SECONDARY
     bool secondary = pt_secondary_key != 0u;
     uvec3 ids = secondary ? pt_secondary_ids(count) : uvec3(0u);
@@ -1310,43 +1312,117 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
 
     vec3 rad = (delta ? max(emission_if_delta, vec3(0.0)) : vec3(0.0)) + v.diffuse * diffuse + specular;
 
-    // Terminal sky visibility sample (matching lt2_pt.comp depth == own.seed.y).
-    if (lt2_sky_tag_count() > 0u)
+    // Unified terminal bounce ray: handles both sky visibility (on miss) AND recursive
+    // multi-bounce SHaRC GI (on hit) in a SINGLE rayQueryEXT. On outdoor maps this costs
+    // zero extra rays (reusing the terminal sky ray); on indoor maps it runs only on the
+    // 1/32 SHaRC refresh hits and feeds back the previous frame's converged SHaRC radiance
+    // with strict energy conservation (albedo capped <= 0.72) for infinite-bounce GI.
+    bool want_sky = lt2_sky_tag_count() > 0u;
+#ifdef WF_USE_SHARC
+    bool want_multibounce = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u;
+#else
+    bool want_multibounce = false;
+#endif
+    if (want_sky || want_multibounce)
     {
         float f = max(v.f0.r, max(v.f0.g, v.f0.b));
         bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
         float chance = !glossy_surface ? 0.0 : all(equal(min(v.f0, v.f90), vec3(1.0))) ? 1.0 : clamp(f, 0.15, 0.85);
-        bool glossy = wf_random(h) < chance;
+        // When there is no sky (pure interior), always shoot a diffuse cosine ray for multi-bounce GI.
+        bool glossy = want_sky && (wf_random(h) < chance);
         bool term_delta = glossy && pt_mirror(v);
-        vec3 sky_ray, sky_w = vec3(1.0);
+        vec3 b_ray, b_w = vec3(1.0);
         bool valid = true;
         if (glossy)
         {
             float alpha = max(v.roughness * v.roughness, 0.001);
             vec3 hv = term_delta ? v.n : pt_visible_normal(v.v, v.n, alpha, wf_random_pair(h));
-            sky_ray = reflect(-v.v, hv);
-            float nv = max(dot(v.n, v.v), 0.0), nl = dot(v.n, sky_ray);
+            b_ray = reflect(-v.v, hv);
+            float nv = max(dot(v.n, v.v), 0.0), nl = dot(v.n, b_ray);
             if (!(nl > 0.0))
                 valid = false;
             else
             {
                 float sv = pt_smith(nv, alpha * alpha), sl = pt_smith(nl, alpha * alpha);
                 float ratio = nl * (nv + sv) / max(nl * sv + nv * sl, 1.0e-9);
-                sky_w = pt_fresnel(v, dot(v.v, hv)) * (ratio / chance);
+                b_w = pt_fresnel(v, dot(v.v, hv)) * (ratio / chance);
             }
         }
         else
         {
-            sky_ray = wf_cosine(v.n, wf_random_pair(h));
-            sky_w = v.diffuse * pt_diffuse_share(v, sky_ray) / (1.0 - chance);
+            b_ray = wf_cosine(v.n, wf_random_pair(h));
+            float diff_pdf = want_sky ? max(1.0 - chance, 0.05) : 1.0;
+            b_w = v.diffuse * pt_diffuse_share(v, b_ray) / diff_pdf;
         }
-        if (valid && dot(v.face, sky_ray) > 0.0 && any(greaterThan(sky_w, vec3(0.0))))
+        if (valid && dot(v.face, b_ray) > 0.0 && any(greaterThan(b_w, vec3(0.0))))
         {
-            vec3 sky = lt2_sky_tag(sky_ray);
-            if (wf_luminance(sky) > 0.0)
+            vec3 sky = want_sky ? lt2_sky_tag(b_ray) : vec3(0.0);
+            bool need_sky_ray = want_sky && wf_luminance(sky) > 0.0;
+            bool need_mb_ray = want_multibounce && !glossy;
+            if (need_sky_ray || need_mb_ray)
             {
-                vec2 sky_cone = vec2(v.cone.x, glossy ? v.roughness * v.roughness : wf_cone_spread(1.0 / LT2_BAKE_PI));
-                rad += sky_w * sky * wf_visible(origin, sky_ray, LT2_BAKE_REACH, sky_cone);
+                vec2 b_cone = vec2(v.cone.x, glossy ? v.roughness * v.roughness : wf_cone_spread(1.0 / LT2_BAKE_PI));
+                rayQueryEXT bq;
+                float nearest_glass = uintBitsToFloat(0x7f800000u);
+                LT2_RAY_WALK(bq, rayQueryInitializeEXT(bq, scene, 0u, wf_ray_mask, origin, 0.0, b_ray, LT2_BAKE_REACH))
+                {
+                    uint glass;
+                    if (wf_blocks(bq, b_ray, glass))
+                        rayQueryConfirmIntersectionEXT(bq);
+                    else if (glass != 0u)
+                        nearest_glass = min(nearest_glass, rayQueryGetIntersectionTEXT(bq, false));
+                }
+                if (rayQueryGetIntersectionTypeEXT(bq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+                {
+                    if (need_sky_ray)
+                    {
+                        vec3 through = nearest_glass <= LT2_BAKE_REACH ?
+                            wf_transmission(origin, b_ray, LT2_BAKE_REACH, b_cone) : vec3(1.0);
+                        rad += b_w * sky * through;
+                    }
+                }
+#ifdef WF_USE_SHARC
+                else if (need_mb_ray)
+                {
+                    float bt = rayQueryGetIntersectionTEXT(bq, true);
+                    uint bsbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(bq, true));
+                    uint bmesh = bsbt & (HIT_MESHES - 1u);
+                    if (bmesh == table.words[LT2_BAKE_HEADER + 1u])
+                    {
+                        uint rec = bmesh << 2, attrs = table.words[rec + 1u];
+                        if (attrs != 0u)
+                        {
+                            uint bgeom = uint(rayQueryGetIntersectionGeometryIndexEXT(bq, true));
+                            uint bprim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(bq, true)) +
+                                (bgeom == 1u ? table.words[rec + 3u] : 0u);
+                            uint bcorners = table.words[rec] + bprim * 3u;
+                            uint btris = (attrs - table.words[rec]) / 3u;
+                            uint bpos = table.words[rec + 2u] + (btris + 1u) / 2u;
+                            uint w0 = bpos + table.words[bcorners + 0u] * 3u;
+                            uint w1 = bpos + table.words[bcorners + 1u] * 3u;
+                            uint w2 = bpos + table.words[bcorners + 2u] * 3u;
+                            vec3 bp0 = uintBitsToFloat(uvec3(table.words[w0], table.words[w0 + 1u], table.words[w0 + 2u]));
+                            vec3 bp1 = uintBitsToFloat(uvec3(table.words[w1], table.words[w1 + 1u], table.words[w1 + 2u]));
+                            vec3 bp2 = uintBitsToFloat(uvec3(table.words[w2], table.words[w2 + 1u], table.words[w2 + 2u]));
+                            vec3 bface = cross(bp1 - bp0, bp2 - bp0);
+                            float bf2 = dot(bface, bface);
+                            bface = bf2 > 0.0 ? bface * inversesqrt(bf2) : -b_ray;
+                            if (dot(bface, b_ray) > 0.0)
+                                bface = -bface;
+                            vec3 bp = origin + b_ray * bt;
+                            vec3 bquery = sharc_jitter_pos(bp, bface, pass.camera[0].xyz, wf_random_pair(h));
+                            vec3 brad;
+                            if (sharc_query(bquery, bface, pass.camera[0].xyz, brad))
+                            {
+                                vec3 through = nearest_glass <= bt ? wf_transmission(origin, b_ray, bt, b_cone) : vec3(1.0);
+                                // Strict spectral-radius contraction (<= 0.72) prevents multi-bounce energy runaway.
+                                vec3 mb_w = min(v.diffuse * pt_diffuse_share(v, b_ray), vec3(0.72));
+                                rad += mb_w * min(brad, vec3(8.0)) * through;
+                            }
+                        }
+                    }
+                }
+#endif
             }
         }
     }

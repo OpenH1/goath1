@@ -451,7 +451,7 @@ the probes') and read the still image (the pixels'):
 void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame);
 /* Publish the current frame's emitter proposals for PT. False if the GPU
 could not build the proposals for the current lamp table. */
-int xgpu_vulkan_lt2_pt_sources_draw(struct xgpu_vulkan_lt2_frame *frame);
+int xgpu_vulkan_lt2_pt_sources_draw(struct xgpu_vulkan_lt2_frame *frame, int need_near);
 /* Hybrid irradiance and the still images requested by diagnostics. */
 void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame, int draw_images);
 /* 1 once the bake is whole for the map's structure (its readers read

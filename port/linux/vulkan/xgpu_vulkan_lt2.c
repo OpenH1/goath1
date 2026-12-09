@@ -2445,7 +2445,11 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		xgpu_vulkan_lt2_lights_draw(&frame);
 		xgpu_vulkan_lt2_still_draw(&frame, 0);
 		if (path_traced)
-			(void)xgpu_vulkan_lt2_pt_sources_draw(&frame);
+		{
+			int need_near = !(pt.wavefront && !pt.reference && pt.bounces == 1 && frame.scale == 1 &&
+				!pt.feedback_mode && !pt.native_width && pt.samples <= 3);
+			(void)xgpu_vulkan_lt2_pt_sources_draw(&frame, need_near);
+		}
 		return 0;
 	}
 	if (path_traced && !have_materials)
@@ -2497,7 +2501,9 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	xgpu_vulkan_lt2_still_draw(&frame, !path_traced || pt.replay_views);
 	if (path_traced)
 	{
-		if (!xgpu_vulkan_lt2_pt_sources_draw(&frame))
+		int need_near = !(pt.wavefront && !pt.reference && pt.bounces == 1 && frame.scale == 1 &&
+			!pt.feedback_mode && !pt.native_width && pt.samples <= 3);
+		if (!xgpu_vulkan_lt2_pt_sources_draw(&frame, need_near))
 			return 0;
 		/* The camera medium uses the window's fog and the air grid already
 		drawn for transparents. PT provides its own surface light. */

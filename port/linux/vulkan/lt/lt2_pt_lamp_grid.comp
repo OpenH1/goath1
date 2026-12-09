@@ -231,7 +231,7 @@ void main()
         float raw = lamp_cell_bound(k, cmin, cmax, dist);
         if (!(raw > 0.0))
             continue;
-        if (dist < 20.0 && raw > top_min_w && local_tested < 48u)
+        if (dist < 20.0 && raw > top_min_w && local_tested < 96u)
         {
             local_tested++;
             vec3 target = lamp_grid_target(k);
