@@ -74,7 +74,7 @@ static struct
 	/* persistent 64-byte sun-flare visibility & temporal-smoothing buffer */
 	struct xgpu_vulkan_buffer *sun_buffer;
 	uint64_t sun_frame;
-	int sun_enabled, sun_reset;
+	int sun_enabled, sun_reset, sun_said;
 } visibility;
 
 void xgpu_vulkan_lt2_visibility_keep(const struct xgpu_vulkan_lt2_frame *frame)
@@ -230,11 +230,21 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 1, target);
 		ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_sun_flare.comp", flare_groups,
 			flare_own, sizeof(flare_own), &flare_written, 1);
+		xgpu_vulkan_lt2_section_end();
 		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 1, NULL);
 	}
+	else
+		xgpu_vulkan_lt2_section_end();
 	xgpu_vulkan_lt2_effects_slots(&visibility.kept);
 	xgpu_vulkan_pass_owner(NULL);
 	if (ok)
+	{
 		visibility.sun_frame = xgpu_vulkan_frame_number();
+		if (!visibility.sun_said)
+		{
+			visibility.sun_said = 1;
+			host_logf(HOST_LOG_INFO, "vulkan: lt2: procedural HDR optical sun corona & lens flare active");
+		}
+	}
 	return ok;
 }
