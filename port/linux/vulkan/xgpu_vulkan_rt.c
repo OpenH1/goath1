@@ -6473,12 +6473,10 @@ static int rt_omm_set_of(uint32_t material, uint32_t width, uint32_t height, uin
 			return 1;
 		}
 	}
-	for (level = 0; level < levels; level++)
-	{
-		uint64_t w = width >> level ? width >> level : 1u, h = height >> level ? height >> level : 1u;
-
-		total += (w * h + 15u) / 16u;
-	}
+	/* (mip 0 only, matching lt/omm_windows.comp and lt/omm.comp) */
+	(void)levels;
+	(void)level;
+	total = ((uint64_t)width * height + 15u) / 16u;
 	if (total > UINT32_MAX / 4u)
 		return 0;
 	set_material[*set_count] = material;
@@ -8639,6 +8637,16 @@ int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device)
 	rt.micromaps = device->micromaps && rt.create_micromap && rt.destroy_micromap && rt.build_micromaps &&
 		rt.micromap_sizes;
 	rt.micromap_levels = device->micromap_levels < RT_OMM_LEVELS - 1 ? device->micromap_levels : RT_OMM_LEVELS - 1;
+	/* Cap default subdivision at level 7 (16,384 micro-triangles / 4 KB max per triangle)
+	 * to keep Ada/Blackwell OMM builds fast and L2-cache-resident on large MCC foliage cards;
+	 * HALO_VULKAN_OMM_MAX_LEVEL overrides up to the device maximum. */
+	{
+		const char *env = getenv("HALO_VULKAN_OMM_MAX_LEVEL");
+		uint32_t cap = env && *env ? (uint32_t)atoi(env) : 7u;
+
+		if (cap < rt.micromap_levels)
+			rt.micromap_levels = cap;
+	}
 	rt.ready = rt.create && rt.destroy && rt.sizes && rt.build && rt.structure_address && rt.buffer_address &&
 		rt.create_buffer && rt.destroy_buffer && rt.requirements && rt.allocate && rt.free_memory && rt.bind && rt.map &&
 		rt.barrier;

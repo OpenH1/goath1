@@ -472,6 +472,8 @@ struct xgpu_vulkan_lt2_volume_spot
 _Static_assert(sizeof(struct xgpu_vulkan_lt2_volume_spot) == 64, "lt2_volume_spot 64 bytes");
 int xgpu_vulkan_lt2_bake_volume_spots(const struct xgpu_vulkan_lt2_volume_spot **spots);
 int xgpu_vulkan_lt2_lights_changing_beams(struct xgpu_vulkan_lt2_volume_spot *out, int capacity);
+int xgpu_vulkan_lt2_lights_changing_point_glows(const float eye[3], const float fwd[3],
+	struct xgpu_vulkan_lt2_volume_spot *out, int capacity);
 
 uint64_t xgpu_vulkan_lt2_bake_lamps_generation(void);
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_bake_lamps(void);

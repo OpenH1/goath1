@@ -118,7 +118,8 @@ static void volume_settings(void)
 
 #define VOLUME_BEAMS_MOST 64
 
-/* Gather frustum-visible volumetric spotlight cones (dynamic gel beams + static emissive/fixture cones). */
+/* Gather frustum-visible volumetric spotlight cones (dynamic gel beams + static emissive/fixture cones)
+ * and dynamic combat point-light air glows (plasma bolts, explosions, muzzle flashes). */
 static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_lt2_volume_spot *out)
 {
 	int count = xgpu_vulkan_lt2_lights_changing_beams(out, VOLUME_BEAMS_MOST);
@@ -128,9 +129,6 @@ static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_
 
 	if (!xgpu_vulkan_pt_on() || !volume.spots_on || !frame->pass)
 		return count;
-	static_count = xgpu_vulkan_lt2_bake_volume_spots(&statics);
-	if (static_count <= 0 || !statics)
-		return count;
 
 	const float *eye = frame->pass->camera[0];
 	const float *fwd = frame->pass->camera[1];
@@ -138,9 +136,26 @@ static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_
 	float fx = flen > 1.0e-6f ? fwd[0] / flen : 1.0f;
 	float fy = flen > 1.0e-6f ? fwd[1] / flen : 0.0f;
 	float fz = flen > 1.0e-6f ? fwd[2] / flen : 0.0f;
+	float fwd_unit[3] = { fx, fy, fz };
 
 	for (i = 0; i < count; i++)
 		scores[i] = 1.0e9f; /* always keep dynamic gel headlights/sirens */
+
+	/* Add up to 16 strongest active combat point glows (plasma bolts, grenades, explosions, muzzle flashes). */
+	if (count < VOLUME_BEAMS_MOST)
+	{
+		int room = VOLUME_BEAMS_MOST - count;
+		int glows = xgpu_vulkan_lt2_lights_changing_point_glows(eye, fwd_unit, out + count,
+			room < 16 ? room : 16);
+
+		for (i = 0; i < glows; i++)
+			scores[count + i] = 1.0e8f; /* keep active combat glows ahead of static ceiling spots */
+		count += glows;
+	}
+
+	static_count = xgpu_vulkan_lt2_bake_volume_spots(&statics);
+	if (static_count <= 0 || !statics)
+		return count;
 
 	for (i = 0; i < static_count; i++)
 	{

@@ -994,6 +994,12 @@ by these) */
 
 /* (VK_EXT_hdr_metadata's, where the device has it) */
 static PFN_vkSetHdrMetadataEXT vkSetHdrMetadataEXT;
+#ifdef VK_NV_low_latency2
+/* (NVIDIA Reflex / VK_NV_low_latency2, where the device has it) */
+static PFN_vkSetLatencySleepModeNV vkSetLatencySleepModeNV;
+static PFN_vkLatencySleepNV vkLatencySleepNV;
+static PFN_vkSetLatencyMarkerNV vkSetLatencyMarkerNV;
+#endif
 
 /* display.hdr's half (docs/hdr.md) is the desktop's: Android's displays
 and the VR mode's headsets draw SDR, and their devices are asked for
@@ -1707,6 +1713,17 @@ static struct
 	VK_GOOGLE_display_timing */
 	uint32_t low_latency;
 	int paced, present_wait, display_timing;
+	/* NVIDIA Reflex (VK_NV_low_latency2): device support, active sleep mode
+	(-1 unset, 0 off, 1 on), sleep timeline semaphore, monotonic sleep value,
+	active frame's Reflex presentID (render thread), and lock guarding
+	reflex_swapchain across guest sleep/marker calls and swapchain teardown */
+	int low_latency2, reflex_mode, reflex_fg, reflex_submit_oob;
+	VkSemaphore reflex_semaphore;
+	uint64_t reflex_sleep_value, reflex_frame_id;
+	pthread_mutex_t reflex_lock;
+	pthread_cond_t reflex_idle;
+	int reflex_lock_init, reflex_in_flight;
+	VkSwapchainKHR reflex_swapchain;
 	/* the frames ahead of the GPU the stream is told, and one
 	(frames_ahead_update; 0: none told) */
 	int frames_ahead;
@@ -10787,12 +10804,159 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 
 /* ---------- submissions */
 
+/* ---------- NVIDIA Reflex (VK_NV_low_latency2) */
+
+#ifdef VK_NV_low_latency2
+static void reflex_marker(VkSwapchainKHR swapchain, uint64_t id, VkLatencyMarkerNV which)
+{
+	VkSetLatencyMarkerInfoNV info;
+
+	if (!vk.low_latency2 || !vkSetLatencyMarkerNV || !swapchain || !id)
+		return;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV;
+	info.presentID = id;
+	info.marker = which;
+	vkSetLatencyMarkerNV(vk.device, swapchain, &info);
+}
+
+static void reflex_swapchain_set(VkSwapchainKHR swapchain)
+{
+	if (!vk.reflex_lock_init)
+		return;
+	pthread_mutex_lock(&vk.reflex_lock);
+	vk.reflex_swapchain = swapchain;
+	if (!swapchain)
+	{
+		while (vk.reflex_in_flight > 0)
+			pthread_cond_wait(&vk.reflex_idle, &vk.reflex_lock);
+		vk.reflex_mode = -1;
+	}
+	pthread_mutex_unlock(&vk.reflex_lock);
+}
+
+static void reflex_mode_update(int force)
+{
+	uint32_t mode;
+	int fg, enable;
+	VkLatencySleepModeInfoNV info;
+
+	if (!vk.low_latency2 || !vkSetLatencySleepModeNV || !vk.swapchain)
+		return;
+	mode = __atomic_load_n(&vk.low_latency, __ATOMIC_ACQUIRE);
+	fg = xgpu_vulkan_framegen_active();
+	/* Enable Reflex whenever display.low_latency is on/auto/VRR or DLSS Frame Generation is active. */
+	enable = (mode != 2u && mode != 4u) || fg;
+	if (!force && vk.reflex_mode == enable && vk.reflex_fg == fg)
+		return;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV;
+	info.lowLatencyMode = enable ? VK_TRUE : VK_FALSE;
+	info.lowLatencyBoost = enable ? VK_TRUE : VK_FALSE;
+	info.minimumIntervalUs = 0;
+	if (vkSetLatencySleepModeNV(vk.device, vk.swapchain, &info) != VK_SUCCESS)
+		return;
+	if (vk.reflex_lock_init)
+	{
+		pthread_mutex_lock(&vk.reflex_lock);
+		vk.reflex_mode = enable;
+		vk.reflex_fg = fg;
+		pthread_mutex_unlock(&vk.reflex_lock);
+	}
+	else
+	{
+		vk.reflex_mode = enable;
+		vk.reflex_fg = fg;
+	}
+	host_logf(HOST_LOG_INFO, "vulkan: NVIDIA Reflex (VK_NV_low_latency2) %s%s",
+		enable ? "on (boost)" : "off", fg ? " [Frame Generation]" : "");
+}
+
+static void reflex_guest_sim_end(uint64_t frame_id)
+{
+	VkSwapchainKHR swapchain;
+
+	if (!vk.low_latency2 || !vk.reflex_lock_init || !frame_id)
+		return;
+	pthread_mutex_lock(&vk.reflex_lock);
+	swapchain = vk.reflex_swapchain;
+	if (!swapchain)
+	{
+		pthread_mutex_unlock(&vk.reflex_lock);
+		return;
+	}
+	vk.reflex_in_flight++;
+	pthread_mutex_unlock(&vk.reflex_lock);
+	reflex_marker(swapchain, frame_id, VK_LATENCY_MARKER_SIMULATION_END_NV);
+	pthread_mutex_lock(&vk.reflex_lock);
+	if (--vk.reflex_in_flight == 0)
+		pthread_cond_broadcast(&vk.reflex_idle);
+	pthread_mutex_unlock(&vk.reflex_lock);
+}
+
+static void reflex_guest_sleep(uint64_t next_frame_id, int do_sleep)
+{
+	VkSwapchainKHR swapchain;
+	int enabled, fg;
+	uint64_t sleep_val = 0;
+
+	if (!vk.low_latency2 || !vk.reflex_lock_init || !next_frame_id)
+		return;
+	pthread_mutex_lock(&vk.reflex_lock);
+	swapchain = vk.reflex_swapchain;
+	enabled = vk.reflex_mode > 0;
+	fg = vk.reflex_fg;
+	if (!swapchain)
+	{
+		pthread_mutex_unlock(&vk.reflex_lock);
+		return;
+	}
+	if ((do_sleep || fg) && enabled && vk.reflex_semaphore)
+		sleep_val = ++vk.reflex_sleep_value;
+	vk.reflex_in_flight++;
+	pthread_mutex_unlock(&vk.reflex_lock);
+	if (sleep_val && vkLatencySleepNV && vkWaitSemaphores)
+	{
+		VkLatencySleepInfoNV sleep_info;
+
+		memset(&sleep_info, 0, sizeof(sleep_info));
+		sleep_info.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV;
+		sleep_info.signalSemaphore = vk.reflex_semaphore;
+		sleep_info.value = sleep_val;
+		if (vkLatencySleepNV(vk.device, swapchain, &sleep_info) == VK_SUCCESS)
+		{
+			VkSemaphoreWaitInfo wait_info;
+
+			memset(&wait_info, 0, sizeof(wait_info));
+			wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+			wait_info.semaphoreCount = 1;
+			wait_info.pSemaphores = &vk.reflex_semaphore;
+			wait_info.pValues = &sleep_val;
+			/* Bounded wait (100 ms) so a stalled driver can never hang the game thread. */
+			(void)vkWaitSemaphores(vk.device, &wait_info, 100000000ull);
+		}
+	}
+	reflex_marker(swapchain, next_frame_id, VK_LATENCY_MARKER_SIMULATION_START_NV);
+	reflex_marker(swapchain, next_frame_id, VK_LATENCY_MARKER_INPUT_SAMPLE_NV);
+	pthread_mutex_lock(&vk.reflex_lock);
+	if (--vk.reflex_in_flight == 0)
+		pthread_cond_broadcast(&vk.reflex_idle);
+	pthread_mutex_unlock(&vk.reflex_lock);
+}
+#else
+static void reflex_swapchain_set(VkSwapchainKHR swapchain) { (void)swapchain; }
+static void reflex_mode_update(int force) { (void)force; }
+#endif
+
 /* the recording submitted, with the semaphores of a present (VK_NULL_HANDLE:
 none); returns its number */
 static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 {
 	VkSubmitInfo info;
 	VkTimelineSemaphoreSubmitInfo timeline;
+#ifdef VK_NV_low_latency2
+	VkLatencySubmissionPresentIdNV latency_present_id;
+#endif
 	VkCommandBuffer buffers[2];
 	VkSemaphore signals[2];
 	uint64_t values[2] = { 0, 0 }, wait_values[1] = { 0 };
@@ -10839,6 +11003,15 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 	timeline.pSignalSemaphoreValues = values;
 	timeline.waitSemaphoreValueCount = wait_semaphore ? 1 : 0;
 	timeline.pWaitSemaphoreValues = wait_values;
+#ifdef VK_NV_low_latency2
+	if (vk.low_latency2 && vk.swapchain && vk.reflex_frame_id)
+	{
+		memset(&latency_present_id, 0, sizeof(latency_present_id));
+		latency_present_id.sType = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV;
+		latency_present_id.presentID = vk.reflex_frame_id;
+		timeline.pNext = &latency_present_id;
+	}
+#endif
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	info.pNext = &timeline;
@@ -10854,7 +11027,17 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 	vk.slot->signalled = signal_semaphore;
 	vk.slot->buffers = count;
 	xgpu_vulkan_framegen_queue_lock();
+#ifdef VK_NV_low_latency2
+	if (vk.low_latency2 && vk.swapchain && vk.reflex_frame_id)
+		reflex_marker(vk.swapchain, vk.reflex_frame_id, vk.reflex_submit_oob ?
+			VK_LATENCY_MARKER_OUT_OF_BAND_RENDERSUBMIT_START_NV : VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
+#endif
 	check(vkQueueSubmit(vk.queue, 1, &info, VK_NULL_HANDLE), "vkQueueSubmit");
+#ifdef VK_NV_low_latency2
+	if (vk.low_latency2 && vk.swapchain && vk.reflex_frame_id)
+		reflex_marker(vk.swapchain, vk.reflex_frame_id, vk.reflex_submit_oob ?
+			VK_LATENCY_MARKER_OUT_OF_BAND_RENDERSUBMIT_END_NV : VK_LATENCY_MARKER_RENDERSUBMIT_END_NV);
+#endif
 	xgpu_vulkan_framegen_queue_unlock();
 	vk.slot->ring_end = vk.ring_head;
 	vk.recording = 0;
@@ -10932,6 +11115,7 @@ static void swapchain_forget(void)
 			vkDestroySemaphore(vk.device, vk.presentable[index], NULL);
 		vk.presentable[index] = VK_NULL_HANDLE;
 	}
+	reflex_swapchain_set(VK_NULL_HANDLE);
 	xgpu_vulkan_pacing_swapchain(VK_NULL_HANDLE);
 	vkDestroySwapchainKHR(vk.device, vk.swapchain, NULL);
 	vk.swapchain = VK_NULL_HANDLE;
@@ -11509,6 +11693,9 @@ static int swapchain_make(void)
 	VkSurfaceFormatKHR formats[64];
 	VkPresentModeKHR modes[16];
 	VkSwapchainCreateInfoKHR info;
+#ifdef VK_NV_low_latency2
+	VkSwapchainLatencyCreateInfoNV latency_create;
+#endif
 	VkSemaphoreCreateInfo semaphore;
 	uint32_t format_count = 64, mode_count = 16, index;
 	VkSwapchainKHR old = vk.swapchain;
@@ -11677,6 +11864,16 @@ static int swapchain_make(void)
 	info.presentMode = vk.present_mode;
 	info.clipped = VK_TRUE;
 	info.oldSwapchain = old;
+#ifdef VK_NV_low_latency2
+	if (vk.low_latency2)
+	{
+		memset(&latency_create, 0, sizeof(latency_create));
+		latency_create.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV;
+		latency_create.pNext = info.pNext;
+		latency_create.latencyModeEnable = VK_TRUE;
+		info.pNext = &latency_create;
+	}
+#endif
 	if (old)
 	{
 		/* (display.low_latency's thread let go of the one before first: a
@@ -11684,6 +11881,7 @@ static int swapchain_make(void)
 		calls on it, display timing's, crashed gamescope's layer on the Steam
 		Deck as the new one was made) */
 		(void)xgpu_vulkan_framegen_presented();
+		reflex_swapchain_set(VK_NULL_HANDLE);
 		xgpu_vulkan_pacing_swapchain(VK_NULL_HANDLE);
 		vkDeviceWaitIdle(vk.device);
 		for (index = 0; index < vk.swapchain_image_count; index++)
@@ -11698,6 +11896,7 @@ static int swapchain_make(void)
 	{
 		vk.swapchain = VK_NULL_HANDLE;
 		vk.swapchain_image_count = 0;
+		reflex_swapchain_set(VK_NULL_HANDLE);
 		xgpu_vulkan_pacing_swapchain(VK_NULL_HANDLE);
 		if (old)
 			vkDestroySwapchainKHR(vk.device, old, NULL);
@@ -11709,6 +11908,8 @@ static int swapchain_make(void)
 	}
 	/* (the presents to the one before no longer waited for) */
 	xgpu_vulkan_pacing_swapchain(vk.swapchain);
+	reflex_swapchain_set(vk.swapchain);
+	reflex_mode_update(1);
 	if (old)
 		vkDestroySwapchainKHR(vk.device, old, NULL);
 	vk.swapchain_image_count = 8;
@@ -12371,9 +12572,18 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 		vk.gpu_time_present = 0;
 		gpu_time_end_into(main_commands());
 	}
+	{
+		uint64_t reflex_id = (uint64_t)host_render_stream_frame_playing();
+
+		if (!reflex_id)
+			reflex_id = vk.frame + 1ull;
+		vk.reflex_frame_id = reflex_id;
+		vk.reflex_submit_oob = (how & PRESENT_GENERATED) != 0;
+	}
 	if (trace)
 		host_load_trace("vulkan.present.submit.begin", "");
 	serial = submit(acquired, vk.presentable[index]);
+	vk.reflex_submit_oob = 0;
 	if (trace)
 		host_load_trace("vulkan.present.submit.end", "");
 	memset(&info, 0, sizeof(info));
@@ -12388,7 +12598,7 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 	the thread's last) */
 	if (later)
 	{
-		xgpu_vulkan_framegen_present_later(vkQueuePresentKHR, vk.queue, &info, serial);
+		xgpu_vulkan_framegen_present_later(vkQueuePresentKHR, vk.queue, &info, serial, vk.reflex_frame_id);
 		host_load_trace("vulkan.present.return", "result=held image=%d", image != NULL);
 		return serial;
 	}
@@ -12398,7 +12608,17 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 	if (fifo)
 		xgpu_vulkan_pacing_display_blocking(1);
 	xgpu_vulkan_framegen_queue_lock();
+#ifdef VK_NV_low_latency2
+	if (vk.low_latency2 && vk.swapchain && vk.reflex_frame_id)
+		reflex_marker(vk.swapchain, vk.reflex_frame_id, (how & PRESENT_GENERATED) ?
+			VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV : VK_LATENCY_MARKER_PRESENT_START_NV);
+#endif
 	result = xgpu_vulkan_pacing_present(vkQueuePresentKHR, vk.queue, &info, frame, serial);
+#ifdef VK_NV_low_latency2
+	if (vk.low_latency2 && vk.swapchain && vk.reflex_frame_id)
+		reflex_marker(vk.swapchain, vk.reflex_frame_id, (how & PRESENT_GENERATED) ?
+			VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_END_NV : VK_LATENCY_MARKER_PRESENT_END_NV);
+#endif
 	xgpu_vulkan_framegen_queue_unlock();
 	if (fifo)
 		xgpu_vulkan_pacing_display_blocking(0);
@@ -13034,6 +13254,7 @@ static void frame_pacing_update(void)
 		vk.swapchain && vk.interval <= 1)
 		vk.swapchain_stale = 1;
 	vk.paced = paced;
+	reflex_mode_update(0);
 }
 
 /* the frames ahead of the GPU bounded (xgpu_vulkan_pacing_frames_ahead):
@@ -14798,10 +15019,15 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		!getenv("HALO_VULKAN_NO_INTERLOCK");
 	int compression_control = interlocks && device_has_extension(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME);
 	int metadata = HDR_POSSIBLE && vk.colorspaces && device_has_extension(VK_EXT_HDR_METADATA_EXTENSION_NAME);
-	/* (display.low_latency: when each present reaches the screen) */
+	/* (display.low_latency: when each present reaches the screen, and NVIDIA Reflex) */
 	int present_ids = device_has_extension(VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
 		device_has_extension(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
 	int display_timing = device_has_extension(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+#ifdef VK_NV_low_latency2
+	int low_latency2 = (vk.surface || vk.surface_create) &&
+		device_has_extension(VK_NV_LOW_LATENCY_2_EXTENSION_NAME) &&
+		!getenv("HALO_VULKAN_NO_REFLEX");
+#endif
 	/* (debug.vulkan_push_textures: the per-draw texture set pushed into the
 	command buffer, where the device offers it: its images need no descriptor
 	set or descriptor-pool space) */
@@ -15142,6 +15368,14 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		extensions[extension_count++] = VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME;
 		vk.display_timing = 1;
 	}
+	vk.low_latency2 = 0;
+#ifdef VK_NV_low_latency2
+	if (low_latency2)
+	{
+		extensions[extension_count++] = VK_NV_LOW_LATENCY_2_EXTENSION_NAME;
+		vk.low_latency2 = 1;
+	}
+#endif
 	vk.capabilities.float_atomics = 0;
 	if (float_atomics && available_floats.shaderBufferFloat32AtomicAdd)
 	{
@@ -15346,6 +15580,16 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	}
 	if (vk.hdr_metadata)
 		LOAD(vkSetHdrMetadataEXT)
+#ifdef VK_NV_low_latency2
+	if (vk.low_latency2)
+	{
+		LOAD(vkSetLatencySleepModeNV)
+		LOAD(vkLatencySleepNV)
+		LOAD(vkSetLatencyMarkerNV)
+		if (!vkSetLatencySleepModeNV || !vkLatencySleepNV || !vkSetLatencyMarkerNV)
+			vk.low_latency2 = 0;
+	}
+#endif
 #undef LOAD
 	if (pipeline_stats.on)
 	{
@@ -16432,6 +16676,31 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 		return 0;
 	semaphore.pNext = NULL;
 	vk.low_latency = (uint32_t)(options->low_latency >= 0 && options->low_latency <= 4 ? options->low_latency : 0);
+#ifdef VK_NV_low_latency2
+	vk.reflex_mode = -1;
+	if (vk.low_latency2)
+	{
+		VkSemaphoreTypeCreateInfo reflex_type;
+		VkSemaphoreCreateInfo reflex_sem;
+
+		memset(&reflex_type, 0, sizeof(reflex_type));
+		reflex_type.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+		reflex_type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+		reflex_type.initialValue = 0;
+		memset(&reflex_sem, 0, sizeof(reflex_sem));
+		reflex_sem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+		reflex_sem.pNext = &reflex_type;
+		if (vkCreateSemaphore(vk.device, &reflex_sem, NULL, &vk.reflex_semaphore) == VK_SUCCESS)
+		{
+			pthread_mutex_init(&vk.reflex_lock, NULL);
+			pthread_cond_init(&vk.reflex_idle, NULL);
+			vk.reflex_lock_init = 1;
+			host_render_stream_latency_hooks(reflex_guest_sleep, reflex_guest_sim_end);
+		}
+		else
+			vk.low_latency2 = 0;
+	}
+#endif
 	if (vk.present_wait || vk.display_timing)
 	{
 		struct xgpu_vulkan_pacing_device pacing;
@@ -16455,6 +16724,7 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 		framegen.device = vk.device;
 		framegen.get_device_proc_addr = vkGetDeviceProcAddr;
 		framegen.timeline = vk.timeline;
+		framegen.low_latency2 = vk.low_latency2;
 		xgpu_vulkan_framegen_mode(options->frame_generation);
 		xgpu_vulkan_framegen_start(&framegen);
 	}
@@ -16627,6 +16897,8 @@ void xgpu_vulkan_shutdown(void)
 	loading_art_hd_free(&vk.loading_art);
 	if (vk.recording)
 		xgpu_vulkan_fence();
+	host_render_stream_latency_hooks(NULL, NULL);
+	reflex_swapchain_set(VK_NULL_HANDLE);
 	xgpu_vulkan_framegen_stop();
 	vkDeviceWaitIdle(vk.device);
 	/* (the pictures' threads done with what they read back; FSR 4's check
@@ -16649,8 +16921,19 @@ void xgpu_vulkan_initialize_undo(void)
 	it) */
 	if (vk.device)
 	{
+		host_render_stream_latency_hooks(NULL, NULL);
+		reflex_swapchain_set(VK_NULL_HANDLE);
 		xgpu_vulkan_framegen_stop();
 		vkDeviceWaitIdle(vk.device);
+		if (vk.reflex_semaphore && vkDestroySemaphore)
+			vkDestroySemaphore(vk.device, vk.reflex_semaphore, NULL);
+		vk.reflex_semaphore = VK_NULL_HANDLE;
+		if (vk.reflex_lock_init)
+		{
+			pthread_mutex_destroy(&vk.reflex_lock);
+			pthread_cond_destroy(&vk.reflex_idle);
+			vk.reflex_lock_init = 0;
+		}
 		xgpu_vulkan_pacing_stop();
 		xgpu_vulkan_rt_destroy();
 		xgpu_vulkan_fsr_destroy();

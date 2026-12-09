@@ -322,8 +322,8 @@ bool lt2_candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, bool tint, out vec3 t
     bool transparent = (table.words[at + 2u] & LT2_MATERIAL_TRANSPARENT) != 0u;
     if (transparent && !tint)
         return false;
-    vec4 texel = !transparent || table.words[at + 4u] != 0u ? lt2_candidate_texel(q, d, tint ? cone : vec2(0.0), at) :
-        vec4(1.0);
+    vec4 texel = !transparent ? lt2_candidate_texel(q, d, vec2(0.0), at) :
+        table.words[at + 4u] != 0u ? lt2_candidate_texel(q, d, cone, at) : vec4(1.0);
     if (!transparent)
         return texel.a > uintBitsToFloat(table.words[at + 3u]);
     uint word = table.words[at + 15u], mode = word >> LT2_TRANSMISSION_MODE_SHIFT;

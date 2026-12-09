@@ -273,6 +273,13 @@ uint32_t host_render_stream_frame_playing(void)
 	return 0;
 }
 
+void host_render_stream_latency_hooks(host_render_stream_latency_sleep_fn sleep_fn,
+	host_render_stream_latency_end_fn sim_end_fn)
+{
+	(void)sleep_fn;
+	(void)sim_end_fn;
+}
+
 uint64_t host_render_stream_frame_input(void)
 {
 	return 0;

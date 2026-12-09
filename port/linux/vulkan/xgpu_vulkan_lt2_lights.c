@@ -1162,6 +1162,92 @@ int xgpu_vulkan_lt2_lights_changing_beams(struct xgpu_vulkan_lt2_volume_spot *ou
 	return count;
 }
 
+/* Gather strongest dynamic combat point/sphere lights (plasma bolts, grenades,
+ * explosions, Needler bursts, muzzle flashes) for analytical volumetric air glow. */
+int xgpu_vulkan_lt2_lights_changing_point_glows(const float eye[3], const float fwd[3],
+	struct xgpu_vulkan_lt2_volume_spot *out, int capacity)
+{
+	float scores[16];
+	int index, count = 0;
+
+	if (!lt2d.made || !lt2_lights.rows || !out || capacity <= 0 || !eye || !fwd)
+		return 0;
+	if (capacity > 16)
+		capacity = 16;
+	for (index = 0; index < lt2_lights.top; index++)
+	{
+		int row = lt2_lights.changing_row + index;
+		const float (*light)[4] = lt2_lights.rows[row];
+		uint32_t flags;
+		float r, g, b, lum, range, glow_range, dx, dy, dz, along, d2, score;
+		int is_proj, is_fp;
+		struct xgpu_vulkan_lt2_volume_spot entry;
+
+		if (light[2][3] != LT2_SHAPE_POINT)
+			continue;
+		r = light[1][0];
+		g = light[1][1];
+		b = light[1][2];
+		lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+		if (!(lum > 0.15f))
+			continue;
+		memcpy(&flags, &light[4][3], sizeof(flags));
+		if (flags & (LT2_LIGHT_STILL | LT2_LIGHT_STILL_COPY | LT2_LIGHT_LIGHTMAP | LT2_LIGHT_SKY))
+			continue;
+		is_proj = (flags & LT2_LIGHT_PROJECTILE) != 0u;
+		is_fp = (flags & LT2_LIGHT_FIRST_PERSON) != 0u;
+		/* Keep projectiles from lum > 0.15 (Needler/plasma bolts) and other dynamic
+		 * combat point lights (explosions, muzzle flashes, grenades) from lum > 0.35. */
+		if (!is_proj && lum < 0.35f)
+			continue;
+		range = light[0][3] > 0.0f ? light[0][3] : 6.0f;
+		if (!is_proj && range < 0.40f)
+			continue;
+		glow_range = range < 1.5f ? 1.5f : range > 12.0f ? 12.0f : range;
+		dx = light[0][0] - eye[0];
+		dy = light[0][1] - eye[1];
+		dz = light[0][2] - eye[2];
+		along = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
+		d2 = dx * dx + dy * dy + dz * dz;
+		if (along + glow_range < 0.0f || d2 > (45.0f + glow_range) * (45.0f + glow_range))
+			continue;
+		score = lum * (is_proj ? 2.0f : 1.0f) / (d2 + 1.5f);
+		memset(&entry, 0, sizeof(entry));
+		entry.pos[0] = light[0][0];
+		entry.pos[1] = light[0][1];
+		entry.pos[2] = light[0][2];
+		entry.range = glow_range;
+		entry.color[0] = r;
+		entry.color[1] = g;
+		entry.color[2] = b;
+		entry.outer_cos = -1.0f;
+		entry.inner_cos = -1.0f;
+		entry.radius = light[3][0] > 0.05f ? light[3][0] : 0.12f;
+		entry.density_scale = is_fp ? 0.30f : is_proj ? 1.10f : 0.85f;
+		entry.t_near = is_fp ? 0.55f : 0.0f;
+		entry.meta = ((uint32_t)row & 0xFFFFu) | 0x40000u | (is_fp ? 0x20000u : 0u);
+		if (count < capacity)
+		{
+			out[count] = entry;
+			scores[count] = score;
+			count++;
+		}
+		else
+		{
+			int worst = 0, j;
+			for (j = 1; j < capacity; j++)
+				if (scores[j] < scores[worst])
+					worst = j;
+			if (score > scores[worst])
+			{
+				out[worst] = entry;
+				scores[worst] = score;
+			}
+		}
+	}
+	return count;
+}
+
 int xgpu_vulkan_lt2_lights_still_whole(void)
 {
 	return !lt2d.made || !lt2_lights.still_waiting;

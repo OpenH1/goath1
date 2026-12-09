@@ -569,6 +569,13 @@ void host_render_stream_input_waited(uint64_t sent, uint64_t read);
 uint32_t host_render_stream_input_wait(float *median, float *high);
 /* the render thread is playing the stream (1), or waits for more (0) */
 int host_render_stream_playing(void);
+/* optional backend low-latency callbacks (NVIDIA Reflex / VK_NV_low_latency2):
+sim_end(frame_id) runs on the guest thread as a frame is submitted; sleep(next_frame_id, do_sleep)
+runs right before the guest starts the next frame (do_sleep 0 when display_wait already paced it). */
+typedef void (*host_render_stream_latency_sleep_fn)(uint64_t next_frame_id, int do_sleep);
+typedef void (*host_render_stream_latency_end_fn)(uint64_t frame_id);
+void host_render_stream_latency_hooks(host_render_stream_latency_sleep_fn sleep_fn,
+	host_render_stream_latency_end_fn sim_end_fn);
 
 /* ---------- for tests: the decoder alone, on the calling thread
 

@@ -1923,6 +1923,9 @@ static struct
 		uint64_t due, whole, cost;
 	} step;
 	int step_woken;
+	/* optional low-latency hooks (VK_NV_low_latency2 / Reflex; atomic reads on guest thread) */
+	host_render_stream_latency_sleep_fn latency_sleep;
+	host_render_stream_latency_end_fn latency_sim_end;
 } render =
 {
 	.variable_last = 1,
@@ -2930,12 +2933,18 @@ static void guest_paced(uint64_t start)
 void host_render_stream_submit(uint32_t flags)
 {
 	struct xgpu_stream_ring *ring = render.ring;
-	uint64_t start = 0;
+	uint64_t start = 0, submitted_frame = 0;
+	int do_reflex_sleep = 0;
 
 	if (!render.running)
 		return;
 	if (flags & XGPU_STREAM_SUBMIT_FRAME)
 	{
+		host_render_stream_latency_end_fn sim_end = __atomic_load_n(&render.latency_sim_end, __ATOMIC_ACQUIRE);
+
+		submitted_frame = (uint64_t)__atomic_load_n(&ring->frames_submitted, __ATOMIC_RELAXED);
+		if (sim_end && submitted_frame)
+			sim_end(submitted_frame);
 		host_performance_thread();
 		host_stall_frame();
 	}
@@ -2971,6 +2980,7 @@ void host_render_stream_submit(uint32_t flags)
 			render.paced_nanoseconds += monotonic_nanoseconds() - paced;
 			__atomic_store_n(&ring->paced_microseconds, (uint32_t)(render.paced_nanoseconds / 1000u), __ATOMIC_RELEASE);
 		}
+		do_reflex_sleep = !render.display_paced || render.display_paced == HOST_RENDER_DISPLAY_BOUNDED;
 	}
 	guest_waited(start);
 	/* (VRR's: the frames' waits on the GPU in the last second, written
@@ -2988,9 +2998,16 @@ void host_render_stream_submit(uint32_t flags)
 				"lead %s", waits.frames, waits.waited_frames, (double)waits.waited / waits.frames / 1e6,
 				(double)waits.most / 1e6, (double)waits.idle / waits.frames / 1e6,
 				last ? "the last frame's (low latency on)" : "the most of the last frames' (low latency off)");
-		return;
 	}
-	pthread_mutex_unlock(&render.lock);
+	else
+		pthread_mutex_unlock(&render.lock);
+	if ((flags & XGPU_STREAM_SUBMIT_FRAME) && !ring->error)
+	{
+		host_render_stream_latency_sleep_fn sleep_fn = __atomic_load_n(&render.latency_sleep, __ATOMIC_ACQUIRE);
+
+		if (sleep_fn)
+			sleep_fn(submitted_frame + 1ull, do_reflex_sleep);
+	}
 }
 
 void host_render_stream_wait(uint32_t position)
@@ -3070,6 +3087,13 @@ unsigned int host_render_stream_frames_generated(void)
 uint32_t host_render_stream_frame_playing(void)
 {
 	return render.submitted_at_open + (render.frames_played - render.played_at_open) + 1;
+}
+
+void host_render_stream_latency_hooks(host_render_stream_latency_sleep_fn sleep_fn,
+	host_render_stream_latency_end_fn sim_end_fn)
+{
+	__atomic_store_n(&render.latency_sleep, sleep_fn, __ATOMIC_RELEASE);
+	__atomic_store_n(&render.latency_sim_end, sim_end_fn, __ATOMIC_RELEASE);
 }
 
 void host_render_stream_gpu_frame(uint32_t frame, uint64_t nanoseconds)

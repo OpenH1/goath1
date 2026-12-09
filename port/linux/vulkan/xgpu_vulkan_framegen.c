@@ -69,6 +69,9 @@ static struct
 	uint64_t generated_serial;
 	PFN_vkCmdCopyImage copy_image;
 	PFN_vkWaitSemaphores wait_semaphores;
+#ifdef VK_NV_low_latency2
+	PFN_vkSetLatencyMarkerNV set_latency_marker;
+#endif
 	VkDevice device;
 	VkSemaphore timeline;
 	/* the thread, its lock and the queue's */
@@ -82,7 +85,7 @@ static struct
 	VkSwapchainKHR swapchain;
 	uint32_t index;
 	VkSemaphore semaphore;
-	uint64_t serial, held_generated;
+	uint64_t serial, held_generated, reflex_id;
 	PFN_vkQueuePresentKHR queue_present;
 	VkQueue queue_handle;
 	VkResult result;
@@ -143,7 +146,7 @@ static void *framegen_presenting_thread(void *unused)
 		VkSwapchainKHR swapchain;
 		uint32_t index;
 		VkSemaphore semaphore;
-		uint64_t serial, generated, done, at, now;
+		uint64_t serial, generated, reflex_id, done, at, now;
 		VkResult result = VK_SUCCESS;
 
 		while (!framegen.held && !framegen.stopping)
@@ -155,6 +158,7 @@ static void *framegen_presenting_thread(void *unused)
 		semaphore = framegen.semaphore;
 		serial = framegen.serial;
 		generated = framegen.held_generated;
+		reflex_id = framegen.reflex_id;
 		pthread_mutex_unlock(&framegen.lock);
 		/* (the generated frame done: on screen then, with no vsync) */
 		at = 0;
@@ -181,7 +185,31 @@ static void *framegen_presenting_thread(void *unused)
 		info.pSwapchains = &swapchain;
 		info.pImageIndices = &index;
 		pthread_mutex_lock(&framegen.queue);
+#ifdef VK_NV_low_latency2
+		if (framegen.set_latency_marker && reflex_id && swapchain)
+		{
+			VkSetLatencyMarkerInfoNV marker;
+
+			memset(&marker, 0, sizeof(marker));
+			marker.sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV;
+			marker.presentID = reflex_id;
+			marker.marker = VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV;
+			framegen.set_latency_marker(framegen.device, swapchain, &marker);
+		}
+#endif
 		result = xgpu_vulkan_pacing_present(framegen.queue_present, framegen.queue_handle, &info, 0, serial);
+#ifdef VK_NV_low_latency2
+		if (framegen.set_latency_marker && reflex_id && swapchain)
+		{
+			VkSetLatencyMarkerInfoNV marker;
+
+			memset(&marker, 0, sizeof(marker));
+			marker.sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV;
+			marker.presentID = reflex_id;
+			marker.marker = VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_END_NV;
+			framegen.set_latency_marker(framegen.device, swapchain, &marker);
+		}
+#endif
 		pthread_mutex_unlock(&framegen.queue);
 		pthread_mutex_lock(&framegen.lock);
 		if (framegen.result == VK_SUCCESS || result < 0)
@@ -204,6 +232,11 @@ void xgpu_vulkan_framegen_start(const struct xgpu_vulkan_framegen_device *device
 	framegen.timeline = device->timeline;
 	framegen.copy_image = (PFN_vkCmdCopyImage)device->get_device_proc_addr(device->device, "vkCmdCopyImage");
 	framegen.wait_semaphores = (PFN_vkWaitSemaphores)device->get_device_proc_addr(device->device, "vkWaitSemaphores");
+#ifdef VK_NV_low_latency2
+	if (device->low_latency2)
+		framegen.set_latency_marker = (PFN_vkSetLatencyMarkerNV)device->get_device_proc_addr(device->device,
+			"vkSetLatencyMarkerNV");
+#endif
 	pthread_mutex_init(&framegen.lock, NULL);
 	pthread_mutex_init(&framegen.queue, NULL);
 	pthread_cond_init(&framegen.work, NULL);
@@ -697,7 +730,7 @@ void xgpu_vulkan_framegen_generated(uint64_t serial)
 /* ---------- the presenting */
 
 void xgpu_vulkan_framegen_present_later(PFN_vkQueuePresentKHR queue_present, VkQueue queue,
-	const VkPresentInfoKHR *info, uint64_t serial)
+	const VkPresentInfoKHR *info, uint64_t serial, uint64_t reflex_id)
 {
 	if (!framegen.started)
 		return;
@@ -710,6 +743,7 @@ void xgpu_vulkan_framegen_present_later(PFN_vkQueuePresentKHR queue_present, VkQ
 	framegen.semaphore = info->waitSemaphoreCount ? info->pWaitSemaphores[0] : VK_NULL_HANDLE;
 	framegen.serial = serial;
 	framegen.held_generated = framegen.generated_serial ? framegen.generated_serial : serial;
+	framegen.reflex_id = reflex_id;
 	framegen.queue_present = queue_present;
 	framegen.queue_handle = queue;
 	pthread_cond_broadcast(&framegen.work);
