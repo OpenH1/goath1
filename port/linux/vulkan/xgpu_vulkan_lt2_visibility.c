@@ -62,7 +62,7 @@ struct visibility_test
 static struct
 {
 	struct xgpu_vulkan_lt2_frame kept;
-	uint64_t kept_serial;
+	uint64_t kept_serial, kept_frame;
 	int kept_valid, said;
 	/* (HALO_LT2_VISIBILITY_LOG=1: each test logged; 0 not read yet) */
 	int log;
@@ -73,7 +73,7 @@ static struct
 	uint64_t used[VISIBILITY_BUFFERS];
 	/* persistent 64-byte sun-flare visibility & temporal-smoothing buffer */
 	struct xgpu_vulkan_buffer *sun_buffer;
-	uint64_t sun_serial;
+	uint64_t sun_frame;
 	int sun_enabled, sun_reset;
 } visibility;
 
@@ -81,6 +81,7 @@ void xgpu_vulkan_lt2_visibility_keep(const struct xgpu_vulkan_lt2_frame *frame)
 {
 	visibility.kept = *frame;
 	visibility.kept_serial = xgpu_vulkan_serial();
+	visibility.kept_frame = xgpu_vulkan_frame_number();
 	visibility.kept_valid = 1;
 	if (frame->cut)
 		visibility.sun_reset = 1;
@@ -181,9 +182,11 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 	int flare_written = LT2_IMAGE_OWN_EFFECTS + 1;
 	int ok = 0;
 
-	if (!target || !corners || !visibility.kept_valid || visibility.kept_serial != xgpu_vulkan_serial())
+	/* Match by frame number rather than submission serial because DLSS RR submits a
+	 * command buffer right before stream_tone_map(), incrementing xgpu_vulkan_serial(). */
+	if (!target || !corners || !visibility.kept_valid || visibility.kept_frame != xgpu_vulkan_frame_number())
 		return 0;
-	if (visibility.sun_serial == xgpu_vulkan_serial())
+	if (visibility.sun_frame == xgpu_vulkan_frame_number())
 		return 0;
 	if (!visibility.sun_enabled)
 	{
@@ -232,6 +235,6 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 	xgpu_vulkan_lt2_effects_slots(&visibility.kept);
 	xgpu_vulkan_pass_owner(NULL);
 	if (ok)
-		visibility.sun_serial = xgpu_vulkan_serial();
+		visibility.sun_frame = xgpu_vulkan_frame_number();
 	return ok;
 }

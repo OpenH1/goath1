@@ -21,8 +21,8 @@ layout(local_size_x = 64) in;
 #define LT2_SUN_FLARE_BUF   lt2_buffers[LT2_BUFFER_OWN_EFFECTS + 3].words
 #define LT2_MASK_VISIBILITY 0x13u
 #define LT2_SUN_FLARE_REACH 4096.0
-// Only narrow directional suns/moons (< ~8 deg diameter); excludes 20-50 deg sky fills.
-#define LT2_SUN_FLARE_MAX_DIAMETER 0.14
+// Only narrow directional suns/moons (< ~19.5 deg diameter); excludes 20-50 deg sky fills.
+#define LT2_SUN_FLARE_MAX_DIAMETER 0.34
 
 shared vec4 s_vis[64];
 
