@@ -1128,8 +1128,6 @@ int xgpu_vulkan_lt2_lights_changing_beams(struct xgpu_vulkan_lt2_volume_spot *ou
 			!(light[1][0] > 0.0f || light[1][1] > 0.0f || light[1][2] > 0.0f))
 			continue;
 		memcpy(&flags, &light[4][3], sizeof(flags));
-		if (flags & LT2_LIGHT_FIRST_PERSON)
-			continue;
 		b = &out[count++];
 		memset(b, 0, sizeof(*b));
 		b->pos[0] = light[0][0];
@@ -1145,9 +1143,21 @@ int xgpu_vulkan_lt2_lights_changing_beams(struct xgpu_vulkan_lt2_volume_spot *ou
 		b->axis[2] = light[2][2];
 		b->inner_cos = light[3][3] > b->outer_cos ? light[3][3] : b->outer_cos;
 		b->radius = light[3][0] > 0.0f ? light[3][0] : 0.05f;
-		b->density_scale = 1.0f;
-		b->t_near = 0.0f;
-		b->meta = ((uint32_t)row & 0xFFFFu) | 0x10000u; /* has_gel */
+		if (flags & LT2_LIGHT_FIRST_PERSON)
+		{
+			/* Player flashlight: atmospheric volumetric dust/fog cone starting past
+			 * the weapon muzzle so it cuts cleanly through c10 swamp / a50 night mist
+			 * and dark corridors without blinding the crosshair. */
+			b->density_scale = 0.55f;
+			b->t_near = 0.65f;
+			b->meta = ((uint32_t)row & 0xFFFFu) | 0x30000u; /* has_gel | first_person_flashlight */
+		}
+		else
+		{
+			b->density_scale = 1.0f;
+			b->t_near = 0.0f;
+			b->meta = ((uint32_t)row & 0xFFFFu) | 0x10000u; /* has_gel */
+		}
 	}
 	return count;
 }

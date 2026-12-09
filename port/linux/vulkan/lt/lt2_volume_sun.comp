@@ -443,6 +443,7 @@ vec3 volume_beams(ivec2 pixel, float seen)
         float radius = r_meta.x, dens_scale = r_meta.y, t_near = r_meta.z;
         uint meta = floatBitsToUint(r_meta.w);
         bool has_gel = (meta & 0x10000u) != 0u;
+        bool is_flashlight = (meta & 0x20000u) != 0u;
         uint row = meta & 0xFFFFu;
 
         float t0, t1;
@@ -495,8 +496,11 @@ vec3 volume_beams(ivec2 pixel, float seen)
             }
             if (!(lt2_luminance(e) > 1.0e-5))
                 continue;
-            // Soft near-lens ramp prevents discrete marching bands right at vehicle headlights.
-            if (has_gel)
+            // Soft near-lens ramp prevents discrete marching bands right at vehicle headlights,
+            // and keeps the player's own flashlight beam unobtrusive near the camera/weapon.
+            if (is_flashlight)
+                e *= smoothstep(0.65, 2.8, d) * 0.42;
+            else if (has_gel)
                 e *= smoothstep(0.06, 0.42, d);
 
             float sigma = LT2_BEAM_AIR * dens_scale, transmittance = 1.0;
@@ -507,12 +511,13 @@ vec3 volume_beams(ivec2 pixel, float seen)
                 float t_after = beam_fog_transmittance(fog, eye, unit, after);
                 transmittance = beam_fog_transmittance(fog, eye, unit, t);
                 sigma += max(log(max(t_before, 1.0e-6)) - log(max(t_after, 1.0e-6)), 0.0) / (after - before) *
-                    (has_gel ? 1.0 : 0.45 * dens_scale);
+                    (is_flashlight ? 0.65 : (has_gel ? 1.0 : 0.45 * dens_scale));
             }
             // Forward-biased aerosol scattering with gentle isotropic floor so side-viewed beams read cleanly.
-            float g = has_gel ? own.mode.z : 0.45;
+            float g = is_flashlight ? 0.25 : (has_gel ? own.mode.z : 0.45);
             float cos_v = dot(dir, unit);
-            float phase = has_gel ? max(1.0 + 3.0 * g * cos_v, 0.0) :
+            float phase = is_flashlight ? max(0.55 + 0.85 * g * max(-cos_v, 0.0), 0.35) :
+                has_gel ? max(1.0 + 3.0 * g * cos_v, 0.0) :
                 (0.65 + 0.55 * (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * cos_v, 0.12), 1.5));
             float shadow_d = max(d - max(radius, 0.08), 0.0);
             vec3 through = shadow_d > 0.02 ?

@@ -49,16 +49,24 @@ void main()
         point /= count;
         float resultant = length(along) / count;
         vec3 l = length(along) > 1.0e-6 ? normalize(along) : vec3(0.0, 0.0, 1.0);
-        // (the ripples' spread within the block as the lobe; one pixel's vector, a mirror)
+        // (the ripples' spread within the block as the lobe; clamp alpha <= 0.12 so 2x2 ripple
+        // variance never smears crisp sky features like the 3D Halo ring & clouds into blurry SH)
         float r = clamp(resultant, 0.0, 0.9999);
         float kappa = r * (3.0 - r * r) / (1.0 - r * r);
-        lt2_reflect_alpha = count > 1.0 ? clamp(sqrt(1.0 / (2.0 * max(kappa, 1.0e-3))), 0.0, 1.0) : 0.0;
+        lt2_reflect_alpha = count > 1.0 ? clamp(sqrt(1.0 / (2.0 * max(kappa, 1.0e-3))), 0.0, 0.12) : 0.0;
         float width = float(own.rectangle.z - own.rectangle.x);
         float wide = lt2_pixel_angle(width) * float(side) * length(point - pass.camera[0].xyz);
         float met;
         vec3 radiance = lt2_reflect_ray(point + l * lt2_ray_lift(wide), l, LT2_MASK_REFLECTIONS,
             vec2(wide, lt2_pixel_angle(width) * float(side) + 4.0 * lt2_reflect_alpha), pass.lane[LT2_LANE_REFLECT].z,
             met);
+        // On sky misses, restore sunlit HDR feature contrast (bright 3D Halo ring & sunlit clouds
+        // compressed to <= 1.0 in Halo's SDR sky capture) so they reflect vividly across ocean water.
+        if (met > 0.5 && lt2_reflect_kind.b > 0.5 && textureSize(lt2_float[LT2_IMAGE_SKY], 0).x == 2 * SKY_SIZE)
+        {
+            vec3 sky_dc = max(texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE, SKY_SH_ROW), 0).rgb * 0.28209479, vec3(0.05));
+            radiance += max(radiance - sky_dc * 1.10, vec3(0.0)) * 1.25;
+        }
         light = vec4(max(radiance, vec3(0.0)), met);
     }
     for (int y = first.y; y < last.y; y++)

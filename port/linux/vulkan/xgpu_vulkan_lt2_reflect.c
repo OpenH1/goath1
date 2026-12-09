@@ -483,6 +483,7 @@ static struct xgpu_vulkan_image *lt2_reflect_layer(struct xgpu_vulkan_image *lay
 	groups[0] = ((uint32_t)(rectangle[2] - rectangle[0]) + block * 8u - 1u) / (block * 8u);
 	groups[1] = ((uint32_t)(rectangle[3] - rectangle[1]) + block * 8u - 1u) / (block * 8u);
 	groups[2] = 1;
+	xgpu_vulkan_pass_owner("LT2");
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LAYER, layer);
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, reflect.glass_light);
 	ok = xgpu_vulkan_lt2_dispatch(&reflect.kept, kernel, groups, own, sizeof(own), written, own[5] ? 2 : 1);
@@ -503,6 +504,7 @@ static struct xgpu_vulkan_image *lt2_reflect_layer(struct xgpu_vulkan_image *lay
 	read what this wrote), not at lt2's next
 	dispatch, inside the pass begun meanwhile) */
 	xgpu_vulkan_lt2_section_end();
+	xgpu_vulkan_pass_owner(NULL);
 	/* (the slots as the frame left them: the next glass's layer is its own) */
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LAYER, NULL);
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, NULL);
@@ -550,10 +552,12 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass_own(struct xgpu_vulkan_i
 	groups[0] = ((uint32_t)(rectangle[2] - rectangle[0]) + 7u) / 8u;
 	groups[1] = ((uint32_t)(rectangle[3] - rectangle[1]) + 7u) / 8u;
 	groups[2] = 1;
+	xgpu_vulkan_pass_owner("LT2");
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, light);
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_RATIO, screen);
 	ok = xgpu_vulkan_lt2_dispatch(&reflect.kept, "lt2_reflect_glass_add.comp", groups, own, sizeof(own), written, 2);
 	xgpu_vulkan_lt2_section_end();
+	xgpu_vulkan_pass_owner(NULL);
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, NULL);
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_RATIO, NULL);
 	if (ok && !reflect.said_glass_own)
@@ -589,9 +593,11 @@ int xgpu_vulkan_lt2_reflect_traced_glass(struct xgpu_vulkan_image *screen, const
 	groups[0] = ((uint32_t)(rectangle[2] - rectangle[0]) + 7u) / 8u;
 	groups[1] = ((uint32_t)(rectangle[3] - rectangle[1]) + 7u) / 8u;
 	groups[2] = 1;
+	xgpu_vulkan_pass_owner("LT2");
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, screen);
 	ok = xgpu_vulkan_lt2_dispatch(&reflect.kept, "lt2_glass.comp", groups, own, sizeof(own), &written, 1);
 	xgpu_vulkan_lt2_section_end();
+	xgpu_vulkan_pass_owner(NULL);
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, NULL);
 	if (ok && reflect.said_traced_glass != glass)
 		host_logf(HOST_LOG_INFO, "vulkan: lt2: traced glass, %u instances (the breakable panes and their fragments)",
@@ -694,11 +700,13 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water_pt(struct xgpu_vulkan_im
 		groups[0] = ((uint32_t)(rectangle[2] - rectangle[0]) + 7u) / 8u;
 		groups[1] = ((uint32_t)(rectangle[3] - rectangle[1]) + 7u) / 8u;
 		groups[2] = 1;
+		xgpu_vulkan_pass_owner("LT2");
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LAYER, layer);
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_RATIO, screen);
 		ok = xgpu_vulkan_lt2_dispatch(&reflect.kept, "lt2_pt_water_under.comp", groups, own, sizeof(own),
 			&written, 1);
 		xgpu_vulkan_lt2_section_end();
+		xgpu_vulkan_pass_owner(NULL);
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LAYER, NULL);
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_RATIO, NULL);
 		if (ok && !reflect.said_water_under)
