@@ -1055,6 +1055,9 @@ static int lt2_bake_glow_busy(uint64_t serial)
 	return serial && serial > xgpu_vulkan_completed();
 }
 
+static void lt2_bake_code(uint64_t hash[2]);
+static int lt2_bake_folder(char *folder, size_t size);
+
 static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 {
 	uint32_t *words, *still_words;
@@ -1104,6 +1107,47 @@ static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 			}
 			return;
 		}
+		/* Disk cache for measured BSP structure glows (checked BEFORE waiting on
+		 * additive glow map or lightmap streaming: saves ~1.5-2.0 s on repeat loads). */
+		{
+			char folder[1024], path[1100];
+			uint64_t key[2] = { 0xcbf29ce484222325ull, 0x84222325cbf29ce4ull };
+			uint32_t meta[4] = { 1u, (uint32_t)bake.glow_count, (uint32_t)bake.glow_senv, (uint32_t)bake.glow_still };
+			FILE *file;
+
+			lt2_bake_hash(key, bake.geometry, sizeof(bake.geometry));
+			lt2_bake_hash(key, meta, sizeof(meta));
+			lt2_bake_code(key);
+			if (bake.glow_count && lt2_bake_folder(folder, sizeof(folder)))
+			{
+				snprintf(path, sizeof(path), "%s/glows_%016llx%016llx.bin", folder,
+					(unsigned long long)key[0], (unsigned long long)key[1]);
+				file = fopen(path, "rb");
+				if (file)
+				{
+					uint32_t header[4];
+					float ratio = 0.0f;
+					size_t bytes = (size_t)bake.glow_count * sizeof(glow_drawn[0]);
+
+					if (fread(header, sizeof(header), 1, file) == 1 &&
+						header[0] == 0x474C4F57u && header[1] == meta[0] &&
+						header[2] == meta[1] && header[3] == meta[2] &&
+						fread(&ratio, sizeof(ratio), 1, file) == 1 &&
+						fread(glow_drawn, 1, bytes, file) == bytes)
+					{
+						fclose(file);
+						bake.glow_ratio = isfinite(ratio) && ratio > 0.0f ? ratio : 0.0f;
+						bake.glows_measured = 1;
+						bake.inputs = 0;
+						host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: %d cached structure glows loaded from %s",
+							bake.glow_count, path);
+						xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.list);
+						return;
+					}
+					fclose(file);
+				}
+			}
+		}
 		/* (the additive ones' draw reads their maps: measured once each is
 		found, or at most LT2_BAKE_DIFFER_SECONDS in) */
 		for (index = 0; index < bake.glow_still && bake.waited < LT2_BAKE_DIFFER_SECONDS; index++)
@@ -1113,7 +1157,10 @@ static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 				return;
 			}
 		/* (the lamps' shown radiance reads their lightmap: measured once its
-		pages are loaded, or at most LT2_BAKE_DIFFER_SECONDS in) */
+		pages are loaded, or at most LT2_BAKE_DIFFER_SECONDS in; in pure PT
+		sources_only mode the lightmap ratio is log-only and never used for
+		lighting, so skip waiting for off-camera lightmap pages) */
+		if (!bake.sources_only)
 		{
 			uint32_t pages = 0, loaded = 0;
 
@@ -1281,6 +1328,38 @@ static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 				(double)bake.glow_emission);
 	}
 	bake.glows_measured = 1;
+	/* Persist measured BSP structure glows for instant repeat loads. */
+	if (bake.glow_count > 0)
+	{
+		char folder[1024], path[1100], tmp[1120];
+		uint64_t key[2] = { 0xcbf29ce484222325ull, 0x84222325cbf29ce4ull };
+		uint32_t meta[4] = { 1u, (uint32_t)bake.glow_count, (uint32_t)bake.glow_senv, (uint32_t)bake.glow_still };
+		FILE *file;
+
+		lt2_bake_hash(key, bake.geometry, sizeof(bake.geometry));
+		lt2_bake_hash(key, meta, sizeof(meta));
+		lt2_bake_code(key);
+		if (lt2_bake_folder(folder, sizeof(folder)))
+		{
+			snprintf(path, sizeof(path), "%s/glows_%016llx%016llx.bin", folder,
+				(unsigned long long)key[0], (unsigned long long)key[1]);
+			snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+			file = fopen(tmp, "wb");
+			if (file)
+			{
+				uint32_t header[4] = { 0x474C4F57u, meta[0], meta[1], meta[2] };
+				size_t bytes = (size_t)bake.glow_count * sizeof(glow_drawn[0]);
+				int ok = fwrite(header, sizeof(header), 1, file) == 1 &&
+					fwrite(&bake.glow_ratio, sizeof(bake.glow_ratio), 1, file) == 1 &&
+					fwrite(glow_drawn, 1, bytes, file) == bytes;
+
+				if (!fclose(file) && ok && !rename(tmp, path))
+					;
+				else
+					remove(tmp);
+			}
+		}
+	}
 	/* (the lamps made again with them, at the next look) */
 	bake.inputs = 0;
 }
@@ -1315,11 +1394,36 @@ static void lt2_bake_glows_decide(const struct xgpu_vulkan_lt_emitter *emitters,
 {
 	static struct lt2_bake_middle *order;
 	static float (*middle)[3], (*facing)[3];
+	static uint64_t memo_key[2];
+	static int memo_valid;
 	int index, lit = 0, outshone_lamps = 0, outshone_files = 0, k;
 	double power = 0.0, taken = 0.0;
 
-	memset(glow_lit, 0, sizeof(glow_lit));
 	count = emitters && count > 0 ? count : 0;
+	if (!bake.remaster || !bake.glows_measured)
+	{
+		memset(glow_lit, 0, sizeof(glow_lit));
+		if (emitter_outshone)
+			memset(emitter_outshone, 0, (size_t)emitter_room);
+		memo_valid = 0;
+		return;
+	}
+	{
+		uint64_t key[2] = { 0xcbf29ce484222325ull, 0x84222325cbf29ce4ull };
+		uint64_t sig[4] = { bake.glows_made, (uint64_t)bake.glow_count, (uint64_t)count,
+			(uint64_t)(bake.remaster ? 1 : 0) | ((uint64_t)(bake.sources_only ? 1 : 0) << 1) };
+
+		lt2_bake_hash(key, sig, sizeof(sig));
+		lt2_bake_hash(key, &bake.glow_emission, sizeof(bake.glow_emission));
+		if (count > 0)
+			lt2_bake_hash(key, emitters, (size_t)count * sizeof(emitters[0]));
+		if (memo_valid && key[0] == memo_key[0] && key[1] == memo_key[1] && count <= emitter_room)
+			return;
+		memo_key[0] = key[0];
+		memo_key[1] = key[1];
+		memo_valid = 1;
+	}
+	memset(glow_lit, 0, sizeof(glow_lit));
 	/* (room for every triangle of the set) */
 	if (count > emitter_room)
 	{
@@ -1347,8 +1451,6 @@ static void lt2_bake_glows_decide(const struct xgpu_vulkan_lt_emitter *emitters,
 	}
 	if (emitter_outshone)
 		memset(emitter_outshone, 0, (size_t)emitter_room);
-	if (!bake.remaster || !bake.glows_measured)
-		return;
 	if (count > emitter_room)
 		count = emitter_room;
 	for (index = 0; index < count; index++)
@@ -3873,12 +3975,14 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame, int draw_im
 
 void xgpu_vulkan_lt2_bake_prepare(void)
 {
-	xgpu_vulkan_lt2_kernel_prepare("lt2_still.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_alpha.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_power.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_glow_measure.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_object_glow.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_glow_draw.comp");
+	if (xgpu_vulkan_pt_sources_only() && xgpu_vulkan_pt_wavefront())
+		return;
+	xgpu_vulkan_lt2_kernel_prepare("lt2_still.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_alpha.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_power.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_clear.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_freeze.comp");
@@ -3987,7 +4091,10 @@ asking) or a reflections' change a few frames in. Waited for at most
 LT2_BAKE_HOLD_LIGHT_SECONDS, said in the log (lt2 drawing nothing) */
 static int lt2_bake_hold_light(uint64_t now)
 {
-	if (xgpu_vulkan_lt2_whole_frames() >= LT2_BAKE_HOLD_WHOLE_FRAMES && !xgpu_vulkan_lt2_reflect_scale_pending())
+	uint32_t needed = bake.sources_only ? 1u : LT2_BAKE_HOLD_WHOLE_FRAMES;
+	int reflect_ok = bake.sources_only || !xgpu_vulkan_lt2_reflect_scale_pending();
+
+	if (xgpu_vulkan_lt2_whole_frames() >= needed && reflect_ok)
 	{
 		bake.light_waited = 0;
 		return 1;

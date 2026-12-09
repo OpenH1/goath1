@@ -381,9 +381,35 @@ static int mcc_bitmap_pack(struct bitmap_data *bitmap,unsigned char const *sourc
                     for (x=0;x<width;x++) x_address[x]=mcc_morton_axis(x,width,height,depth,0);
                     for (y=0;y<height;y++) y_address[y]=mcc_morton_axis(y,width,height,depth,1);
                     for (z=0;z<depth;z++) z_address[z]=mcc_morton_axis(z,width,height,depth,2);
-                    for (z=0;z<depth;z++) for (y=0;y<height;y++) for (x=0;x<width;x++) {
-                        uint32_t address=x_address[x]|y_address[y]|z_address[z];
-                        memcpy(target+out+address*bytes,source+at+((z*height+y)*width+x)*bytes,bytes);
+                    if (bytes==4) {
+                        uint32_t *dst=(uint32_t *)(target+out);
+                        uint32_t const *src=(uint32_t const *)(source+at);
+                        for (z=0;z<depth;z++) for (y=0;y<height;y++) {
+                            uint32_t yz=y_address[y]|z_address[z];
+                            uint32_t const *row=src+(z*height+y)*width;
+                            for (x=0;x<width;x++) dst[x_address[x]|yz]=row[x];
+                        }
+                    } else if (bytes==2) {
+                        uint16_t *dst=(uint16_t *)(target+out);
+                        uint16_t const *src=(uint16_t const *)(source+at);
+                        for (z=0;z<depth;z++) for (y=0;y<height;y++) {
+                            uint32_t yz=y_address[y]|z_address[z];
+                            uint16_t const *row=src+(z*height+y)*width;
+                            for (x=0;x<width;x++) dst[x_address[x]|yz]=row[x];
+                        }
+                    } else if (bytes==1) {
+                        unsigned char *dst=target+out;
+                        unsigned char const *src=source+at;
+                        for (z=0;z<depth;z++) for (y=0;y<height;y++) {
+                            uint32_t yz=y_address[y]|z_address[z];
+                            unsigned char const *row=src+(z*height+y)*width;
+                            for (x=0;x<width;x++) dst[x_address[x]|yz]=row[x];
+                        }
+                    } else {
+                        for (z=0;z<depth;z++) for (y=0;y<height;y++) for (x=0;x<width;x++) {
+                            uint32_t address=x_address[x]|y_address[y]|z_address[z];
+                            memcpy(target+out+address*bytes,source+at+((z*height+y)*width+x)*bytes,bytes);
+                        }
                     }
                 }
                 out+=size;
@@ -538,12 +564,16 @@ static int mcc_texture_prepare(struct mcc_runtime *runtime,struct mcc_textures *
     } else {pixels=raw;raw=NULL;}
     if (raw) free(raw);
     raw=NULL;
-    hardware=malloc(allocation);
-    if (!hardware) goto out_of_memory;
-    memset(hardware,0,allocation);
-    if (!mcc_bitmap_pack(&normalized,pixels,(uint32_t)(convert ? decoded_size : raw_size),hardware,
-        normalized.type==0 && (normalized.flags&2) ? allocation : hardware_size)) goto failed;
-    free(pixels);pixels=hardware;hardware=NULL;
+    if (!convert && normalized.type==0 && (normalized.flags&2) && !(normalized.flags&16) &&
+        raw_size==allocation) {
+        /* 2D DXT chain is already in exact hardware layout: skip second alloc + double-zero + copy. */
+    } else {
+        hardware=malloc(allocation);
+        if (!hardware) goto out_of_memory;
+        if (!mcc_bitmap_pack(&normalized,pixels,(uint32_t)(convert ? decoded_size : raw_size),hardware,
+            normalized.type==0 && (normalized.flags&2) ? allocation : hardware_size)) goto failed;
+        free(pixels);pixels=hardware;hardware=NULL;
+    }
     if (bitmap->mipmap_count!=normalized.mipmap_count)
         error(_error_silent,non_power_two ? "mcc bitmap: tag %08lx retained linear base level (omitted levels %d through %d)" :
             "mcc bitmap: tag %08lx omitted incomplete DXT1 mip tail (levels %d through %d)",

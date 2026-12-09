@@ -91,6 +91,7 @@ render geometry and the map's pages read, nothing the simulation keeps.
 #include "lt_sun_k.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -200,13 +201,89 @@ static struct
 {
 	void const *structure_bsp;
 	int count, told;
+	int disk_loaded;
 	struct
 	{
+		unsigned long long key;
+		float k;
+	} disk[256];
+	int disk_count;
+	struct
+	{
+		void const *structure_bsp;
 		long sky_index, light_index;
 		float direction[3], color[3], power;
 		float k;
 	} kept[LT_SUN_K_KEPT];
 } lt_sun_k;
+
+static unsigned long long lt_sun_k_fnv(unsigned long long hash, void const *bytes, size_t size)
+{
+	unsigned char const *p = (unsigned char const *)bytes;
+	size_t i;
+
+	for (i = 0; i < size; i++)
+	{
+		hash ^= (unsigned long long)p[i];
+		hash *= 1099511628211ULL;
+	}
+	return hash;
+}
+
+static unsigned long long lt_sun_k_disk_key(struct structure_bsp const *bsp, long sky_index, int which, int count,
+	struct lt_input_sky_light const *lights)
+{
+	unsigned long long h = 14695981039346656037ULL;
+	unsigned long version = 1UL;
+	long lm_count = bsp->lightmaps.count;
+	long lm_group = bsp->lightmap_group.index;
+	long surf_count = bsp->surfaces.count;
+
+	h = lt_sun_k_fnv(h, &version, sizeof(version));
+	h = lt_sun_k_fnv(h, &bsp->world_bounds, sizeof(bsp->world_bounds));
+	h = lt_sun_k_fnv(h, &lm_count, sizeof(lm_count));
+	h = lt_sun_k_fnv(h, &lm_group, sizeof(lm_group));
+	h = lt_sun_k_fnv(h, &surf_count, sizeof(surf_count));
+	h = lt_sun_k_fnv(h, &bsp->collision_bsp.count, sizeof(bsp->collision_bsp.count));
+	h = lt_sun_k_fnv(h, &sky_index, sizeof(sky_index));
+	h = lt_sun_k_fnv(h, &which, sizeof(which));
+	h = lt_sun_k_fnv(h, &count, sizeof(count));
+	if (lights && count > 0)
+		h = lt_sun_k_fnv(h, lights, (size_t)count * sizeof(lights[0]));
+	return h;
+}
+
+static void lt_sun_k_disk_load(void)
+{
+	FILE *file;
+	unsigned long magic[2];
+
+	if (lt_sun_k.disk_loaded)
+		return;
+	lt_sun_k.disk_loaded = 1;
+	file = fopen("z:\\prepared\\sun_k.bin", "rb");
+	if (!file)
+		return;
+	if (fread(magic, sizeof(magic), 1, file) == 1 && magic[0] == 0x4B4E5553UL && magic[1] <= 256UL)
+	{
+		if (magic[1] && fread(lt_sun_k.disk, sizeof(lt_sun_k.disk[0]), magic[1], file) == magic[1])
+			lt_sun_k.disk_count = (int)magic[1];
+	}
+	fclose(file);
+}
+
+static void lt_sun_k_disk_save(void)
+{
+	FILE *file = fopen("z:\\prepared\\sun_k.bin", "wb");
+	unsigned long magic[2] = { 0x4B4E5553UL, (unsigned long)lt_sun_k.disk_count };
+
+	if (!file)
+		return;
+	fwrite(magic, sizeof(magic), 1, file);
+	if (lt_sun_k.disk_count > 0)
+		fwrite(lt_sun_k.disk, sizeof(lt_sun_k.disk[0]), (size_t)lt_sun_k.disk_count, file);
+	fclose(file);
+}
 
 /* ---------- the lightmap pages (rt_export.c's decoding) */
 
@@ -609,13 +686,33 @@ static long lt_sun_k_build(struct lt_sun_k_casters *casters, float const *centre
 	node->right = 0;
 	if (count <= 4)
 		return index;
-	/* (split at the median of the widest axis) */
+	/* (split at the midpoint of the widest axis in O(N) instead of O(N log N) qsort) */
 	axis = high[0] - low[0] >= high[1] - low[1] && high[0] - low[0] >= high[2] - low[2] ? 0 :
 		high[1] - low[1] >= high[2] - low[2] ? 1 : 2;
-	lt_sun_k_sort_centres = centres;
-	lt_sun_k_sort_axis = axis;
-	qsort(casters->order + first, (size_t)count, sizeof(long), lt_sun_k_compare);
-	middle = count / 2;
+	{
+		float split = 0.5f * (low[axis] + high[axis]);
+		long i = first, j = first + count - 1;
+
+		while (i <= j)
+		{
+			while (i <= j && centres[casters->order[i] * 3 + axis] < split)
+				i++;
+			while (i <= j && centres[casters->order[j] * 3 + axis] >= split)
+				j--;
+			if (i < j)
+			{
+				long tmp = casters->order[i];
+
+				casters->order[i] = casters->order[j];
+				casters->order[j] = tmp;
+				i++;
+				j--;
+			}
+		}
+		middle = i - first;
+		if (middle <= 0 || middle >= count)
+			middle = count / 2;
+	}
 	node->count = 0;
 	lt_sun_k_build(casters, centres, first, middle);
 	casters->nodes[index].right = lt_sun_k_build(casters, centres, first + middle, count - middle);
@@ -1335,21 +1432,21 @@ float lt_sun_bake_k(long sky_index, int which, int count, struct lt_input_sky_li
 {
 	void const *structure_bsp = global_structure_bsp_get();
 	struct lt_input_sky_light const *sun;
+	unsigned long long dkey;
 	int index;
 
 	if (!structure_bsp || which < 0 || which >= count)
 		return 1.0f;
 	sun = &lights[which];
-	/* (a BSP's own: a switch measures its suns again) */
 	if (structure_bsp != lt_sun_k.structure_bsp)
 	{
 		lt_sun_k.structure_bsp = structure_bsp;
-		lt_sun_k.count = 0;
 		lt_sun_k.told = FALSE;
 	}
 	for (index = 0; index < lt_sun_k.count; index++)
 	{
-		if (lt_sun_k.kept[index].sky_index == sky_index && lt_sun_k.kept[index].light_index == which &&
+		if (lt_sun_k.kept[index].structure_bsp == structure_bsp &&
+			lt_sun_k.kept[index].sky_index == sky_index && lt_sun_k.kept[index].light_index == which &&
 			!memcmp(lt_sun_k.kept[index].direction, sun->direction, sizeof(lt_sun_k.kept[index].direction)) &&
 			!memcmp(lt_sun_k.kept[index].color, sun->color, sizeof(lt_sun_k.kept[index].color)) &&
 			lt_sun_k.kept[index].power == sun->power)
@@ -1357,7 +1454,27 @@ float lt_sun_bake_k(long sky_index, int which, int count, struct lt_input_sky_li
 			return lt_sun_k.kept[index].k;
 		}
 	}
+	lt_sun_k_disk_load();
+	dkey = lt_sun_k_disk_key((struct structure_bsp const *)structure_bsp, sky_index, which, count, lights);
+	for (index = 0; index < lt_sun_k.disk_count; index++)
+	{
+		if (lt_sun_k.disk[index].key == dkey)
+		{
+			int slot = lt_sun_k.count < LT_SUN_K_KEPT ? lt_sun_k.count++ : LT_SUN_K_KEPT - 1;
+
+			lt_sun_k.kept[slot].structure_bsp = structure_bsp;
+			lt_sun_k.kept[slot].sky_index = sky_index;
+			lt_sun_k.kept[slot].light_index = which;
+			memcpy(lt_sun_k.kept[slot].direction, sun->direction, sizeof(lt_sun_k.kept[slot].direction));
+			memcpy(lt_sun_k.kept[slot].color, sun->color, sizeof(lt_sun_k.kept[slot].color));
+			lt_sun_k.kept[slot].power = sun->power;
+			lt_sun_k.kept[slot].k = lt_sun_k.disk[index].k;
+			platform_log("lt lights: sun %d of sky %ld: k %.3f (cached)", which, sky_index, lt_sun_k.disk[index].k);
+			return lt_sun_k.disk[index].k;
+		}
+	}
 	index = lt_sun_k.count < LT_SUN_K_KEPT ? lt_sun_k.count++ : LT_SUN_K_KEPT - 1;
+	lt_sun_k.kept[index].structure_bsp = structure_bsp;
 	lt_sun_k.kept[index].sky_index = sky_index;
 	lt_sun_k.kept[index].light_index = which;
 	memcpy(lt_sun_k.kept[index].direction, sun->direction, sizeof(lt_sun_k.kept[index].direction));
@@ -1371,6 +1488,13 @@ float lt_sun_bake_k(long sky_index, int which, int count, struct lt_input_sky_li
 		if (index == lt_sun_k.count - 1)
 			lt_sun_k.count--;
 		return 1.0f;
+	}
+	if (lt_sun_k.disk_count < 256)
+	{
+		lt_sun_k.disk[lt_sun_k.disk_count].key = dkey;
+		lt_sun_k.disk[lt_sun_k.disk_count].k = lt_sun_k.kept[index].k;
+		lt_sun_k.disk_count++;
+		lt_sun_k_disk_save();
 	}
 	return lt_sun_k.kept[index].k;
 }

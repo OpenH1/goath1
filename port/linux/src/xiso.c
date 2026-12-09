@@ -407,16 +407,35 @@ static int xiso_copy_file(struct xiso_image *image, const struct xiso_entry *ent
 		xiso_error(error, error_size, "Could not write %s.", path);
 		return 0;
 	}
-	while (remaining)
 	{
-		unsigned long count = remaining < XISO_COPY_CHUNK ? remaining : XISO_COPY_CHUNK;
-		unsigned long written = 0;
+		posix_ulong pos_low, pos_high;
 
-		if (!xiso_read(image, offset, buffer, count))
+		if (posix_seek(image->descriptor, (posix_long)(offset & 0xFFFFFFFFUL), (posix_long)(offset >> 32), SEEK_SET,
+			&pos_low, &pos_high) != 0)
 		{
 			close(output);
 			xiso_error(error, error_size, "Could not read %s from the disc image (is it complete?).", entry->name);
 			return 0;
+		}
+	}
+	while (remaining)
+	{
+		unsigned long count = remaining < XISO_COPY_CHUNK ? remaining : XISO_COPY_CHUNK;
+		unsigned long got = 0, written = 0;
+
+		while (got < count)
+		{
+			int result = (int)read(image->descriptor, buffer + got, (unsigned int)(count - got));
+
+			if (result < 0 && errno == EINTR)
+				continue;
+			if (result <= 0)
+			{
+				close(output);
+				xiso_error(error, error_size, "Could not read %s from the disc image (is it complete?).", entry->name);
+				return 0;
+			}
+			got += (unsigned long)result;
 		}
 		while (written < count)
 		{
