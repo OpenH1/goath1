@@ -268,14 +268,15 @@ void main()
         else if ((own.air.y & 1u) != 0u)
         {
             // Pure-PT air lighting (probes disabled):
-            // 1. Spatially coherent 4-ray zenith canopy occlusion (straight up + 3 symmetric 22 deg
-            //    rays, zero per-froxel hash noise) so indoor rooms stay dark and canyon overhangs
-            //    transition smoothly without any froxel checkerboard pattern.
-            vec3 sky_vis = lt2_through(p, vec3(0.0, 0.0, 1.0), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.40;
-            sky_vis += lt2_through(p, vec3(0.37, 0.0, 0.929), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.20;
-            sky_vis += lt2_through(p, vec3(-0.185, 0.32, 0.929), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.20;
-            sky_vis += lt2_through(p, vec3(-0.185, -0.32, 0.929), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.20;
-            still *= mix(vec3(0.08), vec3(1.0), clamp(sky_vis, vec3(0.0), vec3(1.0)));
+            // 1. Spatially coherent 5-ray wide hemisphere canopy occlusion (zenith + 4 symmetric
+            //    ~50 deg rays, zero per-froxel hash noise) so indoor rooms stay dark while steep
+            //    canyon walls transition across a soft multi-froxel penumbra with no stairsteps.
+            vec3 sky_vis = lt2_through(p, vec3(0.0, 0.0, 1.0), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.24;
+            sky_vis += lt2_through(p, vec3(0.766, 0.0, 0.643), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
+            sky_vis += lt2_through(p, vec3(-0.766, 0.0, 0.643), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
+            sky_vis += lt2_through(p, vec3(0.0, 0.766, 0.643), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
+            sky_vis += lt2_through(p, vec3(0.0, -0.766, 0.643), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
+            still *= mix(vec3(0.15), vec3(1.0), clamp(sky_vis, vec3(0.0), vec3(1.0)));
 
             // 2. Top static emissive lamps & fixtures from the 64x64x32 PT lamp grid so snow,
             //    smoke, and fog catch nearby Forerunner wall/floor lights accurately.

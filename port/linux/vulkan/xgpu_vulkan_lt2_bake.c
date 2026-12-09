@@ -597,6 +597,7 @@ static int *object_glow_kinds, object_glow_room;
 #define LT2_BAKE_OBJECT_GLOW_OBJECTS 4096
 static uint32_t object_glow_handles[LT2_BAKE_OBJECT_GLOW_OBJECTS];
 static float object_glow_boxes[LT2_BAKE_OBJECT_GLOW_OBJECTS][2][3];
+static float object_glow_powers[LT2_BAKE_OBJECT_GLOW_OBJECTS];
 /* the still set a whole bake began with (what its file keeps), and the one
 a file read was baked with */
 static struct lt2_bake_file_still baked_set[LT2_BAKE_STILL_MOST], file_set[LT2_BAKE_STILL_MOST],
@@ -1667,54 +1668,72 @@ static void lt2_bake_object_glows(struct xgpu_vulkan_lt2_frame *frame)
 		}
 		/* (what came and went, by handle, against the last measure's:
 		baked again in its boxes, once a bake is whole) */
-		for (a = 0; a < bake.object_glow_objects; a++)
 		{
-			for (b = 0; b < objects && handles[b] != object_glow_handles[a]; b++)
-				;
-			if (b == objects && found <= LT2_BAKE_BOXES)
-				memcpy(changed[found], object_glow_boxes[a], sizeof(changed[0]));
-			found += b == objects;
-		}
-		for (b = 0; b < objects; b++)
-		{
-			for (a = 0; a < bake.object_glow_objects && object_glow_handles[a] != handles[b]; a++)
-				;
-			if (a == bake.object_glow_objects && found <= LT2_BAKE_BOXES)
-				memcpy(changed[found], boxes[b], sizeof(changed[0]));
-			found += a == bake.object_glow_objects;
-		}
-		if (found && bake.state == LT2_BAKE_WHOLE)
-			xgpu_vulkan_lt2_bake_changed((const float (*)[2][3])changed, found <= LT2_BAKE_BOXES ? found :
-				LT2_BAKE_BOXES + 1);
-		memcpy(object_glow_handles, handles, sizeof(handles[0]) * (size_t)objects);
-		memcpy(object_glow_boxes, boxes, sizeof(boxes[0]) * (size_t)objects);
-		bake.object_glow_objects = objects;
-		bake.object_glows_measured = 1;
-		xgpu_vulkan_rt_store_object_glows_baked(bake.remaster ? handles : NULL, bake.remaster ? objects : 0);
-		{
-			float strongest = 0.0f;
+			int was_measured = bake.object_glows_measured;
+			int significant_found = 0;
 
-			for (k = 0; k < objects; k++)
-				strongest = fmaxf(strongest, power[k][0]);
-			/* (each lit object, the first dozen: its power, colour, kind and place) */
-			for (k = 0; k < objects && k < 12; k++)
+			for (a = 0; a < bake.object_glow_objects; a++)
 			{
-				float sum = power[k][1] + power[k][2] + power[k][3];
-
-				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: a still object's glow: object %08x, %s, its power %.3g, "
-					"its colour %.3f %.3f %.3f (a share of the sum), at %.1f %.1f %.1f", handles[k],
-					kinds_of[k] == 3 ? "its model and additive parts" : kinds_of[k] == 2 ? "its additive parts" :
-					"its model", (double)power[k][0], sum > 0.0f ? (double)(power[k][1] / sum) : 0.0,
-					sum > 0.0f ? (double)(power[k][2] / sum) : 0.0, sum > 0.0f ? (double)(power[k][3] / sum) : 0.0,
-					(double)(boxes[k][0][0] + boxes[k][1][0]) * 0.5, (double)(boxes[k][0][1] + boxes[k][1][1]) * 0.5,
-					(double)(boxes[k][0][2] + boxes[k][1][2]) * 0.5);
+				for (b = 0; b < objects && handles[b] != object_glow_handles[a]; b++)
+					;
+				if (b == objects)
+				{
+					if (found <= LT2_BAKE_BOXES)
+						memcpy(changed[found], object_glow_boxes[a], sizeof(changed[0]));
+					if (object_glow_powers[a] >= 0.05f)
+						significant_found++;
+					found++;
+				}
 			}
-			host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the still objects' glows: %d objects lit (%d triangles), "
-				"the strongest's power %.3g (its reach %.1f); %d came or went", objects, bake.object_glow_count,
-				(double)strongest, sqrt((double)strongest / LT2_BAKE_OBJECT_GLOW_LEAST), found);
+			for (b = 0; b < objects; b++)
+			{
+				for (a = 0; a < bake.object_glow_objects && object_glow_handles[a] != handles[b]; a++)
+					;
+				if (a == bake.object_glow_objects)
+				{
+					if (found <= LT2_BAKE_BOXES)
+						memcpy(changed[found], boxes[b], sizeof(changed[0]));
+					if (power[b][0] >= 0.05f)
+						significant_found++;
+					found++;
+				}
+			}
+			if (found && bake.state == LT2_BAKE_WHOLE)
+				xgpu_vulkan_lt2_bake_changed((const float (*)[2][3])changed, found <= LT2_BAKE_BOXES ? found :
+					LT2_BAKE_BOXES + 1);
+			memcpy(object_glow_handles, handles, sizeof(handles[0]) * (size_t)objects);
+			memcpy(object_glow_boxes, boxes, sizeof(boxes[0]) * (size_t)objects);
+			for (k = 0; k < objects; k++)
+				object_glow_powers[k] = power[k][0];
+			bake.object_glow_objects = objects;
+			bake.object_glows_measured = 1;
+			xgpu_vulkan_rt_store_object_glows_baked(bake.remaster ? handles : NULL, bake.remaster ? objects : 0);
+			if (!bake.sources_only || !was_measured || significant_found > 0)
+			{
+				float strongest = 0.0f;
+
+				for (k = 0; k < objects; k++)
+					strongest = fmaxf(strongest, power[k][0]);
+				/* (each lit object, the first dozen: its power, colour, kind and place) */
+				for (k = 0; k < objects && k < 12; k++)
+				{
+					float sum = power[k][1] + power[k][2] + power[k][3];
+
+					host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: a still object's glow: object %08x, %s, its power %.3g, "
+						"its colour %.3f %.3f %.3f (a share of the sum), at %.1f %.1f %.1f", handles[k],
+						kinds_of[k] == 3 ? "its model and additive parts" : kinds_of[k] == 2 ? "its additive parts" :
+						"its model", (double)power[k][0], sum > 0.0f ? (double)(power[k][1] / sum) : 0.0,
+						sum > 0.0f ? (double)(power[k][2] / sum) : 0.0, sum > 0.0f ? (double)(power[k][3] / sum) : 0.0,
+						(double)(boxes[k][0][0] + boxes[k][1][0]) * 0.5, (double)(boxes[k][0][1] + boxes[k][1][1]) * 0.5,
+						(double)(boxes[k][0][2] + boxes[k][1][2]) * 0.5);
+				}
+				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the still objects' glows: %d objects lit (%d triangles), "
+					"the strongest's power %.3g (its reach %.1f); %d came or went", objects, bake.object_glow_count,
+					(double)strongest, sqrt((double)strongest / LT2_BAKE_OBJECT_GLOW_LEAST), found);
+				/* (the lamps made again with them, at the next look) */
+				bake.inputs = 0;
+			}
 		}
-		/* (the lamps made again with them, at the next look) */
-		bake.inputs = 0;
 		return;
 	}
 	/* (the list as it would be now: listed and measured again where it differs) */
@@ -2157,6 +2176,9 @@ static void lt2_bake_lamps_make(void)
 		scale = xgpu_vulkan_lt2_material_glow_light(word & 0xFFFFu) * xgpu_vulkan_lt2_material_emission_scale(word & 0xFFFFu);
 		for (channel = 0; channel < 3; channel++)
 			radiance[channel] = object_glow_drawn[index][channel] * scale;
+		if (bake.sources_only && object_glow_drawn[index][3] * (0.2126f * radiance[0] +
+			0.7152f * radiance[1] + 0.0722f * radiance[2]) < 2.0e-4f)
+			continue;
 		(void)lt2_bake_triangle(one, one + 4, one + 8, radiance);
 		if (word >> 31)
 		{

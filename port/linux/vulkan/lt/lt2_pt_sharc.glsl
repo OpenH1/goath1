@@ -36,8 +36,8 @@
 #define SHARC_DIST_SCALE          0.025
 #define SHARC_MAX_LOD             7
 
-#define SHARC_DEFAULT_MAX_HISTORY 16u
-#define SHARC_DEFAULT_MAX_AGE     32u
+#define SHARC_DEFAULT_MAX_HISTORY 32u
+#define SHARC_DEFAULT_MAX_AGE     180u
 
 // Quantize geometric face normal into 6 axis-aligned directions (0..5: +X, -X, +Y, -Y, +Z, -Z)
 // so opposing walls and orthogonal floor/wall corners never share a cache cell.

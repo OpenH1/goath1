@@ -179,6 +179,9 @@ static struct light_source_object const light_source_objects[] =
 	{ 'eqip', "powerups\\active camouflage", NULL, _light_source_pulse, NONE, { 0.30f, 0.50f, 1.00f }, 2.0f },
 	{ 'scen', "scenery\\teleporter_shield\\teleporter", NULL, _light_source_pulse, NONE, { 0.07f, 1.00f, 0.02f },
 		3.0f, { 0.0f, 0.0f, 1.0f } },
+	/* Covenant plasma torches in b40's dark cave tunnels (their stock light tag has a 1-unit radius) */
+	{ 'scen', "levels\\b40\\scenery\\b40_ctorch\\ctorch", NULL, _light_source_burn, NONE,
+		{ 0.18f, 0.88f, 0.92f }, 6.5f, { 0.0f, 0.0f, 1.05f } },
 	/* the assault rifle's ammo counter: a display about 0.009 by 0.019
 	world units (3 by 6 cm), facing back along the gun toward the eye, its
 	light at its foot (where it meets the gun's top, which it lights), a

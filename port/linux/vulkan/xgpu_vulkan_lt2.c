@@ -193,6 +193,7 @@ static struct
 	int enabled, reference, bounces, samples, no_materials, replay_views;
 	int wavefront, wavefront_logged, sharc_on, sharc_valid, lamp_grid_valid;
 	uint64_t sharc_generation, lamp_grid_generation;
+	uint32_t sharc_mesh;
 	uint32_t wf_stripe_rows, wf_stripe_pixels, wf_stripe_rays, wf_model_hits;
 	uint32_t logged_width, logged_height, logged_full_width, logged_full_height;
 	uint32_t number;
@@ -2092,7 +2093,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		pt.lamp_grid_valid = 1;
 		pt.lamp_grid_generation = generation;
 	}
-	if (use_sharc && (!pt.sharc_valid || frame->cut || generation != pt.sharc_generation))
+	if (use_sharc && (!pt.sharc_valid || frame->cut || frame->common->lane[LT2_LANE_STILL][2] != pt.sharc_mesh))
 	{
 		sharc_params[0] = 1u;
 		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_sharc_resolve.comp", sharc_groups, sharc_params,
@@ -2100,6 +2101,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			return 0;
 		pt.sharc_valid = 1;
 		pt.sharc_generation = generation;
+		pt.sharc_mesh = frame->common->lane[LT2_LANE_STILL][2];
 	}
 	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_di.comp", groups, &wf, sizeof(wf),
 		writes_di, fuse_rr_guides ? 5 : 2))
