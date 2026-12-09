@@ -658,7 +658,7 @@ a 1 where a reflection was traced, 0 not (the final then writes 0). */
 
 void xgpu_vulkan_lt2_reflect_begin(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_reflect_draw(struct xgpu_vulkan_lt2_frame *frame);
-void xgpu_vulkan_lt2_reflect_keep(struct xgpu_vulkan_lt2_frame *frame);
+void xgpu_vulkan_lt2_reflect_keep(struct xgpu_vulkan_lt2_frame *frame, int pt_mode);
 void xgpu_vulkan_lt2_reflect_prepare(void);
 void xgpu_vulkan_lt2_reflect_prepare_glass(void);
 /* forward glass's own reflection with lt2 (lt/lt2_reflect_glass.comp):

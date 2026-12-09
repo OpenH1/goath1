@@ -961,6 +961,77 @@ float pt_lamp_target_ris(PtVertex v, vec3 f, vec3 y, uint lamp)
 #ifdef WF_NO_PRIMARY_VIS
 #include "scene_records.glsl"
 #endif
+void wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weight, bool primary,
+    bool sampled, inout uint h, inout vec3 diffuse, inout vec3 specular, inout vec2 weapon_light)
+{
+    Lt2Light l = lt2_light_record(row);
+    Lt2LightMore m = lt2_light_more(row);
+    if (int(l.axis.w + 0.5) == LT2_LIGHT_SUN || (m.unlit != 0u && m.unlit == v.owner) ||
+        (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
+        return;
+#ifdef WF_NO_PRIMARY_VIS
+    if (m.emitter != 0u && v.owner != 0u)
+    {
+        uint em_inst = min(m.emitter - 1u, SCENE_INSTANCES_MOST - 1u);
+        uint em_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+            em_inst * SCENE_INSTANCE_WORDS + SCENE_INSTANCE_OBJECT;
+        uint em_obj = table.words[em_at];
+        if (em_obj != 0xffffffffu && (em_obj & 0xFFFFu) + 1u == v.owner)
+            return;
+    }
+#else
+    if (m.emitter != 0u && m.emitter == v.instance + 1u)
+        return;
+#endif
+    vec3 q = lt2_light_point(l, m, l.position.xyz, v.p, wf_random_pair(h));
+    vec3 e = lt2_light_unshadowed(l, m, q, v.p, v.face, v.n);
+    vec3 to = q - origin;
+    float d = length(to);
+    if (!(wf_luminance(e) > 0.0) || !(d > 0.0))
+        return;
+    bool carried = m.carrier != 0u && m.emitter == 0u &&
+        (m.flags & (LT2_LIGHT_FLAG_FLASHLIGHT | LT2_LIGHT_FLAG_FIRST_PERSON)) == 0u;
+    bool projectile = (m.flags & LT2_LIGHT_FLAG_PROJECTILE) != 0u;
+    float reach = (m.emitter != 0u || carried || projectile) ? d : d - max(l.extent.x, 0.0);
+    if (reach > 0.0)
+        e *= wf_path_visible(origin, to / d, reach, v.cone,
+            carried ? uvec3(0u) : uvec3(m.owner, m.carrier, 0u),
+            carried ? (WF_EMITTER_OBJECT | m.carrier) : m.emitter);
+    e *= sample_weight;
+    vec3 dynamic_d = e * pt_diffuse_share(v, to / d);
+    vec3 dynamic_s = vec3(0.0);
+    if ((m.flags & LT2_LIGHT_FLAG_NO_SPECULAR) == 0u && (!pt_mirror(v) || m.emitter == 0u))
+        dynamic_s = e * pt_specular(v, to / d);
+    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+    {
+        if (!primary)
+        {
+            float dlum = wf_luminance(v.diffuse * dynamic_d + dynamic_s);
+            if (dlum > 12.0)
+            {
+                float s = 12.0 / dlum;
+                dynamic_d *= s;
+                dynamic_s *= s;
+            }
+        }
+        else if (sampled && sample_weight > 1.0)
+        {
+            float ddlum = wf_luminance(dynamic_d);
+            if (ddlum > 16.0)
+                dynamic_d *= 16.0 / ddlum;
+            float dslum = wf_luminance(dynamic_s);
+            if (dslum > 8.0)
+                dynamic_s *= 8.0 / dslum;
+        }
+    }
+    diffuse += dynamic_d;
+    specular += dynamic_s;
+    if (primary && (own.seed.w & WF_FLAG_RR) == 0u && lt2_first_person(v.owner) &&
+        (own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
+        row >= LT2_LIGHT_ROW_CHANGING && (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) == 0u)
+        weapon_light += vec2(wf_luminance(dynamic_d), wf_luminance(dynamic_s));
+}
+
 void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool primary,
     inout vec3 diffuse, inout vec3 specular, inout vec2 weapon_light)
 {
@@ -986,98 +1057,100 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
         }
     }
     uvec2 range = lt2_lights_at(v.p);
-    // In playable mode, use 2 RIS changing-light samples on crowded primary tiles (>3 dynamic lights,
-    // e.g. a50 night-time floodlights) and 1 sample elsewhere, plus dedicated flashlight.
-    uint samples = (primary && range.y > 3u) ? 2u : 1u;
-    bool enumerate = (own.seed.w & WF_FLAG_PLAYABLE) == 0u || range.y <= samples + 1u;
-    uint flashlight = enumerate ? 0xffffffffu : lt2_changing_flashlight(range);
-    uint evaluations = enumerate ? range.y : samples + uint(flashlight != 0xffffffffu);
-    for (uint i = 0u; i < evaluations; ++i)
+    if (range.y == 0u)
+        return;
+    // Reference mode or small cells: enumerate every changing light deterministically (zero variance).
+    bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
+    if (!playable || range.y <= (primary ? 4u : 2u))
     {
-        uint row;
-        float sample_weight = 1.0;
-        if (enumerate)
-            row = lt2_light_row(range.x + i);
-        else if (i == samples)
-            row = flashlight;
-        else
+        for (uint i = 0u; i < range.y; ++i)
+            wf_eval_changing_light(v, origin, lt2_light_row(range.x + i), 1.0, primary, false, h,
+                diffuse, specular, weapon_light);
+        return;
+    }
+    uint flashlight = lt2_changing_flashlight(range);
+    if (flashlight != 0xffffffffu)
+        wf_eval_changing_light(v, origin, flashlight, 1.0, primary, false, h, diffuse, specular, weapon_light);
+    if (primary)
+    {
+        // Crowded primary combat cells (>4 changing lights, e.g. dropped Needlers, Plasma Pistols/Rifles,
+        // shields): deterministically evaluate the 2 locally strongest lights (weight 1.0, zero color-swapping
+        // disco blotches under DLSS RR) and unbiasedly RIS-sample all remaining lights with 1 residual ray.
+        uint top0_row = 0xffffffffu, top1_row = 0xffffffffu, res_row = 0xffffffffu;
+        float top0_t = 0.0, top1_t = 0.0, res_t = 0.0, res_wsum = 0.0;
+        vec3 al = max(v.diffuse + v.f0, vec3(0.05));
+        uint scan = min(range.y, 24u);
+        for (uint i = 0u; i < scan; ++i)
         {
-            uint draw = wf_next(h);
-            if (samples == 2u)
-                draw = (draw >> 1) | (i << 31);
-            float probability;
-            row = lt2_sample_changing(range, draw, probability);
-            if (row == 0xffffffffu || !(probability > 0.0))
+            uint row = lt2_light_row(range.x + i);
+            if (row == flashlight)
                 continue;
-            sample_weight = 1.0 / (float(samples) * probability);
-        }
-        Lt2Light l = lt2_light_record(row);
-        Lt2LightMore m = lt2_light_more(row);
-        if (int(l.axis.w + 0.5) == LT2_LIGHT_SUN || (m.unlit != 0u && m.unlit == v.owner) ||
-            (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
-            continue;
+            Lt2Light l = lt2_light_record(row);
+            Lt2LightMore m = lt2_light_more(row);
+            if (int(l.axis.w + 0.5) == LT2_LIGHT_SUN || (m.unlit != 0u && m.unlit == v.owner) ||
+                (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
+                continue;
 #ifdef WF_NO_PRIMARY_VIS
-        if (m.emitter != 0u && v.owner != 0u)
-        {
-            uint em_inst = min(m.emitter - 1u, SCENE_INSTANCES_MOST - 1u);
-            uint em_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
-                em_inst * SCENE_INSTANCE_WORDS + SCENE_INSTANCE_OBJECT;
-            uint em_obj = table.words[em_at];
-            if (em_obj != 0xffffffffu && (em_obj & 0xFFFFu) + 1u == v.owner)
-                continue;
-        }
-#else
-        if (m.emitter != 0u && m.emitter == v.instance + 1u)
-            continue;
-#endif
-        vec3 q = lt2_light_point(l, m, l.position.xyz, v.p, wf_random_pair(h));
-        vec3 e = lt2_light_unshadowed(l, m, q, v.p, v.face, v.n);
-        vec3 to = q - origin;
-        float d = length(to);
-        if (!(wf_luminance(e) > 0.0) || !(d > 0.0))
-            continue;
-        bool carried = m.carrier != 0u && m.emitter == 0u &&
-            (m.flags & (LT2_LIGHT_FLAG_FLASHLIGHT | LT2_LIGHT_FLAG_FIRST_PERSON)) == 0u;
-        bool projectile = (m.flags & LT2_LIGHT_FLAG_PROJECTILE) != 0u;
-        float reach = (m.emitter != 0u || carried || projectile) ? d : d - max(l.extent.x, 0.0);
-        if (reach > 0.0)
-            e *= wf_path_visible(origin, to / d, reach, v.cone,
-                carried ? uvec3(0u) : uvec3(m.owner, m.carrier, 0u),
-                carried ? (WF_EMITTER_OBJECT | m.carrier) : m.emitter);
-        e *= sample_weight;
-        vec3 dynamic_d = e * pt_diffuse_share(v, to / d);
-        vec3 dynamic_s = vec3(0.0);
-        if ((m.flags & LT2_LIGHT_FLAG_NO_SPECULAR) == 0u && (!pt_mirror(v) || m.emitter == 0u))
-            dynamic_s = e * pt_specular(v, to / d);
-        if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
-        {
-            if (!primary)
+            if (m.emitter != 0u && v.owner != 0u)
             {
-                float dlum = wf_luminance(v.diffuse * dynamic_d + dynamic_s);
-                if (dlum > 12.0)
+                uint em_inst = min(m.emitter - 1u, SCENE_INSTANCES_MOST - 1u);
+                uint em_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+                    em_inst * SCENE_INSTANCE_WORDS + SCENE_INSTANCE_OBJECT;
+                uint em_obj = table.words[em_at];
+                if (em_obj != 0xffffffffu && (em_obj & 0xFFFFu) + 1u == v.owner)
+                    continue;
+            }
+#else
+            if (m.emitter != 0u && m.emitter == v.instance + 1u)
+                continue;
+#endif
+            vec3 q0 = lt2_light_nearest(l, v.p);
+            if (dot(v.face, q0 - v.p) <= 0.0 && l.extent.x > 0.0)
+                q0 += v.face * l.extent.x;
+            vec3 e0 = lt2_light_unshadowed(l, m, q0, v.p, v.face, v.n);
+            float t_est = wf_luminance(e0 * al);
+            if (!(t_est > 0.0))
+                continue;
+            uint drop_row = 0xffffffffu;
+            float drop_t = 0.0;
+            if (t_est > top0_t)
+            {
+                drop_row = top1_row; drop_t = top1_t;
+                top1_row = top0_row; top1_t = top0_t;
+                top0_row = row;      top0_t = t_est;
+            }
+            else if (t_est > top1_t)
+            {
+                drop_row = top1_row; drop_t = top1_t;
+                top1_row = row;      top1_t = t_est;
+            }
+            else
+            {
+                drop_row = row;      drop_t = t_est;
+            }
+            if (drop_row != 0xffffffffu && drop_t > 0.0)
+            {
+                res_wsum += drop_t;
+                if (wf_random(h) * res_wsum < drop_t)
                 {
-                    float s = 12.0 / dlum;
-                    dynamic_d *= s;
-                    dynamic_s *= s;
+                    res_row = drop_row;
+                    res_t = drop_t;
                 }
             }
-            else if (!enumerate && sample_weight > 1.0)
-            {
-                float ddlum = wf_luminance(dynamic_d);
-                if (ddlum > 16.0)
-                    dynamic_d *= 16.0 / ddlum;
-                float dslum = wf_luminance(dynamic_s);
-                if (dslum > 8.0)
-                    dynamic_s *= 8.0 / dslum;
-            }
         }
-        diffuse += dynamic_d;
-        specular += dynamic_s;
-        if (primary && (own.seed.w & WF_FLAG_RR) == 0u && lt2_first_person(v.owner) &&
-            (own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
-            row >= LT2_LIGHT_ROW_CHANGING && (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) == 0u)
-            weapon_light += vec2(wf_luminance(dynamic_d), wf_luminance(dynamic_s));
+        if (top0_row != 0xffffffffu)
+            wf_eval_changing_light(v, origin, top0_row, 1.0, true, false, h, diffuse, specular, weapon_light);
+        if (top1_row != 0xffffffffu)
+            wf_eval_changing_light(v, origin, top1_row, 1.0, true, false, h, diffuse, specular, weapon_light);
+        if (res_row != 0xffffffffu && res_t > 0.0 && res_wsum > 0.0)
+            wf_eval_changing_light(v, origin, res_row, res_wsum / res_t, true, true, h, diffuse, specular, weapon_light);
+        return;
     }
+    // Secondary hits: single CDF sample (flashlight already evaluated above).
+    float probability;
+    uint row = lt2_sample_changing(range, wf_next(h), probability);
+    if (row != 0xffffffffu && probability > 0.0)
+        wf_eval_changing_light(v, origin, row, 1.0 / probability, false, true, h, diffuse, specular, weapon_light);
 }
 #endif
 

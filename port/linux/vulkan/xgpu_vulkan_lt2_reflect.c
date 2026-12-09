@@ -89,7 +89,7 @@ static struct
 	uniforms, valid until its submission ends: kept_serial), its light */
 	struct xgpu_vulkan_lt2_frame kept;
 	uint64_t kept_serial;
-	int kept_valid;
+	int kept_valid, kept_pt_mode;
 	struct xgpu_vulkan_image *glass_light, *glass_ratio;
 	int said_glass, said_glass_own, said_water;
 	uint32_t said_traced_glass;
@@ -378,15 +378,17 @@ void xgpu_vulkan_lt2_reflect_draw(struct xgpu_vulkan_lt2_frame *frame)
 	reflect.kept = *frame;
 	reflect.kept_serial = xgpu_vulkan_serial();
 	reflect.kept_valid = 1;
+	reflect.kept_pt_mode = 0;
 }
 
-void xgpu_vulkan_lt2_reflect_keep(struct xgpu_vulkan_lt2_frame *frame)
+void xgpu_vulkan_lt2_reflect_keep(struct xgpu_vulkan_lt2_frame *frame, int pt_mode)
 {
 	if (!frame)
 		return;
 	reflect.kept = *frame;
 	reflect.kept_serial = xgpu_vulkan_serial();
 	reflect.kept_valid = 1;
+	reflect.kept_pt_mode = pt_mode;
 }
 
 void xgpu_vulkan_lt2_reflect_prepare_glass(void)
@@ -533,7 +535,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass_own(struct xgpu_vulkan_i
 {
 	struct xgpu_vulkan_image *light;
 	uint32_t groups[3];
-	int32_t own[4];
+	int32_t own[8];
 	int written[2] = { LT2_REFLECT_GLASS_RATIO, LT2_REFLECT_GLASS_LIGHT }, ok;
 
 	if (!screen || !xgpu_vulkan_image_storage(screen))
@@ -541,7 +543,9 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass_own(struct xgpu_vulkan_i
 	light = lt2_reflect_layer(layer, rectangle, "lt2_reflect_glass.comp", 1, 0, 1);
 	if (!light)
 		return NULL;
-	memcpy(own, rectangle, sizeof(own));
+	memset(own, 0, sizeof(own));
+	memcpy(own, rectangle, 4 * sizeof(own[0]));
+	own[4] = reflect.kept_pt_mode;
 	groups[0] = ((uint32_t)(rectangle[2] - rectangle[0]) + 7u) / 8u;
 	groups[1] = ((uint32_t)(rectangle[3] - rectangle[1]) + 7u) / 8u;
 	groups[2] = 1;
@@ -567,7 +571,7 @@ int xgpu_vulkan_lt2_reflect_traced_glass(struct xgpu_vulkan_image *screen, const
 	const int32_t corners[4])
 {
 	uint32_t groups[3], glass;
-	int32_t own[8];
+	int32_t own[12];
 	int written = LT2_REFLECT_GLASS_LIGHT, ok;
 
 	if (!screen || !rectangle || !corners || !xgpu_vulkan_lt2_reflect_glass_ready())
@@ -577,8 +581,10 @@ int xgpu_vulkan_lt2_reflect_traced_glass(struct xgpu_vulkan_image *screen, const
 	glass = xgpu_vulkan_rt_glass_count();
 	if (!glass)
 		return 0;
+	memset(own, 0, sizeof(own));
 	memcpy(own, rectangle, 4 * sizeof(own[0]));
 	memcpy(own + 4, corners, 4 * sizeof(own[0]));
+	own[8] = reflect.kept_pt_mode;
 	groups[0] = ((uint32_t)(rectangle[2] - rectangle[0]) + 7u) / 8u;
 	groups[1] = ((uint32_t)(rectangle[3] - rectangle[1]) + 7u) / 8u;
 	groups[2] = 1;

@@ -2570,7 +2570,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 			lt2.light_read.light = resolved;
 		/* Keep the PT frame active for forward RT water and RT glass reflections
 		(lt2_reflect_water.comp, lt2_reflect_glass.comp, lt2_glass.comp). */
-		xgpu_vulkan_lt2_reflect_keep(&frame);
+		xgpu_vulkan_lt2_reflect_keep(&frame, rr && !resolved ? 2 : 1);
 	}
 	else
 	{

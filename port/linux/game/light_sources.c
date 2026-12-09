@@ -160,7 +160,7 @@ counter's, its display's cyan. The counter's place is estimated: on top of
 the rifle, behind its muzzle by about its barrel's length) */
 static struct light_source_object const light_source_objects[] =
 {
-	{ 'proj', "weapons\\needler\\needle", NULL, _light_source_steady, NONE, { 0.80f, 0.37f, 0.85f }, 1.0f },
+	{ 'proj', "weapons\\needler\\needle", NULL, _light_source_steady, NONE, { 0.80f, 0.37f, 0.85f }, 2.5f },
 	{ 'proj', "vehicles\\wraith\\wraith mortar", NULL, _light_source_steady, NONE, { 0.50f, 1.00f, 1.00f }, 2.0f },
 	{ 'proj', "weapons\\rocket launcher\\rocket", "exhaust", _light_source_burn, NONE, { 0.96f, 0.91f, 0.69f }, 1.5f },
 	{ 'proj', "characters\\sentinel\\beam", NULL, _light_source_steady, NONE, { 0.45f, 0.87f, 0.99f }, 1.5f },

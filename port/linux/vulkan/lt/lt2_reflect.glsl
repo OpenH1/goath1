@@ -481,6 +481,134 @@ vec3 lt2_sky_irradiance(vec3 n)
     return max(irr, vec3(0.0));
 }
 
+// Deterministic static-lamp fallback for pure PT reflection hits (glass/water) when SHaRC misses
+// (e.g. walls behind the camera or indoor corners with few secondary bounce hits). Reads the
+// already-bound static lamp table (LT2_BUFFER_OWN_STILL + 1) and either the BSP triangle's exact
+// 32-entry near list or the 64x64x32 3D lamp grid (LT2_BUFFER_OWN_MOVERS + 0), lighting with up
+// to 6 top near lamps (shadow rays on the strongest 2) so glass never flashes pitch black.
+vec3 lt2_pt_reflect_lamp_e(uint k, vec3 p, vec3 face, vec3 shaded, out vec3 y)
+{
+    const uint LAMPS_BUF = LT2_BUFFER_OWN_STILL + 1;
+    const uint LAMPS_AT = 196u;
+    uint at = LAMPS_AT + k * 16u;
+    uint kind = lt2_buffers[LAMPS_BUF].words[at + 3u] & 255u;
+    if (kind == 0u || kind == 1u)
+    {
+        vec3 p0 = uintBitsToFloat(uvec3(lt2_buffers[LAMPS_BUF].words[at], lt2_buffers[LAMPS_BUF].words[at + 1u],
+            lt2_buffers[LAMPS_BUF].words[at + 2u]));
+        vec3 e1 = uintBitsToFloat(uvec3(lt2_buffers[LAMPS_BUF].words[at + 4u], lt2_buffers[LAMPS_BUF].words[at + 5u],
+            lt2_buffers[LAMPS_BUF].words[at + 6u]));
+        float area = uintBitsToFloat(lt2_buffers[LAMPS_BUF].words[at + 7u]);
+        vec3 e2 = uintBitsToFloat(uvec3(lt2_buffers[LAMPS_BUF].words[at + 8u], lt2_buffers[LAMPS_BUF].words[at + 9u],
+            lt2_buffers[LAMPS_BUF].words[at + 10u]));
+        vec3 rad = uintBitsToFloat(uvec3(lt2_buffers[LAMPS_BUF].words[at + 12u], lt2_buffers[LAMPS_BUF].words[at + 13u],
+            lt2_buffers[LAMPS_BUF].words[at + 14u]));
+        vec3 facing = cross(e1, e2);
+        float f2 = dot(facing, facing);
+        if (!(f2 > 1.0e-24) || !(area > 0.0))
+        {
+            y = p0;
+            return vec3(0.0);
+        }
+        vec3 ln = facing * inversesqrt(f2);
+        y = p0 + (e1 + e2) * (1.0 / 3.0) + ln * 0.002;
+        vec3 to = y - p;
+        float d2 = dot(to, to);
+        if (!(d2 > 1.0e-6))
+            return vec3(0.0);
+        vec3 l = to * inversesqrt(d2);
+        float emitting = dot(ln, -l), lit = dot(shaded, l);
+        if (emitting <= 0.0 || lit <= 0.0 || dot(face, l) <= 0.0)
+            return vec3(0.0);
+        // Solid angle clamped to 2*pi for very close large panels
+        return rad * (min(area * emitting / (3.14159265 * max(d2, 0.04)), 1.0) * lit);
+    }
+    uint index = lt2_buffers[LAMPS_BUF].words[at + 4u];
+    if (index >= lt2_still_count())
+    {
+        y = p;
+        return vec3(0.0);
+    }
+    uint row = lt2_still_row(index);
+    Lt2Light light = lt2_light_record(row);
+    Lt2LightMore more = lt2_light_more(row);
+    y = lt2_light_point(light, more, light.position.xyz, p, vec2(0.5));
+    if (dot(face, y - p) <= 0.0)
+        return vec3(0.0);
+    return lt2_light_unshadowed(light, more, y, p, face, shaded);
+}
+
+vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool is_bsp, float wide)
+{
+    const uint LAMPS_BUF = LT2_BUFFER_OWN_STILL + 1;
+    const uint GRID_BUF = LT2_BUFFER_OWN_MOVERS + 0;
+    const uint LAMPS_AT = 196u;
+    uint count = lt2_buffers[LAMPS_BUF].words[0u];
+    if (count == 0u || count > 65535u)
+        return vec3(0.0);
+    bool from_grid = false;
+    uint near_at = 0u, near_len = 0u;
+    if (is_bsp && triangle < table.words[LT2_BAKE_HEADER + 2u])
+    {
+        uint at = LAMPS_AT + count * 18u + triangle * 32u;
+        if ((lt2_buffers[LAMPS_BUF].words[at + 31u] >> 16u) == 65535u)
+        {
+            near_at = at;
+            near_len = 32u;
+        }
+    }
+    if (near_len == 0u && lt2_buffers[GRID_BUF].words[3u] == count)
+    {
+        vec3 gmin = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[0u], lt2_buffers[GRID_BUF].words[1u],
+            lt2_buffers[GRID_BUF].words[2u]));
+        vec3 inv_cell = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[4u], lt2_buffers[GRID_BUF].words[5u],
+            lt2_buffers[GRID_BUF].words[6u]));
+        ivec3 c = ivec3(floor((p - gmin) * inv_cell));
+        if (c.x >= 0 && c.x < 64 && c.y >= 0 && c.y < 64 && c.z >= 0 && c.z < 32)
+        {
+            uint cell = uint(c.x) + uint(c.y) * 64u + uint(c.z) * 4096u;
+            uint at = 16u + cell * 16u;
+            if ((lt2_buffers[GRID_BUF].words[at + 15u] >> 16u) == 65535u)
+            {
+                near_at = at;
+                near_len = 16u;
+                from_grid = true;
+            }
+        }
+    }
+    if (near_len == 0u)
+        return vec3(0.0);
+    vec3 e = vec3(0.0);
+    vec3 origin = p + face * lt2_ray_lift(wide);
+    uint below = 0u;
+    int taken = 0;
+    for (uint m = 0u; m < near_len && taken < 6; ++m)
+    {
+        uint word = from_grid ? lt2_buffers[GRID_BUF].words[near_at + m] : lt2_buffers[LAMPS_BUF].words[near_at + m];
+        uint upto = word >> 16u;
+        uint k = word & 0xFFFFu;
+        bool valid = upto > below && k < count;
+        below = upto;
+        if (!valid)
+            continue;
+        vec3 y;
+        vec3 lamp_e = lt2_pt_reflect_lamp_e(k, p, face, shaded, y);
+        if (!(lt2_luminance(lamp_e) > 1.0e-4))
+            continue;
+        taken++;
+        if (taken <= 2)
+        {
+            vec3 to = y - origin;
+            float d = length(to);
+            if (d > 0.01 && !lt2_clear(origin, to / d, d - 0.005, LT2_MASK_SUN, vec2(wide, 0.0)))
+                continue;
+        }
+        e += lamp_e;
+    }
+    // Small multi-bounce fill proportional to direct light so uncached hits blend cleanly with SHaRC cells.
+    return e * 1.15;
+}
+
 // the reflection's lobe for the miss's sky (lt2_reflect_ray_behind's): set by the trace before its ray, 0 a mirror
 float lt2_reflect_alpha = 0.0;
 
@@ -670,16 +798,30 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
         lit = true;
         lt2_reflect_kind = c.custom == 0 ? vec3(0.0, 0.5, 0.0) : vec3(0.0, 1.0, 1.0);
     }
-    // In pure PT (no bake/probes), query SHaRC (world-space outgoing radiance cache: sun + sky + lamps + bounce).
-    // On a cache miss (e.g. distant cliffs/mountains), fall back to sky ambient + live suns + changing lights below.
+    // In pure PT (no bake/probes), query SHaRC (exact LOD first, then coarser LOD +1 to bridge sparse
+    // behind-camera cells). On a true cache miss, evaluate nearby static lamps deterministically plus
+    // sky ambient + live suns + changing lights below so glass reflections never drop to pitch black.
     if (!lit && (flags & LT2_REFLECT_PT_SHARC) != 0u)
     {
         vec3 cached_rad;
-        if (sharc_query(p, n, pass.camera[0].xyz, cached_rad))
+        if (sharc_query_lod(p, n, pass.camera[0].xyz, 0, cached_rad) ||
+            sharc_query_lod(p, n, pass.camera[0].xyz, 1, cached_rad))
         {
             vec3 radiance = max(cached_rad, vec3(0.0)) * through;
             return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
         }
+        uint bsp_tri = 0xFFFFFFFFu;
+        bool is_bsp = false;
+        if (c.custom == 0)
+        {
+            uint hit_mesh = c.sbt & (HIT_MESHES - 1u);
+            if (hit_mesh == table.words[LT2_BAKE_HEADER + 1u])
+            {
+                bsp_tri = c.primitive + (c.geometry == 1 ? table.words[(hit_mesh << 2) + 3u] : 0u);
+                is_bsp = true;
+            }
+        }
+        e += lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide);
         vec3 sky_dir = normalize(shaded + vec3(0.0, 0.0, 0.45));
         float sky_vis = lt2_clear(p + n * lt2_ray_lift(wide), sky_dir, 64.0, LT2_MASK_SUN, vec2(wide, 0.0)) ? 0.55 : 0.08;
         e += lt2_sky_irradiance(shaded) * sky_vis;

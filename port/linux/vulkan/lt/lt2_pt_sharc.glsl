@@ -52,15 +52,16 @@ uint sharc_normal_bin(vec3 face)
 }
 
 // Compute adaptive distance-based 64-bit collision-free spatial key and initial bucket index.
+// lod_bias shifts the spatial cell size by 2^lod_bias (0 = primary LOD, 1 = coarser fallback).
 // Returns uvec3(key_lo, key_hi, base_idx):
 //   .x = key_lo (always non-zero; 0u denotes an empty bucket)
 //   .y = key_hi (always non-zero; exact cell coordinates + normal bin + LOD)
 //   .z = base_idx in [0, SHARC_BUCKETS - 1]
-uvec3 sharc_hash_key(vec3 p, vec3 face, vec3 cam_pos)
+uvec3 sharc_hash_key_lod(vec3 p, vec3 face, vec3 cam_pos, int lod_bias)
 {
     float dist = length(p - cam_pos);
     float target_cell = max(SHARC_BASE_CELL, dist * SHARC_DIST_SCALE);
-    int lod = clamp(int(floor(log2(target_cell / SHARC_BASE_CELL))), 0, SHARC_MAX_LOD);
+    int lod = clamp(int(floor(log2(target_cell / SHARC_BASE_CELL))) + lod_bias, 0, SHARC_MAX_LOD);
     float cell = SHARC_BASE_CELL * exp2(float(lod));
 
     ivec3 grid = clamp(ivec3(floor(p / cell)), ivec3(-131072), ivec3(131071));
@@ -78,6 +79,11 @@ uvec3 sharc_hash_key(vec3 p, vec3 face, vec3 cam_pos)
 
     uint base_idx = pcg4d(uvec4(key_lo, key_hi, 0x53484152u, 0x43414348u)).x & SHARC_BUCKET_MASK;
     return uvec3(key_lo, key_hi, base_idx);
+}
+
+uvec3 sharc_hash_key(vec3 p, vec3 face, vec3 cam_pos)
+{
+    return sharc_hash_key_lod(p, face, cam_pos, 0);
 }
 
 vec3 sharc_unpack_radiance(uint resolved_rg, uint resolved_bn)
@@ -109,13 +115,13 @@ void sharc_add_sample(uint at, vec3 rad)
 
 // Pure read-only cache lookup (zero atomics). Returns true with resolved linear radiance when the
 // matching cell has accumulated at least SHARC_MIN_SAMPLES samples in prior resolved frames.
-bool sharc_query(vec3 p, vec3 face, vec3 cam_pos, out vec3 radiance)
+bool sharc_query_lod(vec3 p, vec3 face, vec3 cam_pos, int lod_bias, out vec3 radiance)
 {
     radiance = vec3(0.0);
     if (any(isnan(p)) || any(isinf(p)) || any(isnan(cam_pos)) || any(isinf(cam_pos)))
         return false;
 
-    uvec3 key = sharc_hash_key(p, face, cam_pos);
+    uvec3 key = sharc_hash_key_lod(p, face, cam_pos, lod_bias);
     for (uint probe = 0u; probe < SHARC_PROBE_LIMIT; ++probe)
     {
         uint bucket = (key.z + probe) & SHARC_BUCKET_MASK;
@@ -133,6 +139,11 @@ bool sharc_query(vec3 p, vec3 face, vec3 cam_pos, out vec3 radiance)
         return true;
     }
     return false;
+}
+
+bool sharc_query(vec3 p, vec3 face, vec3 cam_pos, out vec3 radiance)
+{
+    return sharc_query_lod(p, face, cam_pos, 0, radiance);
 }
 
 // Lock-free atomic accumulation of a shaded secondary-hit radiance sample into the spatial hash.

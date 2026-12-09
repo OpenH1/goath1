@@ -628,8 +628,24 @@ glow_light = 24
 reason = "Blood Gulch's base emblems are lit signs, not lamps: at x1 no glow, at the lamps' x48 and over a red wash across the floor; at x8 nothing seen; at x24 a soft pool just before the sign"
 
 ["levels/b30/devices/interior tech objects/holo control/shaders/holo control"]
+glow_light = 96
+reason = "b30/b40/c40 interactive hologram consoles have dark backgrounds with thin bright glyphs (small average radiance over a small card): x96 lets them cast a crisp cyan/amber pool onto the pedestal and nearby walls"
+
+["levels/b40/devices/holo halo control/shaders/holo halo control"]
 glow_light = 48
-reason = "b30's hologram displays are their dark room's light: at x1 they lit nothing past their own face"
+reason = "b40/c40 Control Room interactive hologram console displays: light sources at the campaign lamps' x48"
+
+["levels/b40/devices/holo halo control/shaders/forerunner symbols"]
+glow_light = 48
+reason = "b40/c40 Control Room glowing Forerunner hologram symbols: light sources at the campaign lamps' x48"
+
+["levels/b40/devices/holo halo control/shaders/holo halo static right"]
+glow_light = 48
+reason = "b40/c40 Control Room interactive hologram side panels: light sources at the campaign lamps' x48"
+
+["levels/b40/shaders/b40_metal panels generator"]
+glow_light = 36
+reason = "b40/c40 animated cyan wall light strips draw at ~0.016 average radiance (x1 was invisible): x36 casts a clean cyan glow onto the corridor walls beside them"
 
 # ---------- the objects' glows' light (glow_light: lane D's moving glows and
 # the bake's still objects'; xgpu_vulkan_lt2_materials.c's
@@ -639,6 +655,10 @@ reason = "b30's hologram displays are their dark room's light: at x1 they lit no
 # light fixture, an engine's flame, a plasma crystal) lights at the
 # campaign lamps' x48; an energy field between the two, by eye. Each with
 # its reason.
+
+["weapons/needler/shaders/needler luminous"]
+glow_light = 48
+reason = "needler projectile needles and luminous crystals are bright plasma: x48 matches needler luminous 3p so flying needles cast visible pink-purple light"
 
 ["weapons/needler/shaders/needler luminous 3p"]
 glow_light = 48
@@ -680,6 +700,30 @@ reason = "a field generator's shield is a wide energy dome, not a lamp: at x48 i
 ["characters/jackal/shaders/jackal shield"]
 glow_light = 14
 reason = "a Jackal's energy shield casts a visible blue/orange glow on its body and nearby ground/rocks; x1 is invisible (especially under Rec.709 blue luminance reach), while x14 matches generator shield without washing out a50's night"
+
+["characters/sentinel/shaders/sentinel_metal"]
+glow_light = 24
+reason = "Sentinel eye and chassis indicator lights are small self-illuminated emitters: x24 casts a visible red/blue glow on nearby corridor walls as Sentinels approach"
+
+["characters/sentinel/shaders/sentinel_shield"]
+glow_light = 14
+reason = "Sentinel energy shields glow softly onto nearby walls like Jackal shields"
+
+["levels/b40/devices/b40_outerdoor/shaders/b40_doorlock"]
+glow_light = 28
+reason = "b40/c40 Forerunner door green/red lock arrows are bright emissive indicators: x28 casts a visible colored glow on the doorframe and floor"
+
+["levels/b30/devices/doors/door small/shaders/door lock light"]
+glow_light = 28
+reason = "Forerunner small door green/red lock indicator lights: x28 casts a visible glow on the doorframe"
+
+["levels/b40/scenery/b40_doorblinker/doorblinker"]
+glow_light = 28
+reason = "b40/c40 blinking door status lights: x28 casts a visible glow on the nearby frame"
+
+["levels/b40/scenery/b40_doorblinker/doorblinker2"]
+glow_light = 28
+reason = "b40/c40 blinking door status lights (second set): x28 casts a visible glow on the nearby frame"
 
 # ---------- Reflections (lane H): surfaces whose reflection is the real material's
 # (reflectance: F0, the share reflected head-on, Schlick's Fresnel toward 1 at grazing angles; the reflection is then
