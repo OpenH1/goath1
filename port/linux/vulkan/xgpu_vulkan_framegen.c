@@ -54,7 +54,7 @@ static struct
 	int said_mode;
 	const char *said_reason;
 	/* the view this frame: windows upscaled, and the one's copies */
-	int views;
+	int views, hudless_valid;
 	struct xgpu_vulkan_image *depth, *motion, *hudless, *hudless_of, *output;
 	/* (display.hdr) the frame and the frame before its HUD encoded */
 	struct xgpu_vulkan_image *encoded, *encoded_hudless;
@@ -232,6 +232,7 @@ static void framegen_images_free(void)
 		*images[index] = NULL;
 	}
 	framegen.hudless_of = NULL;
+	framegen.hudless_valid = 0;
 }
 
 void xgpu_vulkan_framegen_stop(void)
@@ -283,19 +284,21 @@ int xgpu_vulkan_framegen_active(void)
 /* (render thread) image made again where it is not of format, width by
 height: the copy of a target of that description */
 static struct xgpu_vulkan_image *framegen_image_like(struct xgpu_vulkan_image *image, uint8_t format, uint32_t width,
-	uint32_t height)
+	uint32_t height, uint32_t extra_usage)
 {
 	struct xgpu_vulkan_image_description description;
+	uint32_t usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET | extra_usage;
 
 	if (image && xgpu_vulkan_image_description(image)->format == format &&
-		xgpu_vulkan_image_description(image)->width == width && xgpu_vulkan_image_description(image)->height == height)
+		xgpu_vulkan_image_description(image)->width == width && xgpu_vulkan_image_description(image)->height == height &&
+		(xgpu_vulkan_image_description(image)->usage & usage) == usage)
 		return image;
 	if (image)
 		xgpu_vulkan_image_destroy(image);
 	memset(&description, 0, sizeof(description));
 	description.type = XGPU_VULKAN_IMAGE_2D;
 	description.format = format;
-	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET;
+	description.usage = usage;
 	description.width = width;
 	description.height = height;
 	description.depth_or_layers = 1;
@@ -312,7 +315,7 @@ static struct xgpu_vulkan_image *framegen_copy(struct xgpu_vulkan_image *from, s
 	VkCommandBuffer commands;
 	VkImageCopy region;
 
-	to = framegen_image_like(to, source->format, source->width, source->height);
+	to = framegen_image_like(to, source->format, source->width, source->height, 0);
 	if (!to)
 		return NULL;
 	read[0] = from;
@@ -333,16 +336,32 @@ static struct xgpu_vulkan_image *framegen_copy(struct xgpu_vulkan_image *from, s
 
 void xgpu_vulkan_framegen_view(const struct xgpu_vulkan_framegen_view *view)
 {
+	int defer_hudless;
+
 	if (!framegen.started || !__atomic_load_n(&framegen.mode, __ATOMIC_ACQUIRE))
 		return;
 	/* (split screen: none generated this frame) */
 	if (++framegen.views > 1)
 		return;
+	/* HDR / RT / PT views always run tone-map + bloom + sun flare and then call
+	 * xgpu_vulkan_framegen_view_redrawn() right before the HUD; skip the redundant
+	 * 33 MB 4K pre-tone-map copy here so hudless is copied only once per frame. */
+	defer_hudless = view->destination &&
+		xgpu_vulkan_image_description(view->destination)->format == XGPU_VULKAN_FORMAT_RGBA16F;
 	xgpu_vulkan_pass_owner("FRAME GENERATION");
 	framegen.depth = framegen_copy(view->depth, framegen.depth, 1);
 	framegen.motion = framegen_copy(view->motion, framegen.motion, 0);
-	framegen.hudless = framegen_copy(view->destination, framegen.hudless, 0);
-	framegen.hudless_of = framegen.hudless ? view->destination : NULL;
+	if (defer_hudless)
+	{
+		framegen.hudless_of = view->destination;
+		framegen.hudless_valid = 0;
+	}
+	else
+	{
+		framegen.hudless = framegen_copy(view->destination, framegen.hudless, 0);
+		framegen.hudless_of = framegen.hudless ? view->destination : NULL;
+		framegen.hudless_valid = framegen.hudless != NULL;
+	}
 	xgpu_vulkan_pass_owner(NULL);
 	memcpy(framegen.rectangle, view->source, sizeof(framegen.rectangle));
 	framegen.near_plane = view->near_plane;
@@ -359,6 +378,7 @@ void xgpu_vulkan_framegen_view_redrawn(struct xgpu_vulkan_image *target)
 	xgpu_vulkan_pass_owner("FRAME GENERATION");
 	framegen.hudless = framegen_copy(target, framegen.hudless, 0);
 	framegen.hudless_of = framegen.hudless ? target : NULL;
+	framegen.hudless_valid = framegen.hudless != NULL;
 	xgpu_vulkan_pass_owner(NULL);
 }
 
@@ -588,7 +608,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_framegen_generate(struct xgpu_vulkan_image
 	/* (the frame before its HUD only where it is this frame's back buffer's:
 	else none, the HUD then found by the generator itself) */
 	if (!reason)
-		hudless = framegen.hudless_of == image ? framegen.hudless : NULL;
+		hudless = framegen.hudless_valid && framegen.hudless_of == image ? framegen.hudless : NULL;
 	/* (display.hdr: the frame and the frame before its HUD through the
 	frame's last pass, each copied out of the pass's own image) */
 	if (!reason && hdr)
@@ -616,7 +636,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_framegen_generate(struct xgpu_vulkan_image
 			(uint32_t)(framegen.rectangle[3] - framegen.rectangle[1])))
 			reason = "the view's camera is not one it can take";
 		else if (!(framegen.output = framegen_image_like(framegen.output, description->format, description->width,
-			description->height)))
+			description->height, XGPU_VULKAN_USAGE_COMPUTE)))
 			reason = "its frame's image cannot be made";
 	}
 	if (reason)

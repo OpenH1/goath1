@@ -11105,7 +11105,7 @@ static int hdr_output_choose(void)
 	if (!vk.hdr_active || !display_shows_hdr())
 		return XGPU_HDR_OUTPUT_SDR;
 #ifdef _WIN32
-	first = XGPU_HDR_OUTPUT_SCRGB;
+	first = xgpu_vulkan_framegen_active() ? XGPU_HDR_OUTPUT_PQ : XGPU_HDR_OUTPUT_SCRGB;
 #else
 	first = XGPU_HDR_OUTPUT_PQ;
 #endif
@@ -13113,8 +13113,10 @@ static uint64_t frame_present(struct xgpu_vulkan_image *image)
 	int active = xgpu_vulkan_framegen_active();
 
 	/* (the swapchain's images, one more with it: made again as it comes
-	and goes) */
-	if (active != vk.framegen_images && vk.swapchain)
+	and goes; also switch scRGB -> HDR10 PQ when Frame Generation turns on) */
+	if ((active != vk.framegen_images ||
+		(active && vk.hdr_output == XGPU_HDR_OUTPUT_SCRGB && (vk.surface_hdr & (1u << XGPU_HDR_OUTPUT_PQ)))) &&
+		vk.swapchain)
 		vk.swapchain_stale = 1;
 	/* (not with battery saver's frames shown for several refreshes, nor a
 	turned window's) */
