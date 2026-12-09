@@ -1029,6 +1029,14 @@ void wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weig
     if (int(l.axis.w + 0.5) == LT2_LIGHT_SUN || (m.unlit != 0u && m.unlit == v.owner) ||
         (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
         return;
+    // Fast range-sphere reject before emitter lookup and light sampling.
+    if (l.position.w > 0.0)
+    {
+        vec3 dl = v.p - l.position.xyz;
+        float max_r = l.position.w + max(l.extent.x, 0.0);
+        if (dot(dl, dl) >= max_r * max_r)
+            return;
+    }
 #ifdef WF_NO_PRIMARY_VIS
     if (m.emitter != 0u && v.owner != 0u)
     {
@@ -1061,7 +1069,13 @@ void wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weig
     vec3 dynamic_d = e * pt_diffuse_share(v, to / d);
     vec3 dynamic_s = vec3(0.0);
     if ((m.flags & LT2_LIGHT_FLAG_NO_SPECULAR) == 0u && (!pt_mirror(v) || m.emitter == 0u))
-        dynamic_s = e * pt_specular(v, to / d);
+    {
+        // Crisp glossy reflections (roughness < 0.30) trace exact 3D combat glow meshes in wf_trace;
+        // smoothly fade NEE emitter specular over [0.08, 0.30] so reflections never double-count.
+        float emitter_spec = (primary && m.emitter != 0u) ? smoothstep(0.08, 0.30, v.roughness) : 1.0;
+        if (emitter_spec > 0.0)
+            dynamic_s = e * pt_specular(v, to / d) * emitter_spec;
+    }
     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
     {
         if (!primary)
@@ -1155,6 +1169,14 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
             if (int(l.axis.w + 0.5) == LT2_LIGHT_SUN || (m.unlit != 0u && m.unlit == v.owner) ||
                 (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
                 continue;
+            // Fast range-sphere reject before scattered emitter lookup & gel/cone evaluation.
+            if (l.position.w > 0.0)
+            {
+                vec3 dl = v.p - l.position.xyz;
+                float max_r = l.position.w + max(l.extent.x, 0.0);
+                if (dot(dl, dl) >= max_r * max_r)
+                    continue;
+            }
 #ifdef WF_NO_PRIMARY_VIS
             if (m.emitter != 0u && v.owner != 0u)
             {

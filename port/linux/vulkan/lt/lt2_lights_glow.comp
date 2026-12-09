@@ -142,7 +142,9 @@ void main()
                 }
             }
             radiance /= float(GLOW_SAMPLES);
-            radiance *= lt2_material_emission_scale(material);
+            // Boost additive combat glow meshes (flaring energy shields, Jackal shields, plasma grenades,
+            // overcharged orbs) so shield hits and plasma arcs cast vivid colored bounce onto nearby surfaces.
+            radiance *= lt2_material_emission_scale(material) * (wanted == GLOW_ALL ? 1.45 : 1.0);
             float glow = dot(radiance, vec3(0.2126, 0.7152, 0.0722));
             if (!(glow > 0.0) || !(a > 0.0) || isinf(glow) || isinf(a))
                 continue;

@@ -187,28 +187,35 @@ void main()
                 found_water = true;
             }
         }
-        if (!found_water || best_hdist2 > 5.76)
+        if (!found_water || best_hdist2 > 10.24)
             return;
 
         float dz = p_shore.z - near_water.z;
         float hdist = sqrt(best_hdist2);
-        // Organic shoreline contour + gentle animated wave swash along the wet beach margin.
-        float shore_var = 0.065 * sin(p_shore.x * 1.4 + sin(p_shore.y * 1.1)) +
-                          0.040 * cos(p_shore.y * 2.3 - p_shore.x * 0.9);
+        // Organic shoreline contour + gentle animated wave swash along the wet beach/swamp margin.
+        float shore_var = 0.075 * sin(p_shore.x * 1.4 + sin(p_shore.y * 1.1)) +
+                          0.045 * cos(p_shore.y * 2.3 - p_shore.x * 0.9);
         float swash_phase = pass.time.x * 1.15 + p_shore.x * 0.42 + p_shore.y * 0.31;
         float wave = 0.045 * (0.5 + 0.5 * sin(swash_phase) + 0.25 * sin(swash_phase * 2.1 + 1.4));
-        float max_h = 0.28 + shore_var + wave;
+        float max_h = 0.36 + shore_var + wave;
         if (dz < -0.04 || dz > max_h)
             return;
 
         float h_fade = 1.0 - smoothstep(0.0, max_h, dz);
         h_fade = h_fade * h_fade * (3.0 - 2.0 * h_fade);
-        float d_fade = 1.0 - smoothstep(0.25, 2.4, hdist);
+        float d_fade = 1.0 - smoothstep(0.25, 3.1, hdist);
         float slope_fade = smoothstep(0.35, 0.72, n_geom.z);
         float dist_fade = smoothstep(48.0, 20.0, t_surf);
         float wetness = clamp(h_fade * d_fade * slope_fade * dist_fade, 0.0, 1.0);
         if (wetness < 0.01)
             return;
+
+        // Organic damp puddle basins on flat wet mud/sand (c10 swamp banks, b30/a30 beaches):
+        // flattens micro-normals toward level water film for crisp puddle reflections.
+        float p_noise = 0.5 + 0.28 * sin(p_shore.x * 2.1 + cos(p_shore.y * 1.7)) +
+                        0.22 * cos(p_shore.y * 2.9 - p_shore.x * 1.3);
+        float puddle = smoothstep(0.46, 0.74, p_noise) * smoothstep(0.22, 0.60, wetness) *
+                       smoothstep(0.75, 0.94, n_geom.z);
 
         vec4 scr = texelFetch(lt2_float[LT2_WATER_UNDER_SCREEN], pixel, 0);
         if (any(isnan(scr.rgb)) || any(isinf(scr.rgb)))
@@ -220,21 +227,60 @@ void main()
         else if (pm == 1)
             col = pt_unshoulder(min(col, vec3(0.979)));
 
-        // Wet porous sand/rock darkens & deepens in rich warm saturation as water fills micro-pores.
+        // Wet porous sand/mud/rock darkens & deepens in saturation as water fills micro-pores.
         vec3 darkened = pow(max(col, vec3(1.0e-5)), vec3(1.24)) * 0.45;
-        col = mix(col, darkened, wetness * 0.88);
+        col = mix(col, darkened, clamp(wetness * 0.88 + puddle * 0.12, 0.0, 0.94));
 
-        // Subtle wet water-film Fresnel glint reflecting the sky (Halo ring & clouds) mostly at grazing angles.
+        // Wet water-film Fresnel glint reflecting the sky (Halo ring & clouds) + local dynamic lights
+        // (flashlight, plasma bolts, explosions) so dark swamp mudbanks and night shores come alive.
         vec3 n_sh = lt2_unfold(unpackSnorm2x16(texelFetch(lt2_uint[LT2_IMAGE_FULL_GUIDES], pixel, 0).x));
         if (dot(n_sh, n_sh) < 0.5 || dot(n_sh, n_geom) < 0.0)
             n_sh = n_geom;
-        vec3 n_wet = normalize(mix(n_sh, n_geom, 0.55 * wetness));
-        float ndv = clamp(dot(n_wet, -ray_s), 0.02, 1.0);
-        float fresnel = 0.015 + 0.55 * pow(1.0 - ndv, 5.0);
+        vec3 n_wet = normalize(mix(mix(n_sh, n_geom, 0.55 * wetness), vec3(0.0, 0.0, 1.0), 0.78 * puddle));
+        vec3 v_dir = -ray_s;
+        float ndv = clamp(dot(n_wet, v_dir), 0.02, 1.0);
+        float fresnel = 0.02 + 0.58 * pow(1.0 - ndv, 5.0);
         vec3 refl_dir = reflect(ray_s, n_wet);
         refl_dir.z = abs(refl_dir.z);
         vec3 sky_refl = water_sky_radiance(refl_dir);
-        col += sky_refl * (fresnel * wetness * wetness * 0.34);
+        col += sky_refl * (fresnel * wetness * (0.34 * wetness + 0.32 * puddle));
+
+        // Local dynamic-light wet-film GGX specular (flashlight, plasma fire, explosions, lamps; 0 RT rays).
+        uvec2 lrange = lt2_lights_at(p_shore);
+        if (lrange.y > 0u)
+        {
+            float alpha = mix(0.22, 0.065, puddle);
+            float a2 = alpha * alpha;
+            uint lscan = min(lrange.y, 4u);
+            vec3 wet_spec = vec3(0.0);
+            for (uint li = 0u; li < lscan; ++li)
+            {
+                uint lrow = lt2_light_row(lrange.x + li);
+                Lt2Light l = lt2_light_record(lrow);
+                Lt2LightMore m = lt2_light_more(lrow);
+                if (int(l.axis.w + 0.5) == LT2_LIGHT_SUN || (m.flags & LT2_LIGHT_FLAG_NO_SPECULAR) != 0u)
+                    continue;
+                vec3 lpt = lt2_light_nearest(l, p_shore);
+                vec3 to_l = lpt - p_shore;
+                float ld2 = dot(to_l, to_l);
+                if (!(ld2 > 1.0e-4))
+                    continue;
+                vec3 ldir = to_l * inversesqrt(ld2);
+                float ndl = dot(n_wet, ldir);
+                if (!(ndl > 0.0))
+                    continue;
+                vec3 e = lt2_light_unshadowed(l, m, lpt, p_shore, n_geom, n_wet);
+                if (!(lt2_luminance(e) > 1.0e-4))
+                    continue;
+                vec3 h_vec = normalize(ldir + v_dir);
+                float ndh = max(dot(n_wet, h_vec), 0.0);
+                float denom = ndh * ndh * (a2 - 1.0) + 1.0;
+                float D = a2 / (3.14159265 * denom * denom + 1.0e-6);
+                float spec = clamp(D * 0.25 / max(ndv * ndl + 0.15, 0.15), 0.0, 12.0);
+                wet_spec += e * (spec * fresnel);
+            }
+            col += wet_spec * (wetness * (0.38 + 0.55 * puddle));
+        }
 
         // Delicate waterline swash glint right at the active wet lip.
         float foam = (1.0 - smoothstep(0.0, 0.024 + wave * 0.35, max(dz, 0.0))) *
@@ -415,8 +461,54 @@ void main()
                     // Attenuate caustic light along both downward sun path and upward view path.
                     float down_path = vert_depth / max(-refr_sun.z, 0.25);
                     vec3 caustic_T = exp(-sigma * min(optical_depth + down_path * 0.55, 8.0));
-                    caustic_add = (albedo * (1.0 / 3.14159265)) * sun_col * sun_vis * c_rgb *
-                        caustic_T * env * 1.45;
+                    vec3 sun_caustic = (albedo * (1.0 / 3.14159265)) * sun_col * sun_vis * c_rgb *
+                        caustic_T * env * 1.80;
+                    // Gentle highlight knee keeps shallow reef caustics crisp without clipping.
+                    float sc_lum = lt2_luminance(sun_caustic);
+                    if (sc_lum > 1.8)
+                        sun_caustic *= (1.8 + 0.35 * (sc_lum - 1.8)) / sc_lum;
+                    caustic_add += sun_caustic;
+                }
+            }
+        }
+    }
+
+    // 4. Local dynamic-light underwater caustics (flashlight, plasma fire, explosions in c10 swamp
+    // creeks and a50 night water where no bright daytime sun reaches the seabed; 0 RT rays).
+    if (vert_depth < 1.8 && t_water < 24.0)
+    {
+        uvec2 wrange = lt2_lights_at(p_water);
+        if (wrange.y > 0u)
+        {
+            vec3 n_geom_w = lt2_unfold(unpackSnorm2x16(in_words.x));
+            float depth_env_w = smoothstep(0.015, 0.16, vert_depth) * exp(-0.65 * vert_depth);
+            float dist_fade_w = smoothstep(24.0, 8.0, t_water);
+            float env_w = depth_env_w * dist_fade_w;
+            if (env_w > 0.02)
+            {
+                vec3 dyn_illum = vec3(0.0);
+                uint wscan = min(wrange.y, 2u);
+                for (uint li = 0u; li < wscan; ++li)
+                {
+                    uint lrow = lt2_light_row(wrange.x + li);
+                    Lt2Light l = lt2_light_record(lrow);
+                    Lt2LightMore m = lt2_light_more(lrow);
+                    if (int(l.axis.w + 0.5) == LT2_LIGHT_SUN)
+                        continue;
+                    vec3 lpt = lt2_light_nearest(l, p_seabed);
+                    if (lpt.z <= p_water.z)
+                        continue;
+                    vec3 e = lt2_light_unshadowed(l, m, lpt, p_seabed, n_geom_w, n_geom_w);
+                    dyn_illum += max(e, vec3(0.0));
+                }
+                if (lt2_luminance(dyn_illum) > 0.015)
+                {
+                    vec3 c_dyn = water_caustics_rgb(p_seabed.xy + wake_warp, vert_depth, pass.time.x);
+                    vec3 albedo_w = texelFetch(lt2_float[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], pixel, 0).rgb;
+                    albedo_w = dot(albedo_w, vec3(1.0)) < 1.0e-3 ? clamp(behind * 0.5, vec3(0.08), vec3(0.70)) :
+                        clamp(albedo_w, vec3(0.05), vec3(0.95));
+                    caustic_add += (albedo_w * (1.0 / 3.14159265)) * min(dyn_illum, vec3(3.0)) *
+                        c_dyn * transmittance * (env_w * 0.95);
                 }
             }
         }

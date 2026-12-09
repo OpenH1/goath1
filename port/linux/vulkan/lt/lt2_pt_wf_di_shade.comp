@@ -22,6 +22,11 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// Coherent 4-bucket per-workgroup ray compaction: groups glossy reflections together and
+// partitions diffuse hemisphere rays by direction octant so wf_trace gets coherent BVH warps.
+shared uint s_bucket_count[4];
+shared uint s_bucket_base[4];
+
 void main()
 {
     ivec2 pixel = ivec2(int(gl_GlobalInvocationID.x) + pass.rectangle.x,
@@ -30,6 +35,7 @@ void main()
 
     uint ray_count = 0u;
     uint samples = 0u;
+    uint ray_bucket = 3u;
     bool is_fp_pixel = false;
     vec3 origin = vec3(0.0);
     uvec4 r0 = uvec4(0u), r1 = uvec4(0u), r2 = uvec4(0u);
@@ -109,17 +115,19 @@ void main()
                 // (zero extra shadow rays; crushes multi-lamp ReSTIR color blotches in dense corridors).
                 const int SPATIAL_TAPS = 3;
                 bool nbr_valid[SPATIAL_TAPS];
-                ivec2 nbr_pixel[SPATIAL_TAPS];
-                uvec4 nbr_surf[SPATIAL_TAPS];
+                vec3 nbr_p[SPATIAL_TAPS];
+                vec3 nbr_face[SPATIAL_TAPS];
+                vec3 nbr_n[SPATIAL_TAPS];
                 uint nbr_M[SPATIAL_TAPS];
-                uint nbr_guide_x[SPATIAL_TAPS];
+                uint nbr_k[SPATIAL_TAPS];
                 for (int si = 0; si < SPATIAL_TAPS; ++si)
                 {
                     nbr_valid[si] = false;
-                    nbr_pixel[si] = ivec2(0);
-                    nbr_surf[si] = uvec4(0u);
+                    nbr_p[si] = vec3(0.0);
+                    nbr_face[si] = vec3(0.0);
+                    nbr_n[si] = vec3(0.0);
                     nbr_M[si] = 0u;
-                    nbr_guide_x[si] = 0u;
+                    nbr_k[si] = LT2_BAKE_NO_LAMP;
                 }
 
                 if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
@@ -151,15 +159,21 @@ void main()
                         float Wn = uintBitsToFloat(rn.z);
                         if (isnan(Wn) || isinf(Wn) || !(Wn > 0.0))
                             Wn = 0.0;
+                        vec3 view_n = pass.camera[0].xyz - pq;
+                        vec3 face_n = lt2_unfold(unpackSnorm2x16(sn.x));
+                        if (dot(face_n, view_n) < 0.0)
+                            face_n = -face_n;
+                        vec3 n_n = (dot(ng, ng) < 0.5 || dot(ng, view_n) <= 0.0 || dot(ng, face_n) <= 0.0) ? face_n : ng;
                         nbr_valid[si] = true;
-                        nbr_pixel[si] = q;
-                        nbr_surf[si] = sn;
+                        nbr_p[si] = pq;
+                        nbr_face[si] = face_n;
+                        nbr_n[si] = n_n;
                         nbr_M[si] = Mn;
-                        nbr_guide_x[si] = gx;
 
                         if (rn.x != 0u && rn.x <= count && Wn > 0.0)
                         {
                             uint kn = rn.x - 1u;
+                            nbr_k[si] = kn;
                             vec2 un = unpackUnorm2x16(rn.y);
                             vec3 yn;
                             float dn, bn;
@@ -206,21 +220,15 @@ void main()
                         {
                             if (!nbr_valid[si])
                                 continue;
-                            if (chosen_src == si + 1)
+                            // Fast MIS skip: if neighbor si won or already holds chosen_k with Wn > 0,
+                            // its target luminance for chosen_k is already known to be > 0 (skips pt_wf_lamp_fast).
+                            if (chosen_src == si + 1 || nbr_k[si] == chosen_k)
                                 Z += float(nbr_M[si]);
                             else
                             {
-                                vec3 pn = pass.camera[0].xyz + lt2_pixel_ray(nbr_pixel[si], nbr_surf[si].z) * uintBitsToFloat(nbr_surf[si].y);
-                                vec3 view_n = pass.camera[0].xyz - pn;
-                                vec3 face_n = lt2_unfold(unpackSnorm2x16(nbr_surf[si].x));
-                                if (dot(face_n, view_n) < 0.0)
-                                    face_n = -face_n;
-                                vec3 n_n = lt2_unfold(unpackSnorm2x16(nbr_guide_x[si]));
-                                if (dot(n_n, n_n) < 0.5 || dot(n_n, view_n) <= 0.0 || dot(n_n, face_n) <= 0.0)
-                                    n_n = face_n;
                                 vec3 yn;
                                 float dn, bn;
-                                vec3 fn = pt_wf_lamp_fast(chosen_k, pn, n_n, face_n, chosen_u, yn, dn, bn);
+                                vec3 fn = pt_wf_lamp_fast(chosen_k, nbr_p[si], nbr_n[si], nbr_face[si], chosen_u, yn, dn, bn);
                                 if (wf_luminance(fn) > 0.0)
                                     Z += float(nbr_M[si]);
                             }
@@ -364,7 +372,12 @@ void main()
                         (first_glossy ? (1u << 30u) : 0u);
                     uvec4 packed_r = uvec4(p_flags, packSnorm2x16(wf_oct_encode(ray)), rh, packHalf2x16(w_clamped.rg));
                     uint packed_w1 = packHalf2x16(vec2(w_clamped.b, cy_clamped));
-                    if (ray_count == 0u) { r0 = packed_r; r0_w1 = packed_w1; }
+                    if (ray_count == 0u)
+                    {
+                        r0 = packed_r;
+                        r0_w1 = packed_w1;
+                        ray_bucket = glossy ? 0u : (ray.z >= 0.0 ? (ray.x >= 0.0 ? 1u : 2u) : 3u);
+                    }
                     else if (ray_count == 1u) { r1 = packed_r; r1_w1 = packed_w1; }
                     else { r2 = packed_r; r2_w1 = packed_w1; }
                     ray_count++;
@@ -373,17 +386,33 @@ void main()
         }
     }
 
-    uint sg_sum = subgroupAdd(ray_count);
-    uint sg_off = subgroupExclusiveAdd(ray_count);
-    uint sg_base = 0u;
-    if (subgroupElect() && sg_sum > 0u)
-        sg_base = atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[3], sg_sum);
-    sg_base = subgroupBroadcastFirst(sg_base);
+    // Coherent 4-bucket workgroup compaction (uniform barriers across all 64 lanes).
+    uint lid = gl_LocalInvocationIndex;
+    if (lid < 4u)
+        s_bucket_count[lid] = 0u;
+    barrier();
+
+    uint local_off = 0u;
+    if (ray_count > 0u)
+        local_off = atomicAdd(s_bucket_count[ray_bucket], ray_count);
+    barrier();
+
+    if (lid == 0u)
+    {
+        uint c0 = s_bucket_count[0], c1 = s_bucket_count[1], c2 = s_bucket_count[2], c3 = s_bucket_count[3];
+        uint total = c0 + c1 + c2 + c3;
+        uint wg_base = total > 0u ? atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[3], total) : 0u;
+        s_bucket_base[0] = wg_base;
+        s_bucket_base[1] = wg_base + c0;
+        s_bucket_base[2] = wg_base + c0 + c1;
+        s_bucket_base[3] = wg_base + c0 + c1 + c2;
+    }
+    barrier();
 
     if (!in_stripe)
         return;
 
-    uint first_ray = sg_base + sg_off;
+    uint first_ray = ray_count > 0u ? (s_bucket_base[ray_bucket] + local_off) : 0u;
     if (first_ray >= own.wf.z)
         ray_count = 0u;
     else if (first_ray + ray_count > own.wf.z)
