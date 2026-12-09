@@ -5523,10 +5523,13 @@ the draw that names it (world_rt_material_named). As the game names them,
 and as a record's entry is played (journal_restore) */
 static void draw_material_take(void)
 {
-	int on = world_rt_material_pass_on();
-
-	draw_material[0] = (float)world_rt_material_named(inputs.material_shader - 1, (short)inputs.material_permutation,
+	int on = world_rt_material_pass_on() || (preparation.active && lt_lights_pass_on());
+	unsigned long mat = world_rt_material_named(inputs.material_shader - 1, (short)inputs.material_permutation,
 		(inputs.material_kind & MATERIAL_AS_MODEL) != 0);
+
+	if (!mat && on && preparation.active && inputs.material_shader > 0)
+		mat = 1;
+	draw_material[0] = (float)mat;
 	draw_material[1] = on ? (float)inputs.material_pass : 0.0f;
 	draw_material[2] = on ? (float)(inputs.material_kind & ~MATERIAL_AS_MODEL) : 0.0f;
 }

@@ -597,7 +597,8 @@ vec3 wf_visible(vec3 origin, vec3 d, float t_max, vec2 cone)
     LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, wf_ray_mask, origin, 0.0, d, t_max))
     {
         vec3 let_through;
-        if (wf_candidate(q, d, cone, let_through))
+        // Shadow transmission rays skip per-candidate vertex position + to_world + cone-footprint math.
+        if (wf_candidate(q, d, vec2(0.0), let_through))
             rayQueryConfirmIntersectionEXT(q);
         else
             through *= let_through;
@@ -651,7 +652,7 @@ vec3 wf_path_visible(vec3 origin, vec3 d, float t_max, vec2 cone, uvec3 skip, ui
                 uint(rayQueryGetIntersectionInstanceIdEXT(q, false)), skip, emitter))
                 continue;
             vec3 let_through;
-            if (wf_candidate(q, d, cone, let_through))
+            if (wf_candidate(q, d, vec2(0.0), let_through))
                 rayQueryConfirmIntersectionEXT(q);
             else
                 through *= let_through;

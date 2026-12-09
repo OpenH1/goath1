@@ -4565,10 +4565,17 @@ static void draw_input(const struct draw_input *input)
 		(int)(stream.uniforms.material[1] + 0.5f) == (int)XGPU_WORLD_RT_PASS_DIFFUSE_TEXTURE)
 	{
 		float saved_m0 = stream.uniforms.material[0], saved_m2 = stream.uniforms.material[2];
+		uint8_t saved_cull = stream.pipeline.cull;
 
 		stream.uniforms.material[0] = 1.0f;
 		stream.uniforms.material[2] = (float)MATERIAL_KIND_STRUCTURE;
 		(void)material_draw(input);
+		if (saved_cull)
+		{
+			stream.pipeline.cull = 0;
+			(void)material_draw(input);
+			stream.pipeline.cull = saved_cull;
+		}
 		stream.uniforms.material[0] = saved_m0;
 		stream.uniforms.material[2] = saved_m2;
 		return;
