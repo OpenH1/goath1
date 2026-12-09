@@ -8675,7 +8675,9 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 				info->sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
 				info->imageView = attachment_view(vk.extras[extra], 0, 1);
 				info->imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-				info->loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+				info->loadOp = (clear_parts & XGPU_VULKAN_CLEAR_EXTRAS) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+				if (clear_parts & XGPU_VULKAN_CLEAR_EXTRAS)
+					memcpy(info->clearValue.color.float32, clear_color, sizeof(info->clearValue.color.float32));
 				info->storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 				if (!info->imageView)
 					break;
@@ -9005,7 +9007,11 @@ void xgpu_vulkan_clear(const int32_t (*rectangles)[4], uint32_t count, uint32_t 
 			{
 				if (vk.color && (parts & XGPU_VULKAN_CLEAR_COLOR) &&
 					(parts & XGPU_VULKAN_CLEAR_CHANNELS) == XGPU_VULKAN_CLEAR_CHANNELS)
+				{
 					clear_parts |= XGPU_VULKAN_CLEAR_COLOR;
+					if (parts & XGPU_VULKAN_CLEAR_EXTRAS)
+						clear_parts |= XGPU_VULKAN_CLEAR_EXTRAS;
+				}
 				if (vk.depth)
 					clear_parts |= parts & (XGPU_VULKAN_CLEAR_DEPTH | XGPU_VULKAN_CLEAR_STENCIL);
 				break;

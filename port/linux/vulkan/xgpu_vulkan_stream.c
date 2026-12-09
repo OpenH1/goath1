@@ -4857,26 +4857,32 @@ static void glass_trace(const struct draw_input *input)
 			{
 				int water_under = kind == XGPU_RT_REFLECTION_WATER && xgpu_vulkan_pt_on() &&
 					xgpu_vulkan_lt2_water_under_on();
-				struct xgpu_vulkan_image *screen = (kind == XGPU_RT_REFLECTION_GLASS || water_under) &&
-					size->samples <= 1 && size->depth_or_layers <= 1 ? traced_screen(size) : NULL;
+				int can_in_place = (kind == XGPU_RT_REFLECTION_GLASS || water_under) &&
+					size->samples <= 1 && size->depth_or_layers <= 1 && xgpu_vulkan_image_storage(color);
+				struct xgpu_vulkan_image *screen = can_in_place ? color :
+					((kind == XGPU_RT_REFLECTION_GLASS || water_under) &&
+						size->samples <= 1 && size->depth_or_layers <= 1 ? traced_screen(size) : NULL);
 
 				/* (glass's own (shader_transparent_glass): its reflection by
 				glass's Fresnel added to the window here, the draw's own then
 				none: xgpu_vulkan_lt2_reflect_glass_own; water in pure PT:
 				physical underwater Beer-Lambert absorption + sunlit caustics
-				applied right before water reflections are traced) */
+				applied right before water reflections are traced; runs in-place
+				on color when color has STORAGE_BIT to save 2x 4K RGBA16F copies) */
 				if (screen && kind == XGPU_RT_REFLECTION_GLASS)
 				{
-					xgpu_vulkan_image_copy_rectangle(color, 0, screen, rectangle);
+					if (!can_in_place)
+						xgpu_vulkan_image_copy_rectangle(color, 0, screen, rectangle);
 					light = xgpu_vulkan_lt2_reflect_glass_own(glass.layer, rectangle, screen);
-					if (light)
+					if (light && !can_in_place)
 						xgpu_vulkan_image_copy_rectangle(screen, 0, color, rectangle);
 				}
 				else if (screen && water_under)
 				{
-					xgpu_vulkan_image_copy_rectangle(color, 0, screen, rectangle);
+					if (!can_in_place)
+						xgpu_vulkan_image_copy_rectangle(color, 0, screen, rectangle);
 					light = xgpu_vulkan_lt2_reflect_water_pt(glass.layer, rectangle, screen);
-					if (light)
+					if (light && !can_in_place)
 						xgpu_vulkan_image_copy_rectangle(screen, 0, color, rectangle);
 				}
 				else
@@ -4912,35 +4918,42 @@ static void traced_glass(void)
 	size = xgpu_vulkan_image_description(color);
 	if (size->samples > 1 || size->depth_or_layers > 1)
 		return;
-	if (!traced_screen(size))
 	{
-		if (!traced.said)
-			host_logf(HOST_LOG_WARN, "vulkan: lt2: traced glass not drawn: the window's colour (format %u) has no "
-				"storage copy on this device", (unsigned)size->format);
-		traced.said = 1;
-		return;
-	}
-	/* (the pre-pass's window corners, within the window) */
-	for (axis = 0; axis < 2; axis++)
-	{
-		int32_t extent = (int32_t)(axis ? size->height : size->width);
+		int can_in_place = xgpu_vulkan_image_storage(color);
+		struct xgpu_vulkan_image *screen = can_in_place ? color : traced_screen(size);
 
-		rectangle[axis] = glass.corners[axis] < 0 ? 0 : glass.corners[axis] > extent ? extent : glass.corners[axis];
-		rectangle[axis + 2] = glass.corners[axis + 2] < rectangle[axis] ? rectangle[axis] :
-			glass.corners[axis + 2] > extent ? extent : glass.corners[axis + 2];
+		if (!screen)
+		{
+			if (!traced.said)
+				host_logf(HOST_LOG_WARN, "vulkan: lt2: traced glass not drawn: the window's colour (format %u) has no "
+					"storage copy on this device", (unsigned)size->format);
+			traced.said = 1;
+			return;
+		}
+		/* (the pre-pass's window corners, within the window) */
+		for (axis = 0; axis < 2; axis++)
+		{
+			int32_t extent = (int32_t)(axis ? size->height : size->width);
+
+			rectangle[axis] = glass.corners[axis] < 0 ? 0 : glass.corners[axis] > extent ? extent : glass.corners[axis];
+			rectangle[axis + 2] = glass.corners[axis + 2] < rectangle[axis] ? rectangle[axis] :
+				glass.corners[axis + 2] > extent ? extent : glass.corners[axis + 2];
+		}
+		if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
+			return;
+		if (!can_in_place)
+			xgpu_vulkan_image_copy_rectangle(color, 0, screen, rectangle);
+		if (xgpu_vulkan_lt2_reflect_traced_glass(screen, rectangle, glass.corners))
+		{
+			if (!can_in_place)
+				xgpu_vulkan_image_copy_rectangle(screen, 0, color, rectangle);
+			if (traced.said != 2)
+				host_logf(HOST_LOG_INFO, "vulkan: lt2: traced glass drawn over the view (%dx%d)",
+					(int)(rectangle[2] - rectangle[0]), (int)(rectangle[3] - rectangle[1]));
+			traced.said = 2;
+		}
+		targets_bind();
 	}
-	if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
-		return;
-	xgpu_vulkan_image_copy_rectangle(color, 0, traced.screen, rectangle);
-	if (xgpu_vulkan_lt2_reflect_traced_glass(traced.screen, rectangle, glass.corners))
-	{
-		xgpu_vulkan_image_copy_rectangle(traced.screen, 0, color, rectangle);
-		if (traced.said != 2)
-			host_logf(HOST_LOG_INFO, "vulkan: lt2: traced glass drawn over the view (%dx%d)",
-				(int)(rectangle[2] - rectangle[0]), (int)(rectangle[3] - rectangle[1]));
-		traced.said = 2;
-	}
-	targets_bind();
 }
 
 /* the water's refraction's textures (the struct refraction above): the
@@ -7547,13 +7560,24 @@ static void material_bind(int into)
 	xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 	if (into && !material.drawn)
 	{
-		for (k = 0; k < 6 + (material.check > 0 ? 4 : 0); k++)
+		/* Collapse the 4 separate 4K material.targets[0..3] clear passes into
+		 * a single LOAD_OP_CLEAR multi-attachment pass (saves 3 passes & barriers). */
+		struct xgpu_vulkan_image *clear_extras[3] = {
+			material.targets[1], material.targets[2], material.targets[3]
+		};
+
+		xgpu_vulkan_set_extra_targets(clear_extras, 3, material.targets[0]);
+		xgpu_vulkan_set_target_views(material.targets[0], NULL, 0, 1);
+		xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
+			XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS | XGPU_VULKAN_CLEAR_EXTRAS, zero, 1.0f, 0);
+		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+		for (k = 4; k < 6 + (material.check > 0 ? 4 : 0); k++)
 		{
 			/* (the pre-pass's own inputs and guides as they are: cleared with
 			it) */
 			if ((k == 4 || k == 5) && material.replaces)
 				continue;
-			xgpu_vulkan_set_target_views(k < 4 ? material.targets[k] : k < 6 ? material.words[k - 4] :
+			xgpu_vulkan_set_target_views(k < 6 ? material.words[k - 4] :
 				material.check_images[k - 6], NULL, 0, 1);
 			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, zero,
 				1.0f, 0);
@@ -7870,8 +7894,6 @@ static void prepass_draw(const struct draw_input *input)
 	pre-pass's targets again; a model's draw its twin first, draw_input) */
 	if (MATERIAL_KIND() == MATERIAL_KIND_STRUCTURE && material_draw(input))
 		return;
-	if (material.bound)
-		material_bind(0);
 	if (!id || id >= XGPU_STREAM_PIPELINES || !definition || !prepass_tables())
 		return;
 	twin = *definition;
@@ -7898,6 +7920,10 @@ static void prepass_draw(const struct draw_input *input)
 		material.untagged[id]++;
 	if (!made)
 		return;
+	/* Only switch out of the 6-MRT material pass when a draw actually emits a
+	 * pre-pass twin (prevents non-twin draws from splitting the 6-MRT pass). */
+	if (material.bound)
+		material_bind(0);
 	/* (the ray-traced lighting: a twin with the world's light is drawn with the dynamic
 	lights' shading, so it shades its bump or normal map's normal for the
 	guides: the structure's as the structure's, the rest as a model's,
