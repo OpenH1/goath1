@@ -834,6 +834,7 @@ vec3 pt_wf_lamp_fast(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, o
         if (emitting <= 0.0 || lit <= 0.0 || dot(flat_n, l) <= 0.0)
             return vec3(0.0);
         y = wf_offset(y, normal);
+        bound = wf_luminance(w3.rgb) * min(1.0, area / (LT2_BAKE_PI * max(d2, 0.01)));
         return w3.rgb * (emitting * lit / (LT2_BAKE_PI * d2));
     }
     uint index = wf_lamp_word(at + 4u);
@@ -842,11 +843,12 @@ vec3 pt_wf_lamp_fast(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, o
     uint row = lt2_still_row(index);
     Lt2Light light = lt2_light_record(row);
     Lt2LightMore more = lt2_light_more(row);
-    bound = wf_luminance(light.colour.rgb) / max(light.extent.x * light.extent.x, LT2_BAKE_LAMP_NEAREST2);
     y = lt2_light_point(light, more, light.position.xyz, p, xi);
     vec3 to = y - p;
-    if (!(dot(to, to) > 1.0e-8) || dot(flat_n, to) <= 0.0)
+    float d2 = dot(to, to);
+    if (!(d2 > 1.0e-8) || dot(flat_n, to) <= 0.0)
         return vec3(0.0);
+    bound = wf_luminance(light.colour.rgb) / max(d2, max(light.extent.x * light.extent.x, LT2_BAKE_LAMP_NEAREST2));
     return lt2_light_unshadowed(light, more, y, p, n, n);
 }
 
@@ -908,6 +910,7 @@ vec3 pt_wf_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool qu
         if (emitting <= 0.0 || lit <= 0.0 || dot(flat_n, l) <= 0.0)
             return vec3(0.0);
         y = wf_offset(y, normal);
+        bound = wf_luminance(w3.rgb) * min(1.0, area / (LT2_BAKE_PI * max(d2, 0.01)));
         return w3.rgb * (emitting * lit / (LT2_BAKE_PI * d2));
     }
     uint index = wf_lamp_word(at + 4u);
@@ -916,11 +919,12 @@ vec3 pt_wf_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool qu
     uint row = lt2_still_row(index);
     Lt2Light light = lt2_light_record(row);
     Lt2LightMore more = lt2_light_more(row);
-    bound = wf_luminance(light.colour.rgb) / max(light.extent.x * light.extent.x, LT2_BAKE_LAMP_NEAREST2);
     y = lt2_light_point(light, more, light.position.xyz, p, xi);
     vec3 to = y - p;
-    if (!(dot(to, to) > 1.0e-8) || dot(flat_n, to) <= 0.0)
+    float d2 = dot(to, to);
+    if (!(d2 > 1.0e-8) || dot(flat_n, to) <= 0.0)
         return vec3(0.0);
+    bound = wf_luminance(light.colour.rgb) / max(d2, max(light.extent.x * light.extent.x, LT2_BAKE_LAMP_NEAREST2));
     return lt2_light_unshadowed(light, more, y, p, n, n);
 }
 

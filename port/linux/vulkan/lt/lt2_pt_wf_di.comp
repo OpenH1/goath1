@@ -13,6 +13,33 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// Fast 4cm micro-ray against static BSP only (0x01u, opaque) to look up the exact BSP triangle
+// index for lt2_bake_near.comp's 32-entry per-triangle hemisphere-aware near-light CDF, avoiding
+// both the full-scene lt2_vis.comp pass and coarse voxel probe failures on thin corridor walls.
+uint wf_bsp_triangle(vec3 p, vec3 face, float depth)
+{
+    uint bsp_mesh = table.words[LT2_BAKE_HEADER + 1u];
+    if (bsp_mesh == 0u || bsp_mesh >= HIT_MESHES)
+        return LT2_BAKE_NO_TRIANGLE;
+    float eps = max(0.04, 0.004 * depth);
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT, 0x01u,
+        p + face * eps, 0.0, -face, 2.0 * eps))
+    {
+        rayQueryConfirmIntersectionEXT(q);
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+        return LT2_BAKE_NO_TRIANGLE;
+    uint sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true));
+    uint mesh = sbt & (HIT_MESHES - 1u);
+    if (mesh != bsp_mesh)
+        return LT2_BAKE_NO_TRIANGLE;
+    uint geom = uint(rayQueryGetIntersectionGeometryIndexEXT(q, true));
+    uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
+    uint record = mesh << 2;
+    return prim + (geom == 1u ? table.words[record + 3u] : 0u);
+}
+
 // Karis's split-sum environment BRDF approximation (matching lt2_pt_guides.comp).
 vec3 wf_rr_specular_albedo(vec3 f0, vec3 f90, float roughness, float nv)
 {
@@ -104,11 +131,22 @@ void main()
     }
 
     uint alias_at = LT2_BAKE_LAMPS_AT + count * 16u, near_at;
-    bool near = use_grid ? wf_grid_near_list(v.p, count, near_at) : wf_near_list(v.triangle, count, near_at);
+    bool near_from_grid = false;
+    bool near = false;
+    if (v.owner == 0u)
+    {
+        uint tri = use_grid ? wf_bsp_triangle(v.p, v.face, uintBitsToFloat(words.z)) : v.triangle;
+        near = wf_near_list(tri, count, near_at);
+    }
+    if (!near && use_grid)
+    {
+        near = wf_grid_near_list(v.p, count, near_at);
+        near_from_grid = near;
+    }
 
     int cand_count = (has_prev && prev_M >= 4u) ? (near ? 2 : 3) : (near ? 4 : (use_grid ? 4 : 6));
-    float near_mix = use_grid ? 0.75 : 0.5;
-    float w_sum = 0.0, chosen_target = 0.0;
+    float near_mix = 0.75;
+    float w_sum = 0.0, chosen_target = 0.0, chosen_bound = 0.0;
     uint chosen_k = LT2_BAKE_NO_LAMP;
     vec2 chosen_u = vec2(0.0);
     vec3 chosen_y = vec3(0.0);
@@ -119,7 +157,7 @@ void main()
         float listed = 0.0;
         bool lookup = false;
         if (near && wf_random(h) < near_mix)
-            k = use_grid ? wf_grid_near_draw(near_at, wf_random(h), listed) : wf_near_draw(near_at, wf_random(h), listed);
+            k = near_from_grid ? wf_grid_near_draw(near_at, wf_random(h), listed) : wf_near_draw(near_at, wf_random(h), listed);
         else
         {
             uint bucket = min(uint(wf_random(h) * float(count)), count - 1u);
@@ -139,12 +177,16 @@ void main()
         if (!(target > 0.0) || !(density > 0.0))
             continue;
         if (lookup)
-            listed = use_grid ? wf_grid_near_chance(near_at, k) : wf_near_chance(near_at, k);
+            listed = near_from_grid ? wf_grid_near_chance(near_at, k) : wf_near_chance(near_at, k);
         float powered = wf_lamp_float(LT2_BAKE_LAMPS_AT + k * 16u + 15u) / total;
         float chance = near ? (near_mix * listed + (1.0 - near_mix) * powered) : powered;
         float q = chance * density;
         float brdf_ratio = target / max(f_lum, 1.0e-12);
-        float max_w = (bound * min(brdf_ratio, 6.0)) / max(chance, 1.0e-6);
+        // Cap candidate RIS weight by distance-attenuated irradiance bound (never divide by tiny
+        // chance, which created 10,000x outliers that froze in temporal ReSTIR and defeated DLSS RR).
+        float max_w = (own.seed.w & WF_FLAG_PLAYABLE) != 0u
+            ? clamp(16.0 * bound * min(brdf_ratio, 6.0), 0.25, 64.0)
+            : (bound * min(brdf_ratio, 6.0)) / max(chance, 1.0e-6);
         float w = q > 0.0 ? min(target / q, max_w) : 0.0;
         if (!(w > 0.0) || isinf(w))
             continue;
@@ -155,6 +197,7 @@ void main()
             chosen_u = u_uv;
             chosen_y = y;
             chosen_target = target;
+            chosen_bound = bound;
         }
     }
 
@@ -229,6 +272,7 @@ void main()
                         chosen_u = pu;
                         chosen_y = py;
                         chosen_target = ptarget;
+                        chosen_bound = pbound;
                         chosen_from_init = false;
                     }
                 }
@@ -238,6 +282,15 @@ void main()
         W_curr = (chosen_target > 0.0 && comb_sum > 0.0) ? (comb_sum / (chosen_target * float(comb_M))) : 0.0;
         if (isnan(W_curr) || isinf(W_curr))
             W_curr = 0.0;
+    }
+
+    // Clamp stored reservoir weight before temporal persistence so rare high-1/q hits can
+    // never lock onto a pixel across frames and fool DLSS Ray Reconstruction into keeping stars.
+    if (W_curr > 0.0 && chosen_target > 0.0 && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+    {
+        float res_cap = clamp(12.0 * chosen_bound, 0.15, 16.0);
+        if (W_curr * chosen_target > res_cap)
+            W_curr = res_cap / chosen_target;
     }
 
     uint out_id = (W_curr > 0.0 && chosen_k != LT2_BAKE_NO_LAMP) ? (chosen_k + 1u) : 0u;
