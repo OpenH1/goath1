@@ -82,7 +82,7 @@ enum
 	WORLD_RT_DEFINITIONS = 2048,
 	/* the most objects of a frame read (world_scene.h's
 	WORLD_SCENE_MAXIMUM_INSTANCES) */
-	WORLD_RT_OBJECTS = 2048,
+	WORLD_RT_OBJECTS = 4096,
 	/* the objects the last frame's scene held with their own meshes, by
 	their datum's absolute index (world_rt_object_traced) */
 	WORLD_RT_TRACED = 8192,

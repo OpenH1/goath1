@@ -49,6 +49,7 @@ in warthog_tires_3d_tags_unloaded() before map deregistration.
 #include "shaders/shader_definitions.h"
 #include "tag_files/tag_groups.h"
 #include "warthog_tires_3d.h"
+#include "model_tessellate.h"
 
 #include <float.h>
 #include <math.h>
@@ -3973,6 +3974,11 @@ cleanup:
 
 /* ---------- public code */
 
+int warthog_tires_3d_part_modified(void const *part)
+{
+	return part_already_backed_up((struct wt3d_model_geometry_part const *)part) ? 1 : 0;
+}
+
 void warthog_tires_3d_tags_loaded(void)
 {
 	long tag_idx;
@@ -4140,11 +4146,15 @@ void warthog_tires_3d_tags_loaded(void)
 		platform_log("warthog_tires_3d: displaced %ld scorpion tread parts (%ld -> %ld tris)",
 			scorpion_parts, scorpion_old_tris, scorpion_new_tris);
 	}
+
+	model_tessellate_tags_loaded();
 }
 
 void warthog_tires_3d_tags_unloaded(void)
 {
 	long i;
+
+	model_tessellate_tags_unloaded();
 
 	for (i = g_backup_count - 1; i >= 0; i--)
 	{

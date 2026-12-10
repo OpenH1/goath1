@@ -1931,14 +1931,16 @@ short world_rt_source_detail(long definition, long object_index)
 	{
 		struct object_datum *object = object_try_and_get(object_index);
 
-		/* Lock bipeds (living and dead), vehicles, and weapons to a single
-		stable ordinary LOD (1000 px: highest ordinary level, below close-up
-		cutoffs) so moving units, ragdolls, vehicles, and weapons do not
-		constantly swap mesh ids, destroy/reallocate skinned BLASes, and force
-		full TLAS rebuilds during combat. */
+		/* Lock bipeds (living and dead), vehicles, weapons, and (when not in
+		stock model detail) scenery to a single stable ordinary LOD (1000 px:
+		highest ordinary level, below close-up cutoffs) so moving units,
+		ragdolls, vehicles, weapons, and scenery/trees/rocks do not constantly
+		swap mesh ids, destroy/reallocate BLASes, force TLAS rebuilds, or
+		mismatch their raster geometry as the camera moves. */
 		if (object && (object->object.type == _object_type_biped ||
 			object->object.type == _object_type_vehicle ||
-			object->object.type == _object_type_weapon))
+			object->object.type == _object_type_weapon ||
+			(!halo_model_detail_stock() && object->object.type == _object_type_scenery)))
 			pixels = 1000.0f;
 		else
 			pixels = render_objects_port_level_of_detail_pixels(object_index);

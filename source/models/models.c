@@ -1266,6 +1266,7 @@ void render_model(
 	unsigned long flags)
 {
 	struct model *model = model_definition_get(model_index);
+	real effective_cutoff;
 
 	profile_enter(render_model_section);
 
@@ -1287,8 +1288,13 @@ void render_model(
 
 	/* port: the model measured as display.model_detail says
 	(halo_model_detail_scale, port/linux/src/d3d8_device.c): stock, in the lines
-	of the 480-line screen */
-	if (level_of_detail_pixels*halo_model_detail_scale(FALSE)>=model->detail_cutoff_pixels[0] ||
+	of the 480-line screen; non-stock clamps the visibility cutoff to 0.75 px so
+	scenery, trees, and props stay drawn until sub-pixel instead of popping out
+	before display.draw_distance */
+	effective_cutoff = halo_model_detail_stock() ?
+		model->detail_cutoff_pixels[0] :
+		MIN(model->detail_cutoff_pixels[0], 0.75f);
+	if (level_of_detail_pixels*halo_model_detail_scale(FALSE)>=effective_cutoff ||
 		TEST_FLAG(flags, _render_model_shadow_bit))
 	{
 		real_matrix4x3 relative_node_matrices[MAXIMUM_NODES_PER_MODEL];

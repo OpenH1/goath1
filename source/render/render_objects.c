@@ -1538,6 +1538,9 @@ static void render_object(
 			real level_of_detail_pixels = object_get_level_of_detail_pixels(data->object_index);
 			/* port: scale 480p shadow pixel cutoff & fade to display resolution (display.model_detail) */
 			real shadow_pixels = level_of_detail_pixels * halo_model_detail_scale(FALSE);
+			int stock_detail = halo_model_detail_stock();
+			real shadow_min_pixels = stock_detail ? OBJECT_SHADOW_MINIMUM_PIXELS : 10.0f;
+			real shadow_fade_scale = stock_detail ? 0.06666667f : (1.0f / 24.0f);
 			real shadow_darkness;
 
 			data->lighting = object_get_cached_render_lighting(
@@ -1546,11 +1549,11 @@ static void render_object(
 
 			shadow_darkness = 1.f - real_rgb_color_brightness(&data->lighting->shadow_color);
 
-			if (shadow_pixels > OBJECT_SHADOW_MINIMUM_PIXELS &&
+			if (shadow_pixels > shadow_min_pixels &&
 				shadow_darkness > OBJECT_SHADOW_MINIMUM_DARKNESS)
 			{
 				real size_fraction =
-					(shadow_pixels - OBJECT_SHADOW_MINIMUM_PIXELS) * 0.06666667f;
+					(shadow_pixels - shadow_min_pixels) * shadow_fade_scale;
 				real darkness_fraction =
 					(shadow_darkness - OBJECT_SHADOW_MINIMUM_DARKNESS) * 9.0909081f;
 
@@ -1705,13 +1708,16 @@ static void render_object_rt_shadows(
 			real level_of_detail_pixels = object_get_level_of_detail_pixels(object_index);
 			/* port: scale 480p shadow pixel cutoff & fade to display resolution (display.model_detail) */
 			real shadow_pixels = level_of_detail_pixels * halo_model_detail_scale(FALSE);
+			int stock_detail = halo_model_detail_stock();
+			real shadow_min_pixels = stock_detail ? OBJECT_SHADOW_MINIMUM_PIXELS : 10.0f;
+			real shadow_fade_scale = stock_detail ? 0.06666667f : (1.0f / 24.0f);
 			struct render_lighting *lighting = object_get_cached_render_lighting(object_index, level_of_detail_pixels);
 			real shadow_darkness = 1.f - real_rgb_color_brightness(&lighting->shadow_color);
 
-			if (shadow_pixels > OBJECT_SHADOW_MINIMUM_PIXELS &&
+			if (shadow_pixels > shadow_min_pixels &&
 				shadow_darkness > OBJECT_SHADOW_MINIMUM_DARKNESS)
 			{
-				real size_fraction = (shadow_pixels - OBJECT_SHADOW_MINIMUM_PIXELS) * 0.06666667f;
+				real size_fraction = (shadow_pixels - shadow_min_pixels) * shadow_fade_scale;
 				real darkness_fraction = (shadow_darkness - OBJECT_SHADOW_MINIMUM_DARKNESS) * 9.0909081f;
 				real strength;
 				real_point3d center;

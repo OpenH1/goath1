@@ -220,7 +220,7 @@ players, more each), have room for several times a level's own. */
 /* each of the two reference lists of every cluster partition (collideable
 objects, noncollideable objects, lights) */
 #define HALO_PORT_MAXIMUM_CLUSTER_REFERENCES 8192 /* (2048) */
-#define HALO_PORT_MAXIMUM_RENDERED_OBJECTS 1024 /* (256) */
+#define HALO_PORT_MAXIMUM_RENDERED_OBJECTS 2048 /* (256) */
 #define HALO_PORT_MAXIMUM_CACHED_OBJECT_RENDER_STATES 1024 /* (256) */
 /* objects one explosion can damage */
 #define HALO_PORT_MAXIMUM_AREA_OF_EFFECT_OBJECTS 256 /* (64) */
@@ -325,7 +325,7 @@ boundary. Mobile and non-macOS ARM64 guests keep modest limits. */
 #define HALO_PORT_DETAIL_OBJECT_Z_RADIUS 1 /* (1) */
 #define HALO_PORT_MAXIMUM_DETAIL_OBJECTS_PER_FRAME 8192 /* (4096) */
 #else
-#define HALO_PORT_DETAIL_OBJECT_XY_RADIUS 4 /* (1) */
+#define HALO_PORT_DETAIL_OBJECT_XY_RADIUS 5 /* (1) */
 #define HALO_PORT_DETAIL_OBJECT_Z_RADIUS 2 /* (1) */
 #define HALO_PORT_MAXIMUM_DETAIL_OBJECTS_PER_FRAME 65536 /* (4096) */
 #endif
