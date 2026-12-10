@@ -2,6 +2,12 @@
 // Includes ONLY material_environment (no material_model, no hit_skinned, no instance_colours).
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#define WF_HAVE_SUBGROUP_SHARC 1
+#define WF_HAVE_FP16 1
 #define MATERIAL_PT true
 #define MATERIAL_NO_HITS
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
@@ -33,15 +39,17 @@ void main()
     uint ray_idx, prim, instance;
     float hit_t;
     vec2 bary;
-    vec3 through;
-    wf_hit_bsp_read(task, ray_idx, hit_t, prim, bary, through, instance);
+    vec3 through_f;
+    wf_hit_bsp_read(task, ray_idx, hit_t, prim, bary, through_f, instance);
     if (ray_idx >= own.wf.z)
         return;
+    f16vec3 through_h = wf_to_f16_rad(through_f);
 
-    vec3 ray_origin, dir, weight;
+    vec3 ray_origin, dir, weight_f;
     vec2 cone;
     uint packed_flags, h;
-    wf_ray_read(ray_idx, ray_origin, packed_flags, dir, h, weight, cone);
+    wf_ray_read(ray_idx, ray_origin, packed_flags, dir, h, weight_f, cone);
+    f16vec3 weight_h = wf_to_f16_rad(weight_f);
     bool specular_path = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u;
     bool delta = specular_path && (packed_flags & WF_RAY_FLAG_DELTA) != 0u;
     wf_ray_mask = wf_path_mask_fp((packed_flags & WF_RAY_FLAG_FIRST_PERSON) != 0u);
@@ -58,15 +66,16 @@ void main()
     uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
 
     vec2 uv[3];
-    vec3 position[3], normal[3], tangent[3];
+    vec3 position[3];
+    f16vec3 normal[3], tangent[3];
     float flip = 1.0;
     for (int corner = 0; corner < 3; corner++)
     {
         uint index = table.words[corners + uint(corner)];
         uint first = attributes + index * 6u;
         uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
-        normal[corner] = lt2_unfold(unpackSnorm2x16(table.words[first + 2u]));
-        tangent[corner] = lt2_unfold(unpackSnorm2x16(table.words[first + 3u]));
+        normal[corner] = wf_to_f16_nrm(lt2_unfold(unpackSnorm2x16(table.words[first + 2u])));
+        tangent[corner] = wf_to_f16_nrm(lt2_unfold(unpackSnorm2x16(table.words[first + 3u])));
         if ((table.words[first + 5u] & 1u) != 0u)
             flip = -1.0;
         uint where = positions + index * 3u;
@@ -74,9 +83,10 @@ void main()
     }
 
     vec3 bw = vec3(1.0 - bary.x - bary.y, bary);
+    f16vec3 bw16 = f16vec3(bw);
     vec2 st = bw.x * uv[0] + bw.y * uv[1] + bw.z * uv[2];
-    vec3 nn = normalize(bw.x * normal[0] + bw.y * normal[1] + bw.z * normal[2]);
-    vec3 tt = bw.x * tangent[0] + bw.y * tangent[1] + bw.z * tangent[2];
+    vec3 nn = normalize(vec3(bw16.x * normal[0] + bw16.y * normal[1] + bw16.z * normal[2]));
+    vec3 tt = vec3(bw16.x * tangent[0] + bw16.y * tangent[1] + bw16.z * tangent[2]);
     tt = normalize(tt - nn * dot(nn, tt));
     mat3 tbn = mat3(tt, cross(nn, tt) * flip, nn);
 
@@ -129,12 +139,12 @@ void main()
             vec3 cached_rad;
             if (sharc_query_min(qp, v.face, pass.camera[0].xyz, 8u, cached_rad))
             {
-                wf_result_add(ray_idx, weight * through * cached_rad);
+                wf_result_add(ray_idx, vec3(weight_h) * vec3(through_h) * cached_rad);
                 return;
             }
         }
     }
     if ((own.seed.w & WF_FLAG_SECONDARY_GUIDED) != 0u)
         pt_vote_random = pcg4d(uvec4(ray_idx, own.seed.x, task, 0x564f5445u)).yz;
-    wf_shade_secondary_vertex(v, m.emission, weight, through, ray_idx, packed_flags, h, delta, sharc_eligible, hit_t);
+    wf_shade_secondary_vertex(v, m.emission, vec3(weight_h), vec3(through_h), ray_idx, packed_flags, h, delta, sharc_eligible, hit_t);
 }

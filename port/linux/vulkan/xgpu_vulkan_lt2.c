@@ -265,7 +265,7 @@ static struct
 {
 	int enabled, reference, bounces, samples, no_materials, replay_views;
 	int wavefront, wavefront_logged, sharc_on, sharc_valid, restir_gi_on, gi_valid, restir_spec_on, spec_valid,
-		light_cdf_on, ray_sort_on, lamp_grid_valid, lamp_grid_slice;
+		light_cdf_on, ray_sort_on, rough_spec_fold_on, lamp_grid_valid, lamp_grid_slice;
 	int lamp_grid_c0_valid, lamp_grid_c0_building, lamp_grid_c0_slice, lamp_grid_fast;
 	int sharc_bsp_adapt_frames;
 	float lamp_grid_c0_center[3];
@@ -336,6 +336,7 @@ int xgpu_vulkan_pt_on(void)
 		const char *restir_spec = getenv("HALO_PT_RESTIR_SPEC");
 		const char *light_cdf = getenv("HALO_LT2_LIGHT_CDF");
 		const char *ray_sort = getenv("HALO_PT_RAY_SORT");
+		const char *rough_spec_fold = getenv("HALO_PT_ROUGH_SPEC_FOLD");
 		const char *wf_stripe = getenv("HALO_PT_WAVEFRONT_STRIPE");
 		int new_light_cdf;
 
@@ -401,6 +402,7 @@ int xgpu_vulkan_pt_on(void)
 		keeping the 8x8 tile LDS Compute-SER (spatial origin locality + zero extra passes)
 		wins on both c10 (8.48 vs 8.55 ms GPU, +5.6 FPS 1% low) and c40 (8.22 vs 8.25 ms). */
 		pt.ray_sort_on = pt.wavefront && ray_sort && !strcmp(ray_sort, "1");
+		pt.rough_spec_fold_on = pt.wavefront && !(rough_spec_fold && !strcmp(rough_spec_fold, "0"));
 		if (!pt.ray_sort_on)
 		{
 			xgpu_vulkan_lt2_buffer_free(pt.wf_ray_order);
@@ -3233,7 +3235,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		(use_sharc ? 32u : 0u) | (fuse_rr_guides ? 64u : 0u) | (use_lamp_grid ? 128u : 0u) |
 		(use_restir_gi ? 256u : 0u) | (gi_history ? 512u : 0u) |
 		(use_restir_spec ? 1024u : 0u) | (spec_history ? 2048u : 0u) |
-		(pt.light_cdf_on ? 4096u : 0u) | (use_ray_sort ? 8192u : 0u);
+		(pt.light_cdf_on ? 4096u : 0u) | (use_ray_sort ? 8192u : 0u) |
+		(pt.rough_spec_fold_on ? 16384u : 0u);
 	if (fuse_rr_guides)
 		wf.read[1] |= 16; /* LT2_READ_PT_RR */
 	wf.read[2] = use_secondary ? pt.secondary_candidates : 4;

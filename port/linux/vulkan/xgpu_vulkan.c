@@ -16053,15 +16053,22 @@ static int device_make(const struct xgpu_vulkan_options *options)
 			host_logf(HOST_LOG_INFO, "vulkan: bindless update-after-bind descriptors enabled");
 		}
 	}
+	/* Enable Vulkan 1.2 shaderFloat16 on all devices that support it (used by wavefront PT
+	kernels for reduced VGPR pressure; FSR 4 also requests shaderInt8 in the same struct). */
+	memset(&fsr4_float16, 0, sizeof(fsr4_float16));
+	fsr4_float16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+	fsr4_float16.shaderFloat16 = available12.shaderFloat16;
+	fsr4_float16.shaderInt8 = fsr4 ? available12.shaderInt8 : VK_FALSE;
+	if (fsr4_float16.shaderFloat16 || fsr4_float16.shaderInt8)
+	{
+		*chain = &fsr4_float16;
+		chain = &fsr4_float16.pNext;
+	}
 	/* (display.temporal_aa "fsr" by AMD's FSR 4: above, "fsr4") */
 	if (fsr4)
 	{
 		features.features.shaderInt16 = available.features.shaderInt16;
 		features.features.shaderInt64 = available.features.shaderInt64;
-		memset(&fsr4_float16, 0, sizeof(fsr4_float16));
-		fsr4_float16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
-		fsr4_float16.shaderFloat16 = available12.shaderFloat16;
-		fsr4_float16.shaderInt8 = available12.shaderInt8;
 		memset(&fsr4_storage16, 0, sizeof(fsr4_storage16));
 		fsr4_storage16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
 		fsr4_storage16.storageBuffer16BitAccess = available11.storageBuffer16BitAccess;
@@ -16092,13 +16099,12 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		fsr4_layouts.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES;
 		fsr4_layouts.separateDepthStencilLayouts = available12.separateDepthStencilLayouts;
 		fsr4_subgroup_types.pNext = &fsr4_layouts;
-		fsr4_float16.pNext = &fsr4_storage16;
 		fsr4_storage16.pNext = &fsr4_storage8;
 		fsr4_storage8.pNext = &fsr4_dot;
 		fsr4_dot.pNext = &fsr4_subgroups;
 		fsr4_subgroups.pNext = &fsr4_memory_model;
 		fsr4_memory_model.pNext = &fsr4_subgroup_types;
-		*chain = &fsr4_float16;
+		*chain = &fsr4_storage16;
 		chain = &fsr4_layouts.pNext;
 		/* (the descriptor indexing the ray queries' hit set asks for, where
 		they are on, and partial binding with it; else that alone) */

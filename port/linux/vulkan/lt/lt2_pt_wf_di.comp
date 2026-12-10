@@ -53,8 +53,9 @@ vec3 wf_rr_specular_albedo(vec3 f0, vec3 f90, float roughness, float nv)
 
 void main()
 {
-    ivec2 pixel;
-    if (!lt2_pixel(pixel))
+    uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
+    ivec2 pixel = ivec2(swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy) + pass.rectangle.xy;
+    if (any(greaterThanEqual(pixel, pass.rectangle.zw)))
         return;
 
     bool rr_guides = (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;

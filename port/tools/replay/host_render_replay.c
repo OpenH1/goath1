@@ -915,7 +915,7 @@ static int recording_load(const char *path)
 
 static int memory_make(void)
 {
-	const struct xgpu_stream_ring *ring = &recording.header.ring;
+	const struct host_render_record_ring *ring = &recording.header.ring;
 	uint64_t pages;
 
 	page_size = (size_t)sysconf(_SC_PAGESIZE);
@@ -6154,9 +6154,16 @@ int host_render_replay_main(int argc, char *argv[], const struct host_render_rep
 	/* the ring's header, as it was when the recording began */
 	ring = host_pointer(recording.header.ring_address);
 	pages_mark(recording.header.ring_address, sizeof(*ring), 0);
-	*ring = recording.header.ring;
+	memset(ring, 0, sizeof(*ring));
+	ring->magic = recording.header.ring.magic;
 	/* (a recording of the stream's 21 is a stream of 22 without marks) */
 	ring->version = XGPU_STREAM_VERSION;
+	ring->header_size = (uint32_t)sizeof(*ring);
+	ring->buffer = recording.header.ring.buffer;
+	ring->size = recording.header.ring.size;
+	ring->frames_in_flight = recording.header.ring.frames_in_flight;
+	ring->visibility = recording.header.ring.visibility;
+	ring->pipelines = recording.header.ring.pipelines;
 	ring->committed = ring->released = written = recording.records[0].position;
 	ring->error = 0;
 	if (host_render_stream_open(recording.header.ring_address))

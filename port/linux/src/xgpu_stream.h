@@ -35,6 +35,7 @@ port/linux/README.md.
 #ifndef __HALO_XGPU_STREAM_H
 #define __HALO_XGPU_STREAM_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define XGPU_STREAM_MAGIC 0x53504758u /* "XGPS" */
@@ -71,6 +72,10 @@ also counts the frames; the host releases bytes once the GPU is done with
 the work that read them (the backend's fence). */
 
 #define XGPU_STREAM_RING_ALIGNMENT 0x4000u
+/* cache-line alignment for struct xgpu_stream_ring (and its internal section
+boundaries), separating immutable config, producer-written atomics/stats, and
+consumer-written atomics/stats onto distinct 64-byte cache lines */
+#define XGPU_STREAM_RING_HEADER_ALIGNMENT 64u
 /* records and inline data: records start at 4 bytes, inline data at 16
 (vertex data's alignment in every API) */
 #define XGPU_STREAM_RECORD_ALIGNMENT 4u
@@ -84,6 +89,8 @@ counted by it (xgpu_vulkan_rt.c's RT_SCENES) */
 
 struct xgpu_stream_ring
 {
+	/* ---- Cache Line 0 [0, 64): immutable configuration (read-only after open) ---- */
+
 	/* XGPU_STREAM_MAGIC, XGPU_STREAM_VERSION, sizeof(struct xgpu_stream_ring) */
 	uint32_t magic, version, header_size;
 	/* the ring's bytes: guest address and size (a power of two) */
@@ -104,11 +111,29 @@ struct xgpu_stream_ring
 	XGPU_STREAM_PIPELINE_*) of the pipeline ids, then the frames' GPU times
 	(struct xgpu_stream_gpu_frames: XGPU_STREAM_PIPELINES_AREA bytes in all) */
 	uint32_t visibility, pipelines;
+	uint32_t _pad_config[8];
+
+	/* ---- Cache Line 1 [64, 128): producer (GAME thread) written ---- */
 
 	/* the guest's (written before each host_render_stream_submit, read by
 	the host in it) */
 	uint32_t committed;
 	uint32_t frames_submitted;
+	/* the guest's, with each frame: microseconds more than its frames take
+	that the next frame will (a load zone's switch in it): the host starts
+	that frame so much earlier (display_wait) */
+	uint32_t frame_extra_microseconds;
+	/* producer-side statistics (bytes of the last frame, the most a frame
+	has had, VERTICES records sent again for a draw in a later submit; and
+	the guest thread's waits in host_render_stream_submit/_wait/_step_wait:
+	wait count, nanoseconds waited, and microseconds paced by the display) */
+	uint32_t frame_bytes, frame_bytes_most;
+	uint32_t vertices_again;
+	uint32_t waits, wait_nanoseconds;
+	uint32_t paced_microseconds;
+	uint32_t _pad_producer[7];
+
+	/* ---- Cache Line 2 [128, 192): consumer (RENDER / host thread) written ---- */
 
 	/* the host's (read by the guest with acquire loads) */
 	uint32_t released;
@@ -117,16 +142,22 @@ struct xgpu_stream_ring
 	decodes no more: XGPU_STREAM_ERROR_*) and where it was */
 	uint32_t decoded;
 	uint32_t error, error_position;
-
-	/* statistics: the guest's (bytes of the last frame, the most a frame
-	has had, VERTICES records sent again for a draw in a later submit)
-	and the host's (the times and nanoseconds the guest waited for room, a
-	frame to retire or a synchronous record; nanoseconds the last frame
-	took to play, the backend's calls included) */
-	uint32_t frame_bytes, frame_bytes_most;
-	uint32_t vertices_again;
-	uint32_t waits, wait_nanoseconds;
+	/* nanoseconds the last frame took to play on the render thread, the
+	backend's calls included */
 	uint32_t decode_nanoseconds;
+	/* the host's, running counts of microseconds modulo 2^32 (read by the
+	guest with acquire loads at each frame presented: a report's,
+	port/linux/src/report.c): the render thread's time playing records (the
+	backend's calls included, but its waits for the display:
+	host_render_stream_display_blocking); the GPU's time on the frames, at
+	each frame's end (host_render_stream_gpu_time: Metal's, the time the GPU
+	was busy; Vulkan's, from each frame's first work to its last), and
+	nonzero once the backend measures it. The GPU's running count's change
+	from one frame presented to the next is not that frame's (its timestamps
+	are read late): each frame's own is in xgpu_stream_gpu_frames */
+	uint32_t render_microseconds;
+	uint32_t gpu_microseconds;
+	uint32_t gpu_measured;
 	/* the host's display (display.hdr: written by the host whenever it
 	looks, read by the guest between frames): whether it shows HDR (its
 	potential headroom past XGPU_HDR_DISPLAY_HEADROOM, or an HDR swapchain),
@@ -137,27 +168,7 @@ struct xgpu_stream_ring
 	uint32_t display_headroom;
 	uint32_t display_white;
 	uint32_t display_white_reported;
-	/* the guest's, with each frame: microseconds more than its frames take
-	that the next frame will (a load zone's switch in it): the host starts
-	that frame so much earlier (display_wait) */
-	uint32_t frame_extra_microseconds;
-	/* the host's, running counts of microseconds modulo 2^32 (read by the
-	guest with acquire loads at each frame presented: a report's,
-	port/linux/src/report.c): the GPU's time on the frames, at each frame's
-	end (host_render_stream_gpu_time: Metal's, the time the GPU was busy;
-	Vulkan's, from each frame's first work to its last), and nonzero once
-	the backend measures it; the render thread's time playing records (the
-	backend's calls included, but its waits for the display:
-	host_render_stream_display_blocking); the guest's waits for the
-	display's pacing, a part of wait_nanoseconds (display_wait's, and its
-	waits for the render thread or the GPU while the display held the render
-	thread). The GPU's running count's change from one frame presented to
-	the next is not that frame's (its timestamps are read late): each
-	frame's own is in xgpu_stream_gpu_frames */
-	uint32_t gpu_microseconds;
-	uint32_t gpu_measured;
-	uint32_t render_microseconds;
-	uint32_t paced_microseconds;
+	uint32_t _pad_consumer[3];
 };
 
 enum
@@ -2738,8 +2749,14 @@ struct xgpu_stream_world_ao_instances
 /* ---------- the layouts' sizes, alike on both sides */
 
 #define XGPU_STREAM_ASSERT_SIZE(type, size) _Static_assert(sizeof(type) == (size), #type "'s size")
+#define XGPU_STREAM_ASSERT_OFFSET(type, field, offset) \
+	_Static_assert(offsetof(type, field) == (offset), #type "." #field "'s offset")
 
-XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_ring, 120);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_ring, 192);
+XGPU_STREAM_ASSERT_OFFSET(struct xgpu_stream_ring, committed, 64);
+XGPU_STREAM_ASSERT_OFFSET(struct xgpu_stream_ring, released, 128);
+_Static_assert(sizeof(struct xgpu_stream_ring) % XGPU_STREAM_RING_HEADER_ALIGNMENT == 0,
+	"struct xgpu_stream_ring's size must be a multiple of its cache-line alignment");
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_gpu_frames, 128);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_frame_end, 20);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_capabilities, 128);

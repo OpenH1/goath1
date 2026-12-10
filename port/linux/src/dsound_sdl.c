@@ -219,8 +219,10 @@ directions) and Upgrade #4B: 1st-Order Ambisonics (FOA) 96-tap binaural FIR */
 #define FOA_HRTF_TAPS 96
 typedef char hrtf_fir_taps_eq_frames[HRTF_FIR_TAPS == HRTF_FRAMES ? 1 : -1];
 
-/* Upgrade #4C: portable 4-wide SIMD (SSE2 on x86-64, NEON on ARM64; zero
-<arm_neon.h> or <emmintrin.h> dependency) plus optional X32-safe AVX2 */
+/* Upgrade #4C: portable 4-wide SIMD plus explicit 3-tier SIMD backends
+(x86-64 runtime-dispatched AVX2 + baseline SSE2, ARM64 NEON, scalar fallback).
+All headers live after #define OUTPUT_RATE so tools/harness/tests/test_mixer.py
+picks them up when slicing the mixer. */
 #if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 12)
 #define DSP_HAVE_SIMD 1
 typedef float dsp_v4f __attribute__((vector_size(16)));
@@ -272,122 +274,1565 @@ static dsp_v4f dsp_flush4(dsp_v4f value)
 	memcpy(&value, &bits, sizeof(value));
 	return value;
 }
-
-static float dsp_hsum4(dsp_v4f value)
-{
-	return (value[0] + value[1]) + (value[2] + value[3]);
-}
 #else
 #define DSP_HAVE_SIMD 0
 #endif
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#define DSP_HAVE_SSE2 1
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
 #define DSP_HAVE_AVX2 1
-typedef float dsp_v8f __attribute__((vector_size(32)));
+#else
+#define DSP_HAVE_AVX2 0
+#endif
+#define DSP_HAVE_NEON 0
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define DSP_HAVE_SSE2 0
+#define DSP_HAVE_AVX2 0
+#define DSP_HAVE_NEON 1
+#else
+#define DSP_HAVE_SSE2 0
+#define DSP_HAVE_AVX2 0
+#define DSP_HAVE_NEON 0
+#endif
 
+#if DSP_HAVE_AVX2
 /* X32-safe runtime AVX2 detection via inline cpuid + xgetbv(0) (never calls
-__builtin_cpu_supports, needs no libgcc, touches no %fs/%gs) */
+__builtin_cpu_supports, needs no libgcc, touches no %fs/%gs; matches acoustic.c) */
 static int dsp_cpu_has_avx2(void)
 {
 	static int cached = -1;
+	int state = __atomic_load_n(&cached, __ATOMIC_RELAXED);
 	uint32_t eax, ebx, ecx, edx;
+	int result = 0;
 
-	if (cached >= 0)
-		return cached;
-	__asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
-	if ((ecx & ((1u << 27) | (1u << 28))) != ((1u << 27) | (1u << 28)))
-		return (cached = 0);
-	/* xgetbv(0): check OS enabled XMM (bit 1) + YMM (bit 2) state */
-	__asm__ __volatile__(".byte 0x0f, 0x01, 0xd0" : "=a"(eax), "=d"(edx) : "c"(0u));
-	if ((eax & 0x6u) != 0x6u)
-		return (cached = 0);
-	__asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7u), "c"(0u));
-	cached = (ebx & (1u << 5)) != 0u ? 1 : 0;
-	return cached;
+	if (state >= 0)
+		return state;
+	__asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0u), "c"(0u));
+	if (eax >= 7u)
+	{
+		__asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
+		if ((ecx & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))
+		{
+			/* xgetbv(0): check OS enabled XMM (bit 1) + YMM (bit 2) state */
+			__asm__ __volatile__(".byte 0x0f, 0x01, 0xd0" : "=a"(eax), "=d"(edx) : "c"(0u));
+			if ((eax & 0x6u) == 0x6u)
+			{
+				__asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7u), "c"(0u));
+				result = (ebx & (1u << 5)) != 0u ? 1 : 0;
+			}
+		}
+	}
+	__atomic_store_n(&cached, result, __ATOMIC_RELAXED);
+	return result;
 }
 
-static float __attribute__((target("avx2"))) dsp_dot_avx2(const float *a, const float *b, int count)
+static float __attribute__((target("avx2"))) dsp_hsum8_avx2(__m256 v)
 {
-	dsp_v8f sum = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-	int i;
+	__m128 lo = _mm256_castps256_ps128(v);
+	__m128 hi = _mm256_extractf128_ps(v, 1);
+	__m128 s = _mm_add_ps(lo, hi);
+	__m128 s2 = _mm_add_ps(s, _mm_movehl_ps(s, s));
+	__m128 sh = _mm_shuffle_ps(s2, s2, 1);
 
-	for (i = 0; i < count; i += 8)
-	{
-		dsp_v8f va, vb;
-
-		memcpy(&va, a + i, sizeof(va));
-		memcpy(&vb, b + i, sizeof(vb));
-		sum += va * vb;
-	}
-	return ((sum[0] + sum[1]) + (sum[2] + sum[3])) + ((sum[4] + sum[5]) + (sum[6] + sum[7]));
+	return _mm_cvtss_f32(_mm_add_ss(s2, sh));
 }
 
-static void __attribute__((target("avx2"))) dsp_dot2_shared_x_avx2(const float *x, const float *h0, const float *h1,
-	int count, float *out0, float *out1)
+static __m128 __attribute__((target("avx2"))) dsp_hsum4x8_avx2(__m256 a, __m256 b, __m256 c, __m256 d)
 {
-	dsp_v8f s0 = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-	dsp_v8f s1 = s0;
-	int i;
+	__m128 s0 = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
+	__m128 s1 = _mm_add_ps(_mm256_castps256_ps128(b), _mm256_extractf128_ps(b, 1));
+	__m128 s2 = _mm_add_ps(_mm256_castps256_ps128(c), _mm256_extractf128_ps(c, 1));
+	__m128 s3 = _mm_add_ps(_mm256_castps256_ps128(d), _mm256_extractf128_ps(d, 1));
 
-	for (i = 0; i < count; i += 8)
+	_MM_TRANSPOSE4_PS(s0, s1, s2, s3);
+	return _mm_add_ps(_mm_add_ps(s0, s1), _mm_add_ps(s2, s3));
+}
+
+static __m256 __attribute__((target("avx2"))) dsp_flush8_avx2(__m256 value, __m256 abs_mask, __m256 tiny)
+{
+	__m256 size = _mm256_and_ps(value, abs_mask);
+	__m256 small = _mm256_cmp_ps(size, tiny, _CMP_LT_OQ);
+
+	return _mm256_andnot_ps(small, value);
+}
+
+/* 4-frame blocked dual-ear FIR convolution (AVX2, non-fused): loads each 8-tap
+filter chunk once for 4 consecutive frames and shares input x across both ears */
+static void __attribute__((target("avx2"))) dsp_fir2_block_avx2(const float *in, const float *h0, const float *h1,
+	float *out0, float *out1, unsigned long frames, int taps)
+{
+	unsigned long f = 0;
+	int k;
+
+	for (; f + 4 <= frames; f += 4)
 	{
-		dsp_v8f vx, v0, v1;
+		__m256 l0 = _mm256_setzero_ps(), l1 = l0, l2 = l0, l3 = l0;
+		__m256 r0 = l0, r1 = l0, r2 = l0, r3 = l0;
+		const float *x0 = in + f;
 
-		memcpy(&vx, x + i, sizeof(vx));
-		memcpy(&v0, h0 + i, sizeof(v0));
-		memcpy(&v1, h1 + i, sizeof(v1));
-		s0 += vx * v0;
-		s1 += vx * v1;
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			__m256 vh0 = _mm256_loadu_ps(h0 + k);
+			__m256 vh1 = _mm256_loadu_ps(h1 + k);
+			__m256 vx;
+
+			vx = _mm256_loadu_ps(x0 + k);
+			l0 = _mm256_add_ps(l0, _mm256_mul_ps(vx, vh0));
+			r0 = _mm256_add_ps(r0, _mm256_mul_ps(vx, vh1));
+			vx = _mm256_loadu_ps(x0 + 1 + k);
+			l1 = _mm256_add_ps(l1, _mm256_mul_ps(vx, vh0));
+			r1 = _mm256_add_ps(r1, _mm256_mul_ps(vx, vh1));
+			vx = _mm256_loadu_ps(x0 + 2 + k);
+			l2 = _mm256_add_ps(l2, _mm256_mul_ps(vx, vh0));
+			r2 = _mm256_add_ps(r2, _mm256_mul_ps(vx, vh1));
+			vx = _mm256_loadu_ps(x0 + 3 + k);
+			l3 = _mm256_add_ps(l3, _mm256_mul_ps(vx, vh0));
+			r3 = _mm256_add_ps(r3, _mm256_mul_ps(vx, vh1));
+		}
+		_mm_storeu_ps(out0 + f, dsp_hsum4x8_avx2(l0, l1, l2, l3));
+		_mm_storeu_ps(out1 + f, dsp_hsum4x8_avx2(r0, r1, r2, r3));
+		if (k < taps)
+		{
+			int j;
+
+			for (; k < taps; k++)
+			{
+				float c0 = h0[k], c1 = h1[k];
+
+				for (j = 0; j < 4; j++)
+				{
+					float xv = x0[j + k];
+
+					out0[f + (unsigned long)j] += xv * c0;
+					out1[f + (unsigned long)j] += xv * c1;
+				}
+			}
+		}
 	}
-	*out0 = ((s0[0] + s0[1]) + (s0[2] + s0[3])) + ((s0[4] + s0[5]) + (s0[6] + s0[7]));
-	*out1 = ((s1[0] + s1[1]) + (s1[2] + s1[3])) + ((s1[4] + s1[5]) + (s1[6] + s1[7]));
+	for (; f < frames; f++)
+	{
+		__m256 s0a = _mm256_setzero_ps(), s0b = s0a, s1a = s0a, s1b = s0a;
+		const float *x = in + f;
+		float o0, o1;
+
+		for (k = 0; k + 16 <= taps; k += 16)
+		{
+			__m256 xa = _mm256_loadu_ps(x + k);
+			__m256 xb = _mm256_loadu_ps(x + k + 8);
+
+			s0a = _mm256_add_ps(s0a, _mm256_mul_ps(xa, _mm256_loadu_ps(h0 + k)));
+			s1a = _mm256_add_ps(s1a, _mm256_mul_ps(xa, _mm256_loadu_ps(h1 + k)));
+			s0b = _mm256_add_ps(s0b, _mm256_mul_ps(xb, _mm256_loadu_ps(h0 + k + 8)));
+			s1b = _mm256_add_ps(s1b, _mm256_mul_ps(xb, _mm256_loadu_ps(h1 + k + 8)));
+		}
+		for (; k + 8 <= taps; k += 8)
+		{
+			__m256 xa = _mm256_loadu_ps(x + k);
+
+			s0a = _mm256_add_ps(s0a, _mm256_mul_ps(xa, _mm256_loadu_ps(h0 + k)));
+			s1a = _mm256_add_ps(s1a, _mm256_mul_ps(xa, _mm256_loadu_ps(h1 + k)));
+		}
+		o0 = dsp_hsum8_avx2(_mm256_add_ps(s0a, s0b));
+		o1 = dsp_hsum8_avx2(_mm256_add_ps(s1a, s1b));
+		for (; k < taps; k++)
+		{
+			float xv = x[k];
+
+			o0 += xv * h0[k];
+			o1 += xv * h1[k];
+		}
+		out0[f] = o0;
+		out1[f] = o1;
+	}
+}
+
+/* 4-frame blocked dual-ear FIR accumulating into interleaved stereo output */
+static void __attribute__((target("avx2"))) dsp_fir2_accum_interleaved_avx2(const float *in, const float *h0,
+	const float *h1, float *output, unsigned long frames, int taps)
+{
+	unsigned long f = 0;
+	int k;
+
+	for (; f + 4 <= frames; f += 4)
+	{
+		__m256 l0 = _mm256_setzero_ps(), l1 = l0, l2 = l0, l3 = l0;
+		__m256 r0 = l0, r1 = l0, r2 = l0, r3 = l0;
+		const float *x0 = in + f;
+		__m128 res_l, res_r, p0, p1;
+		float *dst = output + f * 2;
+
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			__m256 vh0 = _mm256_loadu_ps(h0 + k);
+			__m256 vh1 = _mm256_loadu_ps(h1 + k);
+			__m256 vx;
+
+			vx = _mm256_loadu_ps(x0 + k);
+			l0 = _mm256_add_ps(l0, _mm256_mul_ps(vx, vh0));
+			r0 = _mm256_add_ps(r0, _mm256_mul_ps(vx, vh1));
+			vx = _mm256_loadu_ps(x0 + 1 + k);
+			l1 = _mm256_add_ps(l1, _mm256_mul_ps(vx, vh0));
+			r1 = _mm256_add_ps(r1, _mm256_mul_ps(vx, vh1));
+			vx = _mm256_loadu_ps(x0 + 2 + k);
+			l2 = _mm256_add_ps(l2, _mm256_mul_ps(vx, vh0));
+			r2 = _mm256_add_ps(r2, _mm256_mul_ps(vx, vh1));
+			vx = _mm256_loadu_ps(x0 + 3 + k);
+			l3 = _mm256_add_ps(l3, _mm256_mul_ps(vx, vh0));
+			r3 = _mm256_add_ps(r3, _mm256_mul_ps(vx, vh1));
+		}
+		res_l = dsp_hsum4x8_avx2(l0, l1, l2, l3);
+		res_r = dsp_hsum4x8_avx2(r0, r1, r2, r3);
+		p0 = _mm_unpacklo_ps(res_l, res_r);
+		p1 = _mm_unpackhi_ps(res_l, res_r);
+		_mm_storeu_ps(dst, _mm_add_ps(_mm_loadu_ps(dst), p0));
+		_mm_storeu_ps(dst + 4, _mm_add_ps(_mm_loadu_ps(dst + 4), p1));
+		if (k < taps)
+		{
+			int j;
+
+			for (; k < taps; k++)
+			{
+				float c0 = h0[k], c1 = h1[k];
+
+				for (j = 0; j < 4; j++)
+				{
+					float xv = x0[j + k];
+
+					dst[j * 2] += xv * c0;
+					dst[j * 2 + 1] += xv * c1;
+				}
+			}
+		}
+	}
+	for (; f < frames; f++)
+	{
+		__m256 s0a = _mm256_setzero_ps(), s0b = s0a, s1a = s0a, s1b = s0a;
+		const float *x = in + f;
+		float o0, o1;
+
+		for (k = 0; k + 16 <= taps; k += 16)
+		{
+			__m256 xa = _mm256_loadu_ps(x + k);
+			__m256 xb = _mm256_loadu_ps(x + k + 8);
+
+			s0a = _mm256_add_ps(s0a, _mm256_mul_ps(xa, _mm256_loadu_ps(h0 + k)));
+			s1a = _mm256_add_ps(s1a, _mm256_mul_ps(xa, _mm256_loadu_ps(h1 + k)));
+			s0b = _mm256_add_ps(s0b, _mm256_mul_ps(xb, _mm256_loadu_ps(h0 + k + 8)));
+			s1b = _mm256_add_ps(s1b, _mm256_mul_ps(xb, _mm256_loadu_ps(h1 + k + 8)));
+		}
+		for (; k + 8 <= taps; k += 8)
+		{
+			__m256 xa = _mm256_loadu_ps(x + k);
+
+			s0a = _mm256_add_ps(s0a, _mm256_mul_ps(xa, _mm256_loadu_ps(h0 + k)));
+			s1a = _mm256_add_ps(s1a, _mm256_mul_ps(xa, _mm256_loadu_ps(h1 + k)));
+		}
+		o0 = dsp_hsum8_avx2(_mm256_add_ps(s0a, s0b));
+		o1 = dsp_hsum8_avx2(_mm256_add_ps(s1a, s1b));
+		for (; k < taps; k++)
+		{
+			float xv = x[k];
+
+			o0 += xv * h0[k];
+			o1 += xv * h1[k];
+		}
+		output[f * 2] += o0;
+		output[f * 2 + 1] += o1;
+	}
+}
+
+/* single-pass 4-filter crossfaded FIR sharing input loads across old & new ears */
+static void __attribute__((target("avx2"))) dsp_fir4_crossfade_block_avx2(const float *in, const float *old0,
+	const float *old1, const float *new0, const float *new1, float *out0, float *out1, unsigned long frames,
+	float share, int taps)
+{
+	unsigned long f;
+	int k;
+
+	for (f = 0; f < frames; f++)
+	{
+		__m256 so0a = _mm256_setzero_ps(), so0b = so0a, so1a = so0a, so1b = so0a;
+		__m256 sn0a = so0a, sn0b = so0a, sn1a = so0a, sn1b = so0a;
+		const float *x = in + f;
+		float o0, o1, n0, n1, alpha = (float)(f + 1) * share, inv = 1.0f - alpha;
+
+		for (k = 0; k + 16 <= taps; k += 16)
+		{
+			__m256 xa = _mm256_loadu_ps(x + k);
+			__m256 xb = _mm256_loadu_ps(x + k + 8);
+
+			so0a = _mm256_add_ps(so0a, _mm256_mul_ps(xa, _mm256_loadu_ps(old0 + k)));
+			so1a = _mm256_add_ps(so1a, _mm256_mul_ps(xa, _mm256_loadu_ps(old1 + k)));
+			sn0a = _mm256_add_ps(sn0a, _mm256_mul_ps(xa, _mm256_loadu_ps(new0 + k)));
+			sn1a = _mm256_add_ps(sn1a, _mm256_mul_ps(xa, _mm256_loadu_ps(new1 + k)));
+			so0b = _mm256_add_ps(so0b, _mm256_mul_ps(xb, _mm256_loadu_ps(old0 + k + 8)));
+			so1b = _mm256_add_ps(so1b, _mm256_mul_ps(xb, _mm256_loadu_ps(old1 + k + 8)));
+			sn0b = _mm256_add_ps(sn0b, _mm256_mul_ps(xb, _mm256_loadu_ps(new0 + k + 8)));
+			sn1b = _mm256_add_ps(sn1b, _mm256_mul_ps(xb, _mm256_loadu_ps(new1 + k + 8)));
+		}
+		for (; k + 8 <= taps; k += 8)
+		{
+			__m256 xa = _mm256_loadu_ps(x + k);
+
+			so0a = _mm256_add_ps(so0a, _mm256_mul_ps(xa, _mm256_loadu_ps(old0 + k)));
+			so1a = _mm256_add_ps(so1a, _mm256_mul_ps(xa, _mm256_loadu_ps(old1 + k)));
+			sn0a = _mm256_add_ps(sn0a, _mm256_mul_ps(xa, _mm256_loadu_ps(new0 + k)));
+			sn1a = _mm256_add_ps(sn1a, _mm256_mul_ps(xa, _mm256_loadu_ps(new1 + k)));
+		}
+		o0 = dsp_hsum8_avx2(_mm256_add_ps(so0a, so0b));
+		o1 = dsp_hsum8_avx2(_mm256_add_ps(so1a, so1b));
+		n0 = dsp_hsum8_avx2(_mm256_add_ps(sn0a, sn0b));
+		n1 = dsp_hsum8_avx2(_mm256_add_ps(sn1a, sn1b));
+		for (; k < taps; k++)
+		{
+			float xv = x[k];
+
+			o0 += xv * old0[k];
+			o1 += xv * old1[k];
+			n0 += xv * new0[k];
+			n1 += xv * new1[k];
+		}
+		out0[f] = o0 * inv + n0 * alpha;
+		out1[f] = o1 * inv + n1 * alpha;
+	}
+}
+
+/* 4-frame blocked 2x2 MIMO crosstalk canceller FIR (AVX2) */
+static void __attribute__((target("avx2"))) dsp_transaural_block_avx2(const float *x0, const float *x1,
+	const float *h00, const float *h01, const float *h10, const float *h11, float *output, unsigned long frames,
+	int taps)
+{
+	unsigned long f = 0;
+	int k;
+
+	for (; f + 4 <= frames; f += 4)
+	{
+		__m256 l0 = _mm256_setzero_ps(), l1 = l0, l2 = l0, l3 = l0;
+		__m256 r0 = l0, r1 = l0, r2 = l0, r3 = l0;
+		const float *p0 = x0 + f, *p1 = x1 + f;
+		__m128 res_l, res_r, out_lo, out_hi;
+		float *dst = output + f * 2;
+
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			__m256 vh00 = _mm256_loadu_ps(h00 + k), vh10 = _mm256_loadu_ps(h10 + k);
+			__m256 vh01 = _mm256_loadu_ps(h01 + k), vh11 = _mm256_loadu_ps(h11 + k);
+			__m256 vx;
+
+			vx = _mm256_loadu_ps(p0 + k);
+			l0 = _mm256_add_ps(l0, _mm256_mul_ps(vx, vh00));
+			r0 = _mm256_add_ps(r0, _mm256_mul_ps(vx, vh10));
+			vx = _mm256_loadu_ps(p0 + 1 + k);
+			l1 = _mm256_add_ps(l1, _mm256_mul_ps(vx, vh00));
+			r1 = _mm256_add_ps(r1, _mm256_mul_ps(vx, vh10));
+			vx = _mm256_loadu_ps(p0 + 2 + k);
+			l2 = _mm256_add_ps(l2, _mm256_mul_ps(vx, vh00));
+			r2 = _mm256_add_ps(r2, _mm256_mul_ps(vx, vh10));
+			vx = _mm256_loadu_ps(p0 + 3 + k);
+			l3 = _mm256_add_ps(l3, _mm256_mul_ps(vx, vh00));
+			r3 = _mm256_add_ps(r3, _mm256_mul_ps(vx, vh10));
+
+			vx = _mm256_loadu_ps(p1 + k);
+			l0 = _mm256_add_ps(l0, _mm256_mul_ps(vx, vh01));
+			r0 = _mm256_add_ps(r0, _mm256_mul_ps(vx, vh11));
+			vx = _mm256_loadu_ps(p1 + 1 + k);
+			l1 = _mm256_add_ps(l1, _mm256_mul_ps(vx, vh01));
+			r1 = _mm256_add_ps(r1, _mm256_mul_ps(vx, vh11));
+			vx = _mm256_loadu_ps(p1 + 2 + k);
+			l2 = _mm256_add_ps(l2, _mm256_mul_ps(vx, vh01));
+			r2 = _mm256_add_ps(r2, _mm256_mul_ps(vx, vh11));
+			vx = _mm256_loadu_ps(p1 + 3 + k);
+			l3 = _mm256_add_ps(l3, _mm256_mul_ps(vx, vh01));
+			r3 = _mm256_add_ps(r3, _mm256_mul_ps(vx, vh11));
+		}
+		res_l = dsp_hsum4x8_avx2(l0, l1, l2, l3);
+		res_r = dsp_hsum4x8_avx2(r0, r1, r2, r3);
+		out_lo = _mm_unpacklo_ps(res_l, res_r);
+		out_hi = _mm_unpackhi_ps(res_l, res_r);
+		_mm_storeu_ps(dst, _mm_add_ps(_mm_loadu_ps(dst), out_lo));
+		_mm_storeu_ps(dst + 4, _mm_add_ps(_mm_loadu_ps(dst + 4), out_hi));
+		if (k < taps)
+		{
+			int j;
+
+			for (; k < taps; k++)
+			{
+				float c00 = h00[k], c01 = h01[k], c10 = h10[k], c11 = h11[k];
+
+				for (j = 0; j < 4; j++)
+				{
+					float a = p0[j + k], b = p1[j + k];
+
+					dst[j * 2] += a * c00 + b * c01;
+					dst[j * 2 + 1] += a * c10 + b * c11;
+				}
+			}
+		}
+	}
+	for (; f < frames; f++)
+	{
+		__m256 s0 = _mm256_setzero_ps(), s1 = s0;
+		const float *p0 = x0 + f, *p1 = x1 + f;
+		float o0, o1;
+
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			__m256 v0 = _mm256_loadu_ps(p0 + k), v1 = _mm256_loadu_ps(p1 + k);
+
+			s0 = _mm256_add_ps(s0, _mm256_add_ps(_mm256_mul_ps(v0, _mm256_loadu_ps(h00 + k)),
+				_mm256_mul_ps(v1, _mm256_loadu_ps(h01 + k))));
+			s1 = _mm256_add_ps(s1, _mm256_add_ps(_mm256_mul_ps(v0, _mm256_loadu_ps(h10 + k)),
+				_mm256_mul_ps(v1, _mm256_loadu_ps(h11 + k))));
+		}
+		o0 = dsp_hsum8_avx2(s0);
+		o1 = dsp_hsum8_avx2(s1);
+		for (; k < taps; k++)
+		{
+			float a = p0[k], b = p1[k];
+
+			o0 += a * h00[k] + b * h01[k];
+			o1 += a * h10[k] + b * h11[k];
+		}
+		output[f * 2] += o0;
+		output[f * 2 + 1] += o1;
+	}
 }
 
 static float __attribute__((target("avx2"))) dsp_resampler_dot_avx2(const float *frames, const float *weights,
 	const float *deltas, float blend, int taps)
 {
-	dsp_v8f sum = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-	dsp_v8f vb = { blend, blend, blend, blend, blend, blend, blend, blend };
+	__m256 sum = _mm256_setzero_ps();
+	__m256 vb = _mm256_set1_ps(blend);
 	int tap;
 
-	for (tap = 0; tap < taps; tap += 8)
+	for (tap = 0; tap + 8 <= taps; tap += 8)
 	{
-		dsp_v8f vf, vw, vd;
+		__m256 w = _mm256_add_ps(_mm256_loadu_ps(weights + tap),
+			_mm256_mul_ps(_mm256_loadu_ps(deltas + tap), vb));
 
-		memcpy(&vf, frames + tap, sizeof(vf));
-		memcpy(&vw, weights + tap, sizeof(vw));
-		memcpy(&vd, deltas + tap, sizeof(vd));
-		sum += vf * (vw + vd * vb);
+		sum = _mm256_add_ps(sum, _mm256_mul_ps(_mm256_loadu_ps(frames + tap), w));
 	}
-	return ((sum[0] + sum[1]) + (sum[2] + sum[3])) + ((sum[4] + sum[5]) + (sum[6] + sum[7]));
+	return dsp_hsum8_avx2(sum);
 }
 
 static void __attribute__((target("avx2"))) dsp_resampler_dot2_avx2(const float *left_frames, const float *right_frames,
 	const float *weights, const float *deltas, float blend, int taps, float *left, float *right)
 {
-	dsp_v8f ls = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-	dsp_v8f rs = ls;
-	dsp_v8f vb = { blend, blend, blend, blend, blend, blend, blend, blend };
+	__m256 ls = _mm256_setzero_ps(), rs = ls;
+	__m256 vb = _mm256_set1_ps(blend);
 	int tap;
 
-	for (tap = 0; tap < taps; tap += 8)
+	for (tap = 0; tap + 8 <= taps; tap += 8)
 	{
-		dsp_v8f vl, vr, vw, vd, w;
+		__m256 w = _mm256_add_ps(_mm256_loadu_ps(weights + tap),
+			_mm256_mul_ps(_mm256_loadu_ps(deltas + tap), vb));
 
-		memcpy(&vl, left_frames + tap, sizeof(vl));
-		memcpy(&vr, right_frames + tap, sizeof(vr));
-		memcpy(&vw, weights + tap, sizeof(vw));
-		memcpy(&vd, deltas + tap, sizeof(vd));
-		w = vw + vd * vb;
-		ls += vl * w;
-		rs += vr * w;
+		ls = _mm256_add_ps(ls, _mm256_mul_ps(_mm256_loadu_ps(left_frames + tap), w));
+		rs = _mm256_add_ps(rs, _mm256_mul_ps(_mm256_loadu_ps(right_frames + tap), w));
 	}
-	*left = ((ls[0] + ls[1]) + (ls[2] + ls[3])) + ((ls[4] + ls[5]) + (ls[6] + ls[7]));
-	*right = ((rs[0] + rs[1]) + (rs[2] + rs[3])) + ((rs[4] + rs[5]) + (rs[6] + rs[7]));
+	*left = dsp_hsum8_avx2(ls);
+	*right = dsp_hsum8_avx2(rs);
 }
-#else
-#define DSP_HAVE_AVX2 0
+
+static void __attribute__((target("avx2"))) dsp_blend2_avx2(const float *a0, const float *b0, const float *a1,
+	const float *b1, float *out0, float *out1, float t, int count)
+{
+	__m256 vt = _mm256_set1_ps(t);
+	int i;
+
+	for (i = 0; i + 8 <= count; i += 8)
+	{
+		__m256 la = _mm256_loadu_ps(a0 + i), lb = _mm256_loadu_ps(b0 + i);
+		__m256 ra = _mm256_loadu_ps(a1 + i), rb = _mm256_loadu_ps(b1 + i);
+
+		_mm256_storeu_ps(out0 + i, _mm256_add_ps(la, _mm256_mul_ps(_mm256_sub_ps(lb, la), vt)));
+		_mm256_storeu_ps(out1 + i, _mm256_add_ps(ra, _mm256_mul_ps(_mm256_sub_ps(rb, ra), vt)));
+	}
+	for (; i < count; i++)
+	{
+		out0[i] = a0[i] + (b0[i] - a0[i]) * t;
+		out1[i] = a1[i] + (b1[i] - a1[i]) * t;
+	}
+}
+
+static void __attribute__((target("avx2"))) dsp_add_block_avx2(float *dst, const float *src, unsigned long count)
+{
+	unsigned long i = 0;
+
+	for (; i + 16 <= count; i += 16)
+	{
+		_mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_loadu_ps(dst + i), _mm256_loadu_ps(src + i)));
+		_mm256_storeu_ps(dst + i + 8, _mm256_add_ps(_mm256_loadu_ps(dst + i + 8), _mm256_loadu_ps(src + i + 8)));
+	}
+	for (; i + 8 <= count; i += 8)
+		_mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_loadu_ps(dst + i), _mm256_loadu_ps(src + i)));
+	for (; i < count; i++)
+		dst[i] += src[i];
+}
+
+static void __attribute__((target("avx2"))) dsp_mac_const_block_avx2(float *dst, const float *src, float gain,
+	unsigned long count)
+{
+	__m256 vg = _mm256_set1_ps(gain);
+	unsigned long i = 0;
+
+	for (; i + 16 <= count; i += 16)
+	{
+		_mm256_storeu_ps(dst + i,
+			_mm256_add_ps(_mm256_loadu_ps(dst + i), _mm256_mul_ps(_mm256_loadu_ps(src + i), vg)));
+		_mm256_storeu_ps(dst + i + 8,
+			_mm256_add_ps(_mm256_loadu_ps(dst + i + 8), _mm256_mul_ps(_mm256_loadu_ps(src + i + 8), vg)));
+	}
+	for (; i + 8 <= count; i += 8)
+		_mm256_storeu_ps(dst + i,
+			_mm256_add_ps(_mm256_loadu_ps(dst + i), _mm256_mul_ps(_mm256_loadu_ps(src + i), vg)));
+	for (; i < count; i++)
+		dst[i] += src[i] * gain;
+}
 #endif
+
+#if DSP_HAVE_SSE2
+static float dsp_hsum4_sse2(__m128 v)
+{
+	__m128 hi = _mm_movehl_ps(v, v);
+	__m128 s = _mm_add_ps(v, hi);
+	__m128 sh = _mm_shuffle_ps(s, s, 1);
+
+	return _mm_cvtss_f32(_mm_add_ss(s, sh));
+}
+
+static __m128 dsp_hsum4x4_sse2(__m128 a, __m128 b, __m128 c, __m128 d)
+{
+	_MM_TRANSPOSE4_PS(a, b, c, d);
+	return _mm_add_ps(_mm_add_ps(a, b), _mm_add_ps(c, d));
+}
+
+static __m128 dsp_flush4_sse2(__m128 value, __m128 abs_mask, __m128 tiny)
+{
+	__m128 size = _mm_and_ps(value, abs_mask);
+	__m128 small = _mm_cmplt_ps(size, tiny);
+
+	return _mm_andnot_ps(small, value);
+}
+
+static void dsp_fir2_block_sse2(const float *in, const float *h0, const float *h1, float *out0, float *out1,
+	unsigned long frames, int taps)
+{
+	unsigned long f = 0;
+	int k;
+
+	for (; f + 4 <= frames; f += 4)
+	{
+		__m128 l0 = _mm_setzero_ps(), l1 = l0, l2 = l0, l3 = l0;
+		__m128 r0 = l0, r1 = l0, r2 = l0, r3 = l0;
+		const float *x0 = in + f;
+
+		for (k = 0; k + 4 <= taps; k += 4)
+		{
+			__m128 vh0 = _mm_loadu_ps(h0 + k);
+			__m128 vh1 = _mm_loadu_ps(h1 + k);
+			__m128 vx;
+
+			vx = _mm_loadu_ps(x0 + k);
+			l0 = _mm_add_ps(l0, _mm_mul_ps(vx, vh0));
+			r0 = _mm_add_ps(r0, _mm_mul_ps(vx, vh1));
+			vx = _mm_loadu_ps(x0 + 1 + k);
+			l1 = _mm_add_ps(l1, _mm_mul_ps(vx, vh0));
+			r1 = _mm_add_ps(r1, _mm_mul_ps(vx, vh1));
+			vx = _mm_loadu_ps(x0 + 2 + k);
+			l2 = _mm_add_ps(l2, _mm_mul_ps(vx, vh0));
+			r2 = _mm_add_ps(r2, _mm_mul_ps(vx, vh1));
+			vx = _mm_loadu_ps(x0 + 3 + k);
+			l3 = _mm_add_ps(l3, _mm_mul_ps(vx, vh0));
+			r3 = _mm_add_ps(r3, _mm_mul_ps(vx, vh1));
+		}
+		_mm_storeu_ps(out0 + f, dsp_hsum4x4_sse2(l0, l1, l2, l3));
+		_mm_storeu_ps(out1 + f, dsp_hsum4x4_sse2(r0, r1, r2, r3));
+		if (k < taps)
+		{
+			int j;
+
+			for (; k < taps; k++)
+			{
+				float c0 = h0[k], c1 = h1[k];
+
+				for (j = 0; j < 4; j++)
+				{
+					float xv = x0[j + k];
+
+					out0[f + (unsigned long)j] += xv * c0;
+					out1[f + (unsigned long)j] += xv * c1;
+				}
+			}
+		}
+	}
+	for (; f < frames; f++)
+	{
+		__m128 s0a = _mm_setzero_ps(), s0b = s0a, s1a = s0a, s1b = s0a;
+		const float *x = in + f;
+		float o0, o1;
+
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			__m128 xa = _mm_loadu_ps(x + k);
+			__m128 xb = _mm_loadu_ps(x + k + 4);
+
+			s0a = _mm_add_ps(s0a, _mm_mul_ps(xa, _mm_loadu_ps(h0 + k)));
+			s1a = _mm_add_ps(s1a, _mm_mul_ps(xa, _mm_loadu_ps(h1 + k)));
+			s0b = _mm_add_ps(s0b, _mm_mul_ps(xb, _mm_loadu_ps(h0 + k + 4)));
+			s1b = _mm_add_ps(s1b, _mm_mul_ps(xb, _mm_loadu_ps(h1 + k + 4)));
+		}
+		for (; k + 4 <= taps; k += 4)
+		{
+			__m128 xa = _mm_loadu_ps(x + k);
+
+			s0a = _mm_add_ps(s0a, _mm_mul_ps(xa, _mm_loadu_ps(h0 + k)));
+			s1a = _mm_add_ps(s1a, _mm_mul_ps(xa, _mm_loadu_ps(h1 + k)));
+		}
+		o0 = dsp_hsum4_sse2(_mm_add_ps(s0a, s0b));
+		o1 = dsp_hsum4_sse2(_mm_add_ps(s1a, s1b));
+		for (; k < taps; k++)
+		{
+			float xv = x[k];
+
+			o0 += xv * h0[k];
+			o1 += xv * h1[k];
+		}
+		out0[f] = o0;
+		out1[f] = o1;
+	}
+}
+
+static void dsp_fir2_accum_interleaved_sse2(const float *in, const float *h0, const float *h1, float *output,
+	unsigned long frames, int taps)
+{
+	unsigned long f = 0;
+	int k;
+
+	for (; f + 4 <= frames; f += 4)
+	{
+		__m128 l0 = _mm_setzero_ps(), l1 = l0, l2 = l0, l3 = l0;
+		__m128 r0 = l0, r1 = l0, r2 = l0, r3 = l0;
+		const float *x0 = in + f;
+		__m128 res_l, res_r, p0, p1;
+		float *dst = output + f * 2;
+
+		for (k = 0; k + 4 <= taps; k += 4)
+		{
+			__m128 vh0 = _mm_loadu_ps(h0 + k);
+			__m128 vh1 = _mm_loadu_ps(h1 + k);
+			__m128 vx;
+
+			vx = _mm_loadu_ps(x0 + k);
+			l0 = _mm_add_ps(l0, _mm_mul_ps(vx, vh0));
+			r0 = _mm_add_ps(r0, _mm_mul_ps(vx, vh1));
+			vx = _mm_loadu_ps(x0 + 1 + k);
+			l1 = _mm_add_ps(l1, _mm_mul_ps(vx, vh0));
+			r1 = _mm_add_ps(r1, _mm_mul_ps(vx, vh1));
+			vx = _mm_loadu_ps(x0 + 2 + k);
+			l2 = _mm_add_ps(l2, _mm_mul_ps(vx, vh0));
+			r2 = _mm_add_ps(r2, _mm_mul_ps(vx, vh1));
+			vx = _mm_loadu_ps(x0 + 3 + k);
+			l3 = _mm_add_ps(l3, _mm_mul_ps(vx, vh0));
+			r3 = _mm_add_ps(r3, _mm_mul_ps(vx, vh1));
+		}
+		res_l = dsp_hsum4x4_sse2(l0, l1, l2, l3);
+		res_r = dsp_hsum4x4_sse2(r0, r1, r2, r3);
+		p0 = _mm_unpacklo_ps(res_l, res_r);
+		p1 = _mm_unpackhi_ps(res_l, res_r);
+		_mm_storeu_ps(dst, _mm_add_ps(_mm_loadu_ps(dst), p0));
+		_mm_storeu_ps(dst + 4, _mm_add_ps(_mm_loadu_ps(dst + 4), p1));
+		if (k < taps)
+		{
+			int j;
+
+			for (; k < taps; k++)
+			{
+				float c0 = h0[k], c1 = h1[k];
+
+				for (j = 0; j < 4; j++)
+				{
+					float xv = x0[j + k];
+
+					dst[j * 2] += xv * c0;
+					dst[j * 2 + 1] += xv * c1;
+				}
+			}
+		}
+	}
+	for (; f < frames; f++)
+	{
+		__m128 s0a = _mm_setzero_ps(), s0b = s0a, s1a = s0a, s1b = s0a;
+		const float *x = in + f;
+		float o0, o1;
+
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			__m128 xa = _mm_loadu_ps(x + k);
+			__m128 xb = _mm_loadu_ps(x + k + 4);
+
+			s0a = _mm_add_ps(s0a, _mm_mul_ps(xa, _mm_loadu_ps(h0 + k)));
+			s1a = _mm_add_ps(s1a, _mm_mul_ps(xa, _mm_loadu_ps(h1 + k)));
+			s0b = _mm_add_ps(s0b, _mm_mul_ps(xb, _mm_loadu_ps(h0 + k + 4)));
+			s1b = _mm_add_ps(s1b, _mm_mul_ps(xb, _mm_loadu_ps(h1 + k + 4)));
+		}
+		for (; k + 4 <= taps; k += 4)
+		{
+			__m128 xa = _mm_loadu_ps(x + k);
+
+			s0a = _mm_add_ps(s0a, _mm_mul_ps(xa, _mm_loadu_ps(h0 + k)));
+			s1a = _mm_add_ps(s1a, _mm_mul_ps(xa, _mm_loadu_ps(h1 + k)));
+		}
+		o0 = dsp_hsum4_sse2(_mm_add_ps(s0a, s0b));
+		o1 = dsp_hsum4_sse2(_mm_add_ps(s1a, s1b));
+		for (; k < taps; k++)
+		{
+			float xv = x[k];
+
+			o0 += xv * h0[k];
+			o1 += xv * h1[k];
+		}
+		output[f * 2] += o0;
+		output[f * 2 + 1] += o1;
+	}
+}
+
+static void dsp_fir4_crossfade_block_sse2(const float *in, const float *old0, const float *old1, const float *new0,
+	const float *new1, float *out0, float *out1, unsigned long frames, float share, int taps)
+{
+	unsigned long f;
+	int k;
+
+	for (f = 0; f < frames; f++)
+	{
+		__m128 so0a = _mm_setzero_ps(), so0b = so0a, so1a = so0a, so1b = so0a;
+		__m128 sn0a = so0a, sn0b = so0a, sn1a = so0a, sn1b = so0a;
+		const float *x = in + f;
+		float o0, o1, n0, n1, alpha = (float)(f + 1) * share, inv = 1.0f - alpha;
+
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			__m128 xa = _mm_loadu_ps(x + k);
+			__m128 xb = _mm_loadu_ps(x + k + 4);
+
+			so0a = _mm_add_ps(so0a, _mm_mul_ps(xa, _mm_loadu_ps(old0 + k)));
+			so1a = _mm_add_ps(so1a, _mm_mul_ps(xa, _mm_loadu_ps(old1 + k)));
+			sn0a = _mm_add_ps(sn0a, _mm_mul_ps(xa, _mm_loadu_ps(new0 + k)));
+			sn1a = _mm_add_ps(sn1a, _mm_mul_ps(xa, _mm_loadu_ps(new1 + k)));
+			so0b = _mm_add_ps(so0b, _mm_mul_ps(xb, _mm_loadu_ps(old0 + k + 4)));
+			so1b = _mm_add_ps(so1b, _mm_mul_ps(xb, _mm_loadu_ps(old1 + k + 4)));
+			sn0b = _mm_add_ps(sn0b, _mm_mul_ps(xb, _mm_loadu_ps(new0 + k + 4)));
+			sn1b = _mm_add_ps(sn1b, _mm_mul_ps(xb, _mm_loadu_ps(new1 + k + 4)));
+		}
+		for (; k + 4 <= taps; k += 4)
+		{
+			__m128 xa = _mm_loadu_ps(x + k);
+
+			so0a = _mm_add_ps(so0a, _mm_mul_ps(xa, _mm_loadu_ps(old0 + k)));
+			so1a = _mm_add_ps(so1a, _mm_mul_ps(xa, _mm_loadu_ps(old1 + k)));
+			sn0a = _mm_add_ps(sn0a, _mm_mul_ps(xa, _mm_loadu_ps(new0 + k)));
+			sn1a = _mm_add_ps(sn1a, _mm_mul_ps(xa, _mm_loadu_ps(new1 + k)));
+		}
+		o0 = dsp_hsum4_sse2(_mm_add_ps(so0a, so0b));
+		o1 = dsp_hsum4_sse2(_mm_add_ps(so1a, so1b));
+		n0 = dsp_hsum4_sse2(_mm_add_ps(sn0a, sn0b));
+		n1 = dsp_hsum4_sse2(_mm_add_ps(sn1a, sn1b));
+		for (; k < taps; k++)
+		{
+			float xv = x[k];
+
+			o0 += xv * old0[k];
+			o1 += xv * old1[k];
+			n0 += xv * new0[k];
+			n1 += xv * new1[k];
+		}
+		out0[f] = o0 * inv + n0 * alpha;
+		out1[f] = o1 * inv + n1 * alpha;
+	}
+}
+
+static void dsp_transaural_block_sse2(const float *x0, const float *x1, const float *h00, const float *h01,
+	const float *h10, const float *h11, float *output, unsigned long frames, int taps)
+{
+	unsigned long f = 0;
+	int k;
+
+	for (; f + 4 <= frames; f += 4)
+	{
+		__m128 l0 = _mm_setzero_ps(), l1 = l0, l2 = l0, l3 = l0;
+		__m128 r0 = l0, r1 = l0, r2 = l0, r3 = l0;
+		const float *p0 = x0 + f, *p1 = x1 + f;
+		__m128 res_l, res_r, out_lo, out_hi;
+		float *dst = output + f * 2;
+
+		for (k = 0; k + 4 <= taps; k += 4)
+		{
+			__m128 vh00 = _mm_loadu_ps(h00 + k), vh10 = _mm_loadu_ps(h10 + k);
+			__m128 vh01 = _mm_loadu_ps(h01 + k), vh11 = _mm_loadu_ps(h11 + k);
+			__m128 vx;
+
+			vx = _mm_loadu_ps(p0 + k);
+			l0 = _mm_add_ps(l0, _mm_mul_ps(vx, vh00));
+			r0 = _mm_add_ps(r0, _mm_mul_ps(vx, vh10));
+			vx = _mm_loadu_ps(p0 + 1 + k);
+			l1 = _mm_add_ps(l1, _mm_mul_ps(vx, vh00));
+			r1 = _mm_add_ps(r1, _mm_mul_ps(vx, vh10));
+			vx = _mm_loadu_ps(p0 + 2 + k);
+			l2 = _mm_add_ps(l2, _mm_mul_ps(vx, vh00));
+			r2 = _mm_add_ps(r2, _mm_mul_ps(vx, vh10));
+			vx = _mm_loadu_ps(p0 + 3 + k);
+			l3 = _mm_add_ps(l3, _mm_mul_ps(vx, vh00));
+			r3 = _mm_add_ps(r3, _mm_mul_ps(vx, vh10));
+
+			vx = _mm_loadu_ps(p1 + k);
+			l0 = _mm_add_ps(l0, _mm_mul_ps(vx, vh01));
+			r0 = _mm_add_ps(r0, _mm_mul_ps(vx, vh11));
+			vx = _mm_loadu_ps(p1 + 1 + k);
+			l1 = _mm_add_ps(l1, _mm_mul_ps(vx, vh01));
+			r1 = _mm_add_ps(r1, _mm_mul_ps(vx, vh11));
+			vx = _mm_loadu_ps(p1 + 2 + k);
+			l2 = _mm_add_ps(l2, _mm_mul_ps(vx, vh01));
+			r2 = _mm_add_ps(r2, _mm_mul_ps(vx, vh11));
+			vx = _mm_loadu_ps(p1 + 3 + k);
+			l3 = _mm_add_ps(l3, _mm_mul_ps(vx, vh01));
+			r3 = _mm_add_ps(r3, _mm_mul_ps(vx, vh11));
+		}
+		res_l = dsp_hsum4x4_sse2(l0, l1, l2, l3);
+		res_r = dsp_hsum4x4_sse2(r0, r1, r2, r3);
+		out_lo = _mm_unpacklo_ps(res_l, res_r);
+		out_hi = _mm_unpackhi_ps(res_l, res_r);
+		_mm_storeu_ps(dst, _mm_add_ps(_mm_loadu_ps(dst), out_lo));
+		_mm_storeu_ps(dst + 4, _mm_add_ps(_mm_loadu_ps(dst + 4), out_hi));
+		if (k < taps)
+		{
+			int j;
+
+			for (; k < taps; k++)
+			{
+				float c00 = h00[k], c01 = h01[k], c10 = h10[k], c11 = h11[k];
+
+				for (j = 0; j < 4; j++)
+				{
+					float a = p0[j + k], b = p1[j + k];
+
+					dst[j * 2] += a * c00 + b * c01;
+					dst[j * 2 + 1] += a * c10 + b * c11;
+				}
+			}
+		}
+	}
+	for (; f < frames; f++)
+	{
+		__m128 s0 = _mm_setzero_ps(), s1 = s0;
+		const float *p0 = x0 + f, *p1 = x1 + f;
+		float o0, o1;
+
+		for (k = 0; k + 4 <= taps; k += 4)
+		{
+			__m128 v0 = _mm_loadu_ps(p0 + k), v1 = _mm_loadu_ps(p1 + k);
+
+			s0 = _mm_add_ps(s0, _mm_add_ps(_mm_mul_ps(v0, _mm_loadu_ps(h00 + k)),
+				_mm_mul_ps(v1, _mm_loadu_ps(h01 + k))));
+			s1 = _mm_add_ps(s1, _mm_add_ps(_mm_mul_ps(v0, _mm_loadu_ps(h10 + k)),
+				_mm_mul_ps(v1, _mm_loadu_ps(h11 + k))));
+		}
+		o0 = dsp_hsum4_sse2(s0);
+		o1 = dsp_hsum4_sse2(s1);
+		for (; k < taps; k++)
+		{
+			float a = p0[k], b = p1[k];
+
+			o0 += a * h00[k] + b * h01[k];
+			o1 += a * h10[k] + b * h11[k];
+		}
+		output[f * 2] += o0;
+		output[f * 2 + 1] += o1;
+	}
+}
+
+static void dsp_blend2_sse2(const float *a0, const float *b0, const float *a1, const float *b1, float *out0,
+	float *out1, float t, int count)
+{
+	__m128 vt = _mm_set1_ps(t);
+	int i;
+
+	for (i = 0; i + 4 <= count; i += 4)
+	{
+		__m128 la = _mm_loadu_ps(a0 + i), lb = _mm_loadu_ps(b0 + i);
+		__m128 ra = _mm_loadu_ps(a1 + i), rb = _mm_loadu_ps(b1 + i);
+
+		_mm_storeu_ps(out0 + i, _mm_add_ps(la, _mm_mul_ps(_mm_sub_ps(lb, la), vt)));
+		_mm_storeu_ps(out1 + i, _mm_add_ps(ra, _mm_mul_ps(_mm_sub_ps(rb, ra), vt)));
+	}
+	for (; i < count; i++)
+	{
+		out0[i] = a0[i] + (b0[i] - a0[i]) * t;
+		out1[i] = a1[i] + (b1[i] - a1[i]) * t;
+	}
+}
+
+static void dsp_add_block_sse2(float *dst, const float *src, unsigned long count)
+{
+	unsigned long i = 0;
+
+	for (; i + 8 <= count; i += 8)
+	{
+		_mm_storeu_ps(dst + i, _mm_add_ps(_mm_loadu_ps(dst + i), _mm_loadu_ps(src + i)));
+		_mm_storeu_ps(dst + i + 4, _mm_add_ps(_mm_loadu_ps(dst + i + 4), _mm_loadu_ps(src + i + 4)));
+	}
+	for (; i + 4 <= count; i += 4)
+		_mm_storeu_ps(dst + i, _mm_add_ps(_mm_loadu_ps(dst + i), _mm_loadu_ps(src + i)));
+	for (; i < count; i++)
+		dst[i] += src[i];
+}
+
+static void dsp_mac_const_block_sse2(float *dst, const float *src, float gain, unsigned long count)
+{
+	__m128 vg = _mm_set1_ps(gain);
+	unsigned long i = 0;
+
+	for (; i + 8 <= count; i += 8)
+	{
+		_mm_storeu_ps(dst + i, _mm_add_ps(_mm_loadu_ps(dst + i), _mm_mul_ps(_mm_loadu_ps(src + i), vg)));
+		_mm_storeu_ps(dst + i + 4, _mm_add_ps(_mm_loadu_ps(dst + i + 4), _mm_mul_ps(_mm_loadu_ps(src + i + 4), vg)));
+	}
+	for (; i + 4 <= count; i += 4)
+		_mm_storeu_ps(dst + i, _mm_add_ps(_mm_loadu_ps(dst + i), _mm_mul_ps(_mm_loadu_ps(src + i), vg)));
+	for (; i < count; i++)
+		dst[i] += src[i] * gain;
+}
+#endif
+
+#if DSP_HAVE_NEON
+static float32x4_t dsp_hsum4x4_neon(float32x4_t a, float32x4_t b, float32x4_t c, float32x4_t d)
+{
+	return vpaddq_f32(vpaddq_f32(a, b), vpaddq_f32(c, d));
+}
+
+static float32x4_t dsp_flush4_neon(float32x4_t value, float32x4_t tiny, float32x4_t zero)
+{
+	return vbslq_f32(vcltq_f32(vabsq_f32(value), tiny), zero, value);
+}
+
+static void dsp_fir2_block_neon(const float *in, const float *h0, const float *h1, float *out0, float *out1,
+	unsigned long frames, int taps)
+{
+	unsigned long f = 0;
+	int k;
+
+	for (; f + 4 <= frames; f += 4)
+	{
+		float32x4_t l0 = vdupq_n_f32(0.0f), l1 = l0, l2 = l0, l3 = l0;
+		float32x4_t r0 = l0, r1 = l0, r2 = l0, r3 = l0;
+		const float *x0 = in + f;
+
+		for (k = 0; k + 4 <= taps; k += 4)
+		{
+			float32x4_t vh0 = vld1q_f32(h0 + k);
+			float32x4_t vh1 = vld1q_f32(h1 + k);
+			float32x4_t vx;
+
+			vx = vld1q_f32(x0 + k);
+			l0 = vaddq_f32(l0, vmulq_f32(vx, vh0));
+			r0 = vaddq_f32(r0, vmulq_f32(vx, vh1));
+			vx = vld1q_f32(x0 + 1 + k);
+			l1 = vaddq_f32(l1, vmulq_f32(vx, vh0));
+			r1 = vaddq_f32(r1, vmulq_f32(vx, vh1));
+			vx = vld1q_f32(x0 + 2 + k);
+			l2 = vaddq_f32(l2, vmulq_f32(vx, vh0));
+			r2 = vaddq_f32(r2, vmulq_f32(vx, vh1));
+			vx = vld1q_f32(x0 + 3 + k);
+			l3 = vaddq_f32(l3, vmulq_f32(vx, vh0));
+			r3 = vaddq_f32(r3, vmulq_f32(vx, vh1));
+		}
+		vst1q_f32(out0 + f, dsp_hsum4x4_neon(l0, l1, l2, l3));
+		vst1q_f32(out1 + f, dsp_hsum4x4_neon(r0, r1, r2, r3));
+		if (k < taps)
+		{
+			int j;
+
+			for (; k < taps; k++)
+			{
+				float c0 = h0[k], c1 = h1[k];
+
+				for (j = 0; j < 4; j++)
+				{
+					float xv = x0[j + k];
+
+					out0[f + (unsigned long)j] += xv * c0;
+					out1[f + (unsigned long)j] += xv * c1;
+				}
+			}
+		}
+	}
+	for (; f < frames; f++)
+	{
+		float32x4_t s0a = vdupq_n_f32(0.0f), s0b = s0a, s1a = s0a, s1b = s0a;
+		const float *x = in + f;
+		float o0, o1;
+
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			float32x4_t xa = vld1q_f32(x + k);
+			float32x4_t xb = vld1q_f32(x + k + 4);
+
+			s0a = vaddq_f32(s0a, vmulq_f32(xa, vld1q_f32(h0 + k)));
+			s1a = vaddq_f32(s1a, vmulq_f32(xa, vld1q_f32(h1 + k)));
+			s0b = vaddq_f32(s0b, vmulq_f32(xb, vld1q_f32(h0 + k + 4)));
+			s1b = vaddq_f32(s1b, vmulq_f32(xb, vld1q_f32(h1 + k + 4)));
+		}
+		for (; k + 4 <= taps; k += 4)
+		{
+			float32x4_t xa = vld1q_f32(x + k);
+
+			s0a = vaddq_f32(s0a, vmulq_f32(xa, vld1q_f32(h0 + k)));
+			s1a = vaddq_f32(s1a, vmulq_f32(xa, vld1q_f32(h1 + k)));
+		}
+		o0 = vaddvq_f32(vaddq_f32(s0a, s0b));
+		o1 = vaddvq_f32(vaddq_f32(s1a, s1b));
+		for (; k < taps; k++)
+		{
+			float xv = x[k];
+
+			o0 += xv * h0[k];
+			o1 += xv * h1[k];
+		}
+		out0[f] = o0;
+		out1[f] = o1;
+	}
+}
+
+static void dsp_fir2_accum_interleaved_neon(const float *in, const float *h0, const float *h1, float *output,
+	unsigned long frames, int taps)
+{
+	unsigned long f = 0;
+	int k;
+
+	for (; f + 4 <= frames; f += 4)
+	{
+		float32x4_t l0 = vdupq_n_f32(0.0f), l1 = l0, l2 = l0, l3 = l0;
+		float32x4_t r0 = l0, r1 = l0, r2 = l0, r3 = l0;
+		const float *x0 = in + f;
+		float32x4_t res_l, res_r, p0, p1;
+		float *dst = output + f * 2;
+
+		for (k = 0; k + 4 <= taps; k += 4)
+		{
+			float32x4_t vh0 = vld1q_f32(h0 + k);
+			float32x4_t vh1 = vld1q_f32(h1 + k);
+			float32x4_t vx;
+
+			vx = vld1q_f32(x0 + k);
+			l0 = vaddq_f32(l0, vmulq_f32(vx, vh0));
+			r0 = vaddq_f32(r0, vmulq_f32(vx, vh1));
+			vx = vld1q_f32(x0 + 1 + k);
+			l1 = vaddq_f32(l1, vmulq_f32(vx, vh0));
+			r1 = vaddq_f32(r1, vmulq_f32(vx, vh1));
+			vx = vld1q_f32(x0 + 2 + k);
+			l2 = vaddq_f32(l2, vmulq_f32(vx, vh0));
+			r2 = vaddq_f32(r2, vmulq_f32(vx, vh1));
+			vx = vld1q_f32(x0 + 3 + k);
+			l3 = vaddq_f32(l3, vmulq_f32(vx, vh0));
+			r3 = vaddq_f32(r3, vmulq_f32(vx, vh1));
+		}
+		res_l = dsp_hsum4x4_neon(l0, l1, l2, l3);
+		res_r = dsp_hsum4x4_neon(r0, r1, r2, r3);
+		p0 = vzip1q_f32(res_l, res_r);
+		p1 = vzip2q_f32(res_l, res_r);
+		vst1q_f32(dst, vaddq_f32(vld1q_f32(dst), p0));
+		vst1q_f32(dst + 4, vaddq_f32(vld1q_f32(dst + 4), p1));
+		if (k < taps)
+		{
+			int j;
+
+			for (; k < taps; k++)
+			{
+				float c0 = h0[k], c1 = h1[k];
+
+				for (j = 0; j < 4; j++)
+				{
+					float xv = x0[j + k];
+
+					dst[j * 2] += xv * c0;
+					dst[j * 2 + 1] += xv * c1;
+				}
+			}
+		}
+	}
+	for (; f < frames; f++)
+	{
+		float32x4_t s0a = vdupq_n_f32(0.0f), s0b = s0a, s1a = s0a, s1b = s0a;
+		const float *x = in + f;
+		float o0, o1;
+
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			float32x4_t xa = vld1q_f32(x + k);
+			float32x4_t xb = vld1q_f32(x + k + 4);
+
+			s0a = vaddq_f32(s0a, vmulq_f32(xa, vld1q_f32(h0 + k)));
+			s1a = vaddq_f32(s1a, vmulq_f32(xa, vld1q_f32(h1 + k)));
+			s0b = vaddq_f32(s0b, vmulq_f32(xb, vld1q_f32(h0 + k + 4)));
+			s1b = vaddq_f32(s1b, vmulq_f32(xb, vld1q_f32(h1 + k + 4)));
+		}
+		for (; k + 4 <= taps; k += 4)
+		{
+			float32x4_t xa = vld1q_f32(x + k);
+
+			s0a = vaddq_f32(s0a, vmulq_f32(xa, vld1q_f32(h0 + k)));
+			s1a = vaddq_f32(s1a, vmulq_f32(xa, vld1q_f32(h1 + k)));
+		}
+		o0 = vaddvq_f32(vaddq_f32(s0a, s0b));
+		o1 = vaddvq_f32(vaddq_f32(s1a, s1b));
+		for (; k < taps; k++)
+		{
+			float xv = x[k];
+
+			o0 += xv * h0[k];
+			o1 += xv * h1[k];
+		}
+		output[f * 2] += o0;
+		output[f * 2 + 1] += o1;
+	}
+}
+
+static void dsp_fir4_crossfade_block_neon(const float *in, const float *old0, const float *old1, const float *new0,
+	const float *new1, float *out0, float *out1, unsigned long frames, float share, int taps)
+{
+	unsigned long f;
+	int k;
+
+	for (f = 0; f < frames; f++)
+	{
+		float32x4_t so0a = vdupq_n_f32(0.0f), so0b = so0a, so1a = so0a, so1b = so0a;
+		float32x4_t sn0a = so0a, sn0b = so0a, sn1a = so0a, sn1b = so0a;
+		const float *x = in + f;
+		float o0, o1, n0, n1, alpha = (float)(f + 1) * share, inv = 1.0f - alpha;
+
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			float32x4_t xa = vld1q_f32(x + k);
+			float32x4_t xb = vld1q_f32(x + k + 4);
+
+			so0a = vaddq_f32(so0a, vmulq_f32(xa, vld1q_f32(old0 + k)));
+			so1a = vaddq_f32(so1a, vmulq_f32(xa, vld1q_f32(old1 + k)));
+			sn0a = vaddq_f32(sn0a, vmulq_f32(xa, vld1q_f32(new0 + k)));
+			sn1a = vaddq_f32(sn1a, vmulq_f32(xa, vld1q_f32(new1 + k)));
+			so0b = vaddq_f32(so0b, vmulq_f32(xb, vld1q_f32(old0 + k + 4)));
+			so1b = vaddq_f32(so1b, vmulq_f32(xb, vld1q_f32(old1 + k + 4)));
+			sn0b = vaddq_f32(sn0b, vmulq_f32(xb, vld1q_f32(new0 + k + 4)));
+			sn1b = vaddq_f32(sn1b, vmulq_f32(xb, vld1q_f32(new1 + k + 4)));
+		}
+		for (; k + 4 <= taps; k += 4)
+		{
+			float32x4_t xa = vld1q_f32(x + k);
+
+			so0a = vaddq_f32(so0a, vmulq_f32(xa, vld1q_f32(old0 + k)));
+			so1a = vaddq_f32(so1a, vmulq_f32(xa, vld1q_f32(old1 + k)));
+			sn0a = vaddq_f32(sn0a, vmulq_f32(xa, vld1q_f32(new0 + k)));
+			sn1a = vaddq_f32(sn1a, vmulq_f32(xa, vld1q_f32(new1 + k)));
+		}
+		o0 = vaddvq_f32(vaddq_f32(so0a, so0b));
+		o1 = vaddvq_f32(vaddq_f32(so1a, so1b));
+		n0 = vaddvq_f32(vaddq_f32(sn0a, sn0b));
+		n1 = vaddvq_f32(vaddq_f32(sn1a, sn1b));
+		for (; k < taps; k++)
+		{
+			float xv = x[k];
+
+			o0 += xv * old0[k];
+			o1 += xv * old1[k];
+			n0 += xv * new0[k];
+			n1 += xv * new1[k];
+		}
+		out0[f] = o0 * inv + n0 * alpha;
+		out1[f] = o1 * inv + n1 * alpha;
+	}
+}
+
+static void dsp_transaural_block_neon(const float *x0, const float *x1, const float *h00, const float *h01,
+	const float *h10, const float *h11, float *output, unsigned long frames, int taps)
+{
+	unsigned long f = 0;
+	int k;
+
+	for (; f + 4 <= frames; f += 4)
+	{
+		float32x4_t l0 = vdupq_n_f32(0.0f), l1 = l0, l2 = l0, l3 = l0;
+		float32x4_t r0 = l0, r1 = l0, r2 = l0, r3 = l0;
+		const float *p0 = x0 + f, *p1 = x1 + f;
+		float32x4_t res_l, res_r, out_lo, out_hi;
+		float *dst = output + f * 2;
+
+		for (k = 0; k + 4 <= taps; k += 4)
+		{
+			float32x4_t vh00 = vld1q_f32(h00 + k), vh10 = vld1q_f32(h10 + k);
+			float32x4_t vh01 = vld1q_f32(h01 + k), vh11 = vld1q_f32(h11 + k);
+			float32x4_t vx;
+
+			vx = vld1q_f32(p0 + k);
+			l0 = vaddq_f32(l0, vmulq_f32(vx, vh00));
+			r0 = vaddq_f32(r0, vmulq_f32(vx, vh10));
+			vx = vld1q_f32(p0 + 1 + k);
+			l1 = vaddq_f32(l1, vmulq_f32(vx, vh00));
+			r1 = vaddq_f32(r1, vmulq_f32(vx, vh10));
+			vx = vld1q_f32(p0 + 2 + k);
+			l2 = vaddq_f32(l2, vmulq_f32(vx, vh00));
+			r2 = vaddq_f32(r2, vmulq_f32(vx, vh10));
+			vx = vld1q_f32(p0 + 3 + k);
+			l3 = vaddq_f32(l3, vmulq_f32(vx, vh00));
+			r3 = vaddq_f32(r3, vmulq_f32(vx, vh10));
+
+			vx = vld1q_f32(p1 + k);
+			l0 = vaddq_f32(l0, vmulq_f32(vx, vh01));
+			r0 = vaddq_f32(r0, vmulq_f32(vx, vh11));
+			vx = vld1q_f32(p1 + 1 + k);
+			l1 = vaddq_f32(l1, vmulq_f32(vx, vh01));
+			r1 = vaddq_f32(r1, vmulq_f32(vx, vh11));
+			vx = vld1q_f32(p1 + 2 + k);
+			l2 = vaddq_f32(l2, vmulq_f32(vx, vh01));
+			r2 = vaddq_f32(r2, vmulq_f32(vx, vh11));
+			vx = vld1q_f32(p1 + 3 + k);
+			l3 = vaddq_f32(l3, vmulq_f32(vx, vh01));
+			r3 = vaddq_f32(r3, vmulq_f32(vx, vh11));
+		}
+		res_l = dsp_hsum4x4_neon(l0, l1, l2, l3);
+		res_r = dsp_hsum4x4_neon(r0, r1, r2, r3);
+		out_lo = vzip1q_f32(res_l, res_r);
+		out_hi = vzip2q_f32(res_l, res_r);
+		vst1q_f32(dst, vaddq_f32(vld1q_f32(dst), out_lo));
+		vst1q_f32(dst + 4, vaddq_f32(vld1q_f32(dst + 4), out_hi));
+		if (k < taps)
+		{
+			int j;
+
+			for (; k < taps; k++)
+			{
+				float c00 = h00[k], c01 = h01[k], c10 = h10[k], c11 = h11[k];
+
+				for (j = 0; j < 4; j++)
+				{
+					float a = p0[j + k], b = p1[j + k];
+
+					dst[j * 2] += a * c00 + b * c01;
+					dst[j * 2 + 1] += a * c10 + b * c11;
+				}
+			}
+		}
+	}
+	for (; f < frames; f++)
+	{
+		float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0;
+		const float *p0 = x0 + f, *p1 = x1 + f;
+		float o0, o1;
+
+		for (k = 0; k + 4 <= taps; k += 4)
+		{
+			float32x4_t v0 = vld1q_f32(p0 + k), v1 = vld1q_f32(p1 + k);
+
+			s0 = vaddq_f32(s0, vaddq_f32(vmulq_f32(v0, vld1q_f32(h00 + k)),
+				vmulq_f32(v1, vld1q_f32(h01 + k))));
+			s1 = vaddq_f32(s1, vaddq_f32(vmulq_f32(v0, vld1q_f32(h10 + k)),
+				vmulq_f32(v1, vld1q_f32(h11 + k))));
+		}
+		o0 = vaddvq_f32(s0);
+		o1 = vaddvq_f32(s1);
+		for (; k < taps; k++)
+		{
+			float a = p0[k], b = p1[k];
+
+			o0 += a * h00[k] + b * h01[k];
+			o1 += a * h10[k] + b * h11[k];
+		}
+		output[f * 2] += o0;
+		output[f * 2 + 1] += o1;
+	}
+}
+
+static void dsp_blend2_neon(const float *a0, const float *b0, const float *a1, const float *b1, float *out0,
+	float *out1, float t, int count)
+{
+	float32x4_t vt = vdupq_n_f32(t);
+	int i;
+
+	for (i = 0; i + 4 <= count; i += 4)
+	{
+		float32x4_t la = vld1q_f32(a0 + i), lb = vld1q_f32(b0 + i);
+		float32x4_t ra = vld1q_f32(a1 + i), rb = vld1q_f32(b1 + i);
+
+		vst1q_f32(out0 + i, vaddq_f32(la, vmulq_f32(vsubq_f32(lb, la), vt)));
+		vst1q_f32(out1 + i, vaddq_f32(ra, vmulq_f32(vsubq_f32(rb, ra), vt)));
+	}
+	for (; i < count; i++)
+	{
+		out0[i] = a0[i] + (b0[i] - a0[i]) * t;
+		out1[i] = a1[i] + (b1[i] - a1[i]) * t;
+	}
+}
+
+static void dsp_add_block_neon(float *dst, const float *src, unsigned long count)
+{
+	unsigned long i = 0;
+
+	for (; i + 8 <= count; i += 8)
+	{
+		vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vld1q_f32(src + i)));
+		vst1q_f32(dst + i + 4, vaddq_f32(vld1q_f32(dst + i + 4), vld1q_f32(src + i + 4)));
+	}
+	for (; i + 4 <= count; i += 4)
+		vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vld1q_f32(src + i)));
+	for (; i < count; i++)
+		dst[i] += src[i];
+}
+
+static void dsp_mac_const_block_neon(float *dst, const float *src, float gain, unsigned long count)
+{
+	float32x4_t vg = vdupq_n_f32(gain);
+	unsigned long i = 0;
+
+	for (; i + 8 <= count; i += 8)
+	{
+		vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vmulq_f32(vld1q_f32(src + i), vg)));
+		vst1q_f32(dst + i + 4, vaddq_f32(vld1q_f32(dst + i + 4), vmulq_f32(vld1q_f32(src + i + 4), vg)));
+	}
+	for (; i + 4 <= count; i += 4)
+		vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vmulq_f32(vld1q_f32(src + i), vg)));
+	for (; i < count; i++)
+		dst[i] += src[i] * gain;
+}
+#endif
+
+static void dsp_fir2_block(const float *in, const float *h0, const float *h1, float *out0, float *out1,
+	unsigned long frames, int taps)
+{
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
+	{
+		dsp_fir2_block_avx2(in, h0, h1, out0, out1, frames, taps);
+		return;
+	}
+#endif
+#if DSP_HAVE_SSE2
+	dsp_fir2_block_sse2(in, h0, h1, out0, out1, frames, taps);
+#elif DSP_HAVE_NEON
+	dsp_fir2_block_neon(in, h0, h1, out0, out1, frames, taps);
+#else
+	{
+		unsigned long f;
+		int k;
+
+		for (f = 0; f < frames; f++)
+		{
+			const float *x = in + f;
+			float s0 = 0.0f, s1 = 0.0f;
+
+			for (k = 0; k < taps; k++)
+			{
+				float xv = x[k];
+
+				s0 += xv * h0[k];
+				s1 += xv * h1[k];
+			}
+			out0[f] = s0;
+			out1[f] = s1;
+		}
+	}
+#endif
+}
+
+static void dsp_fir2_accum_interleaved(const float *in, const float *h0, const float *h1, float *output,
+	unsigned long frames, int taps)
+{
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
+	{
+		dsp_fir2_accum_interleaved_avx2(in, h0, h1, output, frames, taps);
+		return;
+	}
+#endif
+#if DSP_HAVE_SSE2
+	dsp_fir2_accum_interleaved_sse2(in, h0, h1, output, frames, taps);
+#elif DSP_HAVE_NEON
+	dsp_fir2_accum_interleaved_neon(in, h0, h1, output, frames, taps);
+#else
+	{
+		unsigned long f;
+		int k;
+
+		for (f = 0; f < frames; f++)
+		{
+			const float *x = in + f;
+			float s0 = 0.0f, s1 = 0.0f;
+
+			for (k = 0; k < taps; k++)
+			{
+				float xv = x[k];
+
+				s0 += xv * h0[k];
+				s1 += xv * h1[k];
+			}
+			output[f * 2] += s0;
+			output[f * 2 + 1] += s1;
+		}
+	}
+#endif
+}
+
+static void dsp_fir4_crossfade_block(const float *in, const float *old0, const float *old1, const float *new0,
+	const float *new1, float *out0, float *out1, unsigned long frames, float share, int taps)
+{
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
+	{
+		dsp_fir4_crossfade_block_avx2(in, old0, old1, new0, new1, out0, out1, frames, share, taps);
+		return;
+	}
+#endif
+#if DSP_HAVE_SSE2
+	dsp_fir4_crossfade_block_sse2(in, old0, old1, new0, new1, out0, out1, frames, share, taps);
+#elif DSP_HAVE_NEON
+	dsp_fir4_crossfade_block_neon(in, old0, old1, new0, new1, out0, out1, frames, share, taps);
+#else
+	{
+		unsigned long f;
+		int k;
+
+		for (f = 0; f < frames; f++)
+		{
+			const float *x = in + f;
+			float o0 = 0.0f, o1 = 0.0f, n0 = 0.0f, n1 = 0.0f;
+			float alpha = (float)(f + 1) * share, inv = 1.0f - alpha;
+
+			for (k = 0; k < taps; k++)
+			{
+				float xv = x[k];
+
+				o0 += xv * old0[k];
+				o1 += xv * old1[k];
+				n0 += xv * new0[k];
+				n1 += xv * new1[k];
+			}
+			out0[f] = o0 * inv + n0 * alpha;
+			out1[f] = o1 * inv + n1 * alpha;
+		}
+	}
+#endif
+}
+
+static void dsp_transaural_block(const float *x0, const float *x1, const float *h00, const float *h01,
+	const float *h10, const float *h11, float *output, unsigned long frames, int taps)
+{
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
+	{
+		dsp_transaural_block_avx2(x0, x1, h00, h01, h10, h11, output, frames, taps);
+		return;
+	}
+#endif
+#if DSP_HAVE_SSE2
+	dsp_transaural_block_sse2(x0, x1, h00, h01, h10, h11, output, frames, taps);
+#elif DSP_HAVE_NEON
+	dsp_transaural_block_neon(x0, x1, h00, h01, h10, h11, output, frames, taps);
+#else
+	{
+		unsigned long f;
+		int k;
+
+		for (f = 0; f < frames; f++)
+		{
+			const float *p0 = x0 + f, *p1 = x1 + f;
+			float s0 = 0.0f, s1 = 0.0f;
+
+			for (k = 0; k < taps; k++)
+			{
+				float a = p0[k], b = p1[k];
+
+				s0 += a * h00[k] + b * h01[k];
+				s1 += a * h10[k] + b * h11[k];
+			}
+			output[f * 2] += s0;
+			output[f * 2 + 1] += s1;
+		}
+	}
+#endif
+}
+
+static void dsp_blend2(const float *a0, const float *b0, const float *a1, const float *b1, float *out0, float *out1,
+	float t, int count)
+{
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
+	{
+		dsp_blend2_avx2(a0, b0, a1, b1, out0, out1, t, count);
+		return;
+	}
+#endif
+#if DSP_HAVE_SSE2
+	dsp_blend2_sse2(a0, b0, a1, b1, out0, out1, t, count);
+#elif DSP_HAVE_NEON
+	dsp_blend2_neon(a0, b0, a1, b1, out0, out1, t, count);
+#else
+	{
+		int i;
+
+		for (i = 0; i < count; i++)
+		{
+			out0[i] = a0[i] + (b0[i] - a0[i]) * t;
+			out1[i] = a1[i] + (b1[i] - a1[i]) * t;
+		}
+	}
+#endif
+}
+
+static void dsp_add_block(float *dst, const float *src, unsigned long count)
+{
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
+	{
+		dsp_add_block_avx2(dst, src, count);
+		return;
+	}
+#endif
+#if DSP_HAVE_SSE2
+	dsp_add_block_sse2(dst, src, count);
+#elif DSP_HAVE_NEON
+	dsp_add_block_neon(dst, src, count);
+#else
+	{
+		unsigned long i;
+
+		for (i = 0; i < count; i++)
+			dst[i] += src[i];
+	}
+#endif
+}
+
+static void dsp_mac_const_block(float *dst, const float *src, float gain, unsigned long count)
+{
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
+	{
+		dsp_mac_const_block_avx2(dst, src, gain, count);
+		return;
+	}
+#endif
+#if DSP_HAVE_SSE2
+	dsp_mac_const_block_sse2(dst, src, gain, count);
+#elif DSP_HAVE_NEON
+	dsp_mac_const_block_neon(dst, src, gain, count);
+#else
+	{
+		unsigned long i;
+
+		for (i = 0; i < count; i++)
+			dst[i] += src[i] * gain;
+	}
+#endif
+}
 
 /* ---------- voices */
 
@@ -2782,26 +4227,7 @@ static BOOL hrtf_fir_fit_sofa_raw(unsigned long measurements, unsigned long samp
 static void hrtf_fir_blend(const struct hrtf_fir_direction *a, const struct hrtf_fir_direction *b, float t,
 	struct hrtf_fir_direction *out)
 {
-	int tap;
-
-#if DSP_HAVE_SIMD
-	dsp_v4f vt = dsp_splat4(t);
-
-	for (tap = 0; tap < HRTF_FIR_TAPS; tap += 4)
-	{
-		dsp_v4f la = dsp_loadu4(a->left + tap), lb = dsp_loadu4(b->left + tap);
-		dsp_v4f ra = dsp_loadu4(a->right + tap), rb = dsp_loadu4(b->right + tap);
-
-		dsp_storeu4(out->left + tap, la + (lb - la) * vt);
-		dsp_storeu4(out->right + tap, ra + (rb - ra) * vt);
-	}
-#else
-	for (tap = 0; tap < HRTF_FIR_TAPS; tap++)
-	{
-		out->left[tap] = a->left[tap] + (b->left[tap] - a->left[tap]) * t;
-		out->right[tap] = a->right[tap] + (b->right[tap] - a->right[tap]) * t;
-	}
-#endif
+	dsp_blend2(a->left, b->left, a->right, b->right, out->left, out->right, t, HRTF_FIR_TAPS);
 	out->delay = a->delay + (b->delay - a->delay) * t;
 }
 
@@ -3219,53 +4645,9 @@ static void hrtf_run_sse(struct hrtf_parameters *now_at, struct hrtf_parameters 
 }
 #endif
 
-/* Upgrade #4A: SIMD dual-ear 64-tap FIR dot product sharing mono input x loads */
-static void hrtf_fir_dot2(const float *x, const float *h0, const float *h1, float *out0, float *out1)
-{
-#if DSP_HAVE_AVX2
-	if (dsp_cpu_has_avx2())
-	{
-		dsp_dot2_shared_x_avx2(x, h0, h1, HRTF_FIR_TAPS, out0, out1);
-		return;
-	}
-#endif
-#if DSP_HAVE_SIMD
-	{
-		dsp_v4f s0a = dsp_splat4(0.0f), s0b = s0a, s1a = s0a, s1b = s0a;
-		int k;
-
-		for (k = 0; k < HRTF_FIR_TAPS; k += 8)
-		{
-			dsp_v4f xa = dsp_loadu4(x + k), xb = dsp_loadu4(x + k + 4);
-
-			s0a += xa * dsp_loadu4(h0 + k);
-			s1a += xa * dsp_loadu4(h1 + k);
-			s0b += xb * dsp_loadu4(h0 + k + 4);
-			s1b += xb * dsp_loadu4(h1 + k + 4);
-		}
-		*out0 = dsp_hsum4(s0a + s0b);
-		*out1 = dsp_hsum4(s1a + s1b);
-	}
-#else
-	{
-		float s0 = 0.0f, s1 = 0.0f;
-		int k;
-
-		for (k = 0; k < HRTF_FIR_TAPS; k++)
-		{
-			float xv = x[k];
-
-			s0 += xv * h0[k];
-			s1 += xv * h1[k];
-		}
-		*out0 = s0;
-		*out1 = s1;
-	}
-#endif
-}
-
-/* Upgrade #4A: 64-tap minimum-phase FIR HRTF voice pass with smooth crossfade
-during head rotation and vectorized Catmull-Rom ITD delay & stereo/5.1 output */
+/* Upgrade #4A: 64-tap minimum-phase FIR HRTF voice pass with block-level
+AVX2/SSE2/NEON dual-ear FIR convolution (and single-pass 4-filter crossfade
+during head rotation) plus 4-wide vectorized Catmull-Rom ITD delay & output */
 static void hrtf_fir_run(struct hrtf_parameters *current, float kept[2][HRTF_FRAMES], float fir_in[HRTF_FRAMES],
 	const float *direct, float *output, unsigned long frames, unsigned long ramp_frames,
 	const struct hrtf_parameters *target, float mix, float ramp_mix, float mix_end)
@@ -3275,7 +4657,7 @@ static void hrtf_fir_run(struct hrtf_parameters *current, float kept[2][HRTF_FRA
 	struct hrtf_parameters now = *current;
 	float share = ramp_frames ? 1.0f / (float)ramp_frames : 0.0f;
 	float ramp_delay[2], ramp_gain, ramp_pair[2];
-	unsigned long frame;
+	unsigned long frame, fir_ramp;
 	int ear, k;
 
 	if (!now.fir_on)
@@ -3318,27 +4700,27 @@ static void hrtf_fir_run(struct hrtf_parameters *current, float kept[2][HRTF_FRA
 	for (ear = 0; ear < 2; ear++)
 		memcpy(line[ear], kept[ear], sizeof(kept[ear]));
 
-	/* ramping phase: crossfade old & new FIRs smoothly while ramping ITD/gain */
+	/* whole-block SIMD FIR pass (single AVX2/SSE2/NEON dispatch per chunk):
+	frames 0..fir_ramp-1 crossfade old -> target FIR in one pass; remaining
+	frames use the settled FIR with 4-frame blocked dual-ear convolution */
+	fir_ramp = ramp_frames < frames ? ramp_frames : frames;
+	if (fir_ramp > 0)
+		dsp_fir4_crossfade_block(in_buf, now.fir[0], now.fir[1], target->fir[0], target->fir[1],
+			line[0] + HRTF_FRAMES, line[1] + HRTF_FRAMES, fir_ramp, share, HRTF_FIR_TAPS);
+	if (fir_ramp < frames)
+	{
+		const float *h0 = ramp_frames > 0 ? target->fir[0] : now.fir[0];
+		const float *h1 = ramp_frames > 0 ? target->fir[1] : now.fir[1];
+
+		dsp_fir2_block(in_buf + fir_ramp, h0, h1, line[0] + HRTF_FRAMES + fir_ramp,
+			line[1] + HRTF_FRAMES + fir_ramp, frames - fir_ramp, HRTF_FIR_TAPS);
+	}
+
+	/* ramping ITD/gain phase */
 	for (frame = 0; frame < frames; frame++)
 	{
-		float y0, y1;
-
 		if (frame >= ramp_frames && (ramp_mix == 0.0f || mix == mix_end))
 			break;
-		if (ramp_frames > 0 && frame < ramp_frames)
-		{
-			float alpha = (float)(frame + 1) * share, inv = 1.0f - alpha;
-			float o0, o1, n0, n1;
-
-			hrtf_fir_dot2(in_buf + frame, now.fir[0], now.fir[1], &o0, &o1);
-			hrtf_fir_dot2(in_buf + frame, target->fir[0], target->fir[1], &n0, &n1);
-			y0 = o0 * inv + n0 * alpha;
-			y1 = o1 * inv + n1 * alpha;
-		}
-		else
-			hrtf_fir_dot2(in_buf + frame, now.fir[0], now.fir[1], &y0, &y1);
-		line[0][HRTF_FRAMES + frame] = y0;
-		line[1][HRTF_FRAMES + frame] = y1;
 		for (ear = 0; ear < 2; ear++)
 		{
 			float heard = hrtf_read(line[ear] + HRTF_FRAMES + frame, 1.0f + now.delay[ear]) * now.gain * mix;
@@ -3366,15 +4748,12 @@ static void hrtf_fir_run(struct hrtf_parameters *current, float kept[2][HRTF_FRA
 		}
 		mix = hrtf_mix_step(mix, ramp_mix, mix_end);
 	}
-	/* held phase: dual-ear SIMD FIR + 4-wide vectorized Catmull-Rom ITD output */
+	/* held phase: 4-wide vectorized Catmull-Rom ITD output */
 	if (frame < frames)
 	{
 		unsigned long from = frame, whole[2];
 		float frac[2];
 
-		for (; frame < frames; frame++)
-			hrtf_fir_dot2(in_buf + frame, now.fir[0], now.fir[1],
-				&line[0][HRTF_FRAMES + frame], &line[1][HRTF_FRAMES + frame]);
 		for (ear = 0; ear < 2; ear++)
 		{
 			float delay = 1.0f + now.delay[ear];
@@ -3875,58 +5254,19 @@ static void transaural_design(void)
 }
 
 /* the HRTF's output this chunk on one of the buses (index, stereo) through
-the canceller, added to output (stereo); 128-tap FIR vectorized with 4-wide
-dsp_v4f (SSE2/NEON) and optional 8-wide AVX2 */
+the canceller, added to output (stereo); 128-tap 2x2 MIMO FIR vectorized in
+4-frame blocks (AVX2, SSE2, ARM64 NEON, scalar fallback) */
 static void transaural_cancel(int index, const float *bus, float *output, unsigned long frames)
 {
 	float (*history)[TRANSAURAL_TAPS - 1 + MIX_CHUNK_FRAMES] = transaural.history[index];
 	unsigned long frame;
-	int speaker, ear;
+	int ear;
 
 	for (ear = 0; ear < 2; ear++)
 		for (frame = 0; frame < frames; frame++)
 			history[ear][TRANSAURAL_TAPS - 1 + frame] = bus[frame * 2 + ear];
-	for (frame = 0; frame < frames; frame++)
-	{
-		const float *x0 = &history[0][frame], *x1 = &history[1][frame];
-
-		for (speaker = 0; speaker < 2; speaker++)
-		{
-			const float *h0 = transaural.filter[speaker][0], *h1 = transaural.filter[speaker][1];
-			float sum;
-
-#if DSP_HAVE_AVX2
-			if (dsp_cpu_has_avx2())
-			{
-				sum = dsp_dot_avx2(x0, h0, TRANSAURAL_TAPS) + dsp_dot_avx2(x1, h1, TRANSAURAL_TAPS);
-				output[frame * 2 + speaker] += sum;
-				continue;
-			}
-#endif
-#if DSP_HAVE_SIMD
-			{
-				dsp_v4f acc0 = dsp_splat4(0.0f), acc1 = acc0;
-				int t;
-
-				for (t = 0; t < TRANSAURAL_TAPS; t += 4)
-				{
-					acc0 += dsp_loadu4(h0 + t) * dsp_loadu4(x0 + t);
-					acc1 += dsp_loadu4(h1 + t) * dsp_loadu4(x1 + t);
-				}
-				sum = dsp_hsum4(acc0 + acc1);
-			}
-#else
-			{
-				int t;
-
-				sum = 0.0f;
-				for (t = 0; t < TRANSAURAL_TAPS; t++)
-					sum += h0[t] * x0[t] + h1[t] * x1[t];
-			}
-#endif
-			output[frame * 2 + speaker] += sum;
-		}
-	}
+	dsp_transaural_block(history[0], history[1], transaural.filter[0][0], transaural.filter[0][1],
+		transaural.filter[1][0], transaural.filter[1][1], output, frames, TRANSAURAL_TAPS);
 	for (ear = 0; ear < 2; ear++)
 		memmove(history[ear], history[ear] + frames, (TRANSAURAL_TAPS - 1) * sizeof(float));
 }
@@ -4999,16 +6339,12 @@ static float resampler_dot(const float *frames, const float *weights, const floa
 static float direct_dot(const float *frames, const float *weights, const float *deltas, float blend)
 {
 #if RESAMPLER_LANES == 4
-	resampler_vector sum = { 0.0f, 0.0f, 0.0f, 0.0f }, blends = { blend, blend, blend, blend };
-	int tap;
+	resampler_vector blends = { blend, blend, blend, blend };
+	resampler_vector w0 = *(const resampler_vector *)(weights) + *(const resampler_vector *)(deltas) * blends;
+	resampler_vector w1 = *(const resampler_vector *)(weights + 4) + *(const resampler_vector *)(deltas + 4) * blends;
+	resampler_vector sum = *(const resampler_unaligned_vector *)(frames) * w0 +
+		*(const resampler_unaligned_vector *)(frames + 4) * w1;
 
-	for (tap = 0; tap < DIRECT_TAPS; tap += 4)
-	{
-		resampler_vector weight = *(const resampler_vector *)(weights + tap) +
-			*(const resampler_vector *)(deltas + tap) * blends;
-
-		sum += *(const resampler_unaligned_vector *)(frames + tap) * weight;
-	}
 	return (sum[0] + sum[1]) + (sum[2] + sum[3]);
 #else
 	float sum = 0.0f;
@@ -5571,10 +6907,13 @@ voices' (weighted by their sends). It runs only while something is sent to
 it or rings in it. */
 #define COUPLED_LINES 8
 #define COUPLED_SIZE 4096
+/* (+16 floats = +64 bytes per row: shifts each delay line by one cache line to
+prevent 8-way L1D cache set aliasing on simultaneous writes at the same index) */
+#define COUPLED_STRIDE (COUPLED_SIZE + 16)
 static const long coupled_lengths[COUPLED_LINES] = { 1931, 2203, 2539, 2851, 3209, 3527, 3803, 4079 };
 struct tail_network
 {
-	float lines[COUPLED_LINES][COUPLED_SIZE];
+	float lines[COUPLED_LINES][COUPLED_STRIDE];
 	float state[COUPLED_LINES], gain[COUPLED_LINES], damping[COUPLED_LINES];
 	unsigned long at, quiet;
 	float decay, decay_hf, weights[ECHO_FOA_CHANNELS];
@@ -5627,6 +6966,9 @@ six directions, each a row of the matrix). The game's leave-out letter v:
 the eight lines (HALO_ACOUSTIC_OFF) */
 #define ROOM_LINES 16
 #define ROOM_SIZE 8192
+/* (+16 floats = +64 bytes per row: breaks 16-way L1D cache set aliasing when
+writing all 16 delay lines at the same frame offset wr) */
+#define ROOM_STRIDE (ROOM_SIZE + 16)
 static const float room_lengths[ROOM_LINES] = { 1031.0f, 1171.0f, 1303.0f, 1447.0f, 1609.0f, 1777.0f, 1951.0f,
 	2129.0f, 2309.0f, 2503.0f, 2699.0f, 2903.0f, 3109.0f, 3331.0f, 3559.0f, 3797.0f };
 /* (the lines' mean, seconds: a room whose mean free path takes as long keeps
@@ -5639,7 +6981,7 @@ their scale a frame: 0.4% in pitch at most) */
 #define ROOM_WOBBLE 16.0f
 struct room_network
 {
-	float lines[ROOM_LINES][ROOM_SIZE];
+	float lines[ROOM_LINES][ROOM_STRIDE];
 	float state[ROOM_LINES], gain[ROOM_LINES], damping[ROOM_LINES], phase[ROOM_LINES], passed[ROOM_LINES];
 	float diffusers[TAIL_DIFFUSERS][1024];
 	unsigned long at, diffusers_at, quiet;
@@ -5664,17 +7006,502 @@ static int room_network_off(void)
 	return off;
 }
 
+#if DSP_HAVE_AVX2
+/* 16-line Hadamard FDN reverb inner loop (AVX2, 2 x __m256 registers for all 16
+lines): vectorized allpass interpolation, damping low-pass, feedback decay,
+4-stage H_16 butterfly via sign-bit XOR, and constant directional-vector hoist */
+static float __attribute__((target("avx2"))) room_run_frames_avx2(struct room_network *room, const float *send,
+	BOOL sent, const float start[ROOM_LINES], const float end[ROOM_LINES], const float way_from[3],
+	const float way_to[3], float (*bus)[MIX_CHUNK_FRAMES], unsigned long frames)
+{
+	static const uint32_t k_sign1[8] = { 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u };
+	static const uint32_t k_sign2[8] = { 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u };
+	static const uint32_t k_sign4[8] = { 0u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u };
+	static const uint32_t k_par0[8] = { 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0u, 0x80000000u };
+	static const uint32_t k_par1[8] = { 0x80000000u, 0u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u };
+	__m256 v_start0 = _mm256_loadu_ps(start), v_start1 = _mm256_loadu_ps(start + 8);
+	__m256 v_delta0 = _mm256_sub_ps(_mm256_loadu_ps(end), v_start0);
+	__m256 v_delta1 = _mm256_sub_ps(_mm256_loadu_ps(end + 8), v_start1);
+	__m256 v_passed0 = _mm256_loadu_ps(room->passed), v_passed1 = _mm256_loadu_ps(room->passed + 8);
+	__m256 v_state0 = _mm256_loadu_ps(room->state), v_state1 = _mm256_loadu_ps(room->state + 8);
+	__m256 v_damp0 = _mm256_loadu_ps(room->damping), v_damp1 = _mm256_loadu_ps(room->damping + 8);
+	__m256 v_gain0 = _mm256_loadu_ps(room->gain), v_gain1 = _mm256_loadu_ps(room->gain + 8);
+	__m256 v_half = _mm256_set1_ps(0.5f), v_one = _mm256_set1_ps(1.0f), v_quarter = _mm256_set1_ps(0.25f);
+	__m256 v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+	__m256 v_tiny = _mm256_set1_ps(1.0e-20f);
+	__m256 v_sign1 = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)k_sign1));
+	__m256 v_sign2 = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)k_sign2));
+	__m256 v_sign4 = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)k_sign4));
+	__m256 v_par0 = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)k_par0));
+	__m256 v_par1 = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)k_par1));
+	float inv_frames = frames ? 1.0f / (float)frames : 0.0f, peak = 0.0f;
+	float wx = way_from[0], wy = way_from[1], wz = way_from[2], m, dw = 0.0f, dd = 0.0f, sw = 0.0f, inv_m = 0.0f;
+	int way_const = (way_from[0] == way_to[0] && way_from[1] == way_to[1] && way_from[2] == way_to[2]);
+	unsigned long frame;
+	int k, lane;
+
+	if (way_const)
+	{
+		m = sqrtf(wx * wx + wy * wy + wz * wz);
+		if (m > 1.0f)
+			m = 1.0f;
+		dw = sqrtf(1.0f - m) * room->level;
+		dd = dw * 0.57735027f;
+		sw = sqrtf(m) * room->level;
+		inv_m = m > 1.0e-5f ? sw / m : 0.0f;
+	}
+	for (frame = 0; frame < frames; frame++)
+	{
+		float x = sent ? send[frame] : 0.0f, t = (float)(frame + 1) * inv_frames;
+		float d0[8], d1[8], out_lo[8], fb[16];
+		int32_t wi[8];
+		__m256 vt = _mm256_set1_ps(t), v_delay, v_frac, vd0, vd1, v_a, v_y, v0, v1, a, b, t0, t1, vx;
+		__m256i v_wi;
+		unsigned long at = room->at, wr = at & (ROOM_SIZE - 1);
+		float r1, r2, r3, r4, r5;
+
+		for (k = 0; k < TAIL_DIFFUSERS; k++)
+		{
+			float *buffer = room->diffusers[k];
+			float delayed = buffer[(room->diffusers_at - tail_diffuser_lengths[k]) & 1023];
+			float y = delayed - 0.5f * x;
+
+			buffer[room->diffusers_at & 1023] = flush_denormal(x + 0.5f * y);
+			x = y;
+		}
+		room->diffusers_at++;
+
+		/* lines 0..7 */
+		v_delay = _mm256_add_ps(v_start0, _mm256_mul_ps(v_delta0, vt));
+		v_wi = _mm256_cvttps_epi32(_mm256_sub_ps(v_delay, v_half));
+		_mm256_storeu_si256((__m256i *)wi, v_wi);
+		v_frac = _mm256_sub_ps(v_delay, _mm256_cvtepi32_ps(v_wi));
+		for (lane = 0; lane < 8; lane++)
+		{
+			unsigned long w = (unsigned long)(uint32_t)wi[lane];
+
+			d0[lane] = room->lines[lane][(at - w) & (ROOM_SIZE - 1)];
+			d1[lane] = room->lines[lane][(at - w - 1) & (ROOM_SIZE - 1)];
+		}
+		vd0 = _mm256_loadu_ps(d0);
+		vd1 = _mm256_loadu_ps(d1);
+		v_a = _mm256_div_ps(_mm256_sub_ps(v_one, v_frac), _mm256_add_ps(v_one, v_frac));
+		v_y = dsp_flush8_avx2(_mm256_sub_ps(_mm256_add_ps(_mm256_mul_ps(v_a, vd0), vd1),
+			_mm256_mul_ps(v_a, v_passed0)), v_abs_mask, v_tiny);
+		v_passed0 = v_y;
+		v_state0 = dsp_flush8_avx2(_mm256_add_ps(v_y, _mm256_mul_ps(v_damp0, _mm256_sub_ps(v_state0, v_y))),
+			v_abs_mask, v_tiny);
+		v0 = _mm256_mul_ps(v_state0, v_gain0);
+
+		/* lines 8..15 */
+		v_delay = _mm256_add_ps(v_start1, _mm256_mul_ps(v_delta1, vt));
+		v_wi = _mm256_cvttps_epi32(_mm256_sub_ps(v_delay, v_half));
+		_mm256_storeu_si256((__m256i *)wi, v_wi);
+		v_frac = _mm256_sub_ps(v_delay, _mm256_cvtepi32_ps(v_wi));
+		for (lane = 0; lane < 8; lane++)
+		{
+			unsigned long w = (unsigned long)(uint32_t)wi[lane];
+
+			d0[lane] = room->lines[8 + lane][(at - w) & (ROOM_SIZE - 1)];
+			d1[lane] = room->lines[8 + lane][(at - w - 1) & (ROOM_SIZE - 1)];
+		}
+		vd0 = _mm256_loadu_ps(d0);
+		vd1 = _mm256_loadu_ps(d1);
+		v_a = _mm256_div_ps(_mm256_sub_ps(v_one, v_frac), _mm256_add_ps(v_one, v_frac));
+		v_y = dsp_flush8_avx2(_mm256_sub_ps(_mm256_add_ps(_mm256_mul_ps(v_a, vd0), vd1),
+			_mm256_mul_ps(v_a, v_passed1)), v_abs_mask, v_tiny);
+		v_passed1 = v_y;
+		v_state1 = dsp_flush8_avx2(_mm256_add_ps(v_y, _mm256_mul_ps(v_damp1, _mm256_sub_ps(v_state1, v_y))),
+			v_abs_mask, v_tiny);
+		v1 = _mm256_mul_ps(v_state1, v_gain1);
+
+		/* 4-stage 16x16 Walsh-Hadamard Transform * 0.25 in 2 x __m256 */
+		a = _mm256_moveldup_ps(v0);
+		b = _mm256_movehdup_ps(v0);
+		v0 = _mm256_add_ps(a, _mm256_xor_ps(b, v_sign1));
+		a = _mm256_moveldup_ps(v1);
+		b = _mm256_movehdup_ps(v1);
+		v1 = _mm256_add_ps(a, _mm256_xor_ps(b, v_sign1));
+
+		a = _mm256_shuffle_ps(v0, v0, _MM_SHUFFLE(1, 0, 1, 0));
+		b = _mm256_shuffle_ps(v0, v0, _MM_SHUFFLE(3, 2, 3, 2));
+		v0 = _mm256_add_ps(a, _mm256_xor_ps(b, v_sign2));
+		a = _mm256_shuffle_ps(v1, v1, _MM_SHUFFLE(1, 0, 1, 0));
+		b = _mm256_shuffle_ps(v1, v1, _MM_SHUFFLE(3, 2, 3, 2));
+		v1 = _mm256_add_ps(a, _mm256_xor_ps(b, v_sign2));
+
+		v0 = _mm256_add_ps(_mm256_xor_ps(v0, v_sign4), _mm256_permute2f128_ps(v0, v0, 0x01));
+		v1 = _mm256_add_ps(_mm256_xor_ps(v1, v_sign4), _mm256_permute2f128_ps(v1, v1, 0x01));
+
+		t0 = _mm256_mul_ps(_mm256_add_ps(v0, v1), v_quarter);
+		t1 = _mm256_mul_ps(_mm256_sub_ps(v0, v1), v_quarter);
+		v0 = t0;
+		v1 = t1;
+
+		/* FOA encoding: rows 1..4 diffuse + row 5 opening dipole */
+		if (!way_const)
+		{
+			wx = way_from[0] + (way_to[0] - way_from[0]) * t;
+			wy = way_from[1] + (way_to[1] - way_from[1]) * t;
+			wz = way_from[2] + (way_to[2] - way_from[2]) * t;
+			m = sqrtf(wx * wx + wy * wy + wz * wz);
+			if (m > 1.0f)
+				m = 1.0f;
+			dw = sqrtf(1.0f - m) * room->level;
+			dd = dw * 0.57735027f;
+			sw = sqrtf(m) * room->level;
+			inv_m = m > 1.0e-5f ? sw / m : 0.0f;
+		}
+		_mm256_storeu_ps(out_lo, v0);
+		r1 = out_lo[1];
+		r2 = out_lo[2];
+		r3 = out_lo[3];
+		r4 = out_lo[4];
+		r5 = out_lo[5];
+		bus[0][frame] += dw * r1 + sw * r5;
+		bus[1][frame] += dd * r2 + inv_m * wx * r5;
+		bus[2][frame] += dd * r3 + inv_m * wy * r5;
+		bus[3][frame] += dd * r4 + inv_m * wz * r5;
+		peak = fmaxf(peak, fmaxf(fmaxf(fabsf(r1), fabsf(r2)), fmaxf(fabsf(r3), fmaxf(fabsf(r4), fabsf(r5)))));
+
+		vx = _mm256_set1_ps(x);
+		_mm256_storeu_ps(fb, _mm256_add_ps(v0, _mm256_xor_ps(vx, v_par0)));
+		_mm256_storeu_ps(fb + 8, _mm256_add_ps(v1, _mm256_xor_ps(vx, v_par1)));
+		for (lane = 0; lane < 16; lane++)
+			room->lines[lane][wr] = fb[lane];
+		room->at++;
+	}
+	_mm256_storeu_ps(room->passed, v_passed0);
+	_mm256_storeu_ps(room->passed + 8, v_passed1);
+	_mm256_storeu_ps(room->state, v_state0);
+	_mm256_storeu_ps(room->state + 8, v_state1);
+	return peak;
+}
+#endif
+
+#if DSP_HAVE_SSE2
+static float room_run_frames_sse2(struct room_network *room, const float *send, BOOL sent,
+	const float start[ROOM_LINES], const float end[ROOM_LINES], const float way_from[3], const float way_to[3],
+	float (*bus)[MIX_CHUNK_FRAMES], unsigned long frames)
+{
+	static const uint32_t k_sign1[4] = { 0u, 0x80000000u, 0u, 0x80000000u };
+	static const uint32_t k_sign2[4] = { 0u, 0u, 0x80000000u, 0x80000000u };
+	static const uint32_t k_par0[4] = { 0u, 0x80000000u, 0x80000000u, 0u };
+	static const uint32_t k_par1[4] = { 0x80000000u, 0u, 0u, 0x80000000u };
+	__m128 v_start[4], v_delta[4], v_passed[4], v_state[4], v_damp[4], v_gain[4];
+	__m128 v_half = _mm_set1_ps(0.5f), v_one = _mm_set1_ps(1.0f), v_quarter = _mm_set1_ps(0.25f);
+	__m128 v_abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+	__m128 v_tiny = _mm_set1_ps(1.0e-20f);
+	__m128 v_sign1 = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)k_sign1));
+	__m128 v_sign2 = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)k_sign2));
+	__m128 v_par0 = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)k_par0));
+	__m128 v_par1 = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)k_par1));
+	float inv_frames = frames ? 1.0f / (float)frames : 0.0f, peak = 0.0f;
+	float wx = way_from[0], wy = way_from[1], wz = way_from[2], m, dw = 0.0f, dd = 0.0f, sw = 0.0f, inv_m = 0.0f;
+	int way_const = (way_from[0] == way_to[0] && way_from[1] == way_to[1] && way_from[2] == way_to[2]);
+	unsigned long frame;
+	int g, k, lane;
+
+	for (g = 0; g < 4; g++)
+	{
+		v_start[g] = _mm_loadu_ps(start + g * 4);
+		v_delta[g] = _mm_sub_ps(_mm_loadu_ps(end + g * 4), v_start[g]);
+		v_passed[g] = _mm_loadu_ps(room->passed + g * 4);
+		v_state[g] = _mm_loadu_ps(room->state + g * 4);
+		v_damp[g] = _mm_loadu_ps(room->damping + g * 4);
+		v_gain[g] = _mm_loadu_ps(room->gain + g * 4);
+	}
+	if (way_const)
+	{
+		m = sqrtf(wx * wx + wy * wy + wz * wz);
+		if (m > 1.0f)
+			m = 1.0f;
+		dw = sqrtf(1.0f - m) * room->level;
+		dd = dw * 0.57735027f;
+		sw = sqrtf(m) * room->level;
+		inv_m = m > 1.0e-5f ? sw / m : 0.0f;
+	}
+	for (frame = 0; frame < frames; frame++)
+	{
+		float x = sent ? send[frame] : 0.0f, t = (float)(frame + 1) * inv_frames;
+		float out_lo[8], fb[4];
+		__m128 vt = _mm_set1_ps(t), v_out[4], t0, t1, t2, t3, vx;
+		unsigned long at = room->at, wr = at & (ROOM_SIZE - 1);
+		float r1, r2, r3, r4, r5;
+
+		for (k = 0; k < TAIL_DIFFUSERS; k++)
+		{
+			float *buffer = room->diffusers[k];
+			float delayed = buffer[(room->diffusers_at - tail_diffuser_lengths[k]) & 1023];
+			float y = delayed - 0.5f * x;
+
+			buffer[room->diffusers_at & 1023] = flush_denormal(x + 0.5f * y);
+			x = y;
+		}
+		room->diffusers_at++;
+		for (g = 0; g < 4; g++)
+		{
+			__m128 v_delay = _mm_add_ps(v_start[g], _mm_mul_ps(v_delta[g], vt));
+			__m128i v_wi = _mm_cvttps_epi32(_mm_sub_ps(v_delay, v_half));
+			__m128 v_frac = _mm_sub_ps(v_delay, _mm_cvtepi32_ps(v_wi));
+			__m128 vd0, vd1, v_a, v_y;
+			float d0[4], d1[4];
+			int32_t wi[4];
+
+			_mm_storeu_si128((__m128i *)wi, v_wi);
+			for (lane = 0; lane < 4; lane++)
+			{
+				unsigned long w = (unsigned long)(uint32_t)wi[lane];
+				int idx = g * 4 + lane;
+
+				d0[lane] = room->lines[idx][(at - w) & (ROOM_SIZE - 1)];
+				d1[lane] = room->lines[idx][(at - w - 1) & (ROOM_SIZE - 1)];
+			}
+			vd0 = _mm_loadu_ps(d0);
+			vd1 = _mm_loadu_ps(d1);
+			v_a = _mm_div_ps(_mm_sub_ps(v_one, v_frac), _mm_add_ps(v_one, v_frac));
+			v_y = dsp_flush4_sse2(_mm_sub_ps(_mm_add_ps(_mm_mul_ps(v_a, vd0), vd1),
+				_mm_mul_ps(v_a, v_passed[g])), v_abs_mask, v_tiny);
+			v_passed[g] = v_y;
+			v_state[g] = dsp_flush4_sse2(_mm_add_ps(v_y, _mm_mul_ps(v_damp[g], _mm_sub_ps(v_state[g], v_y))),
+				v_abs_mask, v_tiny);
+			v_out[g] = _mm_mul_ps(v_state[g], v_gain[g]);
+		}
+		/* 4-stage 16x16 Walsh-Hadamard Transform * 0.25 in 4 x __m128 */
+		for (g = 0; g < 4; g++)
+		{
+			__m128 v = v_out[g];
+			__m128 a = _mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 2, 0, 0));
+			__m128 b = _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 3, 1, 1));
+
+			v = _mm_add_ps(a, _mm_xor_ps(b, v_sign1));
+			a = _mm_shuffle_ps(v, v, _MM_SHUFFLE(1, 0, 1, 0));
+			b = _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 2, 3, 2));
+			v_out[g] = _mm_add_ps(a, _mm_xor_ps(b, v_sign2));
+		}
+		t0 = _mm_add_ps(v_out[0], v_out[1]);
+		t1 = _mm_sub_ps(v_out[0], v_out[1]);
+		t2 = _mm_add_ps(v_out[2], v_out[3]);
+		t3 = _mm_sub_ps(v_out[2], v_out[3]);
+		v_out[0] = _mm_mul_ps(_mm_add_ps(t0, t2), v_quarter);
+		v_out[1] = _mm_mul_ps(_mm_add_ps(t1, t3), v_quarter);
+		v_out[2] = _mm_mul_ps(_mm_sub_ps(t0, t2), v_quarter);
+		v_out[3] = _mm_mul_ps(_mm_sub_ps(t1, t3), v_quarter);
+
+		if (!way_const)
+		{
+			wx = way_from[0] + (way_to[0] - way_from[0]) * t;
+			wy = way_from[1] + (way_to[1] - way_from[1]) * t;
+			wz = way_from[2] + (way_to[2] - way_from[2]) * t;
+			m = sqrtf(wx * wx + wy * wy + wz * wz);
+			if (m > 1.0f)
+				m = 1.0f;
+			dw = sqrtf(1.0f - m) * room->level;
+			dd = dw * 0.57735027f;
+			sw = sqrtf(m) * room->level;
+			inv_m = m > 1.0e-5f ? sw / m : 0.0f;
+		}
+		_mm_storeu_ps(out_lo, v_out[0]);
+		_mm_storeu_ps(out_lo + 4, v_out[1]);
+		r1 = out_lo[1];
+		r2 = out_lo[2];
+		r3 = out_lo[3];
+		r4 = out_lo[4];
+		r5 = out_lo[5];
+		bus[0][frame] += dw * r1 + sw * r5;
+		bus[1][frame] += dd * r2 + inv_m * wx * r5;
+		bus[2][frame] += dd * r3 + inv_m * wy * r5;
+		bus[3][frame] += dd * r4 + inv_m * wz * r5;
+		peak = fmaxf(peak, fmaxf(fmaxf(fabsf(r1), fabsf(r2)), fmaxf(fabsf(r3), fmaxf(fabsf(r4), fabsf(r5)))));
+
+		vx = _mm_set1_ps(x);
+		v_out[0] = _mm_add_ps(v_out[0], _mm_xor_ps(vx, v_par0));
+		v_out[1] = _mm_add_ps(v_out[1], _mm_xor_ps(vx, v_par1));
+		v_out[2] = _mm_add_ps(v_out[2], _mm_xor_ps(vx, v_par1));
+		v_out[3] = _mm_add_ps(v_out[3], _mm_xor_ps(vx, v_par0));
+		for (g = 0; g < 4; g++)
+		{
+			_mm_storeu_ps(fb, v_out[g]);
+			room->lines[g * 4 + 0][wr] = fb[0];
+			room->lines[g * 4 + 1][wr] = fb[1];
+			room->lines[g * 4 + 2][wr] = fb[2];
+			room->lines[g * 4 + 3][wr] = fb[3];
+		}
+		room->at++;
+	}
+	for (g = 0; g < 4; g++)
+	{
+		_mm_storeu_ps(room->passed + g * 4, v_passed[g]);
+		_mm_storeu_ps(room->state + g * 4, v_state[g]);
+	}
+	return peak;
+}
+#elif DSP_HAVE_NEON
+static float room_run_frames_neon(struct room_network *room, const float *send, BOOL sent,
+	const float start[ROOM_LINES], const float end[ROOM_LINES], const float way_from[3], const float way_to[3],
+	float (*bus)[MIX_CHUNK_FRAMES], unsigned long frames)
+{
+	static const uint32_t k_sign1[4] = { 0u, 0x80000000u, 0u, 0x80000000u };
+	static const uint32_t k_sign2[4] = { 0u, 0u, 0x80000000u, 0x80000000u };
+	static const uint32_t k_par0[4] = { 0u, 0x80000000u, 0x80000000u, 0u };
+	static const uint32_t k_par1[4] = { 0x80000000u, 0u, 0u, 0x80000000u };
+	float32x4_t v_start[4], v_delta[4], v_passed[4], v_state[4], v_damp[4], v_gain[4];
+	float32x4_t v_half = vdupq_n_f32(0.5f), v_one = vdupq_n_f32(1.0f), v_quarter = vdupq_n_f32(0.25f);
+	float32x4_t v_tiny = vdupq_n_f32(1.0e-20f), v_zero = vdupq_n_f32(0.0f);
+	uint32x4_t v_sign1 = vld1q_u32(k_sign1), v_sign2 = vld1q_u32(k_sign2);
+	uint32x4_t v_par0 = vld1q_u32(k_par0), v_par1 = vld1q_u32(k_par1);
+	float inv_frames = frames ? 1.0f / (float)frames : 0.0f, peak = 0.0f;
+	float wx = way_from[0], wy = way_from[1], wz = way_from[2], m, dw = 0.0f, dd = 0.0f, sw = 0.0f, inv_m = 0.0f;
+	int way_const = (way_from[0] == way_to[0] && way_from[1] == way_to[1] && way_from[2] == way_to[2]);
+	unsigned long frame;
+	int g, k, lane;
+
+	for (g = 0; g < 4; g++)
+	{
+		v_start[g] = vld1q_f32(start + g * 4);
+		v_delta[g] = vsubq_f32(vld1q_f32(end + g * 4), v_start[g]);
+		v_passed[g] = vld1q_f32(room->passed + g * 4);
+		v_state[g] = vld1q_f32(room->state + g * 4);
+		v_damp[g] = vld1q_f32(room->damping + g * 4);
+		v_gain[g] = vld1q_f32(room->gain + g * 4);
+	}
+	if (way_const)
+	{
+		m = sqrtf(wx * wx + wy * wy + wz * wz);
+		if (m > 1.0f)
+			m = 1.0f;
+		dw = sqrtf(1.0f - m) * room->level;
+		dd = dw * 0.57735027f;
+		sw = sqrtf(m) * room->level;
+		inv_m = m > 1.0e-5f ? sw / m : 0.0f;
+	}
+	for (frame = 0; frame < frames; frame++)
+	{
+		float x = sent ? send[frame] : 0.0f, t = (float)(frame + 1) * inv_frames;
+		float fb[4];
+		float32x4_t vt = vdupq_n_f32(t), v_out[4], t0, t1, t2, t3;
+		uint32x4_t vx_u;
+		unsigned long at = room->at, wr = at & (ROOM_SIZE - 1);
+		float r1, r2, r3, r4, r5;
+
+		for (k = 0; k < TAIL_DIFFUSERS; k++)
+		{
+			float *buffer = room->diffusers[k];
+			float delayed = buffer[(room->diffusers_at - tail_diffuser_lengths[k]) & 1023];
+			float y = delayed - 0.5f * x;
+
+			buffer[room->diffusers_at & 1023] = flush_denormal(x + 0.5f * y);
+			x = y;
+		}
+		room->diffusers_at++;
+		for (g = 0; g < 4; g++)
+		{
+			float32x4_t v_delay = vaddq_f32(v_start[g], vmulq_f32(v_delta[g], vt));
+			int32x4_t v_wi = vcvtq_s32_f32(vsubq_f32(v_delay, v_half));
+			float32x4_t v_frac = vsubq_f32(v_delay, vcvtq_f32_s32(v_wi));
+			float32x4_t vd0, vd1, v_a, v_y;
+			float d0[4], d1[4];
+			int32_t wi[4];
+
+			vst1q_s32(wi, v_wi);
+			for (lane = 0; lane < 4; lane++)
+			{
+				unsigned long w = (unsigned long)(uint32_t)wi[lane];
+				int idx = g * 4 + lane;
+
+				d0[lane] = room->lines[idx][(at - w) & (ROOM_SIZE - 1)];
+				d1[lane] = room->lines[idx][(at - w - 1) & (ROOM_SIZE - 1)];
+			}
+			vd0 = vld1q_f32(d0);
+			vd1 = vld1q_f32(d1);
+			v_a = vdivq_f32(vsubq_f32(v_one, v_frac), vaddq_f32(v_one, v_frac));
+			v_y = dsp_flush4_neon(vsubq_f32(vaddq_f32(vmulq_f32(v_a, vd0), vd1),
+				vmulq_f32(v_a, v_passed[g])), v_tiny, v_zero);
+			v_passed[g] = v_y;
+			v_state[g] = dsp_flush4_neon(vaddq_f32(v_y, vmulq_f32(v_damp[g], vsubq_f32(v_state[g], v_y))),
+				v_tiny, v_zero);
+			v_out[g] = vmulq_f32(v_state[g], v_gain[g]);
+		}
+		/* 4-stage 16x16 Walsh-Hadamard Transform * 0.25 using vtrn + vext + veor */
+		for (g = 0; g < 4; g++)
+		{
+			float32x4_t v = v_out[g];
+			float32x4_t a = vtrn1q_f32(v, v);
+			float32x4_t b = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(vtrn2q_f32(v, v)), v_sign1));
+			float32x4_t swapped;
+
+			v = vaddq_f32(a, b);
+			swapped = vextq_f32(v, v, 2);
+			v = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(v), v_sign2));
+			v_out[g] = vaddq_f32(v, swapped);
+		}
+		t0 = vaddq_f32(v_out[0], v_out[1]);
+		t1 = vsubq_f32(v_out[0], v_out[1]);
+		t2 = vaddq_f32(v_out[2], v_out[3]);
+		t3 = vsubq_f32(v_out[2], v_out[3]);
+		v_out[0] = vmulq_f32(vaddq_f32(t0, t2), v_quarter);
+		v_out[1] = vmulq_f32(vaddq_f32(t1, t3), v_quarter);
+		v_out[2] = vmulq_f32(vsubq_f32(t0, t2), v_quarter);
+		v_out[3] = vmulq_f32(vsubq_f32(t1, t3), v_quarter);
+
+		if (!way_const)
+		{
+			wx = way_from[0] + (way_to[0] - way_from[0]) * t;
+			wy = way_from[1] + (way_to[1] - way_from[1]) * t;
+			wz = way_from[2] + (way_to[2] - way_from[2]) * t;
+			m = sqrtf(wx * wx + wy * wy + wz * wz);
+			if (m > 1.0f)
+				m = 1.0f;
+			dw = sqrtf(1.0f - m) * room->level;
+			dd = dw * 0.57735027f;
+			sw = sqrtf(m) * room->level;
+			inv_m = m > 1.0e-5f ? sw / m : 0.0f;
+		}
+		r1 = vgetq_lane_f32(v_out[0], 1);
+		r2 = vgetq_lane_f32(v_out[0], 2);
+		r3 = vgetq_lane_f32(v_out[0], 3);
+		r4 = vgetq_lane_f32(v_out[1], 0);
+		r5 = vgetq_lane_f32(v_out[1], 1);
+		bus[0][frame] += dw * r1 + sw * r5;
+		bus[1][frame] += dd * r2 + inv_m * wx * r5;
+		bus[2][frame] += dd * r3 + inv_m * wy * r5;
+		bus[3][frame] += dd * r4 + inv_m * wz * r5;
+		peak = fmaxf(peak, fmaxf(fmaxf(fabsf(r1), fabsf(r2)), fmaxf(fabsf(r3), fmaxf(fabsf(r4), fabsf(r5)))));
+
+		vx_u = vreinterpretq_u32_f32(vdupq_n_f32(x));
+		v_out[0] = vaddq_f32(v_out[0], vreinterpretq_f32_u32(veorq_u32(vx_u, v_par0)));
+		v_out[1] = vaddq_f32(v_out[1], vreinterpretq_f32_u32(veorq_u32(vx_u, v_par1)));
+		v_out[2] = vaddq_f32(v_out[2], vreinterpretq_f32_u32(veorq_u32(vx_u, v_par1)));
+		v_out[3] = vaddq_f32(v_out[3], vreinterpretq_f32_u32(veorq_u32(vx_u, v_par0)));
+		for (g = 0; g < 4; g++)
+		{
+			vst1q_f32(fb, v_out[g]);
+			room->lines[g * 4 + 0][wr] = fb[0];
+			room->lines[g * 4 + 1][wr] = fb[1];
+			room->lines[g * 4 + 2][wr] = fb[2];
+			room->lines[g * 4 + 3][wr] = fb[3];
+		}
+		room->at++;
+	}
+	for (g = 0; g < 4; g++)
+	{
+		vst1q_f32(room->passed + g * 4, v_passed[g]);
+		vst1q_f32(room->state + g * 4, v_state[g]);
+	}
+	return peak;
+}
+#endif
+
 /* (the mixer's thread) the room's tail through the sized 16-line Hadamard FDN
-packed into 4 x dsp_v4f (Upgrade #4C), encoded into 4-channel SN3D FOA
-(Upgrade #4B): orthogonal Hadamard rows 1..4 for isotropic diffuse field plus
-row 5 for the directional opening dipole */
+(AVX2 2 x __m256, SSE2 4 x __m128, ARM64 NEON 4 x float32x4_t, or scalar),
+encoded into 4-channel SN3D FOA (Upgrade #4B): orthogonal Hadamard rows 1..4
+for isotropic diffuse field plus row 5 for the directional opening dipole */
 static void room_run(struct tail_network *net, unsigned long frames)
 {
 	struct room_network *room = &room_lines;
 	float peak = 0.0f, target = room->scale > 0.0f ? room->scale : 1.0f, start[ROOM_LINES], end[ROOM_LINES];
 	float scale_from, cosine, way_from[3], way_to[3];
 	float (*bus)[MIX_CHUNK_FRAMES] = tail_bus_for_room();
-	unsigned long frame;
 	int line, k;
 
 	if (!reverb_enabled)
@@ -5754,33 +7581,28 @@ static void room_run(struct tail_network *net, unsigned long frames)
 		room->phase[line] = fmodf(room->phase[line] + rate * (float)frames, 6.28318531f);
 		end[line] = room_lengths[line] * room->scale + ROOM_WOBBLE * sinf(room->phase[line]);
 	}
-#if DSP_HAVE_SIMD
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
+		peak = room_run_frames_avx2(room, net->send, net->sent, start, end, way_from, way_to, bus, frames);
+	else
+#endif
+#if DSP_HAVE_SSE2
+		peak = room_run_frames_sse2(room, net->send, net->sent, start, end, way_from, way_to, bus, frames);
+#elif DSP_HAVE_NEON
+		peak = room_run_frames_neon(room, net->send, net->sent, start, end, way_from, way_to, bus, frames);
+#else
 	{
-		dsp_v4f v_start[4], v_delta[4], v_passed[4], v_state[4], v_damp[4], v_gain[4];
-		dsp_v4f v_one = dsp_splat4(1.0f), v_quarter = dsp_splat4(0.25f);
-		dsp_v4f v_sign1 = { 1.0f, -1.0f, 1.0f, -1.0f }, v_sign2 = { 1.0f, 1.0f, -1.0f, -1.0f };
-		dsp_v4f v_par0 = { 1.0f, -1.0f, -1.0f, 1.0f }, v_par1 = { -1.0f, 1.0f, 1.0f, -1.0f };
+		unsigned long frame;
 		float inv_frames = frames ? 1.0f / (float)frames : 0.0f;
-		int g;
 
-		for (g = 0; g < 4; g++)
-		{
-			v_start[g] = dsp_loadu4(start + g * 4);
-			v_delta[g] = dsp_loadu4(end + g * 4) - v_start[g];
-			v_passed[g] = dsp_loadu4(room->passed + g * 4);
-			v_state[g] = dsp_loadu4(room->state + g * 4);
-			v_damp[g] = dsp_loadu4(room->damping + g * 4);
-			v_gain[g] = dsp_loadu4(room->gain + g * 4);
-		}
 		for (frame = 0; frame < frames; frame++)
 		{
-			float x = net->sent ? net->send[frame] : 0.0f, t = (float)(frame + 1) * inv_frames;
-			dsp_v4f vt = dsp_splat4(t), vx, v_out[4], t0, t1, t2, t3;
+			float out[ROOM_LINES], x = net->sent ? net->send[frame] : 0.0f, t = (float)(frame + 1) * inv_frames;
 			float wx = way_from[0] + (way_to[0] - way_from[0]) * t;
 			float wy = way_from[1] + (way_to[1] - way_from[1]) * t;
 			float wz = way_from[2] + (way_to[2] - way_from[2]) * t;
-			float m = sqrtf(wx * wx + wy * wy + wz * wz), dw, dd, sw, inv_m, r1, r2, r3, r4, r5;
-			unsigned long wr = room->at & (ROOM_SIZE - 1);
+			float m = sqrtf(wx * wx + wy * wy + wz * wz), dw, dd, sw, inv_m;
+			int h;
 
 			for (k = 0; k < TAIL_DIFFUSERS; k++)
 			{
@@ -5792,151 +7614,50 @@ static void room_run(struct tail_network *net, unsigned long frames)
 				x = y;
 			}
 			room->diffusers_at++;
-			for (g = 0; g < 4; g++)
+			for (line = 0; line < ROOM_LINES; line++)
 			{
-				dsp_v4f v_delay = v_start[g] + v_delta[g] * vt;
-				float d0[4], d1[4], wf[4];
-				dsp_v4f vd0, vd1, v_frac, v_a, v_y;
-				int lane;
+				float delay = start[line] + (end[line] - start[line]) * t, fraction, a, y;
+				unsigned long whole = (unsigned long)(delay - 0.5f);
 
-				for (lane = 0; lane < 4; lane++)
-				{
-					unsigned long whole = (unsigned long)(v_delay[lane] - 0.5f);
-					int idx = g * 4 + lane;
-
-					wf[lane] = (float)whole;
-					d0[lane] = room->lines[idx][(room->at - whole) & (ROOM_SIZE - 1)];
-					d1[lane] = room->lines[idx][(room->at - whole - 1) & (ROOM_SIZE - 1)];
-				}
-				v_frac = v_delay - dsp_loadu4(wf);
-				vd0 = dsp_loadu4(d0);
-				vd1 = dsp_loadu4(d1);
-				v_a = (v_one - v_frac) / (v_one + v_frac);
-				v_y = dsp_flush4(v_a * vd0 + vd1 - v_a * v_passed[g]);
-				v_passed[g] = v_y;
-				v_state[g] = dsp_flush4(v_y + v_damp[g] * (v_state[g] - v_y));
-				v_out[g] = v_state[g] * v_gain[g];
+				fraction = delay - (float)whole;
+				a = (1.0f - fraction) / (1.0f + fraction);
+				y = a * room->lines[line][(room->at - whole) & (ROOM_SIZE - 1)] +
+					room->lines[line][(room->at - whole - 1) & (ROOM_SIZE - 1)] - a * room->passed[line];
+				room->passed[line] = y = flush_denormal(y);
+				room->state[line] = flush_denormal(y + room->damping[line] * (room->state[line] - y));
+				out[line] = room->state[line] * room->gain[line];
 			}
-			/* 4-stage 16x16 Walsh-Hadamard Transform via __builtin_shufflevector */
-			for (g = 0; g < 4; g++)
-			{
-				dsp_v4f v = v_out[g];
-				dsp_v4f a = __builtin_shufflevector(v, v, 0, 0, 2, 2);
-				dsp_v4f b = __builtin_shufflevector(v, v, 1, 1, 3, 3);
+			for (h = 1; h < ROOM_LINES; h <<= 1)
+				for (line = 0; line < ROOM_LINES; line += h << 1)
+					for (k = line; k < line + h; k++)
+					{
+						float a = out[k], b = out[k + h];
 
-				v = a + b * v_sign1;
-				a = __builtin_shufflevector(v, v, 0, 1, 0, 1);
-				b = __builtin_shufflevector(v, v, 2, 3, 2, 3);
-				v_out[g] = a + b * v_sign2;
-			}
-			t0 = v_out[0] + v_out[1];
-			t1 = v_out[0] - v_out[1];
-			t2 = v_out[2] + v_out[3];
-			t3 = v_out[2] - v_out[3];
-			v_out[0] = (t0 + t2) * v_quarter;
-			v_out[1] = (t1 + t3) * v_quarter;
-			v_out[2] = (t0 - t2) * v_quarter;
-			v_out[3] = (t1 - t3) * v_quarter;
-			/* FOA encoding: rows 1..4 diffuse + row 5 opening dipole */
+						out[k] = a + b;
+						out[k + h] = a - b;
+					}
+			for (line = 0; line < ROOM_LINES; line++)
+				out[line] *= 0.25f;
 			if (m > 1.0f)
 				m = 1.0f;
 			dw = sqrtf(1.0f - m) * room->level;
 			dd = dw * 0.57735027f;
 			sw = sqrtf(m) * room->level;
 			inv_m = m > 1.0e-5f ? sw / m : 0.0f;
-			r1 = v_out[0][1];
-			r2 = v_out[0][2];
-			r3 = v_out[0][3];
-			r4 = v_out[1][0];
-			r5 = v_out[1][1];
-			bus[0][frame] += dw * r1 + sw * r5;
-			bus[1][frame] += dd * r2 + inv_m * wx * r5;
-			bus[2][frame] += dd * r3 + inv_m * wy * r5;
-			bus[3][frame] += dd * r4 + inv_m * wz * r5;
-			peak = fmaxf(peak, fmaxf(fmaxf(fabsf(r1), fabsf(r2)), fmaxf(fabsf(r3), fmaxf(fabsf(r4), fabsf(r5)))));
-			vx = dsp_splat4(x);
-			v_out[0] += v_par0 * vx;
-			v_out[1] += v_par1 * vx;
-			v_out[2] += v_par1 * vx;
-			v_out[3] += v_par0 * vx;
-			for (g = 0; g < 4; g++)
+			bus[0][frame] += dw * out[1] + sw * out[5];
+			bus[1][frame] += dd * out[2] + inv_m * wx * out[5];
+			bus[2][frame] += dd * out[3] + inv_m * wy * out[5];
+			bus[3][frame] += dd * out[4] + inv_m * wz * out[5];
+			for (k = 1; k <= 5; k++)
+				peak = fmaxf(peak, fabsf(out[k]));
+			for (line = 0; line < ROOM_LINES; line++)
 			{
-				room->lines[g * 4 + 0][wr] = v_out[g][0];
-				room->lines[g * 4 + 1][wr] = v_out[g][1];
-				room->lines[g * 4 + 2][wr] = v_out[g][2];
-				room->lines[g * 4 + 3][wr] = v_out[g][3];
+				int parity = ((line >> 3) ^ (line >> 2) ^ (line >> 1) ^ line) & 1;
+
+				room->lines[line][room->at & (ROOM_SIZE - 1)] = out[line] + (parity ? -x : x);
 			}
 			room->at++;
 		}
-		for (g = 0; g < 4; g++)
-		{
-			dsp_storeu4(room->passed + g * 4, v_passed[g]);
-			dsp_storeu4(room->state + g * 4, v_state[g]);
-		}
-	}
-#else
-	for (frame = 0; frame < frames; frame++)
-	{
-		float out[ROOM_LINES], x = net->sent ? net->send[frame] : 0.0f, t = (float)(frame + 1) / (float)frames;
-		float wx = way_from[0] + (way_to[0] - way_from[0]) * t;
-		float wy = way_from[1] + (way_to[1] - way_from[1]) * t;
-		float wz = way_from[2] + (way_to[2] - way_from[2]) * t;
-		float m = sqrtf(wx * wx + wy * wy + wz * wz), dw, dd, sw, inv_m;
-		int h;
-
-		for (k = 0; k < TAIL_DIFFUSERS; k++)
-		{
-			float *buffer = room->diffusers[k];
-			float delayed = buffer[(room->diffusers_at - tail_diffuser_lengths[k]) & 1023];
-			float y = delayed - 0.5f * x;
-
-			buffer[room->diffusers_at & 1023] = flush_denormal(x + 0.5f * y);
-			x = y;
-		}
-		room->diffusers_at++;
-		for (line = 0; line < ROOM_LINES; line++)
-		{
-			float delay = start[line] + (end[line] - start[line]) * t, fraction, a, y;
-			unsigned long whole = (unsigned long)(delay - 0.5f);
-
-			fraction = delay - (float)whole;
-			a = (1.0f - fraction) / (1.0f + fraction);
-			y = a * room->lines[line][(room->at - whole) & (ROOM_SIZE - 1)] +
-				room->lines[line][(room->at - whole - 1) & (ROOM_SIZE - 1)] - a * room->passed[line];
-			room->passed[line] = y = flush_denormal(y);
-			room->state[line] = flush_denormal(y + room->damping[line] * (room->state[line] - y));
-			out[line] = room->state[line] * room->gain[line];
-		}
-		for (h = 1; h < ROOM_LINES; h <<= 1)
-			for (line = 0; line < ROOM_LINES; line += h << 1)
-				for (k = line; k < line + h; k++)
-				{
-					float a = out[k], b = out[k + h];
-
-					out[k] = a + b;
-					out[k + h] = a - b;
-				}
-		for (line = 0; line < ROOM_LINES; line++)
-			out[line] *= 0.25f;
-		if (m > 1.0f)
-			m = 1.0f;
-		dw = sqrtf(1.0f - m) * room->level;
-		dd = dw * 0.57735027f;
-		sw = sqrtf(m) * room->level;
-		inv_m = m > 1.0e-5f ? sw / m : 0.0f;
-		bus[0][frame] += dw * out[1] + sw * out[5];
-		bus[1][frame] += dd * out[2] + inv_m * wx * out[5];
-		bus[2][frame] += dd * out[3] + inv_m * wy * out[5];
-		bus[3][frame] += dd * out[4] + inv_m * wz * out[5];
-		for (k = 1; k <= 5; k++)
-			peak = fmaxf(peak, fabsf(out[k]));
-		for (line = 0; line < ROOM_LINES; line++)
-		{
-			int parity = ((line >> 3) ^ (line >> 2) ^ (line >> 1) ^ line) & 1;
-
-			room->lines[line][room->at & (ROOM_SIZE - 1)] = out[line] + (parity ? -x : x);
-		}
-		room->at++;
 	}
 #endif
 	if (!net->sent && peak < 1.0e-6f && (room->quiet += frames) > ROOM_SIZE)
@@ -5954,13 +7675,327 @@ static void room_run(struct tail_network *net, unsigned long frames)
 	memset(net->send, 0, sizeof(net->send));
 }
 
-/* (the mixer's thread) 8-line Hadamard FDN packed into 2 x dsp_v4f (Upgrade #4C),
-encoded into 4-channel SN3D FOA (Upgrade #4B) */
+#if DSP_HAVE_AVX2
+/* 8-line Hadamard FDN inner loop (AVX2: all 8 delay lines in 1 x __m256) */
+static float __attribute__((target("avx2"))) tail_run_frames_avx2(struct tail_network *net,
+	const float weights[ECHO_FOA_CHANNELS], float share, unsigned long frames, BOOL diffuse)
+{
+	static const uint32_t k_sign1[8] = { 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u };
+	static const uint32_t k_sign2[8] = { 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u };
+	static const uint32_t k_sign4[8] = { 0u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u };
+	static const uint32_t k_fb_sign[8] = { 0u, 0u, 0u, 0u, 0u, 0x80000000u, 0u, 0x80000000u };
+	__m256 v_state = _mm256_loadu_ps(net->state);
+	__m256 v_damp = _mm256_loadu_ps(net->damping);
+	__m256 v_gain = _mm256_loadu_ps(net->gain);
+	__m256 v_inv_sqrt8 = _mm256_set1_ps(0.35355339f);
+	__m256 v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+	__m256 v_tiny = _mm256_set1_ps(1.0e-20f);
+	__m256 v_sign1 = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)k_sign1));
+	__m256 v_sign2 = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)k_sign2));
+	__m256 v_sign4 = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)k_sign4));
+	__m256 v_fb_sign = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)k_fb_sign));
+	__m128 v_w_from = _mm_loadu_ps(net->weights);
+	__m128 v_w_delta = _mm_sub_ps(_mm_loadu_ps(weights), v_w_from);
+	float peak = 0.0f;
+	unsigned long frame;
+	int lane;
+
+	for (frame = 0; frame < frames; frame++)
+	{
+		float x = net->sent ? net->send[frame] : 0.0f, t = (float)(frame + 1) * share;
+		float tap[8], w_out[8], fb[8];
+		__m256 vy, v, a, b;
+		unsigned long at = net->at, wr = at & (COUPLED_SIZE - 1);
+
+		if (diffuse)
+		{
+			int k;
+
+			for (k = 0; k < TAIL_DIFFUSERS; k++)
+			{
+				float *buffer = net->diffusers[k];
+				float delayed = buffer[(net->diffusers_at - tail_diffuser_lengths[k]) & 1023];
+				float y = delayed - 0.5f * x;
+
+				buffer[net->diffusers_at & 1023] = flush_denormal(x + 0.5f * y);
+				x = y;
+			}
+			net->diffusers_at++;
+		}
+		for (lane = 0; lane < COUPLED_LINES; lane++)
+			tap[lane] = net->lines[lane][(at - (unsigned long)coupled_lengths[lane]) & (COUPLED_SIZE - 1)];
+		vy = _mm256_loadu_ps(tap);
+		v_state = dsp_flush8_avx2(_mm256_add_ps(vy, _mm256_mul_ps(v_damp, _mm256_sub_ps(v_state, vy))),
+			v_abs_mask, v_tiny);
+		v = _mm256_mul_ps(v_state, v_gain);
+
+		/* 3-stage 8x8 Walsh-Hadamard Transform * (1/sqrt(8)) in 1 x __m256 */
+		a = _mm256_moveldup_ps(v);
+		b = _mm256_movehdup_ps(v);
+		v = _mm256_add_ps(a, _mm256_xor_ps(b, v_sign1));
+		a = _mm256_shuffle_ps(v, v, _MM_SHUFFLE(1, 0, 1, 0));
+		b = _mm256_shuffle_ps(v, v, _MM_SHUFFLE(3, 2, 3, 2));
+		v = _mm256_add_ps(a, _mm256_xor_ps(b, v_sign2));
+		v = _mm256_mul_ps(_mm256_add_ps(_mm256_xor_ps(v, v_sign4), _mm256_permute2f128_ps(v, v, 0x01)), v_inv_sqrt8);
+
+		_mm256_storeu_ps(w_out, v);
+		_mm256_storeu_ps(fb, _mm256_add_ps(v, _mm256_xor_ps(_mm256_set1_ps(x), v_fb_sign)));
+		for (lane = 0; lane < COUPLED_LINES; lane++)
+			net->lines[lane][wr] = fb[lane];
+		net->at++;
+		if (diffuse)
+		{
+			float dd = net->level * 0.57735027f;
+
+			echo_bus[0][frame] += w_out[1] * net->level;
+			echo_bus[1][frame] += w_out[2] * dd;
+			echo_bus[2][frame] += w_out[3] * dd;
+			echo_bus[3][frame] += w_out[4] * dd;
+			peak = fmaxf(peak, fmaxf(fmaxf(fabsf(w_out[1]), fabsf(w_out[2])), fmaxf(fabsf(w_out[3]), fabsf(w_out[4]))));
+		}
+		else
+		{
+			float tail = w_out[0], wf[4];
+			__m128 vw = _mm_mul_ps(_mm_add_ps(v_w_from, _mm_mul_ps(v_w_delta, _mm_set1_ps(t))), _mm_set1_ps(tail));
+
+			_mm_storeu_ps(wf, vw);
+			peak = fmaxf(peak, fabsf(tail));
+			echo_bus[0][frame] += wf[0];
+			echo_bus[1][frame] += wf[1];
+			echo_bus[2][frame] += wf[2];
+			echo_bus[3][frame] += wf[3];
+		}
+	}
+	_mm256_storeu_ps(net->state, v_state);
+	return peak;
+}
+#endif
+
+#if DSP_HAVE_SSE2
+static float tail_run_frames_sse2(struct tail_network *net, const float weights[ECHO_FOA_CHANNELS], float share,
+	unsigned long frames, BOOL diffuse)
+{
+	static const uint32_t k_sign1[4] = { 0u, 0x80000000u, 0u, 0x80000000u };
+	static const uint32_t k_sign2[4] = { 0u, 0u, 0x80000000u, 0x80000000u };
+	__m128 v_state[2], v_damp[2], v_gain[2];
+	__m128 v_sign1 = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)k_sign1));
+	__m128 v_sign2 = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)k_sign2));
+	__m128 v_abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+	__m128 v_tiny = _mm_set1_ps(1.0e-20f);
+	__m128 v_inv_sqrt8 = _mm_set1_ps(0.35355339f);
+	__m128 v_w_from = _mm_loadu_ps(net->weights);
+	__m128 v_w_delta = _mm_sub_ps(_mm_loadu_ps(weights), v_w_from);
+	float peak = 0.0f;
+	unsigned long frame;
+	int g;
+
+	for (g = 0; g < 2; g++)
+	{
+		v_state[g] = _mm_loadu_ps(net->state + g * 4);
+		v_damp[g] = _mm_loadu_ps(net->damping + g * 4);
+		v_gain[g] = _mm_loadu_ps(net->gain + g * 4);
+	}
+	for (frame = 0; frame < frames; frame++)
+	{
+		float x = net->sent ? net->send[frame] : 0.0f, t = (float)(frame + 1) * share;
+		float w0f[4], w1f[4], fb0[4], fb1[4];
+		__m128 v_out[2], w0, w1, vx;
+		unsigned long at = net->at, wr = at & (COUPLED_SIZE - 1);
+
+		if (diffuse)
+		{
+			int k;
+
+			for (k = 0; k < TAIL_DIFFUSERS; k++)
+			{
+				float *buffer = net->diffusers[k];
+				float delayed = buffer[(net->diffusers_at - tail_diffuser_lengths[k]) & 1023];
+				float y = delayed - 0.5f * x;
+
+				buffer[net->diffusers_at & 1023] = flush_denormal(x + 0.5f * y);
+				x = y;
+			}
+			net->diffusers_at++;
+		}
+		for (g = 0; g < 2; g++)
+		{
+			__m128 vy = _mm_setr_ps(
+				net->lines[g * 4 + 0][(at - (unsigned long)coupled_lengths[g * 4 + 0]) & (COUPLED_SIZE - 1)],
+				net->lines[g * 4 + 1][(at - (unsigned long)coupled_lengths[g * 4 + 1]) & (COUPLED_SIZE - 1)],
+				net->lines[g * 4 + 2][(at - (unsigned long)coupled_lengths[g * 4 + 2]) & (COUPLED_SIZE - 1)],
+				net->lines[g * 4 + 3][(at - (unsigned long)coupled_lengths[g * 4 + 3]) & (COUPLED_SIZE - 1)]);
+
+			v_state[g] = dsp_flush4_sse2(_mm_add_ps(vy, _mm_mul_ps(v_damp[g], _mm_sub_ps(v_state[g], vy))),
+				v_abs_mask, v_tiny);
+			v_out[g] = _mm_mul_ps(v_state[g], v_gain[g]);
+		}
+		for (g = 0; g < 2; g++)
+		{
+			__m128 v = v_out[g];
+			__m128 a = _mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 2, 0, 0));
+			__m128 b = _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 3, 1, 1));
+
+			v = _mm_add_ps(a, _mm_xor_ps(b, v_sign1));
+			a = _mm_shuffle_ps(v, v, _MM_SHUFFLE(1, 0, 1, 0));
+			b = _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 2, 3, 2));
+			v_out[g] = _mm_add_ps(a, _mm_xor_ps(b, v_sign2));
+		}
+		w0 = _mm_mul_ps(_mm_add_ps(v_out[0], v_out[1]), v_inv_sqrt8);
+		w1 = _mm_mul_ps(_mm_sub_ps(v_out[0], v_out[1]), v_inv_sqrt8);
+		_mm_storeu_ps(w0f, w0);
+		_mm_storeu_ps(w1f, w1);
+		vx = _mm_set1_ps(x);
+		_mm_storeu_ps(fb0, _mm_add_ps(w0, vx));
+		_mm_storeu_ps(fb1, _mm_add_ps(w1, _mm_xor_ps(vx, v_sign1)));
+		net->lines[0][wr] = fb0[0]; net->lines[1][wr] = fb0[1];
+		net->lines[2][wr] = fb0[2]; net->lines[3][wr] = fb0[3];
+		net->lines[4][wr] = fb1[0]; net->lines[5][wr] = fb1[1];
+		net->lines[6][wr] = fb1[2]; net->lines[7][wr] = fb1[3];
+		net->at++;
+		if (diffuse)
+		{
+			float dd = net->level * 0.57735027f;
+
+			echo_bus[0][frame] += w0f[1] * net->level;
+			echo_bus[1][frame] += w0f[2] * dd;
+			echo_bus[2][frame] += w0f[3] * dd;
+			echo_bus[3][frame] += w1f[0] * dd;
+			peak = fmaxf(peak, fmaxf(fmaxf(fabsf(w0f[1]), fabsf(w0f[2])), fmaxf(fabsf(w0f[3]), fabsf(w1f[0]))));
+		}
+		else
+		{
+			float tail = w0f[0], wf[4];
+			__m128 vw = _mm_mul_ps(_mm_add_ps(v_w_from, _mm_mul_ps(v_w_delta, _mm_set1_ps(t))), _mm_set1_ps(tail));
+
+			_mm_storeu_ps(wf, vw);
+			peak = fmaxf(peak, fabsf(tail));
+			echo_bus[0][frame] += wf[0];
+			echo_bus[1][frame] += wf[1];
+			echo_bus[2][frame] += wf[2];
+			echo_bus[3][frame] += wf[3];
+		}
+	}
+	for (g = 0; g < 2; g++)
+		_mm_storeu_ps(net->state + g * 4, v_state[g]);
+	return peak;
+}
+#elif DSP_HAVE_NEON
+static float tail_run_frames_neon(struct tail_network *net, const float weights[ECHO_FOA_CHANNELS], float share,
+	unsigned long frames, BOOL diffuse)
+{
+	static const uint32_t k_sign1[4] = { 0u, 0x80000000u, 0u, 0x80000000u };
+	static const uint32_t k_sign2[4] = { 0u, 0u, 0x80000000u, 0x80000000u };
+	float32x4_t v_state[2], v_damp[2], v_gain[2];
+	uint32x4_t v_sign1 = vld1q_u32(k_sign1), v_sign2 = vld1q_u32(k_sign2);
+	float32x4_t v_tiny = vdupq_n_f32(1.0e-20f), v_zero = vdupq_n_f32(0.0f);
+	float32x4_t v_inv_sqrt8 = vdupq_n_f32(0.35355339f);
+	float32x4_t v_w_from = vld1q_f32(net->weights);
+	float32x4_t v_w_delta = vsubq_f32(vld1q_f32(weights), v_w_from);
+	float peak = 0.0f;
+	unsigned long frame;
+	int g;
+
+	for (g = 0; g < 2; g++)
+	{
+		v_state[g] = vld1q_f32(net->state + g * 4);
+		v_damp[g] = vld1q_f32(net->damping + g * 4);
+		v_gain[g] = vld1q_f32(net->gain + g * 4);
+	}
+	for (frame = 0; frame < frames; frame++)
+	{
+		float x = net->sent ? net->send[frame] : 0.0f, t = (float)(frame + 1) * share;
+		float fb0[4], fb1[4];
+		float32x4_t v_out[2], w0, w1, vx;
+		unsigned long at = net->at, wr = at & (COUPLED_SIZE - 1);
+
+		if (diffuse)
+		{
+			int k;
+
+			for (k = 0; k < TAIL_DIFFUSERS; k++)
+			{
+				float *buffer = net->diffusers[k];
+				float delayed = buffer[(net->diffusers_at - tail_diffuser_lengths[k]) & 1023];
+				float y = delayed - 0.5f * x;
+
+				buffer[net->diffusers_at & 1023] = flush_denormal(x + 0.5f * y);
+				x = y;
+			}
+			net->diffusers_at++;
+		}
+		for (g = 0; g < 2; g++)
+		{
+			float taps[4];
+			float32x4_t vy;
+
+			taps[0] = net->lines[g * 4 + 0][(at - (unsigned long)coupled_lengths[g * 4 + 0]) & (COUPLED_SIZE - 1)];
+			taps[1] = net->lines[g * 4 + 1][(at - (unsigned long)coupled_lengths[g * 4 + 1]) & (COUPLED_SIZE - 1)];
+			taps[2] = net->lines[g * 4 + 2][(at - (unsigned long)coupled_lengths[g * 4 + 2]) & (COUPLED_SIZE - 1)];
+			taps[3] = net->lines[g * 4 + 3][(at - (unsigned long)coupled_lengths[g * 4 + 3]) & (COUPLED_SIZE - 1)];
+			vy = vld1q_f32(taps);
+			v_state[g] = dsp_flush4_neon(vaddq_f32(vy, vmulq_f32(v_damp[g], vsubq_f32(v_state[g], vy))),
+				v_tiny, v_zero);
+			v_out[g] = vmulq_f32(v_state[g], v_gain[g]);
+		}
+		for (g = 0; g < 2; g++)
+		{
+			float32x4_t v = v_out[g];
+			float32x4_t a = vtrn1q_f32(v, v);
+			float32x4_t b = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(vtrn2q_f32(v, v)), v_sign1));
+			float32x4_t swapped;
+
+			v = vaddq_f32(a, b);
+			swapped = vextq_f32(v, v, 2);
+			v = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(v), v_sign2));
+			v_out[g] = vaddq_f32(v, swapped);
+		}
+		w0 = vmulq_f32(vaddq_f32(v_out[0], v_out[1]), v_inv_sqrt8);
+		w1 = vmulq_f32(vsubq_f32(v_out[0], v_out[1]), v_inv_sqrt8);
+		vx = vdupq_n_f32(x);
+		vst1q_f32(fb0, vaddq_f32(w0, vx));
+		vst1q_f32(fb1, vaddq_f32(w1, vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(vx), v_sign1))));
+		net->lines[0][wr] = fb0[0]; net->lines[1][wr] = fb0[1];
+		net->lines[2][wr] = fb0[2]; net->lines[3][wr] = fb0[3];
+		net->lines[4][wr] = fb1[0]; net->lines[5][wr] = fb1[1];
+		net->lines[6][wr] = fb1[2]; net->lines[7][wr] = fb1[3];
+		net->at++;
+		if (diffuse)
+		{
+			float r1 = vgetq_lane_f32(w0, 1), r2 = vgetq_lane_f32(w0, 2);
+			float r3 = vgetq_lane_f32(w0, 3), r4 = vgetq_lane_f32(w1, 0);
+			float dd = net->level * 0.57735027f;
+
+			echo_bus[0][frame] += r1 * net->level;
+			echo_bus[1][frame] += r2 * dd;
+			echo_bus[2][frame] += r3 * dd;
+			echo_bus[3][frame] += r4 * dd;
+			peak = fmaxf(peak, fmaxf(fmaxf(fabsf(r1), fabsf(r2)), fmaxf(fabsf(r3), fabsf(r4))));
+		}
+		else
+		{
+			float tail = vgetq_lane_f32(w0, 0), wf[4];
+			float32x4_t vw = vmulq_f32(vaddq_f32(v_w_from, vmulq_f32(v_w_delta, vdupq_n_f32(t))), vdupq_n_f32(tail));
+
+			vst1q_f32(wf, vw);
+			peak = fmaxf(peak, fabsf(tail));
+			echo_bus[0][frame] += wf[0];
+			echo_bus[1][frame] += wf[1];
+			echo_bus[2][frame] += wf[2];
+			echo_bus[3][frame] += wf[3];
+		}
+	}
+	for (g = 0; g < 2; g++)
+		vst1q_f32(net->state + g * 4, v_state[g]);
+	return peak;
+}
+#endif
+
+/* (the mixer's thread) 8-line Hadamard FDN (AVX2 1 x __m256, SSE2 2 x __m128,
+ARM64 NEON 2 x float32x4_t, or scalar), encoded into 4-channel SN3D FOA */
 static void tail_run(struct tail_network *net, unsigned long frames, BOOL diffuse)
 {
 	float weights[ECHO_FOA_CHANNELS], share = frames ? 1.0f / (float)frames : 0.0f, peak = 0.0f;
-	unsigned long frame;
-	int line, ch;
+	int line;
 
 	if (!reverb_enabled)
 	{
@@ -6006,25 +8041,24 @@ static void tail_run(struct tail_network *net, unsigned long frames, BOOL diffus
 	}
 	else
 		memcpy(weights, net->weights, sizeof(weights));
-#if DSP_HAVE_SIMD
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
+		peak = tail_run_frames_avx2(net, weights, share, frames, diffuse);
+	else
+#endif
+#if DSP_HAVE_SSE2
+		peak = tail_run_frames_sse2(net, weights, share, frames, diffuse);
+#elif DSP_HAVE_NEON
+		peak = tail_run_frames_neon(net, weights, share, frames, diffuse);
+#else
 	{
-		dsp_v4f v_state[2], v_damp[2], v_gain[2];
-		dsp_v4f v_sign1 = { 1.0f, -1.0f, 1.0f, -1.0f }, v_sign2 = { 1.0f, 1.0f, -1.0f, -1.0f };
-		dsp_v4f v_inv_sqrt8 = dsp_splat4(0.35355339f);
-		dsp_v4f v_w_from = dsp_loadu4(net->weights), v_w_delta = dsp_loadu4(weights) - v_w_from;
-		int g;
+		unsigned long frame;
+		int ch;
 
-		for (g = 0; g < 2; g++)
-		{
-			v_state[g] = dsp_loadu4(net->state + g * 4);
-			v_damp[g] = dsp_loadu4(net->damping + g * 4);
-			v_gain[g] = dsp_loadu4(net->gain + g * 4);
-		}
 		for (frame = 0; frame < frames; frame++)
 		{
-			float x = net->sent ? net->send[frame] : 0.0f, t = (float)(frame + 1) * share;
-			dsp_v4f v_out[2], w0, w1, vx;
-			unsigned long wr = net->at & (COUPLED_SIZE - 1);
+			float out[COUPLED_LINES], a, b, c, d, e, f, g, h, tail = 0.0f, x = net->sent ? net->send[frame] : 0.0f;
+			float t = (float)(frame + 1) * share;
 
 			if (diffuse)
 			{
@@ -6041,133 +8075,52 @@ static void tail_run(struct tail_network *net, unsigned long frames, BOOL diffus
 				}
 				net->diffusers_at++;
 			}
-			for (g = 0; g < 2; g++)
+			for (line = 0; line < COUPLED_LINES; line++)
 			{
-				dsp_v4f vy = dsp_set4(
-					net->lines[g * 4 + 0][(net->at - (unsigned long)coupled_lengths[g * 4 + 0]) & (COUPLED_SIZE - 1)],
-					net->lines[g * 4 + 1][(net->at - (unsigned long)coupled_lengths[g * 4 + 1]) & (COUPLED_SIZE - 1)],
-					net->lines[g * 4 + 2][(net->at - (unsigned long)coupled_lengths[g * 4 + 2]) & (COUPLED_SIZE - 1)],
-					net->lines[g * 4 + 3][(net->at - (unsigned long)coupled_lengths[g * 4 + 3]) & (COUPLED_SIZE - 1)]);
+				float y = net->lines[line][(net->at - (unsigned long)coupled_lengths[line]) & (COUPLED_SIZE - 1)];
 
-				v_state[g] = dsp_flush4(vy + v_damp[g] * (v_state[g] - vy));
-				v_out[g] = v_state[g] * v_gain[g];
+				net->state[line] = flush_denormal(y + net->damping[line] * (net->state[line] - y));
+				out[line] = net->state[line] * net->gain[line];
+				tail += out[line];
 			}
-			/* 3-stage 8x8 Walsh-Hadamard Transform */
-			for (g = 0; g < 2; g++)
+			a = out[0] + out[1]; b = out[0] - out[1]; c = out[2] + out[3]; d = out[2] - out[3];
+			e = out[4] + out[5]; f = out[4] - out[5]; g = out[6] + out[7]; h = out[6] - out[7];
+			out[0] = a + c; out[2] = a - c; out[1] = b + d; out[3] = b - d;
+			out[4] = e + g; out[6] = e - g; out[5] = f + h; out[7] = f - h;
+			if (diffuse)
 			{
-				dsp_v4f v = v_out[g];
-				dsp_v4f a = __builtin_shufflevector(v, v, 0, 0, 2, 2);
-				dsp_v4f b = __builtin_shufflevector(v, v, 1, 1, 3, 3);
+				float r1 = (out[1] + out[5]) * 0.35355339f, r2 = (out[2] + out[6]) * 0.35355339f;
+				float r3 = (out[3] + out[7]) * 0.35355339f, r4 = (out[0] - out[4]) * 0.35355339f;
+				float dd = net->level * 0.57735027f;
 
-				v = a + b * v_sign1;
-				a = __builtin_shufflevector(v, v, 0, 1, 0, 1);
-				b = __builtin_shufflevector(v, v, 2, 3, 2, 3);
-				v_out[g] = a + b * v_sign2;
+				echo_bus[0][frame] += r1 * net->level;
+				echo_bus[1][frame] += r2 * dd;
+				echo_bus[2][frame] += r3 * dd;
+				echo_bus[3][frame] += r4 * dd;
+				peak = fmaxf(peak, fmaxf(fmaxf(fabsf(r1), fabsf(r2)), fmaxf(fabsf(r3), fabsf(r4))));
 			}
-			w0 = (v_out[0] + v_out[1]) * v_inv_sqrt8;
-			w1 = (v_out[0] - v_out[1]) * v_inv_sqrt8;
-			vx = dsp_splat4(x);
+			for (line = 0; line < 4; line++)
 			{
-				dsp_v4f fb0 = w0 + vx, fb1 = w1 + v_sign1 * vx;
+				float p = out[line], q = out[line + 4];
 
-				net->lines[0][wr] = fb0[0]; net->lines[1][wr] = fb0[1];
-				net->lines[2][wr] = fb0[2]; net->lines[3][wr] = fb0[3];
-				net->lines[4][wr] = fb1[0]; net->lines[5][wr] = fb1[1];
-				net->lines[6][wr] = fb1[2]; net->lines[7][wr] = fb1[3];
+				net->lines[line][net->at & (COUPLED_SIZE - 1)] = (p + q) * 0.35355339f + x;
+				net->lines[line + 4][net->at & (COUPLED_SIZE - 1)] = (p - q) * 0.35355339f + (line & 1 ? -x : x);
 			}
 			net->at++;
 			if (diffuse)
+				continue;
+			tail *= 0.35355339f;
+			peak = fmaxf(peak, fabsf(tail));
+			for (ch = 0; ch < ECHO_FOA_CHANNELS; ch++)
 			{
-				float dd = net->level * 0.57735027f;
+				float weight = net->weights[ch] + (weights[ch] - net->weights[ch]) * t;
 
-				echo_bus[0][frame] += w0[1] * net->level;
-				echo_bus[1][frame] += w0[2] * dd;
-				echo_bus[2][frame] += w0[3] * dd;
-				echo_bus[3][frame] += w1[0] * dd;
-				peak = fmaxf(peak, fmaxf(fmaxf(fabsf(w0[1]), fabsf(w0[2])), fmaxf(fabsf(w0[3]), fabsf(w1[0]))));
+				if (weight != 0.0f)
+					echo_bus[ch][frame] += tail * weight;
 			}
-			else
-			{
-				float tail = w0[0];
-				dsp_v4f w = (v_w_from + v_w_delta * dsp_splat4(t)) * dsp_splat4(tail);
-
-				peak = fmaxf(peak, fabsf(tail));
-				echo_bus[0][frame] += w[0];
-				echo_bus[1][frame] += w[1];
-				echo_bus[2][frame] += w[2];
-				echo_bus[3][frame] += w[3];
-			}
-		}
-		for (g = 0; g < 2; g++)
-			dsp_storeu4(net->state + g * 4, v_state[g]);
-	}
-#else
-	for (frame = 0; frame < frames; frame++)
-	{
-		float out[COUPLED_LINES], a, b, c, d, e, f, g, h, tail = 0.0f, x = net->sent ? net->send[frame] : 0.0f;
-		float t = (float)(frame + 1) * share;
-
-		if (diffuse)
-		{
-			int k;
-
-			for (k = 0; k < TAIL_DIFFUSERS; k++)
-			{
-				float *buffer = net->diffusers[k];
-				float delayed = buffer[(net->diffusers_at - tail_diffuser_lengths[k]) & 1023];
-				float y = delayed - 0.5f * x;
-
-				buffer[net->diffusers_at & 1023] = flush_denormal(x + 0.5f * y);
-				x = y;
-			}
-			net->diffusers_at++;
-		}
-		for (line = 0; line < COUPLED_LINES; line++)
-		{
-			float y = net->lines[line][(net->at - (unsigned long)coupled_lengths[line]) & (COUPLED_SIZE - 1)];
-
-			net->state[line] = flush_denormal(y + net->damping[line] * (net->state[line] - y));
-			out[line] = net->state[line] * net->gain[line];
-			tail += out[line];
-		}
-		a = out[0] + out[1]; b = out[0] - out[1]; c = out[2] + out[3]; d = out[2] - out[3];
-		e = out[4] + out[5]; f = out[4] - out[5]; g = out[6] + out[7]; h = out[6] - out[7];
-		out[0] = a + c; out[2] = a - c; out[1] = b + d; out[3] = b - d;
-		out[4] = e + g; out[6] = e - g; out[5] = f + h; out[7] = f - h;
-		if (diffuse)
-		{
-			float r1 = (out[1] + out[5]) * 0.35355339f, r2 = (out[2] + out[6]) * 0.35355339f;
-			float r3 = (out[3] + out[7]) * 0.35355339f, r4 = (out[0] - out[4]) * 0.35355339f;
-			float dd = net->level * 0.57735027f;
-
-			echo_bus[0][frame] += r1 * net->level;
-			echo_bus[1][frame] += r2 * dd;
-			echo_bus[2][frame] += r3 * dd;
-			echo_bus[3][frame] += r4 * dd;
-			peak = fmaxf(peak, fmaxf(fmaxf(fabsf(r1), fabsf(r2)), fmaxf(fabsf(r3), fabsf(r4))));
-		}
-		for (line = 0; line < 4; line++)
-		{
-			float p = out[line], q = out[line + 4];
-
-			net->lines[line][net->at & (COUPLED_SIZE - 1)] = (p + q) * 0.35355339f + x;
-			net->lines[line + 4][net->at & (COUPLED_SIZE - 1)] = (p - q) * 0.35355339f + (line & 1 ? -x : x);
-		}
-		net->at++;
-		if (diffuse)
-			continue;
-		tail *= 0.35355339f;
-		peak = fmaxf(peak, fabsf(tail));
-		for (ch = 0; ch < ECHO_FOA_CHANNELS; ch++)
-		{
-			float weight = net->weights[ch] + (weights[ch] - net->weights[ch]) * t;
-
-			if (weight != 0.0f)
-				echo_bus[ch][frame] += tail * weight;
 		}
 	}
 #endif
-	(void)ch;
 	memcpy(net->weights, weights, sizeof(weights));
 	echo_bus_used = TRUE;
 	if (!net->sent && peak < 1.0e-6f && (net->quiet += frames) > COUPLED_SIZE)
@@ -6424,8 +8377,11 @@ static void echo_mix(struct sdl_stream *stream, const float *input, unsigned lon
 		{
 			float *send = coupled.send + bus_at, size = sqrtf(dot3(offset, offset));
 
-			for (frame = 0; frame < frames; frame++)
-				send[frame] += input[frame] * (from + (wanted - from) * (float)(frame + 1) * share);
+			if (from == wanted)
+				dsp_mac_const_block(send, input, wanted, frames);
+			else
+				for (frame = 0; frame < frames; frame++)
+					send[frame] += input[frame] * (from + (wanted - from) * (float)(frame + 1) * share);
 			if (wanted > 0.0f && size > 1e-6f)
 			{
 				coupled.direction[0] += wanted * dot3(offset, right_axis) / size;
@@ -6482,6 +8438,8 @@ static void echo_mix(struct sdl_stream *stream, const float *input, unsigned lon
 					send[frame] += (bright * input[frame] + (1.0f - bright) * dulled[(at + frame) & (ECHO_FRAMES - 1)]) *
 						(from + (wanted - from) * (float)(frame + 1) * share);
 			}
+			else if (from == wanted)
+				dsp_mac_const_block(send, input, wanted, frames);
 			else
 				for (frame = 0; frame < frames; frame++)
 					send[frame] += input[frame] * (from + (wanted - from) * (float)(frame + 1) * share);
@@ -6624,12 +8582,12 @@ static void foa_binaural_build(void)
 		}
 }
 
-/* Upgrade #4B + #4C: run 4 SIMD dual-ear 96-tap FOA-to-Binaural FIR filters */
+/* Upgrade #4B + #4C: run 4 block-vectorized dual-ear 96-tap FOA-to-Binaural
+FIR filters (AVX2 4-frame blocked, SSE2 4-frame blocked, ARM64 NEON, scalar) */
 static void foa_binaural_run(const float bus[ECHO_FOA_CHANNELS][MIX_CHUNK_FRAMES],
 	float hist[ECHO_FOA_CHANNELS][FOA_HRTF_TAPS - 1 + MIX_CHUNK_FRAMES], float *output, unsigned long frames)
 {
 	int ch;
-	unsigned long frame;
 
 	for (ch = 0; ch < ECHO_FOA_CHANNELS; ch++)
 	{
@@ -6639,54 +8597,7 @@ static void foa_binaural_run(const float bus[ECHO_FOA_CHANNELS][MIX_CHUNK_FRAMES
 		memcpy(h + (FOA_HRTF_TAPS - 1), bus[ch], frames * sizeof(float));
 		if (hrtf_at_rest(h, (unsigned long)(FOA_HRTF_TAPS - 1) + frames))
 			continue;
-		for (frame = 0; frame < frames; frame++)
-		{
-			const float *x = h + frame;
-			float y0, y1;
-
-#if DSP_HAVE_AVX2
-			if (dsp_cpu_has_avx2())
-			{
-				dsp_dot2_shared_x_avx2(x, k0, k1, FOA_HRTF_TAPS, &y0, &y1);
-				output[frame * 2] += y0;
-				output[frame * 2 + 1] += y1;
-				continue;
-			}
-#endif
-#if DSP_HAVE_SIMD
-			{
-				dsp_v4f s0a = dsp_splat4(0.0f), s0b = s0a, s1a = s0a, s1b = s0a;
-				int t;
-
-				for (t = 0; t < FOA_HRTF_TAPS; t += 8)
-				{
-					dsp_v4f xa = dsp_loadu4(x + t), xb = dsp_loadu4(x + t + 4);
-
-					s0a += xa * dsp_loadu4(k0 + t);
-					s1a += xa * dsp_loadu4(k1 + t);
-					s0b += xb * dsp_loadu4(k0 + t + 4);
-					s1b += xb * dsp_loadu4(k1 + t + 4);
-				}
-				y0 = dsp_hsum4(s0a + s0b);
-				y1 = dsp_hsum4(s1a + s1b);
-			}
-#else
-			{
-				int t;
-
-				y0 = y1 = 0.0f;
-				for (t = 0; t < FOA_HRTF_TAPS; t++)
-				{
-					float xv = x[t];
-
-					y0 += xv * k0[t];
-					y1 += xv * k1[t];
-				}
-			}
-#endif
-			output[frame * 2] += y0;
-			output[frame * 2 + 1] += y1;
-		}
+		dsp_fir2_accum_interleaved(h, k0, k1, output, frames, FOA_HRTF_TAPS);
 		memmove(h, h + frames, (FOA_HRTF_TAPS - 1) * sizeof(float));
 	}
 }
@@ -6865,8 +8776,6 @@ static void echo_decode(float *output, unsigned long frames)
 	as a diffuse field's, then added) */
 	if ((tail_bus_used || tail_bus_was_used) && output_channels == 2)
 	{
-		unsigned long sample;
-
 		memset(tail_out, 0, sizeof(float) * 2 * frames);
 		if (use_foa_fir)
 			foa_binaural_run(tail_bus, foa_tail_hist, tail_out, frames);
@@ -6875,8 +8784,7 @@ static void echo_decode(float *output, unsigned long frames)
 		else
 			foa_speaker_run(tail_bus, tail_out, frames);
 		tail_ears_run(tail_out, frames);
-		for (sample = 0; sample < 2 * frames; sample++)
-			output[sample] += tail_out[sample];
+		dsp_add_block(output, tail_out, 2 * frames);
 	}
 	memset(tail_bus, 0, sizeof(tail_bus));
 	tail_bus_was_used = tail_bus_used;

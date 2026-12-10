@@ -1,6 +1,12 @@
 // Wavefront PT Stage 2C-Model: Secondary hit shading for model & dynamic/transformed hits.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#define WF_HAVE_SUBGROUP_SHARC 1
+#define WF_HAVE_FP16 1
 #define MATERIAL_PT true
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
 #include "lt2_common.glsl"
@@ -40,10 +46,11 @@ void main()
     uint ray_idx, primitive, instance, sbt, custom, geom;
     float hit_t;
     vec2 bary;
-    vec3 through;
-    wf_hit_model_read(task, ray_idx, hit_t, primitive, instance, sbt, custom, geom, bary, through);
+    vec3 through_f;
+    wf_hit_model_read(task, ray_idx, hit_t, primitive, instance, sbt, custom, geom, bary, through_f);
     if (ray_idx >= own.wf.z)
         return;
+    f16vec3 through_h = wf_to_f16_rad(through_f);
 
     Committed c;
     c.t = hit_t;
@@ -55,10 +62,11 @@ void main()
     c.barycentrics = bary;
     c.to_world = wf_instance_to_world(instance);
 
-    vec3 ray_origin, dir, weight;
+    vec3 ray_origin, dir, weight_f;
     vec2 cone;
     uint packed_flags, h;
-    wf_ray_read(ray_idx, ray_origin, packed_flags, dir, h, weight, cone);
+    wf_ray_read(ray_idx, ray_origin, packed_flags, dir, h, weight_f, cone);
+    f16vec3 weight_h = wf_to_f16_rad(weight_f);
     bool specular_path = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u;
     bool delta = specular_path && (packed_flags & WF_RAY_FLAG_DELTA) != 0u;
     wf_ray_mask = wf_path_mask_fp((packed_flags & WF_RAY_FLAG_FIRST_PERSON) != 0u);
@@ -154,10 +162,10 @@ void main()
             vec3 cached_rad;
             if (sharc_query_min(qp, v.face, pass.camera[0].xyz, 8u, cached_rad))
             {
-                wf_result_add(ray_idx, weight * through * cached_rad);
+                wf_result_add(ray_idx, vec3(weight_h) * vec3(through_h) * cached_rad);
                 return;
             }
         }
     }
-    wf_shade_secondary_vertex(v, m.emission, weight, through, ray_idx, packed_flags, h, delta, sharc_eligible, hit_t);
+    wf_shade_secondary_vertex(v, m.emission, vec3(weight_h), vec3(through_h), ray_idx, packed_flags, h, delta, sharc_eligible, hit_t);
 }

@@ -24,6 +24,7 @@
 #define WF_FLAG_SPEC_HISTORY     2048u
 #define WF_FLAG_LIGHT_CDF        4096u
 #define WF_FLAG_RAY_SORT         8192u
+#define WF_FLAG_ROUGH_SPEC_FOLD  16384u
 
 // ---------- image slots (unused in PT)
 #define WF_IMG_DI_RES_PREV       (LT2_IMAGE_OWN_DIRECT + 0)
@@ -51,6 +52,7 @@
 #define WF_RAY_FLAG_FIRST_PERSON  (1u << 31u)
 #define WF_PMAP_FLAG_GI_ELIGIBLE   (1u << 29u)
 #define WF_PMAP_FLAG_SPEC_ELIGIBLE (1u << 30u)
+#define WF_PMAP_FLAG_ROUGH_FOLD    (1u << 31u)
 
 // ---------- buffer slots (unused in PT)
 #define WF_BUF_COUNTS        (LT2_BUFFER_OWN_DIRECT + 0)
@@ -176,6 +178,43 @@ float wf_luminance(vec3 c)
 {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
+
+// Remap row-major gl_WorkGroupID.xy into 8-workgroup-wide vertical super-tiles for L2/MALL
+// spatial locality (exact bijection for any gl_NumWorkGroups.xy).
+uvec2 wf_swizzle_wg(uvec2 wg, uvec2 num_wg)
+{
+    uint linear = wg.y * num_wg.x + wg.x;
+    const uint TILE_W = 8u;
+    uint full_strips = num_wg.x / TILE_W;
+    uint full_wgs = full_strips * TILE_W * num_wg.y;
+    if (linear < full_wgs)
+    {
+        uint strip_size = TILE_W * num_wg.y;
+        uint strip = linear / strip_size;
+        uint rem = linear - strip * strip_size;
+        uint y = rem / TILE_W;
+        uint x = strip * TILE_W + (rem - y * TILE_W);
+        return uvec2(x, y);
+    }
+    uint rem = linear - full_wgs;
+    uint tail_w = max(num_wg.x - full_strips * TILE_W, 1u);
+    uint y = rem / tail_w;
+    uint x = full_strips * TILE_W + (rem - y * tail_w);
+    return uvec2(x, y);
+}
+
+#ifdef WF_HAVE_FP16
+f16vec3 wf_to_f16_rad(vec3 c)
+{
+    vec3 safe = (any(isnan(c)) || any(isinf(c))) ? vec3(0.0) : clamp(c, vec3(0.0), vec3(65000.0));
+    return f16vec3(safe);
+}
+
+f16vec3 wf_to_f16_nrm(vec3 n)
+{
+    return f16vec3(clamp(n, vec3(-1.0), vec3(1.0)));
+}
+#endif
 
 uint wf_next(inout uint h)
 {
@@ -389,6 +428,28 @@ vec3 pt_diffuse_share(PtVertex v, vec3 l)
 bool pt_mirror(PtVertex v)
 {
     return v.roughness == 0.0;
+}
+
+// Karis split-sum environment specular BRDF albedo (matches DLSS RR specular albedo guide
+// and hemispherical GGX integral for ultra-rough matte specular folding).
+vec3 wf_spec_env_albedo(vec3 f0, vec3 f90, float roughness, float nv)
+{
+    if (all(equal(max(f0, f90), vec3(0.0))))
+        return vec3(0.0);
+    vec4 r = roughness * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float a = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    vec2 ab = vec2(-1.04, 1.04) * a + r.zw;
+    return clamp(f0 * ab.x + f90 * ab.y, 0.0, 1.0);
+}
+
+// Ultra-rough matte dielectric specular fold: never folds on first-person weapons, metals,
+// or glossy surfaces (roughness < 0.78 or F0 > 0.15).
+bool wf_is_rough_spec_fold(PtVertex v, bool glossy_surface, bool pure_mirror, bool first_person)
+{
+    if ((own.seed.w & WF_FLAG_ROUGH_SPEC_FOLD) == 0u || first_person || !glossy_surface || pure_mirror)
+        return false;
+    float f0_max = max(v.f0.r, max(v.f0.g, v.f0.b));
+    return v.roughness >= 0.78 && f0_max <= 0.15;
 }
 
 #ifdef LT2_MATERIAL_GLSL
@@ -2334,9 +2395,113 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
     }
 }
 
+#ifdef WF_USE_SHARC
+// Subgroup-coalesced SHaRC hash-table accumulation: resolves or claims the bucket slot per lane,
+// then merges active lanes writing to the exact same slot via subgroup ballot/arithmetic so only
+// one leader lane issues global atomicAdds per distinct voxel in the subgroup.
+void wf_sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
+{
+    if (any(isnan(radiance)) || any(isinf(radiance)) || any(lessThan(radiance, vec3(0.0))))
+        return;
+    if (any(isnan(p)) || any(isinf(p)) || any(isnan(cam_pos)) || any(isinf(cam_pos)))
+        return;
+
+    vec3 rad = min(radiance, vec3(SHARC_MAX_RADIANCE));
+    uvec3 key = sharc_hash_key(p, face, cam_pos);
+
+    uint slot = 0xFFFFFFFFu;
+    uint first_empty = SHARC_PROBE_LIMIT;
+    for (uint probe = 0u; probe < SHARC_PROBE_LIMIT; ++probe)
+    {
+        uint bucket = (key.z + probe) & SHARC_BUCKET_MASK;
+        uint at = bucket * SHARC_WORDS_PER_BUCKET;
+        uint k0 = lt2_buffers[SHARC_BUF].words[at + 0u];
+        if (k0 == 0u)
+        {
+            if (first_empty == SHARC_PROBE_LIMIT)
+                first_empty = probe;
+            continue;
+        }
+        if (k0 == key.x)
+        {
+            uint k1 = lt2_buffers[SHARC_BUF].words[at + 1u];
+            if (k1 == key.y)
+            {
+                slot = at;
+                break;
+            }
+            if (k1 == 0u)
+                return;
+        }
+    }
+
+    if (slot == 0xFFFFFFFFu)
+    {
+        for (uint probe = first_empty; probe < SHARC_PROBE_LIMIT; ++probe)
+        {
+            uint bucket = (key.z + probe) & SHARC_BUCKET_MASK;
+            uint at = bucket * SHARC_WORDS_PER_BUCKET;
+            uint prev = atomicCompSwap(lt2_buffers[SHARC_BUF].words[at + 0u], 0u, key.x);
+            if (prev == 0u)
+            {
+                atomicExchange(lt2_buffers[SHARC_BUF].words[at + 1u], key.y);
+                slot = at;
+                break;
+            }
+            if (prev == key.x)
+            {
+                uint k1 = atomicOr(lt2_buffers[SHARC_BUF].words[at + 1u], 0u);
+                if (k1 == key.y)
+                {
+                    slot = at;
+                    break;
+                }
+                if (k1 == 0u)
+                    return;
+            }
+        }
+    }
+
+    if (slot == 0xFFFFFFFFu || lt2_buffers[SHARC_BUF].words[slot + 5u] >= SHARC_MAX_ACCUM_SAMPLES)
+        return;
+
+#ifdef WF_HAVE_SUBGROUP_SHARC
+    uvec3 q = uvec3(round(rad * SHARC_SCALE));
+    bool done = false;
+    while (!done)
+    {
+        uint leader_slot = subgroupBroadcastFirst(slot);
+        if (slot == leader_slot)
+        {
+            uvec3 sum_q = subgroupAdd(q);
+            uint sum_n = subgroupAdd(1u);
+            if (subgroupElect())
+            {
+                if (sum_q.r != 0u)
+                    atomicAdd(lt2_buffers[SHARC_BUF].words[leader_slot + 2u], sum_q.r);
+                if (sum_q.g != 0u)
+                    atomicAdd(lt2_buffers[SHARC_BUF].words[leader_slot + 3u], sum_q.g);
+                if (sum_q.b != 0u)
+                    atomicAdd(lt2_buffers[SHARC_BUF].words[leader_slot + 4u], sum_q.b);
+                atomicAdd(lt2_buffers[SHARC_BUF].words[leader_slot + 5u], sum_n);
+            }
+            done = true;
+        }
+    }
+#else
+    sharc_add_sample(slot, rad);
+#endif
+}
+#endif
+
 void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_weight, vec3 ray_through,
     uint ray_idx, uint packed_flags, inout uint h, bool delta, bool sharc_eligible, float hit_t)
 {
+#ifdef WF_HAVE_FP16
+    f16vec3 pw_h = wf_to_f16_rad(primary_weight);
+    f16vec3 rt_h = wf_to_f16_rad(ray_through);
+    f16vec3 em_h = delta ? wf_to_f16_rad(max(emission_if_delta, vec3(0.0))) : f16vec3(0.0);
+#endif
     vec3 origin = v.p + v.face * wf_lift(v.p);
     vec3 diffuse, specular;
     uint winner;
@@ -2365,10 +2530,17 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
     vec2 unused_wl = vec2(0.0);
     wf_direct_suns_and_changing(v, origin, h, false, diffuse, specular, unused_wl);
 
+#ifdef WF_HAVE_FP16
+    f16vec3 rad_h = wf_to_f16_rad(vec3(em_h) + v.diffuse * diffuse + specular);
+    // View-independent diffuse radiance for SHaRC accumulation (never poison diffuse cache voxels
+    // with view-dependent glossy specular highlights from random incoming bounce directions).
+    f16vec3 sharc_rad_h = wf_to_f16_rad(v.diffuse * diffuse);
+#else
     vec3 rad = (delta ? max(emission_if_delta, vec3(0.0)) : vec3(0.0)) + v.diffuse * diffuse + specular;
     // View-independent diffuse radiance for SHaRC accumulation (never poison diffuse cache voxels
     // with view-dependent glossy specular highlights from random incoming bounce directions).
     vec3 sharc_rad = v.diffuse * diffuse;
+#endif
 
     // Unified terminal bounce ray: handles sky visibility (on miss), recursive multi-bounce SHaRC
     // GI (on SHaRC-eligible hits), AND targeted 2-bounce glossy/specular reflections on shiny
@@ -2447,6 +2619,10 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
             bool need_closest_hit = need_mb_ray || need_glossy_b2_ray;
             if (need_sky_ray || need_closest_hit)
             {
+#ifdef WF_HAVE_FP16
+                f16vec3 b_w_h = wf_to_f16_rad(b_w);
+                f16vec3 sky_h = wf_to_f16_rad(sky);
+#endif
                 vec2 b_cone = vec2(v.cone.x, glossy ? v.roughness * v.roughness : wf_cone_spread(1.0 / LT2_BAKE_PI));
                 rayQueryEXT bq;
                 float nearest_glass = uintBitsToFloat(0x7f800000u);
@@ -2465,23 +2641,37 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
                 {
                     if (need_sky_ray || (need_glossy_b2_ray && want_sky))
                     {
+#ifdef WF_HAVE_FP16
+                        vec3 miss_sky = vec3(sky_h);
+#else
                         vec3 miss_sky = sky;
+#endif
 #ifdef LT_SKY_GLSL
                         if (need_glossy_b2_ray && want_sky)
-                            miss_sky = wf_sample_captured_sky(b_ray, term_delta, b_cone.y, sky);
+                            miss_sky = wf_sample_captured_sky(b_ray, term_delta, b_cone.y, miss_sky);
 #endif
                         vec3 through = nearest_glass <= LT2_BAKE_REACH ?
                             wf_transmission(origin, b_ray, LT2_BAKE_REACH, b_cone) : vec3(1.0);
+#ifdef WF_HAVE_FP16
+                        vec3 sky_add = vec3(b_w_h) * miss_sky * through;
+#else
                         vec3 sky_add = b_w * miss_sky * through;
+#endif
                         if (need_glossy_b2_ray)
                         {
                             float sl = wf_luminance(sky_add);
                             if (sl > 12.0)
                                 sky_add *= 12.0 / sl;
                         }
+#ifdef WF_HAVE_FP16
+                        rad_h = wf_to_f16_rad(vec3(rad_h) + sky_add);
+                        if (!glossy)
+                            sharc_rad_h = wf_to_f16_rad(vec3(sharc_rad_h) + sky_add);
+#else
                         rad += sky_add;
                         if (!glossy)
                             sharc_rad += sky_add;
+#endif
                     }
                 }
 #ifdef WF_USE_SHARC
@@ -2579,11 +2769,19 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
                                     if (any(greaterThan(b2_rad, vec3(0.0))))
                                     {
                                         vec3 through = nearest_glass <= bt ? wf_transmission(origin, b_ray, bt, b_cone) : vec3(1.0);
+#ifdef WF_HAVE_FP16
+                                        vec3 b2_add = min(vec3(b_w_h), vec3(1.5)) * b2_rad * through;
+#else
                                         vec3 b2_add = min(b_w, vec3(1.5)) * b2_rad * through;
+#endif
                                         float b2_lum = wf_luminance(b2_add);
                                         if (b2_lum > 12.0)
                                             b2_add *= 12.0 / b2_lum;
+#ifdef WF_HAVE_FP16
+                                        rad_h = wf_to_f16_rad(vec3(rad_h) + b2_add);
+#else
                                         rad += b2_add;
+#endif
                                     }
                                 }
                                 else if (need_mb_ray && have_sharc)
@@ -2592,8 +2790,13 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
                                     // Strict spectral-radius contraction (<= 0.72) prevents multi-bounce energy runaway.
                                     vec3 mb_w = min(v.diffuse * pt_diffuse_share(v, b_ray), vec3(0.72));
                                     vec3 mb_add = mb_w * min(brad, vec3(8.0)) * through;
+#ifdef WF_HAVE_FP16
+                                    rad_h = wf_to_f16_rad(vec3(rad_h) + mb_add);
+                                    sharc_rad_h = wf_to_f16_rad(vec3(sharc_rad_h) + mb_add);
+#else
                                     rad += mb_add;
                                     sharc_rad += mb_add;
+#endif
                                 }
                             }
                         }
@@ -2603,12 +2806,21 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
             }
         }
     }
+#ifdef WF_HAVE_FP16
+    vec3 rad = vec3(rad_h);
+    vec3 sharc_rad = vec3(sharc_rad_h);
+    vec3 out_rt = vec3(rt_h);
+    vec3 out_pw = vec3(pw_h);
+#else
+    vec3 out_rt = ray_through;
+    vec3 out_pw = primary_weight;
+#endif
 #ifdef WF_USE_SHARC
     if (sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u)
     {
         float s_lum = wf_luminance(sharc_rad);
         vec3 s_clamped = s_lum > 8.0 ? sharc_rad * (8.0 / s_lum) : sharc_rad;
-        sharc_accumulate(v.p, v.face, pass.camera[0].xyz, s_clamped);
+        wf_sharc_accumulate(v.p, v.face, pass.camera[0].xyz, s_clamped);
         // On 1/32 refresh rays, return the smooth jittered SHaRC radiance if the cell is already
         // warm so refresh pixels don't pop as single-pixel sparkles against 31/32 cached neighbors.
         // Keep close-crevice hits (hit_t < 0.06) live so contact lighting isn't washed out by SHaRC.
@@ -2630,16 +2842,16 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
     if (first_diffuse && (own.seed.w & WF_FLAG_RESTIR_GI) != 0u)
     {
         ivec2 ray_pixel = ivec2(int(packed_flags & 0x3FFFu), int((packed_flags >> 14u) & 0x3FFFu));
-        wf_gi_store_init(ray_pixel, v.p, max(hit_t, 1.0e-4), ray_through * rad, v.face);
+        wf_gi_store_init(ray_pixel, v.p, max(hit_t, 1.0e-4), out_rt * rad, v.face);
     }
     else if (spec_capture)
     {
         ivec2 ray_pixel = ivec2(int(packed_flags & 0x3FFFu), int((packed_flags >> 14u) & 0x3FFFu));
-        wf_spec_store_init(ray_pixel, v.p, max(hit_t, 1.0e-4), ray_through * rad, v.face);
+        wf_spec_store_init(ray_pixel, v.p, max(hit_t, 1.0e-4), out_rt * rad, v.face);
     }
     else
     {
-        wf_result_add(ray_idx, primary_weight * ray_through * rad);
+        wf_result_add(ray_idx, out_pw * out_rt * rad);
     }
 }
 #endif

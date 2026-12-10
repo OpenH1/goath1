@@ -644,7 +644,14 @@ void host_render_record_start(const struct xgpu_stream_ring *ring)
 			header.header_size = sizeof(header);
 			header.page_size = (uint32_t)sysconf(_SC_PAGESIZE);
 			header.ring_address = guest_address(ring);
-			header.ring = *ring;
+			header.ring.magic = ring->magic;
+			header.ring.version = ring->version;
+			header.ring.header_size = (uint32_t)sizeof(header.ring);
+			header.ring.buffer = ring->buffer;
+			header.ring.size = ring->size;
+			header.ring.frames_in_flight = ring->frames_in_flight;
+			header.ring.visibility = ring->visibility;
+			header.ring.pipelines = ring->pipelines;
 			header.block_size = BLOCK_SIZE;
 			recorder.bytes = sizeof(header);
 			if (fwrite(&header, sizeof(header), 1, file) != 1 || !writer_start(file))

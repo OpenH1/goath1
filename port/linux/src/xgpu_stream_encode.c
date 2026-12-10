@@ -638,7 +638,7 @@ void xgpu_backend_initialize(void)
 		stream.ring_size = RING_SIZE_DEFAULT;
 	if (!stream.frames_in_flight)
 		stream.frames_in_flight = XGPU_STREAM_FRAMES_IN_FLIGHT;
-	ring = stream_allocate(64, sizeof(*ring));
+	ring = stream_allocate(XGPU_STREAM_RING_HEADER_ALIGNMENT, sizeof(*ring));
 	stream.buffer = stream_allocate(XGPU_STREAM_RING_ALIGNMENT, stream.ring_size);
 	/* (the counts, then the numbers of the tests they are of) */
 	stream.visibility = stream_allocate(64, XGPU_STREAM_VISIBILITY_SLOTS * 2 * sizeof(uint32_t));

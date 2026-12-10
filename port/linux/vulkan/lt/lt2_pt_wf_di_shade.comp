@@ -38,8 +38,10 @@ shared uint s_dyn_cell[64];
 
 void main()
 {
-    ivec2 pixel = ivec2(int(gl_GlobalInvocationID.x) + pass.rectangle.x,
-                        int(gl_GlobalInvocationID.y) + int(own.wf.x));
+    uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
+    uvec2 swz_gid = swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy;
+    ivec2 pixel = ivec2(int(swz_gid.x) + pass.rectangle.x,
+                        int(swz_gid.y) + int(own.wf.x));
     bool in_stripe = pixel.x < pass.rectangle.z && pixel.y < int(own.wf.y);
 
     uint ray_count = 0u;
@@ -50,6 +52,7 @@ void main()
     bool gi_eligible = false;
     bool restir_spec = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u;
     bool spec_eligible = false;
+    bool rough_spec_fold = false;
     vec3 origin = vec3(0.0);
     uvec4 r0 = uvec4(0u), r1 = uvec4(0u), r2 = uvec4(0u);
     uint r0_w1 = 0u, r1_w1 = 0u, r2_w1 = 0u;
@@ -495,11 +498,12 @@ void main()
         samples = clamp(own.seed.z, 1u, 3u);
         bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
         bool pure_mirror = glossy_surface && all(equal(min(v.f0, v.f90), vec3(1.0)));
-        bool can_spec = restir_spec && glossy_surface && !pure_mirror && v.roughness >= 0.08;
         bool first_person = lt2_first_person(v.owner);
+        rough_spec_fold = wf_is_rough_spec_fold(v, glossy_surface, pure_mirror, first_person);
+        bool can_spec = restir_spec && glossy_surface && !pure_mirror && !rough_spec_fold && v.roughness >= 0.08;
         is_fp_pixel = first_person;
         vec3 fresnel = glossy_surface ? pt_fresnel(v, dot(v.n, v.v)) : vec3(0.0);
-        if ((own.seed.w & WF_FLAG_AUTO_SPP) != 0u && glossy_surface)
+        if ((own.seed.w & WF_FLAG_AUTO_SPP) != 0u && glossy_surface && !rough_spec_fold)
         {
             if (pure_mirror)
                 samples = 1u;
@@ -518,7 +522,7 @@ void main()
         {
             uint primary_paths = (own.seed.w & WF_FLAG_AUTO_SPP) != 0u ? samples : 1u;
             float f = max(fresnel.r, max(fresnel.g, fresnel.b));
-            float base_chance = !glossy_surface ? 0.0 : pure_mirror ? 1.0 : clamp(f, 0.15, 0.85);
+            float base_chance = (!glossy_surface || rough_spec_fold) ? 0.0 : pure_mirror ? 1.0 : clamp(f, 0.15, 0.85);
             gi_eligible = restir_gi && !pure_mirror && !v.foliage;
             spec_eligible = can_spec;
             uint pixel_bits = (uint(pixel.x) & 0x3FFFu) | ((uint(pixel.y) & 0x3FFFu) << 14u) |
@@ -707,7 +711,8 @@ void main()
         lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx] =
             (first_ray & 0x00FFFFFFu) | ((ray_count & 0x3u) << 24u) | ((samples & 0x3u) << 26u) |
             (is_fp_pixel ? (1u << 28u) : 0u) | (gi_eligible ? WF_PMAP_FLAG_GI_ELIGIBLE : 0u) |
-            (spec_eligible ? WF_PMAP_FLAG_SPEC_ELIGIBLE : 0u);
+            (spec_eligible ? WF_PMAP_FLAG_SPEC_ELIGIBLE : 0u) |
+            (rough_spec_fold ? WF_PMAP_FLAG_ROUGH_FOLD : 0u);
 
         if (ray_count > 0u)
         {
