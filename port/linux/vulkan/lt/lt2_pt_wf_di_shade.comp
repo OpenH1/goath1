@@ -31,7 +31,7 @@ shared uint s_bucket_base[4];
 shared uint s_dyn_any;
 shared uvec2 s_dyn_res[64];
 shared vec4 s_dyn_pos[64];
-shared uint s_dyn_nrm[64];
+shared uvec2 s_dyn_nrm[64];
 shared uvec3 s_dyn_det[64];
 shared uint s_dyn_cell[64];
 
@@ -305,11 +305,13 @@ void main()
 
             wf_direct_suns_and_changing_det(v, origin, h, diffuse, specular, weapon_light,
                 dyn_row, dyn_W, dyn_t, dyn_det, dyn_cell);
-            if (dyn_cell != 0xffffffffu)
+            if (dyn_cell != 0xffffffffu && !lt2_first_person(v.owner))
             {
                 s_dyn_res[lid] = uvec2(dyn_row, floatBitsToUint(dyn_W));
                 s_dyn_pos[lid] = vec4(v.p, uintBitsToFloat(v.owner));
-                s_dyn_nrm[lid] = packSnorm2x16(wf_oct_encode(v.face));
+                s_dyn_nrm[lid] = uvec2(
+                    packSnorm2x16(wf_oct_encode(v.face)),
+                    wf_pack_bump16(v.n) | (uint(clamp(round(v.roughness * 255.0), 0.0, 255.0)) << 16u));
                 s_dyn_det[lid] = dyn_det;
                 s_dyn_cell[lid] = dyn_cell;
                 if (dyn_row != 0xffffffffu && dyn_W > 0.0)
@@ -323,16 +325,42 @@ void main()
 
     if (in_stripe && present)
     {
-        if (s_dyn_any != 0u && dyn_cell != 0xffffffffu)
+        if (lt2_first_person(v.owner))
         {
-            float w_sum = (dyn_row != 0xffffffffu && dyn_W > 0.0 && dyn_t > 0.0) ? (dyn_t * dyn_W) : 0.0;
+            // Skip spatial tail reuse on curved glossy FP weapons; evaluate own tail directly.
+            if (dyn_row != 0xffffffffu && dyn_W > 0.0 && dyn_t > 0.0)
+            {
+                float W_fp = min(dyn_W, 8.0);
+                if (W_fp * dyn_t >= 0.0015)
+                    wf_eval_changing_light(v, origin, dyn_row, W_fp, true, true, h,
+                        diffuse, specular, weapon_light);
+            }
+        }
+        else if (s_dyn_any != 0u && dyn_cell != 0xffffffffu)
+        {
+            float own_wsum = (dyn_row != 0xffffffffu && dyn_W > 0.0 && dyn_t > 0.0) ? (dyn_t * dyn_W) : 0.0;
+            float w_sum = own_wsum;
             uint chosen_row = dyn_row;
             float chosen_t = dyn_t;
-            float Z = 1.0;
+            int chosen_src = own_wsum > 0.0 ? 0 : -1;
 
             bool glossy_est = v.roughness < 0.50 && any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
             PtVertex vs = v;
             vs.roughness = max(v.roughness, 0.20);
+
+            bool d_valid[3];
+            vec3 d_pos[3];
+            vec3 d_face[3];
+            vec3 d_n[3];
+            uint d_row[3];
+            for (int ti = 0; ti < 3; ++ti)
+            {
+                d_valid[ti] = false;
+                d_pos[ti] = vec3(0.0);
+                d_face[ti] = vec3(0.0);
+                d_n[ti] = vec3(0.0);
+                d_row[ti] = 0xffffffffu;
+            }
 
             ivec2 local_xy = ivec2(gl_LocalInvocationID.xy);
             for (int ti = 0; ti < 3; ++ti)
@@ -348,22 +376,35 @@ void main()
                 vec4 np = s_dyn_pos[nlid];
                 if (floatBitsToUint(np.w) != v.owner)
                     continue;
-                vec3 nface = lt2_unfold(unpackSnorm2x16(s_dyn_nrm[nlid]));
+                uvec2 nnrm = s_dyn_nrm[nlid];
+                vec3 nface = lt2_unfold(unpackSnorm2x16(nnrm.x));
                 if (!(dot(v.face, nface) > 0.90))
+                    continue;
+                vec3 nbump = lt2_unfold(unpackSnorm4x8(nnrm.y & 0xFFFFu).xy);
+                float nrough = float((nnrm.y >> 16u) & 0xFFu) * (1.0 / 255.0);
+                if (!(dot(v.n, nbump) >= (v.roughness < 0.35 ? 0.92 : 0.84)))
+                    continue;
+                if (abs(nrough - v.roughness) > 0.25)
                     continue;
                 if (abs(dot(np.xyz - v.p, v.face)) > max(0.08, 0.015 * depth0))
                     continue;
 
-                Z += 1.0;
                 uvec2 nres = s_dyn_res[nlid];
                 uint nrow = nres.x;
                 float nW = uintBitsToFloat(nres.y);
+                d_valid[ti] = true;
+                d_pos[ti] = np.xyz;
+                d_face[ti] = nface;
+                d_n[ti] = nbump;
+                d_row[ti] = nrow;
                 if (nrow == 0xffffffffu || !(nW > 0.0) || isinf(nW) || isnan(nW))
                     continue;
 
                 float tn = wf_changing_light_est(v, vs, glossy_est, nrow);
                 if (!(tn > 0.0))
                     continue;
+                float max_nW = min(4.0 * max(own_wsum, 0.25), 12.0) / max(tn, 1.0e-4);
+                nW = min(nW, min(max_nW, 12.0));
                 float wn = tn * nW;
                 if (wn > 0.0 && !isinf(wn))
                 {
@@ -372,20 +413,41 @@ void main()
                     {
                         chosen_row = nrow;
                         chosen_t = tn;
+                        chosen_src = ti + 1;
                     }
                 }
             }
 
-            if (chosen_row != 0xffffffffu && chosen_t > 0.0 && w_sum > 0.0)
+            if (chosen_src >= 0 && chosen_row != 0xffffffffu && chosen_t > 0.0 && w_sum > 0.0)
             {
-                float W_final = w_sum / (chosen_t * Z);
+                float Z = 1.0;
+                Lt2Light cl = lt2_light_record(chosen_row);
+                Lt2LightMore cm = lt2_light_more(chosen_row);
+                for (int ti = 0; ti < 3; ++ti)
+                {
+                    if (!d_valid[ti])
+                        continue;
+                    if (chosen_src == ti + 1 || d_row[ti] == chosen_row)
+                    {
+                        Z += 1.0;
+                    }
+                    else
+                    {
+                        vec3 qn = lt2_light_nearest(cl, d_pos[ti]);
+                        if (dot(d_face[ti], qn - d_pos[ti]) <= 0.0 && cl.extent.x > 0.0)
+                            qn += d_face[ti] * cl.extent.x;
+                        if (wf_luminance(lt2_light_unshadowed(cl, cm, qn, d_pos[ti], d_face[ti], d_n[ti])) > 0.0)
+                            Z += 1.0;
+                    }
+                }
+                float W_final = min(w_sum / (chosen_t * Z), 12.0);
                 if (W_final > 0.0 && !isinf(W_final) && !isnan(W_final))
                 {
-                    float tail_floor = max(0.0015, 0.008 * wf_luminance(diffuse));
-                    float p_rr = clamp((W_final * chosen_t) / tail_floor, 0.05, 1.0);
+                    float tail_floor = clamp(0.006 * wf_luminance(diffuse), 0.0015, 0.025);
+                    float p_rr = clamp((W_final * chosen_t) / tail_floor, 0.35, 1.0);
                     if (p_rr >= 1.0 || wf_random(h) < p_rr)
                     {
-                        W_final /= p_rr;
+                        W_final = min(W_final / p_rr, 12.0);
                         wf_eval_changing_light(v, origin, chosen_row, W_final, true, true, h,
                             diffuse, specular, weapon_light);
                     }
@@ -409,14 +471,14 @@ void main()
         bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
         bool first_person = lt2_first_person(v.owner);
         is_fp_pixel = first_person;
+        vec3 fresnel = glossy_surface ? pt_fresnel(v, dot(v.n, v.v)) : vec3(0.0);
         if ((own.seed.w & WF_FLAG_AUTO_SPP) != 0u && glossy_surface)
         {
             if (first_person)
                 samples = 3u;
-            else if (v.roughness > 0.0 && v.roughness < 0.62)
+            else if (v.roughness < 0.62)
             {
-                vec3 fresnel = pt_fresnel(v, dot(v.n, v.v));
-                if (max(fresnel.r, max(fresnel.g, fresnel.b)) >= 0.2)
+                if (max(fresnel.r, max(fresnel.g, fresnel.b)) >= 0.2 || v.roughness < 0.25)
                     samples = 2u;
             }
         }
@@ -424,7 +486,7 @@ void main()
         if (own.seed.y > 0u)
         {
             uint primary_paths = (own.seed.w & WF_FLAG_AUTO_SPP) != 0u ? samples : 1u;
-            float f = max(v.f0.r, max(v.f0.g, v.f0.b));
+            float f = max(fresnel.r, max(fresnel.g, fresnel.b));
             float base_chance = !glossy_surface ? 0.0 :
                 all(equal(min(v.f0, v.f90), vec3(1.0))) ? 1.0 : clamp(f, 0.15, 0.85);
             uint pixel_bits = (uint(pixel.x) & 0x3FFFu) | ((uint(pixel.y) & 0x3FFFu) << 14u) |

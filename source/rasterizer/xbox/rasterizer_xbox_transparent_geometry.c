@@ -181,7 +181,9 @@ static boolean transparent_structure_bounds(struct transparent_geometry_group co
 
 enum
 {
-	RASTERIZER_TRANSPARENT_GEOMETRY_TEXCOORD_STREAM_SIZE = 8192,
+	/* port: match dynamic_unlit_vb capacity (131,072 desktop / 65,536 mobile) so z-sprite
+	 * draws at high vertex indices never read past texcoord_stream */
+	RASTERIZER_TRANSPARENT_GEOMETRY_TEXCOORD_STREAM_SIZE = RASTERIZER_MAXIMUM_DYNAMIC_UNLIT_VERTICES,
 	RASTERIZER_STATIC_BUFFER_USAGE = D3DUSAGE_WRITEONLY,
 	RASTERIZER_STATIC_BUFFER_POOL = D3DPOOL_MANAGED,
 	RASTERIZER_TRANSPARENT_GEOMETRY_VISIBILITY_TEST_INDEX = 0xfff,
@@ -742,8 +744,10 @@ boolean rasterizer_transparent_geometry_initialize_aux_buffer(
 		char quad_texcoords[8] = { 0, 0, 0, -1, -1, -1, -1, 0 };
 		long quad_index;
 
+		/* port: each quad is 4 vertices (8 bytes), so fill size/4 quads rather than size/8
+		 * (the original /8 left the second half of texcoord_stream uninitialized) */
 		for (quad_index = 0;
-			quad_index < RASTERIZER_TRANSPARENT_GEOMETRY_TEXCOORD_STREAM_SIZE/8;
+			quad_index < RASTERIZER_TRANSPARENT_GEOMETRY_TEXCOORD_STREAM_SIZE/NUMBER_OF_VERTICES_PER_QUADRILATERAL;
 			quad_index++)
 		{
 			csmemcpy(vertices, quad_texcoords, sizeof(quad_texcoords));

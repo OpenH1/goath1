@@ -261,6 +261,26 @@ vec3 air_static_lamp_power(uint k, vec3 p_at, out vec3 ldir, out float ldist)
     return power;
 }
 
+// evaluate, optionally shadow, and accumulate one static lamp record into the froxel's still terms
+bool air_add_static_lamp(uint k, vec3 p_lamp, float weight, bool shadow,
+    inout vec3 e0_still, inout vec3 e1_still, inout float lamps_still)
+{
+    vec3 ldir;
+    float ldist;
+    vec3 power = air_static_lamp_power(k, p_lamp, ldir, ldist);
+    if (!(lt2_luminance(power) > 1.0e-4))
+        return false;
+    if (shadow && ldist > 0.05)
+        power *= lt2_through(p_lamp, ldir, ldist - 0.02, LT2_MASK_SHADOW, uvec3(LT2_SKIP_NONE));
+    if (lt2_luminance(power) > 1.0e-4)
+    {
+        power *= weight;
+        air_add(e0_still, e1_still, power, ldir);
+        lamps_still += 0.25 * lt2_luminance(max(power, vec3(0.0)));
+    }
+    return true;
+}
+
 // the sun's rays a cell takes on cut/disocclusion or legacy mode (air_sun_point)
 #define AIR_SUN_POINTS 8
 
@@ -464,70 +484,133 @@ void main()
                     }
                     if (have_grid)
                     {
-                        if (AIR_TEMPORAL)
+                        // Scan the cell's 32-entry CDF list once to find valid count and top-2
+                        // brightest lamps by visibility-weighted CDF mass (entries are unsorted).
+                        uint top0_i = 32u, top1_i = 32u;
+                        uint top0_m = 0u, top1_m = 0u;
+                        uint kept = 0u;
+                        uint below = 0u;
+                        uint total_mass = 0u;
+                        for (uint li = 0u; li < 32u; ++li)
                         {
-                            uint lo = 0u, hi = 32u;
-                            while (lo < hi)
+                            uint word = lt2_buffers[GRID_BUF].words[gat + li];
+                            uint upto = word >> 16u;
+                            uint k = word & 0xFFFFu;
+                            uint dm = upto > below ? (upto - below) : 0u;
+                            below = upto;
+                            if (k >= count || dm == 0u)
+                                break;
+                            kept = li + 1u;
+                            total_mass = upto;
+                            if (dm > top0_m)
                             {
-                                uint mid = (lo + hi) >> 1u;
-                                if ((lt2_buffers[GRID_BUF].words[gat + mid] & 0xFFFFu) < count)
-                                    lo = mid + 1u;
-                                else
-                                    hi = mid;
+                                top1_m = top0_m; top1_i = top0_i;
+                                top0_m = dm;     top0_i = li;
                             }
-                            uint kept = lo;
-                            if (kept > 0u)
+                            else if (dm > top1_m)
                             {
-                                uint K = min(kept, 4u);
-                                uint start = kept <= 4u ? 0u : (cell_hash + own.air.x * 4u) % kept;
-                                float weight = float(kept) / float(K);
-                                LT2_DONT_UNROLL for (uint s = 0u; s < K; ++s)
-                                {
-                                    uint li = (start + s) % kept;
-                                    uint k = lt2_buffers[GRID_BUF].words[gat + li] & 0xFFFFu;
-                                    if (k >= count)
-                                        continue;
-                                    vec3 ldir;
-                                    float ldist;
-                                    vec3 power = air_static_lamp_power(k, p_lamp, ldir, ldist);
-                                    if (!(lt2_luminance(power) > 1.0e-4))
-                                        continue;
-                                    if (ldist > 0.05)
-                                        power *= lt2_through(p_lamp, ldir, ldist - 0.02, LT2_MASK_SHADOW, uvec3(LT2_SKIP_NONE));
-                                    if (lt2_luminance(power) > 1.0e-4)
-                                    {
-                                        power *= weight;
-                                        air_add(e0_still, e1_still, power, ldir);
-                                        lamps_still += 0.25 * lt2_luminance(max(power, vec3(0.0)));
-                                    }
-                                }
+                                top1_m = dm;     top1_i = li;
                             }
                         }
-                        else
+                        if (kept > 0u)
                         {
-                            uint below = 0u;
+                            // Always evaluate top-2 brightest lamps deterministically (weight = 1.0)
+                            // so bright corridor strip lights never pulse across frames.
                             int taken = 0;
-                            LT2_DONT_UNROLL for (uint li = 0u; li < 32u && taken < 6; ++li)
+                            int shadowed = 0;
+                            if (top0_i < kept)
                             {
-                                uint word = lt2_buffers[GRID_BUF].words[gat + li];
-                                uint upto = word >> 16u;
-                                uint k = word & 0xFFFFu;
-                                bool valid = upto > below && k < count;
-                                below = upto;
-                                if (!valid)
-                                    continue;
-                                vec3 ldir;
-                                float ldist;
-                                vec3 power = air_static_lamp_power(k, p_lamp, ldir, ldist);
-                                if (!(lt2_luminance(power) > 1.0e-4))
-                                    continue;
-                                taken++;
-                                if (taken <= 2 && ldist > 0.05)
-                                    power *= lt2_through(p_lamp, ldir, ldist - 0.02, LT2_MASK_SHADOW, uvec3(LT2_SKIP_NONE));
-                                if (lt2_luminance(power) > 1.0e-4)
+                                uint k0 = lt2_buffers[GRID_BUF].words[gat + top0_i] & 0xFFFFu;
+                                if (k0 < count && air_add_static_lamp(k0, p_lamp, 1.0, true, e0_still, e1_still, lamps_still))
                                 {
-                                    air_add(e0_still, e1_still, power, ldir);
-                                    lamps_still += 0.25 * lt2_luminance(max(power, vec3(0.0)));
+                                    taken++;
+                                    shadowed++;
+                                }
+                            }
+                            if (top1_i < kept)
+                            {
+                                uint k1 = lt2_buffers[GRID_BUF].words[gat + top1_i] & 0xFFFFu;
+                                if (k1 < count && air_add_static_lamp(k1, p_lamp, 1.0, true, e0_still, e1_still, lamps_still))
+                                {
+                                    taken++;
+                                    shadowed++;
+                                }
+                            }
+                            if (kept > 2u)
+                            {
+                                if (AIR_TEMPORAL && have_hist)
+                                {
+                                    // Warm temporal froxel: evaluate small tails deterministically, or
+                                    // draw 2 stratified CDF-weighted tail lamps with a clamped weight.
+                                    if (kept <= 4u)
+                                    {
+                                        LT2_DONT_UNROLL for (uint li = 0u; li < kept; ++li)
+                                        {
+                                            if (li == top0_i || li == top1_i)
+                                                continue;
+                                            uint k = lt2_buffers[GRID_BUF].words[gat + li] & 0xFFFFu;
+                                            if (k < count)
+                                                air_add_static_lamp(k, p_lamp, 1.0, true, e0_still, e1_still, lamps_still);
+                                        }
+                                    }
+                                    else
+                                    {
+                                        uint tail_mass = total_mass > (top0_m + top1_m) ? (total_mass - top0_m - top1_m) : 0u;
+                                        if (tail_mass > 0u)
+                                        {
+                                            float base_u = fract(float(cell_hash >> 8u) * (1.0 / 16777216.0) +
+                                                float(own.air.x & 1023u) * 0.61803399);
+                                            LT2_DONT_UNROLL for (uint s = 0u; s < 2u; ++s)
+                                            {
+                                                float u_s = fract(base_u + float(s) * 0.5);
+                                                uint target = min(uint(u_s * float(tail_mass)), tail_mass - 1u);
+                                                uint below_t = 0u, acc = 0u;
+                                                uint chosen_k = 0xFFFFu, chosen_dm = 0u;
+                                                for (uint li = 0u; li < kept; ++li)
+                                                {
+                                                    uint word = lt2_buffers[GRID_BUF].words[gat + li];
+                                                    uint upto = word >> 16u;
+                                                    uint dm = upto > below_t ? (upto - below_t) : 0u;
+                                                    below_t = upto;
+                                                    if (li == top0_i || li == top1_i || dm == 0u)
+                                                        continue;
+                                                    acc += dm;
+                                                    if (acc > target)
+                                                    {
+                                                        chosen_k = word & 0xFFFFu;
+                                                        chosen_dm = dm;
+                                                        break;
+                                                    }
+                                                }
+                                                if (chosen_k < count && chosen_dm > 0u)
+                                                {
+                                                    float weight = min(float(tail_mass) / (2.0 * float(chosen_dm)), 4.0);
+                                                    air_add_static_lamp(chosen_k, p_lamp, weight, true,
+                                                        e0_still, e1_still, lamps_still);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    // Cold/disoccluded froxel (!have_hist) or non-temporal mode:
+                                    // never apply stochastic kept/K weighting; take up to 6 lamps at weight 1.0.
+                                    LT2_DONT_UNROLL for (uint li = 0u; li < kept && taken < 6; ++li)
+                                    {
+                                        if (li == top0_i || li == top1_i)
+                                            continue;
+                                        uint k = lt2_buffers[GRID_BUF].words[gat + li] & 0xFFFFu;
+                                        if (k >= count)
+                                            continue;
+                                        if (air_add_static_lamp(k, p_lamp, 1.0, shadowed < 2,
+                                            e0_still, e1_still, lamps_still))
+                                        {
+                                            taken++;
+                                            if (shadowed < 2)
+                                                shadowed++;
+                                        }
+                                    }
                                 }
                             }
                         }

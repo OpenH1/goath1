@@ -264,7 +264,7 @@ bytes */
 buffers: the 2001 Xbox caps overflowed in busy scenes with debug.txt errors.
 AArch64 non-macOS guests (Android, Linux ARM64, iOS) use 2x dynamic buffer
 caps; desktop builds (x86-64, Windows, macOS) use 4x-8x. */
-#define HALO_PORT_MAXIMUM_ENVIRONMENT_FOG_SCREEN_OPAQUE_MODELS 1024 /* (128) */
+#define HALO_PORT_MAXIMUM_ENVIRONMENT_FOG_SCREEN_OPAQUE_MODELS 4096 /* (128) */
 #define HALO_PORT_MAXIMUM_LENS_FLARES_PER_FRAME 4096 /* (1024) */
 #if defined(HALO_ARM64_GUEST) && !defined(HALO_MACOS)
 #define HALO_PORT_MAXIMUM_DYNAMIC_VERTEX_BUFFERS 2048 /* (1024) */
@@ -302,5 +302,21 @@ boundary. Mobile and non-macOS ARM64 guests keep modest limits. */
 #define HALO_PORT_DETAIL_OBJECT_Z_RADIUS 2 /* (1) */
 #define HALO_PORT_MAXIMUM_DETAIL_OBJECTS_PER_FRAME 32768 /* (4096) */
 #endif
+
+/* ---------- weather particles
+
+4x the Xbox weather particle pool on desktop (172 KB on C heap, outside game
+state; 2048 * 4 = 8192 vertices per bitmap page, well within short vertex_index
+max 32767 and HALO_PORT_MAXIMUM_DYNAMIC_UNLIT_VERTICES = 131072), 2x on mobile
+and non-macOS ARM64 guests (65536 dynamic unlit vertices). Visible polyhedra
+raised 4x (8 -> 32) to stop indoor weather leaks in complex BSPs, and visible
+boxes raised 26 -> 27 (exact 3x3x3 grid maximum for ultra-wide/VR FOV). */
+#if (defined(HALO_GUEST) && defined(__aarch64__) && !(defined(HALO_MACOS) && !defined(HALO_IOS))) || defined(HALO_ANDROID) || defined(HALO_IOS)
+#define HALO_PORT_MAXIMUM_WEATHER_PARTICLES 1024 /* (512) */
+#else
+#define HALO_PORT_MAXIMUM_WEATHER_PARTICLES 2048 /* (512) */
+#endif
+#define HALO_PORT_MAXIMUM_VISIBLE_WEATHER_POLYHEDRA 32 /* (8) */
+#define HALO_PORT_MAXIMUM_VISIBLE_WEATHER_PARTICLE_BOXES 27 /* (26) */
 
 #endif /* __HALO_PORT_CAPACITY_H */

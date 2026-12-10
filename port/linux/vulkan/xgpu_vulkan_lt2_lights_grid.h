@@ -129,6 +129,11 @@ start) and its values */
 /* a light listed no farther than this (world units): a light of no range, or
 a longer one, is listed to it alone (its light past it not reached) */
 #define LT2_RANGE_MOST 64.0f
+/* PT dynamic non-flashlight/headlight lights and object glows bin up to this
+reach (32 wu = 17x17x17 cells vs 33x33x32 at 64 wu = 7x smaller grid footprint,
+while still lighting an entire Halo room/corridor without cutoff) */
+#define LT2_DYNAMIC_RANGE_MOST 32.0f
+#define LT2_GLOW_RANGE_MOST 32.0f
 /* the boxes of changes a frame (more: one box of them all) */
 #define LT2_CHANGED_MOST 128
 
@@ -275,6 +280,9 @@ struct lt2_lights_slot
 	uint32_t id[2];
 	/* its cells (inclusive, kept to the keys' range) and whether it has any */
 	int box[2][3], boxed;
+	/* exact light record, reach and luminance as last binned into the grid
+	(for deadband checks and exact sphere/cone dirty-region culling) */
+	float grid_t[8][4], grid_reach, grid_lum;
 };
 
 /* a list's run of the lists' buffer to upload: words first to first + count */
@@ -307,7 +315,8 @@ struct lt2_lights
 	int changed_count, changed_read;
 	/* the grid */
 	uint32_t grid[LT2_GRID_HEIGHT][LT2_GRID_WIDTH][4];
-	uint32_t stamps[LT2_GRID_ROWS * LT2_GRID_X];
+	/* 16 KB L1-resident deduplication bitset for cells rebuilt this frame */
+	uint64_t cell_done[(LT2_GRID_ROWS * LT2_GRID_X) / 64];
 	int origin[3], origin_set;
 	uint32_t serial, list_frame;
 	int list_seen, path_traced;
@@ -339,9 +348,10 @@ struct lt2_lights
 	struct lt2_frame_light *frame;
 	int frame_capacity;
 	int *gone;
-	int (*regions)[2][3];
+	void *regions;
 	int regions_capacity;
-	int *cell_slots, *box_slots;
+	int *cell_slots, *box_slots, *z_slots, *y_slots;
+	void *fast_lights, *fast_z, *fast_y, *cell_entries;
 	float *cell_strengths;
 	unsigned char *taken;
 	/* (this frame's counts: lights listed, cells made, the longest list; and

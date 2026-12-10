@@ -49,8 +49,10 @@ include: the old pass's lt_record and lt_table's disk) */
 #define LT2_DISK_LEAST 0.1f
 #define LT2_DISK_MOST 0.5f
 /* (a cell's box grown so that a point on its face, which the GPU may put in
-either cell, is in both) */
-#define LT2_CELL_MARGIN 0.01f
+either cell, is in both, plus 0.05 wu slack for grid-binning deadband) */
+#define LT2_CELL_MARGIN 0.06f
+#define LT2_GRID_POS_DEADBAND 0.05f
+#define LT2_GRID_LUM_DEADBAND 0.08f
 
 /* ---------- small helpers */
 
@@ -107,11 +109,9 @@ static uint32_t lt2_key(const int c[3])
 	return (uint32_t)(c[0] + 1024) | (uint32_t)(c[1] + 1024) << 11 | (uint32_t)(c[2] + 512) << 22;
 }
 
-static int lt2_wrap(int value, int size)
+static inline int lt2_wrap(int value, int size)
 {
-	int m = value % size;
-
-	return m < 0 ? m + size : m;
+	return (int)((unsigned int)value & (unsigned int)(size - 1));
 }
 
 /* a cell's entry: its grid row and first texel */
@@ -450,33 +450,47 @@ static void lt2_nearest(const float t[8][4], const float p[3], float out[3])
 /* whether a light can reach the cell c, and its strength at the cell's box */
 static int lt2_reaches(const float t[8][4], const int c[3], float *strength)
 {
-	float low[3], high[3], middle[3], d2 = 0.0f, r = lt2_reach(t), cell_radius, d, profile, window, x;
-	int axis, shape = (int)t[2][3];
+	static const float cell_radius = 0.8660254037844386f * (LT2_CELL + 2.0f * LT2_CELL_MARGIN);
+	float low[3], high[3], d2, r = lt2_reach(t), profile, window, x2;
+	int shape = (int)t[2][3];
 	float floor2 = t[3][0] * t[3][0];
 
-	float q[3], b[3];
-	int turn;
+	low[0] = (float)c[0] * LT2_CELL - LT2_CELL_MARGIN;
+	high[0] = (float)(c[0] + 1) * LT2_CELL + LT2_CELL_MARGIN;
+	low[1] = (float)c[1] * LT2_CELL - LT2_CELL_MARGIN;
+	high[1] = (float)(c[1] + 1) * LT2_CELL + LT2_CELL_MARGIN;
+	low[2] = (float)c[2] * LT2_CELL - LT2_CELL_MARGIN;
+	high[2] = (float)(c[2] + 1) * LT2_CELL + LT2_CELL_MARGIN;
+	/* Fast-path non-line lights: closest point on the AABB to t[0] is a direct
+	clamp with no iterative segment projection. Keep the 4-iter loop only for
+	LT2_SHAPE_LINE (matching lt/lt2_lights.glsl's lt2_light_box_d2). */
+	if (shape != LT2_SHAPE_LINE)
+	{
+		float px = t[0][0], py = t[0][1], pz = t[0][2];
+		float dx = px < low[0] ? low[0] - px : px > high[0] ? px - high[0] : 0.0f;
+		float dy = py < low[1] ? low[1] - py : py > high[1] ? py - high[1] : 0.0f;
+		float dz = pz < low[2] ? low[2] - pz : pz > high[2] ? pz - high[2] : 0.0f;
 
-	for (axis = 0; axis < 3; axis++)
-	{
-		low[axis] = (float)c[axis] * LT2_CELL - LT2_CELL_MARGIN;
-		high[axis] = (float)(c[axis] + 1) * LT2_CELL + LT2_CELL_MARGIN;
-		middle[axis] = 0.5f * (low[axis] + high[axis]);
+		d2 = dx * dx + dy * dy + dz * dz;
 	}
-	/* (from the emitter, a line's segment or a middle, to the box: their
-	nearest points by turns, as lt/lt2_lights.glsl's lt2_light_box_d2) */
-	memcpy(b, middle, sizeof(b));
-	for (turn = 0; turn < 4; turn++)
+	else
 	{
-		lt2_nearest(t, b, q);
-		for (axis = 0; axis < 3; axis++)
-			b[axis] = q[axis] < low[axis] ? low[axis] : q[axis] > high[axis] ? high[axis] : q[axis];
+		float q[3], b[3];
+		int turn, axis;
+
+		b[0] = 0.5f * (low[0] + high[0]);
+		b[1] = 0.5f * (low[1] + high[1]);
+		b[2] = 0.5f * (low[2] + high[2]);
+		for (turn = 0; turn < 4; turn++)
+		{
+			lt2_nearest(t, b, q);
+			for (axis = 0; axis < 3; axis++)
+				b[axis] = q[axis] < low[axis] ? low[axis] : q[axis] > high[axis] ? high[axis] : q[axis];
+		}
+		d2 = (q[0] - b[0]) * (q[0] - b[0]) + (q[1] - b[1]) * (q[1] - b[1]) + (q[2] - b[2]) * (q[2] - b[2]);
 	}
-	for (axis = 0; axis < 3; axis++)
-		d2 += (q[axis] - b[axis]) * (q[axis] - b[axis]);
 	if (d2 >= r * r)
 		return 0;
-	cell_radius = 0.5f * sqrtf(3.0f) * (LT2_CELL + 2.0f * LT2_CELL_MARGIN);
 	/* (a spot's cone, a panel's front, from its emitter's middle, the cell's
 	sphere grown by the emitter's disk; a gel's pyramid from its origin. A
 	flashlight's cone from its gel's origin too: the view's flashlight lights
@@ -484,25 +498,32 @@ static int lt2_reaches(const float t[8][4], const int c[3], float *strength)
 	lt2_light_centre, and the weapon is partly behind its lamp) */
 	/* (a spot with a gel: the gel's pyramid alone, below, as the game draws it
 	on the structure, its gel the shape and no cone, lt/lt2_direct_classic.glsl) */
-	if ((shape == LT2_SHAPE_SPOT && !(t[3][2] > 0.0f && t[3][1] != 0.0f)) || shape == LT2_SHAPE_PANEL)
+	if (shape == LT2_SHAPE_SPOT || shape == LT2_SHAPE_PANEL || (t[3][2] > 0.0f && t[3][1] != 0.0f))
 	{
-		float cosine = shape == LT2_SHAPE_SPOT && t[1][3] > 0.0f ? t[1][3] : 0.0f;
-		uint32_t flags;
+		float middle[3];
 
-		memcpy(&flags, &t[4][3], sizeof(flags));
-		if (!lt2_sphere_cone(middle, cell_radius + t[3][0], t[0], t[2], cosine) &&
-			!((flags & LT2_LIGHT_FLASHLIGHT) && lt2_sphere_cone(middle, cell_radius, t[6], t[2], cosine)))
+		middle[0] = 0.5f * (low[0] + high[0]);
+		middle[1] = 0.5f * (low[1] + high[1]);
+		middle[2] = 0.5f * (low[2] + high[2]);
+		if ((shape == LT2_SHAPE_SPOT && !(t[3][2] > 0.0f && t[3][1] != 0.0f)) || shape == LT2_SHAPE_PANEL)
+		{
+			float cosine = shape == LT2_SHAPE_SPOT && t[1][3] > 0.0f ? t[1][3] : 0.0f;
+			uint32_t flags;
+
+			memcpy(&flags, &t[4][3], sizeof(flags));
+			if (!lt2_sphere_cone(middle, cell_radius + t[3][0], t[0], t[2], cosine) &&
+				!((flags & LT2_LIGHT_FLASHLIGHT) && lt2_sphere_cone(middle, cell_radius, t[6], t[2], cosine)))
+				return 0;
+		}
+		if (t[3][2] > 0.0f && t[3][1] != 0.0f &&
+			!lt2_sphere_cone(middle, cell_radius, t[6], t[2], 1.0f / sqrtf(1.0f + 2.0f * t[3][2] * t[3][2])))
 			return 0;
 	}
-	if (t[3][2] > 0.0f && t[3][1] != 0.0f &&
-		!lt2_sphere_cone(middle, cell_radius, t[6], t[2], 1.0f / sqrtf(1.0f + 2.0f * t[3][2] * t[3][2])))
-		return 0;
 	if (floor2 < 0.01f)
 		floor2 = 0.01f;
 	profile = 1.0f / (d2 > floor2 ? d2 : floor2);
-	d = sqrtf(d2);
-	x = t[0][3] > 0.0f ? d / t[0][3] : 0.0f;
-	window = 1.0f - x * x * x * x;
+	x2 = t[0][3] > 0.0f ? d2 / (t[0][3] * t[0][3]) : 0.0f;
+	window = 1.0f - x2 * x2;
 	window = window > 0.0f ? window * window : 0.0f;
 	*strength = (0.2126f * t[1][0] + 0.7152f * t[1][1] + 0.0722f * t[1][2]) * profile * window;
 	/* (a light of no light at the cell's nearest point still listed: its
@@ -621,18 +642,72 @@ static uint32_t lt2_list_take(struct lt2_lights *lights, uint32_t count, uint32_
 	return first;
 }
 
-/* a cell's candidates, strongest first, the lower slot first between equals
-(the same order from frame to frame) */
-static const float *lt2_sort_strengths;
-
-static int lt2_strength_order(const void *a, const void *b)
+struct lt2_fast_light
 {
-	int x = *(const int *)a, y = *(const int *)b;
-	float sx = lt2_sort_strengths[x], sy = lt2_sort_strengths[y];
+	float px, py, pz, r2, floor2, inv_range2, lum;
+	int box_x0, box_x1, box_y0, box_y1, box_z0, box_z1, slot;
+	uint8_t complex, prop_kind;
+};
 
-	if (sx != sy)
-		return sx > sy ? -1 : 1;
-	return x < y ? -1 : x > y;
+struct lt2_cell_entry
+{
+	float strength;
+	int slot;
+	uint8_t prop_kind;
+};
+
+/* a cell's candidates sorted strongest first, lower slot first between equals
+(the same order from frame to frame, contiguous pairs without gather misses) */
+static void lt2_sort_cell_entries(struct lt2_cell_entry *entries, int count)
+{
+	static const int gaps[] = { 701, 301, 132, 57, 23, 10, 4, 1 };
+	int g;
+
+	if (count <= 16)
+	{
+		int i;
+
+		for (i = 1; i < count; i++)
+		{
+			struct lt2_cell_entry cur = entries[i];
+			int j = i;
+
+			while (j > 0)
+			{
+				struct lt2_cell_entry prev = entries[j - 1];
+
+				if (prev.strength > cur.strength || (prev.strength == cur.strength && prev.slot < cur.slot))
+					break;
+				entries[j] = prev;
+				j--;
+			}
+			entries[j] = cur;
+		}
+		return;
+	}
+	for (g = 0; g < (int)(sizeof(gaps) / sizeof(gaps[0])); g++)
+	{
+		int gap = gaps[g], i;
+
+		if (gap >= count)
+			continue;
+		for (i = gap; i < count; i++)
+		{
+			struct lt2_cell_entry cur = entries[i];
+			int j = i;
+
+			while (j >= gap)
+			{
+				struct lt2_cell_entry prev = entries[j - gap];
+
+				if (prev.strength > cur.strength || (prev.strength == cur.strength && prev.slot < cur.slot))
+					break;
+				entries[j] = prev;
+				j -= gap;
+			}
+			entries[j] = cur;
+		}
+	}
 }
 
 /* The PT sampler lights one flashlight explicitly, then samples the other
@@ -640,36 +715,35 @@ eligible slots. Store integer cumulative masses so the shader can recover
 the probability of exactly the draw it made, including quantization. */
 static void lt2_cell_proposals(struct lt2_lights *lights, uint32_t first, int count)
 {
+	struct lt2_cell_entry *entries = lights->cell_entries;
 	uint32_t *cdf = lights->lists + first + count;
 	uint32_t flashlight = UINT32_MAX, end = 0;
 	const uint32_t scale = 1u << 31;
-	double total = 0.0, prefix = 0.0;
-	int k, priority = 0, eligible = 0, seen = 0, changed;
+	double total = 0.0, prefix = 0.0, inv_total, inv_elig;
+	int k, priority = 0, eligible = 0, seen = 0, changed, flash_idx = -1;
 
 	for (k = 0; k < count; k++)
 	{
-		int slot = lights->cell_slots[k];
-		const float (*row)[4] = lights->rows[lights->changing_row + slot];
-		uint32_t flags;
+		uint8_t pk = entries[k].prop_kind;
 
-		memcpy(&flags, &row[4][3], sizeof(flags));
-		if ((flags & LT2_LIGHT_STILL_COPY) || (int)row[2][3] == LT2_SHAPE_SUN)
-			lights->cell_strengths[slot] = -1.0f;
-		else if (flags & LT2_LIGHT_FLASHLIGHT)
+		if (pk == 1u)
+			entries[k].strength = -1.0f;
+		else if (pk >= 2u)
 		{
-			int rank = (flags & LT2_LIGHT_FIRST_PERSON) ? 2 : 1;
+			int rank = (int)pk - 1;
 			if (rank > priority)
 			{
 				priority = rank;
-				flashlight = (uint32_t)slot;
+				flashlight = (uint32_t)entries[k].slot;
+				flash_idx = k;
 			}
 		}
 	}
-	if (flashlight != UINT32_MAX)
-		lights->cell_strengths[flashlight] = -1.0f;
+	if (flash_idx >= 0)
+		entries[flash_idx].strength = -1.0f;
 	for (k = 0; k < count; k++)
 	{
-		float strength = lights->cell_strengths[lights->cell_slots[k]];
+		float strength = entries[k].strength;
 		if (strength >= 0.0f)
 		{
 			total += strength;
@@ -678,9 +752,19 @@ static void lt2_cell_proposals(struct lt2_lights *lights, uint32_t first, int co
 	}
 	changed = cdf[count] != flashlight;
 	cdf[count] = flashlight;
+	if (eligible > 0 && total > 0.0 && isfinite(total))
+	{
+		inv_total = 0.875 / total;
+		inv_elig = 0.125 / (double)eligible;
+	}
+	else
+	{
+		inv_total = 0.0;
+		inv_elig = eligible > 0 ? 1.0 / (double)eligible : 0.0;
+	}
 	for (k = 0; k < count; k++)
 	{
-		float strength = lights->cell_strengths[lights->cell_slots[k]];
+		float strength = entries[k].strength;
 		if (strength >= 0.0f)
 		{
 			double fraction;
@@ -689,9 +773,7 @@ static void lt2_cell_proposals(struct lt2_lights *lights, uint32_t first, int co
 			/* The box's estimate cannot know the surface normal or its
 			glossy lobe. Give 1/8 of the mass to a uniform proposal, and
 			reserve one integer per eligible light before rounding. */
-			fraction = (double)seen / eligible;
-			if (total > 0.0 && isfinite(total))
-				fraction = 0.875 * (prefix / total) + 0.125 * fraction;
+			fraction = prefix * inv_total + (double)seen * inv_elig;
 			end = seen == eligible ? scale : (uint32_t)seen + (uint32_t)((scale - (uint32_t)eligible) * fraction);
 		}
 		changed |= cdf[k] != end;
@@ -701,32 +783,51 @@ static void lt2_cell_proposals(struct lt2_lights *lights, uint32_t first, int co
 		lt2_list_dirty(lights, first + (uint32_t)count, (uint32_t)count + 1u);
 }
 
-/* the cell c's list made again from the lights whose boxes meet its box of
-cells (candidates: count slots): every light that reaches it, strongest
-first */
-static void lt2_cell_make(struct lt2_lights *lights, const int c[3], const int *candidates, int candidate_count)
+/* the cell c's list made again from the lights whose boxes meet its (z, y) row
+(candidates: count pre-filtered fast lights): every light that reaches it,
+strongest first */
+static void lt2_cell_make(struct lt2_lights *lights, const int c[3], const struct lt2_fast_light *candidates,
+	int candidate_count, float low0, float high0, float low1, float high1, float low2, float high2)
 {
-	int count = 0, slot, k, row, texel, index;
+	struct lt2_cell_entry *entries = lights->cell_entries;
+	int count = 0, k, row, texel, index, cx = c[0];
 	uint32_t entry[4], key = lt2_key(c), *at = lt2_entry(lights, c, &row, &texel), first, room, words;
 
 	for (index = 0; index < candidate_count; index++)
 	{
-		const struct lt2_lights_slot *s = &lights->slots[slot = candidates[index]];
+		const struct lt2_fast_light *f = &candidates[index];
 		float strength;
 
-		if (!s->used || !s->boxed || c[0] < s->box[0][0] || c[0] > s->box[1][0] || c[1] < s->box[0][1] ||
-			c[1] > s->box[1][1] || c[2] < s->box[0][2] || c[2] > s->box[1][2] ||
-			!lt2_reaches((const float (*)[4])lights->rows[lights->changing_row + slot], c, &strength))
+		if (cx < f->box_x0 || cx > f->box_x1)
 			continue;
-		lights->cell_strengths[slot] = strength;
-		lights->cell_slots[count++] = slot;
+		if (!f->complex)
+		{
+			float dx = f->px < low0 ? low0 - f->px : f->px > high0 ? f->px - high0 : 0.0f;
+			float dy = f->py < low1 ? low1 - f->py : f->py > high1 ? f->py - high1 : 0.0f;
+			float dz = f->pz < low2 ? low2 - f->pz : f->pz > high2 ? f->pz - high2 : 0.0f;
+			float d2 = dx * dx + dy * dy + dz * dz;
+			float profile, x2, window;
+
+			if (d2 >= f->r2)
+				continue;
+			profile = 1.0f / (d2 > f->floor2 ? d2 : f->floor2);
+			x2 = d2 * f->inv_range2;
+			window = 1.0f - x2 * x2;
+			window = window > 0.0f ? window * window : 0.0f;
+			strength = f->lum * profile * window;
+			if (!(strength > 0.0f))
+				strength = 0.0f;
+		}
+		else if (!lt2_reaches((const float (*)[4])lights->rows[lights->changing_row + f->slot], c, &strength))
+			continue;
+		entries[count].strength = strength;
+		entries[count].slot = f->slot;
+		entries[count].prop_kind = f->prop_kind;
+		count++;
 	}
 	lights->cells_made++;
 	if (count > 1)
-	{
-		lt2_sort_strengths = lights->cell_strengths;
-		qsort(lights->cell_slots, (size_t)count, sizeof(int), lt2_strength_order);
-	}
+		lt2_sort_cell_entries(entries, count);
 	if (count > lights->longest)
 		lights->longest = count;
 	memset(entry, 0, sizeof(entry));
@@ -768,12 +869,12 @@ static void lt2_cell_make(struct lt2_lights *lights, const int c[3], const int *
 	entry[2] = first;
 	entry[3] = room;
 	for (k = 0; k < count; k++)
-		if (lights->lists[first + (uint32_t)k] != (uint32_t)lights->cell_slots[k])
+		if (lights->lists[first + (uint32_t)k] != (uint32_t)entries[k].slot)
 			break;
 	if (k < count)
 	{
 		for (; k < count; k++)
-			lights->lists[first + (uint32_t)k] = (uint32_t)lights->cell_slots[k];
+			lights->lists[first + (uint32_t)k] = (uint32_t)entries[k].slot;
 		lt2_list_dirty(lights, first, (uint32_t)count);
 	}
 	if (lights->path_traced)
@@ -784,10 +885,41 @@ static void lt2_cell_make(struct lt2_lights *lights, const int c[3], const int *
 	lt2_dirty(lights, row, texel, texel + LT2_CELL_TEXELS);
 }
 
-/* the cells of a box of cells in the window made again (each once a frame) */
-static void lt2_cells_make(struct lt2_lights *lights, const int box[2][3])
+struct lt2_dirty_region
 {
-	int c[3], low[3], high[3], axis, slot, candidates = 0;
+	int box[2][3];
+	int has_filter;
+	float filter[8][4];
+};
+
+/* fast sphere/cone reachability test for culling dirty-region cells that a
+changed light never touched (skips ~48% of cells for point lights and ~85-90%
+of cells for spotlights/flashlights) */
+static int lt2_filter_reaches(const float t[8][4], const int c[3], float low0, float high0, float low1, float high1,
+	float low2, float high2, float r2, int simple_point)
+{
+	if (simple_point)
+	{
+		float dx = t[0][0] < low0 ? low0 - t[0][0] : t[0][0] > high0 ? t[0][0] - high0 : 0.0f;
+		float dy = t[0][1] < low1 ? low1 - t[0][1] : t[0][1] > high1 ? t[0][1] - high1 : 0.0f;
+		float dz = t[0][2] < low2 ? low2 - t[0][2] : t[0][2] > high2 ? t[0][2] - high2 : 0.0f;
+
+		return dx * dx + dy * dy + dz * dz < r2;
+	}
+	{
+		float dummy;
+
+		return lt2_reaches(t, c, &dummy);
+	}
+}
+
+/* the cells of a box of cells in the window made again (each once a frame);
+when filter is non-NULL, only cells actually reached by that light are rebuilt */
+static void lt2_cells_make(struct lt2_lights *lights, const int box[2][3], const float (*filter)[4])
+{
+	struct lt2_fast_light *fast = lights->fast_lights, *fz = lights->fast_z, *fy = lights->fast_y;
+	int c[3], low[3], high[3], axis, slot, candidates = 0, simple_point = 0;
+	float filter_r2 = 0.0f;
 	const int size[3] = { LT2_GRID_X, LT2_GRID_Y, LT2_GRID_Z };
 
 	for (axis = 0; axis < 3; axis++)
@@ -798,27 +930,103 @@ static void lt2_cells_make(struct lt2_lights *lights, const int box[2][3])
 		if (low[axis] > high[axis])
 			return;
 	}
-	/* (the lights whose boxes meet this one: each cell's candidates) */
+	if (filter)
+	{
+		float r = lt2_reach(filter);
+
+		filter_r2 = r * r;
+		simple_point = (int)filter[2][3] == LT2_SHAPE_POINT && !(filter[3][2] > 0.0f && filter[3][1] != 0.0f);
+	}
+	/* (the lights whose boxes meet this one: prepacked once into L1-friendly
+	records so the inner cell loop avoids random row/slot fetches) */
 	for (slot = 0; slot < lights->top; slot++)
 	{
 		const struct lt2_lights_slot *s = &lights->slots[slot];
 
 		if (s->used && s->boxed && s->box[0][0] <= high[0] && s->box[1][0] >= low[0] && s->box[0][1] <= high[1] &&
 			s->box[1][1] >= low[1] && s->box[0][2] <= high[2] && s->box[1][2] >= low[2])
-			lights->box_slots[candidates++] = slot;
+		{
+			const float (*t)[4] = (const float (*)[4])lights->rows[lights->changing_row + slot];
+			struct lt2_fast_light *f = &fast[candidates++];
+			float r = lt2_reach(t), floor2 = t[3][0] * t[3][0];
+			int shape = (int)t[2][3];
+			uint32_t flags;
+
+			memcpy(&flags, &t[4][3], sizeof(flags));
+			f->px = t[0][0];
+			f->py = t[0][1];
+			f->pz = t[0][2];
+			f->r2 = r * r;
+			f->floor2 = floor2 < 0.01f ? 0.01f : floor2;
+			f->inv_range2 = t[0][3] > 0.0f ? 1.0f / (t[0][3] * t[0][3]) : 0.0f;
+			f->lum = 0.2126f * t[1][0] + 0.7152f * t[1][1] + 0.0722f * t[1][2];
+			f->box_x0 = s->box[0][0];
+			f->box_x1 = s->box[1][0];
+			f->box_y0 = s->box[0][1];
+			f->box_y1 = s->box[1][1];
+			f->box_z0 = s->box[0][2];
+			f->box_z1 = s->box[1][2];
+			f->slot = slot;
+			f->complex = (uint8_t)(shape != LT2_SHAPE_POINT || (t[3][2] > 0.0f && t[3][1] != 0.0f));
+			if ((flags & LT2_LIGHT_STILL_COPY) || shape == LT2_SHAPE_SUN)
+				f->prop_kind = 1u;
+			else if (flags & LT2_LIGHT_FLASHLIGHT)
+				f->prop_kind = (flags & LT2_LIGHT_FIRST_PERSON) ? 3u : 2u;
+			else
+				f->prop_kind = 0u;
+		}
 	}
 	for (c[2] = low[2]; c[2] <= high[2]; c[2]++)
+	{
+		int z_count = 0, i, wz = lt2_wrap(c[2], LT2_GRID_Z) * LT2_GRID_Y;
+		float low2 = (float)c[2] * LT2_CELL - LT2_CELL_MARGIN;
+		float high2 = (float)(c[2] + 1) * LT2_CELL + LT2_CELL_MARGIN;
+
+		if (simple_point)
+		{
+			float dz = filter[0][2] < low2 ? low2 - filter[0][2] : filter[0][2] > high2 ? filter[0][2] - high2 : 0.0f;
+
+			if (dz * dz >= filter_r2)
+				continue;
+		}
+		for (i = 0; i < candidates; i++)
+			if (c[2] >= fast[i].box_z0 && c[2] <= fast[i].box_z1)
+				fz[z_count++] = fast[i];
 		for (c[1] = low[1]; c[1] <= high[1]; c[1]++)
+		{
+			int y_count = 0, wzy = (wz + lt2_wrap(c[1], LT2_GRID_Y)) * LT2_GRID_X;
+			float low1 = (float)c[1] * LT2_CELL - LT2_CELL_MARGIN;
+			float high1 = (float)(c[1] + 1) * LT2_CELL + LT2_CELL_MARGIN;
+
+			if (simple_point)
+			{
+				float dy = filter[0][1] < low1 ? low1 - filter[0][1] : filter[0][1] > high1 ? filter[0][1] - high1 : 0.0f;
+				float dz = filter[0][2] < low2 ? low2 - filter[0][2] : filter[0][2] > high2 ? filter[0][2] - high2 : 0.0f;
+
+				if (dy * dy + dz * dz >= filter_r2)
+					continue;
+			}
+			for (i = 0; i < z_count; i++)
+				if (c[1] >= fz[i].box_y0 && c[1] <= fz[i].box_y1)
+					fy[y_count++] = fz[i];
 			for (c[0] = low[0]; c[0] <= high[0]; c[0]++)
 			{
-				uint32_t index = (uint32_t)((lt2_wrap(c[2], LT2_GRID_Z) * LT2_GRID_Y + lt2_wrap(c[1], LT2_GRID_Y)) *
-					LT2_GRID_X + lt2_wrap(c[0], LT2_GRID_X));
+				uint32_t index = (uint32_t)(wzy + lt2_wrap(c[0], LT2_GRID_X));
+				uint64_t mask = 1ull << (index & 63u);
+				float low0, high0;
 
-				if (lights->stamps[index] == lights->serial)
+				if (lights->cell_done[index >> 6] & mask)
 					continue;
-				lights->stamps[index] = lights->serial;
-				lt2_cell_make(lights, c, lights->box_slots, candidates);
+				low0 = (float)c[0] * LT2_CELL - LT2_CELL_MARGIN;
+				high0 = (float)(c[0] + 1) * LT2_CELL + LT2_CELL_MARGIN;
+				if (filter && !lt2_filter_reaches(filter, c, low0, high0, low1, high1, low2, high2, filter_r2,
+					simple_point))
+					continue;
+				lights->cell_done[index >> 6] |= mask;
+				lt2_cell_make(lights, c, fy, y_count, low0, high0, low1, high1, low2, high2);
 			}
+		}
+	}
 }
 
 /* the window moved: the entries of cells out of it emptied (a cell out of the
@@ -1085,6 +1293,12 @@ void lt2_lights_free(struct lt2_lights *lights)
 	free(lights->frame);
 	free(lights->gone);
 	free(lights->box_slots);
+	free(lights->z_slots);
+	free(lights->y_slots);
+	free(lights->fast_lights);
+	free(lights->fast_z);
+	free(lights->fast_y);
+	free(lights->cell_entries);
 	free(lights->regions);
 	free(lights->cell_slots);
 	free(lights->cell_strengths);
@@ -1122,6 +1336,24 @@ static int lt2_slots_room(struct lt2_lights *lights, int slots)
 		return 0;
 	k = lights->slot_capacity;
 	if (!lt2_grow((void **)&lights->box_slots, &k, capacity, sizeof(int), LT2_LIGHTS_FIRST))
+		return 0;
+	k = lights->slot_capacity;
+	if (!lt2_grow((void **)&lights->z_slots, &k, capacity, sizeof(int), LT2_LIGHTS_FIRST))
+		return 0;
+	k = lights->slot_capacity;
+	if (!lt2_grow((void **)&lights->y_slots, &k, capacity, sizeof(int), LT2_LIGHTS_FIRST))
+		return 0;
+	k = lights->slot_capacity;
+	if (!lt2_grow(&lights->fast_lights, &k, capacity, sizeof(struct lt2_fast_light), LT2_LIGHTS_FIRST))
+		return 0;
+	k = lights->slot_capacity;
+	if (!lt2_grow(&lights->fast_z, &k, capacity, sizeof(struct lt2_fast_light), LT2_LIGHTS_FIRST))
+		return 0;
+	k = lights->slot_capacity;
+	if (!lt2_grow(&lights->fast_y, &k, capacity, sizeof(struct lt2_fast_light), LT2_LIGHTS_FIRST))
+		return 0;
+	k = lights->slot_capacity;
+	if (!lt2_grow(&lights->cell_entries, &k, capacity, sizeof(struct lt2_cell_entry), LT2_LIGHTS_FIRST))
 		return 0;
 	if (!lt2_grow((void **)&lights->rows, &rows, lights->changing_row + capacity, sizeof(lights->rows[0]),
 		lights->changing_row + LT2_LIGHTS_FIRST))
@@ -1590,6 +1822,9 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 		float luminance = 0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2];
 		float reach = sqrtf(luminance / LT2_LAMP_LEAST), owner = (float)groups[chosen[index]].owner;
 
+		if (reach > LT2_GLOW_RANGE_MOST)
+			reach = LT2_GLOW_RANGE_MOST;
+
 		float shape[3], axis[3], half_length, across, ramp, disk = sqrtf(groups[chosen[index]].area / 3.14159265f);
 
 		memset(light->t, 0, sizeof(light->t));
@@ -1731,7 +1966,8 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 {
 	struct lt2_frame_light *frame;
 	int *gone, gone_count = 0, count, index, slot, axis, moved = 0, camera[3], most, room;
-	int (*regions)[2][3], region_count = 0;
+	struct lt2_dirty_region *regions;
+	int region_count = 0;
 	const int size[3] = { LT2_GRID_X, LT2_GRID_Y, LT2_GRID_Z };
 
 	if (!lights->rows && !lt2_slots_room(lights, LT2_LIGHTS_FIRST))
@@ -1819,8 +2055,7 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 	gone = lights->gone;
 	/* (the boxes of cells to make: a gone light's, a moved one's old and new) */
 	room = lights->regions_capacity;
-	if (!lt2_grow((void **)&lights->regions, &room, gone_count + 2 * count + 1, sizeof(lights->regions[0]),
-		LT2_LIGHTS_FIRST))
+	if (!lt2_grow(&lights->regions, &room, gone_count + 2 * count + 1, sizeof(*regions), LT2_LIGHTS_FIRST))
 		return;
 	lights->regions_capacity = room;
 	regions = lights->regions;
@@ -1829,7 +2064,12 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 		struct lt2_lights_slot *s = &lights->slots[gone[index]];
 
 		if (s->boxed)
-			memcpy(regions[region_count++], s->box, sizeof(s->box));
+		{
+			memcpy(regions[region_count].box, s->box, sizeof(s->box));
+			memcpy(regions[region_count].filter, s->grid_t, sizeof(s->grid_t));
+			regions[region_count].has_filter = 1;
+			region_count++;
+		}
 		s->boxed = 0;
 		memset(lights->rows[lights->changing_row + gone[index]], 0, sizeof(lights->rows[0]));
 	}
@@ -1839,33 +2079,110 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 		struct lt2_frame_light *light = &frame[index];
 		struct lt2_lights_slot *s;
 		float (*row)[4];
-		int fresh, place;
+		int fresh, place, new_box[2][3], new_boxed, new_shape, new_has_gel, old_shape, old_has_gel;
+		float new_lum, new_reach;
+		uint32_t new_flags, old_flags;
 
 		if (light->slot < 0)
 			continue;
 		s = &lights->slots[light->slot];
 		row = lights->rows[lights->changing_row + light->slot];
 		fresh = !s->used;
-		/* (its place, reach, shape, cone and gel: all but its power) */
-		place = fresh || memcmp(row[0], light->t[0], sizeof(row[0])) || row[1][3] != light->t[1][3] ||
-			memcmp(row[2], light->t[2], 3 * sizeof(row[0])) || memcmp(row[6], light->t[6], 3 * sizeof(float));
+		new_lum = 0.2126f * light->t[1][0] + 0.7152f * light->t[1][1] + 0.0722f * light->t[1][2];
+		new_reach = lt2_reach((const float (*)[4])light->t);
+		new_shape = (int)light->t[2][3];
+		memcpy(&new_flags, &light->t[4][3], sizeof(new_flags));
+		new_has_gel = light->t[3][1] != 0.0f && light->t[3][2] > 0.0f;
+		old_shape = (int)s->grid_t[2][3];
+		memcpy(&old_flags, &s->grid_t[4][3], sizeof(old_flags));
+		old_has_gel = s->grid_t[3][1] != 0.0f && s->grid_t[3][2] > 0.0f;
+		new_boxed = lt2_box((const float (*)[4])light->t, new_box);
+		/* Deadband tiny position/reach/power jitter against the last grid-binned
+		state so 1-ULP glow EMA updates do not rebuild thousands of cells while
+		still uploading smooth light rows to the GPU every frame. */
+		place = fresh || new_boxed != s->boxed ||
+			(new_boxed && memcmp(new_box, s->box, sizeof(new_box)) != 0) ||
+			new_shape != old_shape || new_flags != old_flags || new_has_gel != old_has_gel;
+		if (!place)
+		{
+			float dx = light->t[0][0] - s->grid_t[0][0];
+			float dy = light->t[0][1] - s->grid_t[0][1];
+			float dz = light->t[0][2] - s->grid_t[0][2];
+			float move = sqrtf(dx * dx + dy * dy + dz * dz);
+			float reach_grow = new_reach > s->grid_reach ? new_reach - s->grid_reach : 0.0f;
+			float reach_shrink = s->grid_reach > new_reach ? s->grid_reach - new_reach : 0.0f;
+			float margin_used = move + reach_grow;
+
+			if (new_shape == LT2_SHAPE_LINE)
+			{
+				float dax = light->t[2][0] - s->grid_t[2][0];
+				float day = light->t[2][1] - s->grid_t[2][1];
+				float daz = light->t[2][2] - s->grid_t[2][2];
+				float h = light->t[3][2] > s->grid_t[3][2] ? light->t[3][2] : s->grid_t[3][2];
+
+				margin_used += sqrtf(dax * dax + day * day + daz * daz) * h + fabsf(light->t[3][2] - s->grid_t[3][2]);
+			}
+			if (margin_used > LT2_GRID_POS_DEADBAND || reach_shrink > 0.5f)
+				place = 1;
+			else if (new_shape == LT2_SHAPE_SPOT || new_shape == LT2_SHAPE_PANEL || new_has_gel)
+			{
+				float dax = light->t[2][0] - s->grid_t[2][0];
+				float day = light->t[2][1] - s->grid_t[2][1];
+				float daz = light->t[2][2] - s->grid_t[2][2];
+
+				if (fabsf(light->t[1][3] - s->grid_t[1][3]) > 1.0e-4f ||
+					fabsf(light->t[3][2] - s->grid_t[3][2]) > 1.0e-3f ||
+					dax * dax + day * day + daz * daz > 1.0e-8f)
+					place = 1;
+			}
+			if (!place && (new_has_gel || (new_flags & LT2_LIGHT_FLASHLIGHT)))
+			{
+				float gx = light->t[6][0] - s->grid_t[6][0];
+				float gy = light->t[6][1] - s->grid_t[6][1];
+				float gz = light->t[6][2] - s->grid_t[6][2];
+
+				if (gx * gx + gy * gy + gz * gz > LT2_GRID_POS_DEADBAND * LT2_GRID_POS_DEADBAND)
+					place = 1;
+			}
+		}
 		s->used = 1;
 		s->identified = light->identified;
 		memcpy(s->id, light->id, sizeof(s->id));
+		memcpy(row, light->t, sizeof(light->t));
 		if (place)
 		{
 			if (!fresh && s->boxed)
-				memcpy(regions[region_count++], s->box, sizeof(s->box));
-			memcpy(row, light->t, sizeof(light->t));
-			s->boxed = lt2_box((const float (*)[4])row, s->box);
-			if (s->boxed)
-				memcpy(regions[region_count++], s->box, sizeof(s->box));
+			{
+				memcpy(regions[region_count].box, s->box, sizeof(s->box));
+				memcpy(regions[region_count].filter, s->grid_t, sizeof(s->grid_t));
+				regions[region_count].has_filter = 1;
+				region_count++;
+			}
+			s->boxed = new_boxed;
+			if (new_boxed)
+			{
+				memcpy(s->box, new_box, sizeof(s->box));
+				memcpy(regions[region_count].box, s->box, sizeof(s->box));
+				memcpy(regions[region_count].filter, light->t, sizeof(light->t));
+				regions[region_count].has_filter = 1;
+				region_count++;
+			}
+			memcpy(s->grid_t, light->t, sizeof(s->grid_t));
+			s->grid_reach = new_reach;
+			s->grid_lum = new_lum;
 		}
-		else
+		else if (lights->path_traced && s->boxed)
 		{
-			if (lights->path_traced && s->boxed && memcmp(row[1], light->t[1], 3 * sizeof(float)))
-				memcpy(regions[region_count++], s->box, sizeof(s->box));
-			memcpy(row, light->t, sizeof(light->t));
+			float lum_ref = s->grid_lum > 1.0e-4f ? s->grid_lum : 1.0e-4f;
+
+			if (fabsf(new_lum - s->grid_lum) > LT2_GRID_LUM_DEADBAND * lum_ref)
+			{
+				memcpy(regions[region_count].box, s->box, sizeof(s->box));
+				memcpy(regions[region_count].filter, s->grid_t, sizeof(s->grid_t));
+				regions[region_count].has_filter = 1;
+				region_count++;
+				s->grid_lum = new_lum;
+			}
 		}
 		if (!lights->range_said && !(light->t[0][3] > 0.0f && light->t[0][3] <= LT2_RANGE_MOST))
 			lights->range_said = 1;
@@ -1885,6 +2202,8 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 		if (!lights->origin_set || abs(camera[axis] - (lights->origin[axis] + size[axis] / 2)) > size[axis] / 4)
 			moved = 1;
 	}
+	if (moved || region_count > 0)
+		memset(lights->cell_done, 0, sizeof(lights->cell_done));
 	if (moved)
 	{
 		for (axis = 0; axis < 3; axis++)
@@ -1895,10 +2214,18 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 		frame once) */
 		for (slot = 0; slot < lights->top; slot++)
 			if (lights->slots[slot].used && lights->slots[slot].boxed)
-				lt2_cells_make(lights, (const int (*)[3])lights->slots[slot].box);
+			{
+				const float (*r)[4] = (const float (*)[4])lights->rows[lights->changing_row + slot];
+
+				memcpy(lights->slots[slot].grid_t, r, sizeof(lights->slots[slot].grid_t));
+				lights->slots[slot].grid_reach = lt2_reach(r);
+				lights->slots[slot].grid_lum = 0.2126f * r[1][0] + 0.7152f * r[1][1] + 0.0722f * r[1][2];
+				lt2_cells_make(lights, (const int (*)[3])lights->slots[slot].box, r);
+			}
 	}
 	for (index = 0; index < region_count; index++)
-		lt2_cells_make(lights, (const int (*)[3])regions[index]);
+		lt2_cells_make(lights, (const int (*)[3])regions[index].box,
+			regions[index].has_filter ? (const float (*)[4])regions[index].filter : NULL);
 	if (lights->longest > lights->peak_longest)
 		lights->peak_longest = lights->longest;
 	if (lights->lists_used > lights->peak_words)

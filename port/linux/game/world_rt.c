@@ -780,7 +780,7 @@ static void world_rt_textures_frame(void)
 {
 	struct world_rt_texture changed[WORLD_RT_TEXTURES];
 	unsigned long count = 0, evictions = world_rt_source_texture_evictions();
-	int evicted = evictions != world_rt.texture_evictions;
+	int evicted = evictions != world_rt.texture_evictions, eager_now = 0;
 	long index;
 
 	world_rt.texture_evictions = evictions;
@@ -796,10 +796,26 @@ static void world_rt_textures_frame(void)
 			header = NULL;
 		else if (slot->cube)
 			header = world_rt_source_cube_texture(&slot->map);
-		else if ((slot->alpha || slot->eager) && !slot->header && !slot->tried)
+		else if (slot->alpha && !slot->header && !slot->tried)
 		{
+			/* Always load alpha maps synchronously so host OMM builds run before
+			the mesh's first BLAS build (avoids double-building BSP BLAS). */
 			slot->tried = 1;
 			header = world_rt_source_texture_now(&slot->map);
+		}
+		else if (slot->eager && !slot->header && !slot->tried)
+		{
+			/* Under the loading screen preload all eager glow/model textures;
+			during live play (e.g. mid-level BSP switch) budget blocking loads
+			so a BSP switch does not stall on dozens of synchronous reads. */
+			if (world_rt.preloading || eager_now < 4)
+			{
+				slot->tried = 1;
+				eager_now++;
+				header = world_rt_source_texture_now(&slot->map);
+			}
+			else
+				header = world_rt_source_texture(&slot->map);
 		}
 		else
 			header = world_rt_source_texture(&slot->map);

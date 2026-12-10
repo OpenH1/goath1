@@ -73,8 +73,11 @@ void main()
         cone_ang = clamp(px_ang * float(side) * 0.75 + lt2_reflect_alpha * 0.45 + 0.035 * dist_aa, 0.0, 0.14);
         vec3 origin = point + l * lt2_ray_lift(wide);
         float t_hit;
+        // Principal-axis JCGT 2021 cone differentials (in lt2_reflect.glsl) preserve 16x hardware AF
+        // along grazing water reflections without over-blurring ripples, and SHaRC multi-bounce GI
+        // lights reflected structures & models when LT2_REFLECT_PT_SHARC is set.
         vec3 behind = lt2_reflect_ray_behind(origin, l, LT2_MASK_REFLECTIONS,
-            vec2(wide, px_ang * float(side) + 4.0 * lt2_reflect_alpha), pass.lane[LT2_LANE_REFLECT].z,
+            vec2(wide, px_ang * float(side) + 2.0 * lt2_reflect_alpha), pass.lane[LT2_LANE_REFLECT].z,
             met, t_hit);
         effects = lt2_effects_along(origin, l, t_hit);
         if (lt2_luminance(effects.rgb) > 0.0)

@@ -1236,8 +1236,8 @@ dynamic_lights_brighten); "in all" is over the weapon's copies of that light
 (the plasma pistol's two triggers) */
 #define LIGHT_PORT_WEAPON_GLOW_HELD 2.0f
 #define LIGHT_PORT_WEAPON_GLOW_HELD_RADIUS 0.3f
-#define LIGHT_PORT_WEAPON_GLOW_HELD_RT 0.85f
-#define LIGHT_PORT_WEAPON_GLOW_HELD_RT_RADIUS 1.25f
+#define LIGHT_PORT_WEAPON_GLOW_HELD_RT 0.50f
+#define LIGHT_PORT_WEAPON_GLOW_HELD_RT_RADIUS 1.20f
 #define LIGHT_PORT_WEAPON_GLOW_CARRIED 0.6f
 #define LIGHT_PORT_WEAPON_GLOW_CARRIED_RADIUS 0.3f
 #define LIGHT_PORT_WEAPON_GLOW_CARRIED_RT 0.90f

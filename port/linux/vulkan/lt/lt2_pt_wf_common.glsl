@@ -1202,12 +1202,19 @@ bool wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weig
     bool carried = m.carrier != 0u && m.emitter == 0u &&
         (m.flags & (LT2_LIGHT_FLAG_FLASHLIGHT | LT2_LIGHT_FLAG_FIRST_PERSON)) == 0u;
     bool projectile = (m.flags & LT2_LIGHT_FLAG_PROJECTILE) != 0u;
+    bool fp_self_light = lt2_first_person(v.owner) &&
+        (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u &&
+        (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) == 0u;
     float reach = (m.emitter != 0u || carried || projectile) ? d : d - max(l.extent.x, 0.0);
     if (reach > 0.0)
     {
+        uint saved_mask = wf_ray_mask;
+        if (fp_self_light)
+            wf_ray_mask &= ~LT2_PATH_MASK_FIRST_PERSON;
         e *= wf_path_visible(origin, to / d, reach, v.cone,
-            carried ? uvec3(0u) : uvec3(m.owner, m.carrier, 0u),
+            carried ? uvec3(0u) : uvec3(m.owner, m.carrier, fp_self_light ? v.owner : 0u),
             carried ? (WF_EMITTER_OBJECT | m.carrier) : m.emitter);
+        wf_ray_mask = saved_mask;
         if (!(wf_luminance(e) > 0.0))
             return false;
     }
@@ -1234,14 +1241,23 @@ bool wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weig
                 dynamic_s *= s;
             }
         }
-        else if (sampled && sample_weight > 1.0)
+        else
         {
-            float ddlum = wf_luminance(dynamic_d);
-            if (ddlum > 16.0)
-                dynamic_d *= 16.0 / ddlum;
-            float dslum = wf_luminance(dynamic_s);
-            if (dslum > 8.0)
-                dynamic_s *= 8.0 / dslum;
+            if (sampled && sample_weight > 1.0)
+            {
+                float ddlum = wf_luminance(dynamic_d);
+                if (ddlum > 16.0)
+                    dynamic_d *= 16.0 / ddlum;
+                float dslum = wf_luminance(dynamic_s);
+                if (dslum > 8.0)
+                    dynamic_s *= 8.0 / dslum;
+            }
+            if (lt2_first_person(v.owner))
+            {
+                float dslum = wf_luminance(dynamic_s);
+                if (dslum > 2.2)
+                    dynamic_s *= 2.2 / dslum;
+            }
         }
     }
     diffuse += dynamic_d;
@@ -1465,13 +1481,15 @@ void wf_direct_suns_and_changing_det(PtVertex v, vec3 origin, inout uint h,
             }
         }
     }
-    bool top0_occ = false;
+    // Deterministic, shadow-independent dominance budgeting with capped relative thresholds so a
+    // very bright nearby held weapon never demotes room/console lights into the 1-sample tail and
+    // noisy shadow rays never flip dyn_det membership frame-to-frame across spatial neighbors.
     if (top0_row != 0xffffffffu)
     {
         if (top0_t >= 0.0005)
         {
             dyn_det.x = top0_row;
-            top0_occ = !wf_eval_changing_light(v, origin, top0_row, 1.0, true, false, h, diffuse, specular, weapon_light);
+            wf_eval_changing_light(v, origin, top0_row, 1.0, true, false, h, diffuse, specular, weapon_light);
         }
         else
         {
@@ -1483,13 +1501,12 @@ void wf_direct_suns_and_changing_det(PtVertex v, vec3 origin, inout uint h,
             }
         }
     }
-    bool top1_occ = false;
     if (top1_row != 0xffffffffu)
     {
-        if (top1_t >= max(0.04, 0.20 * top0_t) || (top0_occ && top1_t >= 0.002))
+        if (top1_t >= max(0.03, min(0.18 * top0_t, 0.25)))
         {
             dyn_det.y = top1_row;
-            top1_occ = !wf_eval_changing_light(v, origin, top1_row, 1.0, true, false, h, diffuse, specular, weapon_light);
+            wf_eval_changing_light(v, origin, top1_row, 1.0, true, false, h, diffuse, specular, weapon_light);
         }
         else
         {
@@ -1503,7 +1520,7 @@ void wf_direct_suns_and_changing_det(PtVertex v, vec3 origin, inout uint h,
     }
     if (top2_row != 0xffffffffu)
     {
-        if ((top0_occ && top1_occ && top2_t >= 0.005) || top2_t >= max(0.15, 0.35 * top0_t))
+        if (top2_t >= max(0.08, min(0.30 * top0_t, 0.45)))
         {
             dyn_det.z = top2_row;
             wf_eval_changing_light(v, origin, top2_row, 1.0, true, false, h, diffuse, specular, weapon_light);
@@ -1523,10 +1540,10 @@ void wf_direct_suns_and_changing_det(PtVertex v, vec3 origin, inout uint h,
     if (dyn_det.y > dyn_det.z) { uint tmp = dyn_det.y; dyn_det.y = dyn_det.z; dyn_det.z = tmp; }
     if (dyn_det.x > dyn_det.y) { uint tmp = dyn_det.x; dyn_det.x = dyn_det.y; dyn_det.y = tmp; }
     dyn_cell = range.x;
-    if (res_row != 0xffffffffu && res_t > 0.0 && res_wsum > 0.0)
+    if (res_row != 0xffffffffu && res_t > 0.0 && res_wsum > 0.0 && !isinf(res_wsum))
     {
         dyn_row = res_row;
-        dyn_W = res_wsum / res_t;
+        dyn_W = min(res_wsum / res_t, 16.0);
         dyn_t = res_t;
     }
 }

@@ -125,6 +125,10 @@ void updater_build_text(char *text, size_t size);
 void p2p_discord_game(int *hosting, int *playing, char *description, int size, int *player_count,
 	int *maximum_player_count);
 
+#ifndef HALO_BUILD_NUMBER
+#define HALO_BUILD_NUMBER 0
+#endif
+
 /* the frames kept (a power of 2: at 240 frames a second, 4.5 minutes) */
 #define REPORT_FRAMES 65536
 /* the frames summed: the last 5 minutes */
@@ -2643,6 +2647,17 @@ static int report_unattended(void)
 		config_string("debug.network_test")[0] || config_real("debug.exit_after") > 0.0;
 }
 
+/* local / playtest / beta builds (HALO_BUILD_NUMBER <= 0) or HALO_REPORT_NO_OPEN=1:
+save reports/<name>.zip without popping GitHub / file manager or stealing focus */
+static int report_suppress_browser(void)
+{
+	const char *env = getenv("HALO_REPORT_NO_OPEN");
+
+	if (env && env[0])
+		return strcmp(env, "0") != 0;
+	return HALO_BUILD_NUMBER <= 0;
+}
+
 /* an issue opened in the browser, and the folder its zip is in beside it
 (a run nobody watches leaves the desktop alone: the addresses logged); 0 if
 the browser could not be opened */
@@ -2910,6 +2925,13 @@ static void report_finish_done(void)
 		report_job.url = NULL;
 		snprintf(message, sizeof(message), "Report saved: reports/%s.zip, sent to the agent link", report_job.name);
 		platform_log("report: debug.agent_link on: no issue opened");
+	}
+	else if (report_job.url && report_suppress_browser())
+	{
+		free(report_job.url);
+		report_job.url = NULL;
+		snprintf(message, sizeof(message), "Report saved: reports/%s.zip", report_job.name);
+		platform_log("report: local/playtest build: no browser or folder opened");
 	}
 	if (report_job.url && !report_game_menus())
 	{

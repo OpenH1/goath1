@@ -179,6 +179,8 @@ every one every frame (0.58 ms a frame on an RTX 4090 at a50's firefight,
 47 glowing objects) */
 #define LT2_GLOW_KEPT 512
 #define LT2_GLOW_REFRESH 8
+/* settled glows (unchanged across 2+ GPU re-sums) refresh at a slower cadence */
+#define LT2_GLOW_SETTLED_INTERVAL 60u
 struct lt2_glow_turn
 {
 	struct xgpu_vulkan_buffer *buffer;
@@ -195,9 +197,10 @@ struct lt2_glow_kept
 {
 	/* owner, mesh, material (XGPU_VULKAN_RT_GLOW_ALL: a GLOW instance's);
 	the frames it was last listed and last asked for (0 never); whether it
-	has a summary */
+	has a summary; consecutive unchanged refreshes */
 	uint32_t key[3], seen, asked;
 	int has;
+	uint8_t stable;
 	/* (shape: its glowing area's middle, by area alone; spread: that
 	area's covariance about it, xx, yy, zz, xy, xz, yz; in its mesh's
 	space) */
@@ -358,7 +361,35 @@ static void lt2d_glows_read(void)
 		if (!(v[7] > 0.0f) || !(v[3] > 0.0f) || !(v[7] < 1.0e12f) || !(v[3] < 1.0e6f))
 		{
 			kept->has = 0;
+			kept->stable = 0;
 			continue;
+		}
+		if (kept->has)
+		{
+			float max_rel = 0.0f, max_pos = 0.0f, area_rel;
+
+			for (axis = 0; axis < 3; axis++)
+			{
+				float ref = fabsf(kept->power[axis]) > 1.0e-4f ? fabsf(kept->power[axis]) : 1.0e-4f;
+				float rel = fabsf(v[axis] - kept->power[axis]) / ref;
+				float pos = fabsf(v[4 + axis] / v[7] - kept->middle[axis]);
+
+				if (rel > max_rel)
+					max_rel = rel;
+				if (pos > max_pos)
+					max_pos = pos;
+			}
+			area_rel = fabsf(v[3] - kept->area) / (kept->area > 1.0e-4f ? kept->area : 1.0e-4f);
+			if (max_rel < 0.005f && max_pos < 0.002f && area_rel < 0.005f)
+			{
+				if (kept->stable < 4u)
+					kept->stable++;
+				/* Pure 1-ULP GPU reduction noise: keep exact bits untouched */
+				if (max_rel < 1.0e-5f && max_pos < 1.0e-5f && area_rel < 1.0e-5f)
+					continue;
+			}
+			else
+				kept->stable = 0;
 		}
 		keep = kept->has ? LT2_GLOW_SMOOTHING : 0.0f;
 		for (axis = 0; axis < 3; axis++)
@@ -510,8 +541,13 @@ static int lt2d_glow_ready(int j)
 	if (lt2d.job_chosen[j] || lt2d.job_kept[j] < 0)
 		return 0;
 	kept = &lt2d.kept[lt2d.job_kept[j]];
-	if (kept->asked && lt2d.glow_frame - kept->asked < (uint32_t)LT2_GLOW_TURNS)
-		return 0;
+	if (kept->asked)
+	{
+		uint32_t min_interval = kept->has && kept->stable >= 2u ? LT2_GLOW_SETTLED_INTERVAL : (uint32_t)LT2_GLOW_TURNS;
+
+		if (lt2d.glow_frame - kept->asked < min_interval)
+			return 0;
+	}
 	if (lt2d.jobs[j][15] == XGPU_VULKAN_RT_GLOW_ALL &&
 		!xgpu_vulkan_rt_store_glow_maps_found(lt2d.jobs[j][16], lt2d.jobs[j][17]))
 	{
@@ -726,9 +762,11 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 				if (peak > 0.0f)
 				{
 					float phys_reach = sqrtf(peak / LT2_LAMP_LEAST);
+					float cap = (r->flags & (XGPU_LT_LIGHT_FLASHLIGHT | XGPU_LT_LIGHT_HEADLIGHT)) ?
+						LT2_RANGE_MOST : LT2_DYNAMIC_RANGE_MOST;
 
-					if (phys_reach > LT2_RANGE_MOST)
-						phys_reach = LT2_RANGE_MOST;
+					if (phys_reach > cap)
+						phys_reach = cap;
 					if (phys_reach > r->range)
 						r->range = phys_reach;
 				}

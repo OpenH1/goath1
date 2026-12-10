@@ -333,8 +333,9 @@ struct rt_mesh
 	uint32_t (*emitter_materials)[2];
 	uint32_t emitter_material_count, emitter_ranks;
 	/* canonical 128-bit content hash (count, vertices, indices, normalized
-	materials, positions, UVs): invariant to load-order mesh and material IDs */
+	materials, positions, UVs): computed lazily on first demand from hit_words */
 	uint64_t content_hash[2];
+	int content_hash_valid;
 };
 
 /* a skinned object (its key's): its mesh, its structure (refit from the
@@ -1572,40 +1573,6 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 	mesh->count = triangle_count;
 	mesh->vertex_count = vertex_count;
 	mesh->opaque_count = header->opaque_count;
-	{
-		static uint16_t ordinal[XGPU_WORLD_RT_MATERIALS];
-		static uint16_t touched[XGPU_WORLD_RT_MATERIALS];
-		uint32_t touched_count = 0;
-
-		mesh->content_hash[0] = 0xcbf29ce484222325ull;
-		mesh->content_hash[1] = 0x84222325cbf29ce4ull;
-		rt_store_hash_words(mesh->content_hash, &triangle_count, 1u);
-		rt_store_hash_words(mesh->content_hash, &vertex_count, 1u);
-		rt_store_hash_words(mesh->content_hash, indices, triangle_count * 3u);
-		for (index = 0; index < triangle_count; index++)
-		{
-			uint16_t m = triangle_materials[index];
-			uint32_t ord;
-
-			if (!ordinal[m])
-			{
-				ordinal[m] = (uint16_t)(touched_count + 1u);
-				touched[touched_count++] = m;
-			}
-			ord = (uint32_t)(ordinal[m] - 1u);
-			rt_store_hash_words(mesh->content_hash, &ord, 1u);
-		}
-		for (index = 0; index < touched_count; index++)
-			ordinal[touched[index]] = 0;
-		rt_store_hash_words(mesh->content_hash, (const uint32_t *)positions, vertex_count * 3u);
-		for (index = 0; index < vertex_count; index++)
-		{
-			uint32_t uv_words[2];
-
-			memcpy(uv_words, attributes[index].uv, sizeof(uv_words));
-			rt_store_hash_words(mesh->content_hash, uv_words, 2u);
-		}
-	}
 	/* its data and record in the hit table */
 	attributes_at = corners_at + triangle_count * 3u;
 	materials_at = attributes_at + vertex_count * 6u;
@@ -2001,7 +1968,7 @@ uint64_t xgpu_vulkan_rt_cube_version(uint32_t slot)
 
 static void rt_textures_find(void)
 {
-	uint32_t slot, found = 0;
+	uint32_t slot, id, found = 0;
 	uint64_t serial = xgpu_vulkan_serial();
 
 	if (rt.textures_serial == serial || !rt.hit_layout)
@@ -2009,6 +1976,35 @@ static void rt_textures_find(void)
 	rt.textures_serial = serial;
 	if (!rt_stand_in_make())
 		return;
+	/* Eagerly bind alpha maps of meshes awaiting opacity micromaps so
+	rt_omm_make() can build their OMMs before rt_meshes_build() builds their
+	first BLAS, avoiding a throwaway non-OMM BLAS build and compaction on BSP
+	switches. */
+	if (rt.micromaps && !rt.omm_failed)
+	{
+		for (id = 1; id < XGPU_STREAM_WORLD_AO_MESHES; id++)
+		{
+			const struct rt_mesh *mesh = rt.meshes[id];
+			uint32_t index;
+
+			if (!mesh || mesh->omm != RT_OMM_WANTED || !mesh->omm_materials)
+				continue;
+			for (index = 0; index < mesh->count - mesh->opaque_count; index++)
+			{
+				uint32_t material = mesh->omm_materials[index];
+				uint32_t alpha_slot;
+
+				if (index && material == mesh->omm_materials[index - 1u])
+					continue;
+				if (rt.materials_kept[material].flags & XGPU_WORLD_RT_MATERIAL_TRANSPARENT)
+					continue;
+				alpha_slot = rt.materials_kept[material].alpha_map;
+				if (alpha_slot && alpha_slot < RT_TEXTURE_SLOTS &&
+					rt.textures[alpha_slot].source != XGPU_STREAM_SOURCE_NONE && !rt.texture_views[alpha_slot])
+					rt_texture_find(alpha_slot);
+			}
+		}
+	}
 	for (slot = 1; slot < RT_TEXTURE_SLOTS; slot++)
 	{
 		if (rt.textures[slot].source == XGPU_STREAM_SOURCE_NONE)
@@ -4846,6 +4842,52 @@ void xgpu_vulkan_rt_store_material_glow_hash(uint32_t material, uint64_t hash[2]
 	}
 }
 
+/* Canonical 128-bit content hash computed lazily from hit_words on first
+glow-cache lookup (zero synchronous cost on BSP/non-glowing mesh uploads). */
+static void rt_mesh_content_hash(uint32_t id, struct rt_mesh *mesh)
+{
+	static uint16_t ordinal[XGPU_WORLD_RT_MATERIALS];
+	static uint16_t touched[XGPU_WORLD_RT_MATERIALS];
+	const uint32_t *record, *indices, *attributes, *mat_words, *positions;
+	uint32_t triangle_count, vertex_count, touched_count = 0, index;
+
+	if (!mesh || mesh->content_hash_valid || !mesh->indexed || !rt.hit_words)
+		return;
+	record = rt.hit_words + RT_HIT_MESH + id * 4u;
+	triangle_count = mesh->count;
+	vertex_count = mesh->vertex_count;
+	indices = rt.hit_words + record[0];
+	attributes = rt.hit_words + record[1];
+	mat_words = rt.hit_words + record[2];
+	positions = mat_words + (triangle_count + 1u) / 2u;
+	mesh->content_hash[0] = 0xcbf29ce484222325ull;
+	mesh->content_hash[1] = 0x84222325cbf29ce4ull;
+	rt_store_hash_words(mesh->content_hash, &triangle_count, 1u);
+	rt_store_hash_words(mesh->content_hash, &vertex_count, 1u);
+	rt_store_hash_words(mesh->content_hash, indices, triangle_count * 3u);
+	for (index = 0; index < triangle_count; index++)
+	{
+		uint16_t m = (uint16_t)((mat_words[index >> 1] >> ((index & 1u) * 16u)) & 0xFFFFu);
+		uint32_t ord;
+
+		if (m >= XGPU_WORLD_RT_MATERIALS)
+			m = 0;
+		if (!ordinal[m])
+		{
+			ordinal[m] = (uint16_t)(touched_count + 1u);
+			touched[touched_count++] = m;
+		}
+		ord = (uint32_t)(ordinal[m] - 1u);
+		rt_store_hash_words(mesh->content_hash, &ord, 1u);
+	}
+	for (index = 0; index < touched_count; index++)
+		ordinal[touched[index]] = 0;
+	rt_store_hash_words(mesh->content_hash, positions, vertex_count * 3u);
+	for (index = 0; index < vertex_count; index++)
+		rt_store_hash_words(mesh->content_hash, attributes + index * 6u, 2u);
+	mesh->content_hash_valid = 1;
+}
+
 void xgpu_vulkan_rt_store_glow_draw_hash(uint32_t mesh_id, uint32_t triangle, uint32_t glows_at, uint32_t glow_count,
 	uint32_t material, uint64_t hash[2], uint64_t (*slot_hash)(uint32_t));
 void xgpu_vulkan_rt_store_glow_draw_hash(uint32_t mesh_id, uint32_t triangle, uint32_t glows_at, uint32_t glow_count,
@@ -4857,6 +4899,7 @@ void xgpu_vulkan_rt_store_glow_draw_hash(uint32_t mesh_id, uint32_t triangle, ui
 		return;
 	if (mesh_id < XGPU_STREAM_WORLD_AO_MESHES && rt.meshes[mesh_id])
 	{
+		rt_mesh_content_hash(mesh_id, rt.meshes[mesh_id]);
 		rt_store_hash_u64(hash, rt.meshes[mesh_id]->content_hash[0]);
 		rt_store_hash_u64(hash, rt.meshes[mesh_id]->content_hash[1]);
 	}
@@ -4888,13 +4931,14 @@ int xgpu_vulkan_rt_store_object_glow_key(uint32_t mesh_id, uint32_t material, ui
 	uint32_t glow_count, const uint64_t shader_hash[2], uint64_t (*slot_hash)(uint32_t), uint64_t app_key[2])
 {
 	uint32_t kind = glows_at != 0xFFFFFFFFu ? 1u : 0u;
-	const struct rt_mesh *mesh;
+	struct rt_mesh *mesh;
 
 	app_key[0] = 0xcbf29ce484222325ull;
 	app_key[1] = 0x84222325cbf29ce4ull;
 	if (!rt.ready || !rt.hit_words || mesh_id >= XGPU_STREAM_WORLD_AO_MESHES || !(mesh = rt.meshes[mesh_id]) ||
 		!mesh->indexed || material >= XGPU_WORLD_RT_MATERIALS)
 		return 0;
+	rt_mesh_content_hash(mesh_id, mesh);
 	rt_store_hash_u64(app_key, shader_hash[0]);
 	rt_store_hash_u64(app_key, shader_hash[1]);
 	rt_store_hash_words(app_key, &kind, 1u);
@@ -6182,47 +6226,107 @@ static VkDeviceSize rt_mesh_input_bytes(const struct rt_mesh *mesh)
 		(((VkDeviceSize)mesh->count * 12u + 15u) & ~(VkDeviceSize)15u);
 }
 
+static int rt_omm_ready(const struct rt_mesh *mesh);
+
 /* the meshes not yet built, built in one call into the early commands (a
-mesh that cannot be is left out from then on) */
+mesh that cannot be is left out from then on). Under live gameplay
+(!rt_settling), always build structure meshes immediately so level geometry
+never misses a frame, and budget non-structure dynamic batches across frames. */
 static void rt_meshes_build(VkCommandBuffer commands)
 {
-	VkAccelerationStructureBuildGeometryInfoKHR *infos;
-	VkAccelerationStructureGeometryKHR *geometries;
-	VkAccelerationStructureBuildRangeInfoKHR *ranges;
-	const VkAccelerationStructureBuildRangeInfoKHR **range_pointers;
+	VkAccelerationStructureBuildGeometryInfoKHR *infos = NULL;
+	VkAccelerationStructureGeometryKHR *geometries = NULL;
+	VkAccelerationStructureBuildRangeInfoKHR *ranges = NULL;
+	const VkAccelerationStructureBuildRangeInfoKHR **range_pointers = NULL;
 	struct rt_buffer vertices, scratch;
-	VkDeviceSize vertex_bytes = 0, scratch_bytes = 0, *scratch_offsets, built_bytes = 0, largest_bytes = 0;
-	uint32_t id, count = 0, index, triangles = 0, largest = 0;
+	VkDeviceSize vertex_bytes = 0, scratch_bytes = 0, *scratch_offsets = NULL, built_bytes = 0, largest_bytes = 0;
+	uint32_t *selected = NULL, selected_count = 0, selected_triangles = 0;
+	unsigned char required[XGPU_STREAM_WORLD_AO_MESHES];
+	uint32_t id, count = 0, index, triangles = 0, largest = 0, s;
 	VkMemoryBarrier barrier;
-	int logged, own;
+	int logged, own, alloc_ok = 0;
 	uint32_t geometry_count = 0;
 
 	if (!rt.pending)
 		return;
-	/* (the meshes' structures and addresses as the instances name them) */
-	rt.instances_serial++;
-	infos = calloc(rt.pending, sizeof(*infos));
-	/* (two geometries a mesh at most: an indexed one's opaque and
-	alpha-tested triangles) */
-	geometries = calloc(rt.pending * 2, sizeof(*geometries));
-	ranges = calloc(rt.pending * 2, sizeof(*ranges));
-	range_pointers = calloc(rt.pending, sizeof(*range_pointers));
-	scratch_offsets = calloc(rt.pending, sizeof(*scratch_offsets));
 	memset(&vertices, 0, sizeof(vertices));
 	memset(&scratch, 0, sizeof(scratch));
+	memset(required, 0, sizeof(required));
+	if (!rt_settling)
+	{
+		for (index = 0; index < rt.given_count; index++)
+		{
+			uint32_t mid = rt.given[index].mesh;
+
+			if (rt.given[index].kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE && mid < XGPU_STREAM_WORLD_AO_MESHES)
+				required[mid] = 1;
+		}
+	}
+	selected = malloc(rt.pending * sizeof(*selected));
+	if (!selected)
+		goto done;
+	if (rt_settling)
+	{
+		for (id = 1; id < XGPU_STREAM_WORLD_AO_MESHES && selected_count < rt.pending; id++)
+		{
+			if (rt.meshes[id] && !rt.meshes[id]->skinned && !rt.meshes[id]->built)
+				selected[selected_count++] = id;
+		}
+	}
+	else
+	{
+		/* Pass 1: all structure & large meshes (never defer level geometry). */
+		for (id = 1; id < XGPU_STREAM_WORLD_AO_MESHES && selected_count < rt.pending; id++)
+		{
+			struct rt_mesh *mesh = rt.meshes[id];
+
+			if (!mesh || mesh->skinned || mesh->built)
+				continue;
+			if (required[id] || mesh->count >= RT_OWN_TRIANGLES)
+			{
+				selected[selected_count++] = id;
+				selected_triangles += mesh->count;
+			}
+		}
+		/* Pass 2: remaining dynamic/glow/pane meshes up to live-frame budget
+		(always build at least 1 mesh so progress is guaranteed). */
+		for (id = 1; id < XGPU_STREAM_WORLD_AO_MESHES && selected_count < rt.pending; id++)
+		{
+			struct rt_mesh *mesh = rt.meshes[id];
+
+			if (!mesh || mesh->skinned || mesh->built || required[id] || mesh->count >= RT_OWN_TRIANGLES)
+				continue;
+			if (selected_count > 0 && (selected_count >= 16u || selected_triangles >= 16384u))
+				break;
+			selected[selected_count++] = id;
+			selected_triangles += mesh->count;
+		}
+	}
+	if (!selected_count)
+	{
+		alloc_ok = 1;
+		goto done;
+	}
+	/* (the meshes' structures and addresses as the instances name them) */
+	rt.instances_serial++;
+	infos = calloc(selected_count, sizeof(*infos));
+	/* (two geometries a mesh at most: an indexed one's opaque and
+	alpha-tested triangles) */
+	geometries = calloc(selected_count * 2u, sizeof(*geometries));
+	ranges = calloc(selected_count * 2u, sizeof(*ranges));
+	range_pointers = calloc(selected_count, sizeof(*range_pointers));
+	scratch_offsets = calloc(selected_count, sizeof(*scratch_offsets));
 	if (!infos || !geometries || !ranges || !range_pointers || !scratch_offsets)
 		goto done;
-	for (id = 1; id < XGPU_STREAM_WORLD_AO_MESHES; id++)
-	{
-		if (rt.meshes[id] && !rt.meshes[id]->built)
-			vertex_bytes += rt_mesh_input_bytes(rt.meshes[id]);
-	}
+	for (s = 0; s < selected_count; s++)
+		vertex_bytes += rt_mesh_input_bytes(rt.meshes[selected[s]]);
 	if (!rt_buffer_make(vertex_bytes, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, 1, &vertices))
 		goto done;
+	alloc_ok = 1;
 	vertex_bytes = 0;
-	for (id = 1; id < XGPU_STREAM_WORLD_AO_MESHES && count < rt.pending; id++)
+	for (s = 0; s < selected_count; s++)
 	{
-		struct rt_mesh *mesh = rt.meshes[id];
+		struct rt_mesh *mesh = rt.meshes[selected[s]];
 		VkAccelerationStructureBuildSizesInfoKHR sizes;
 		VkAccelerationStructureCreateInfoKHR create;
 		VkAccelerationStructureDeviceAddressInfoKHR address;
@@ -6388,23 +6492,31 @@ static void rt_meshes_build(VkCommandBuffer commands)
 		VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &barrier, 0, NULL, 0, NULL);
 done:
 	/* (every mesh tried: their triangles let go of, but a posed one's whose
-	micromap is yet to be made, which is built again with it) */
+	micromap is yet to be made, which is built again with it; recount pending
+	for any meshes deferred by the live-frame budget) */
+	rt.pending = 0;
 	for (id = 1; id < XGPU_STREAM_WORLD_AO_MESHES; id++)
 	{
-		if (rt.meshes[id] && rt.meshes[id]->built && rt.meshes[id]->omm != RT_OMM_WANTED)
+		struct rt_mesh *mesh = rt.meshes[id];
+
+		if (!mesh)
+			continue;
+		if (mesh->built && mesh->omm != RT_OMM_WANTED)
 		{
-			free(rt.meshes[id]->triangles);
-			free(rt.meshes[id]->positions);
-			free(rt.meshes[id]->indices);
-			rt.meshes[id]->triangles = rt.meshes[id]->positions = NULL;
-			rt.meshes[id]->indices = NULL;
+			free(mesh->triangles);
+			free(mesh->positions);
+			free(mesh->indices);
+			mesh->triangles = mesh->positions = NULL;
+			mesh->indices = NULL;
 		}
+		else if (alloc_ok && !mesh->skinned && !mesh->built)
+			rt.pending++;
 	}
-	rt.pending = 0;
 	if (vertices.buffer)
 		rt_garbage_add(&vertices, VK_NULL_HANDLE);
 	if (scratch.buffer)
 		rt_garbage_add(&scratch, VK_NULL_HANDLE);
+	free(selected);
 	free(infos);
 	free(geometries);
 	free(ranges);
@@ -6427,6 +6539,10 @@ static void rt_compaction_ask(VkCommandBuffer commands)
 		struct rt_mesh *mesh = rt.meshes[id];
 
 		if (!mesh || !mesh->built || !mesh->structure || !mesh->own.buffer || mesh->compaction_asked)
+			continue;
+		/* Don't waste a compaction copy on a non-OMM BLAS whose OMM is ready to
+		replace it on the next frame. */
+		if (mesh->omm == RT_OMM_WANTED && rt.micromaps && !rt.omm_failed && rt_omm_ready(mesh))
 			continue;
 		mesh->compaction_asked = 1;
 		mesh->compacting = count + 1;
@@ -6603,13 +6719,14 @@ static int rt_omm_map_levels(uint32_t material, uint32_t *width, uint32_t *heigh
 	return 1;
 }
 
-/* whether a mesh's micromap can be made now (its alpha maps found; not
-while its structure's compaction is under way) */
+/* whether a mesh's micromap can be made now (its alpha maps found; allowed
+before the mesh's first BLAS build so rt_omm_make + rt_meshes_build produce the
+OMM BLAS in a single pass, and never while compaction is under way) */
 static int rt_omm_ready(const struct rt_mesh *mesh)
 {
 	uint32_t index, width, height;
 
-	if (mesh->omm != RT_OMM_WANTED || (!mesh->skinned && (!mesh->built || mesh->compacting)))
+	if (mesh->omm != RT_OMM_WANTED || (!mesh->skinned && mesh->compacting))
 		return 0;
 	for (index = 0; index < mesh->count - mesh->opaque_count; index++)
 	{
@@ -6838,38 +6955,49 @@ static void rt_omm_make(VkCommandBuffer commands)
 	if (!mesh_of || !infos || !material_set || !set_material || !set_words)
 		goto done;
 	memset(material_set, 0xFF, XGPU_WORLD_RT_MATERIALS * sizeof(*material_set));
-	for (id = 1; id < XGPU_STREAM_WORLD_AO_MESHES; id++)
+	/* Pass 0: prioritize unbuilt meshes (e.g. newly arrived BSP) so their OMM is
+	built BEFORE rt_meshes_build() constructs their first BLAS; Pass 1: already-
+	built and skinned meshes awaiting deferred OMM upgrade. */
 	{
-		struct rt_mesh *mesh = rt.meshes[id];
-		uint32_t triangle, width, height, levels;
+		int pass;
 
-		if (!mesh || !rt_omm_ready(mesh))
-			continue;
-		/* (budget live gameplay frames so a mid-level BSP switch or spawned
-		batch never stalls a single frame; always allow at least 1 mesh so
-		large meshes still complete, leaving the rest queued for later frames
-		where shader alpha-testing seamlessly covers them) */
-		if (!rt_settling && mesh_count > 0)
+		for (pass = 0; pass < 2; pass++)
 		{
-			if (mesh_count >= 3u || job_count >= 1536u)
-				break;
-			if ((uint64_t)job_count + (uint64_t)(mesh->count - mesh->opaque_count) > 1536u)
-				continue;
-		}
-		for (triangle = mesh->opaque_count; triangle < mesh->count; triangle++)
-		{
-			uint32_t material = mesh->omm_materials[triangle - mesh->opaque_count];
+			for (id = 1; id < XGPU_STREAM_WORLD_AO_MESHES; id++)
+			{
+				struct rt_mesh *mesh = rt.meshes[id];
+				uint32_t triangle, width, height, levels;
 
-			if ((rt.materials_kept[material].flags & XGPU_WORLD_RT_MATERIAL_TRANSPARENT) ||
-				!rt_omm_map_levels(material, &width, &height, &levels))
-				continue;
-			if (material_set[material] < 0 && !rt_omm_set_of(material, width, height, levels, material_set,
-				set_material, set_words, &set_count))
-				goto done;
-			job_count++;
-			words += ((1u << (2u * rt_omm_level(mesh, id, triangle, width, height))) * 2u + 31u) / 32u;
+				if (!mesh || !rt_omm_ready(mesh))
+					continue;
+				if ((pass == 0) != (!mesh->skinned && !mesh->built))
+					continue;
+				/* (budget live gameplay frames so a mid-level BSP switch or spawned
+				batch never stalls a single frame; always allow at least 1 mesh and
+				unbuilt large/BSP meshes so they are never double-built without OMM) */
+				if (!rt_settling && mesh_count > 0 && !(pass == 0 && mesh->count >= RT_OWN_TRIANGLES))
+				{
+					if (mesh_count >= 3u || job_count >= 1536u)
+						break;
+					if ((uint64_t)job_count + (uint64_t)(mesh->count - mesh->opaque_count) > 1536u)
+						continue;
+				}
+				for (triangle = mesh->opaque_count; triangle < mesh->count; triangle++)
+				{
+					uint32_t material = mesh->omm_materials[triangle - mesh->opaque_count];
+
+					if ((rt.materials_kept[material].flags & XGPU_WORLD_RT_MATERIAL_TRANSPARENT) ||
+						!rt_omm_map_levels(material, &width, &height, &levels))
+						continue;
+					if (material_set[material] < 0 && !rt_omm_set_of(material, width, height, levels, material_set,
+						set_material, set_words, &set_count))
+						goto done;
+					job_count++;
+					words += ((1u << (2u * rt_omm_level(mesh, id, triangle, width, height))) * 2u + 31u) / 32u;
+				}
+				mesh_of[mesh_count++] = id;
+			}
 		}
-		mesh_of[mesh_count++] = id;
 	}
 	for (index = 0; index < set_count; index++)
 	{
@@ -7150,9 +7278,12 @@ static void rt_omm_make(VkCommandBuffer commands)
 			mesh->structure = VK_NULL_HANDLE;
 			mesh->address = 0;
 		}
-		mesh->built = 0;
-		mesh->compaction_asked = 0;
-		rt.pending++;
+		if (mesh->built)
+		{
+			mesh->built = 0;
+			mesh->compaction_asked = 0;
+			rt.pending++;
+		}
 	}
 	host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene's opacity micromaps made: %u meshes, %u triangles, %.2f MB of "
 		"states, %.2f MB of micromaps", mesh_count, job_count, (double)words * 4.0 / 1048576.0,

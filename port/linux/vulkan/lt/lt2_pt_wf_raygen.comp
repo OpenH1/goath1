@@ -21,6 +21,7 @@ void main()
 
     uint ray_count = 0u;
     uint samples = 0u;
+    bool is_fp_pixel = false;
     vec3 origin = vec3(0.0);
 
     // Pre-packed scalar rays (zero dynamically-indexed local arrays -> zero local-memory spills).
@@ -34,14 +35,17 @@ void main()
         if (wf_primary_vertex_ex(pixel, false, v, words, guide))
         {
             samples = clamp(own.seed.z, 1u, 3u);
-            if ((own.seed.w & WF_FLAG_AUTO_SPP) != 0u && any(greaterThan(max(v.f0, v.f90), vec3(0.0))))
+            bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
+            bool first_person = lt2_first_person(v.owner);
+            is_fp_pixel = first_person;
+            vec3 fresnel = glossy_surface ? pt_fresnel(v, dot(v.n, v.v)) : vec3(0.0);
+            if ((own.seed.w & WF_FLAG_AUTO_SPP) != 0u && glossy_surface)
             {
-                if (lt2_first_person(v.owner))
+                if (first_person)
                     samples = 3u;
-                else if (v.roughness > 0.0 && v.roughness < 0.5)
+                else if (v.roughness < 0.62)
                 {
-                    vec3 fresnel = pt_fresnel(v, dot(v.n, v.v));
-                    if (max(fresnel.r, max(fresnel.g, fresnel.b)) >= 0.2)
+                    if (max(fresnel.r, max(fresnel.g, fresnel.b)) >= 0.2 || v.roughness < 0.25)
                         samples = 2u;
                 }
             }
@@ -51,11 +55,9 @@ void main()
             if (own.seed.y > 0u)
             {
                 uint primary_paths = (own.seed.w & WF_FLAG_AUTO_SPP) != 0u ? samples : 1u;
-                float f = max(v.f0.r, max(v.f0.g, v.f0.b));
-                bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
+                float f = max(fresnel.r, max(fresnel.g, fresnel.b));
                 float base_chance = !glossy_surface ? 0.0 :
                     all(equal(min(v.f0, v.f90), vec3(1.0))) ? 1.0 : clamp(f, 0.15, 0.85);
-                bool first_person = lt2_first_person(v.owner);
                 uint pixel_bits = (uint(pixel.x) & 0x3FFFu) | ((uint(pixel.y) & 0x3FFFu) << 14u) |
                     (first_person ? (1u << 31u) : 0u);
                 bool had_glossy = false;
@@ -140,7 +142,8 @@ void main()
     uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
         uint(pixel.x - pass.rectangle.x);
     lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx] =
-        (first_ray & 0x00FFFFFFu) | ((ray_count & 0x3u) << 24u) | ((samples & 0x3u) << 26u);
+        (first_ray & 0x00FFFFFFu) | ((ray_count & 0x3u) << 24u) | ((samples & 0x3u) << 26u) |
+        (is_fp_pixel ? (1u << 28u) : 0u);
 
     if (ray_count > 0u)
     {

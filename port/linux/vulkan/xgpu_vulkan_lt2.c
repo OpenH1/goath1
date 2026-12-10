@@ -161,6 +161,7 @@ struct lt2_internal
 	struct xgpu_vulkan_image *images[LT2_IMAGES];
 	struct xgpu_vulkan_buffer *buffers[LT2_BUFFERS];
 	struct xgpu_vulkan_range uniforms;
+	uint64_t uniforms_serial;
 	int uniforms_ok;
 };
 
@@ -1410,6 +1411,18 @@ static int lt2_dispatch_any(struct xgpu_vulkan_lt2_frame *frame, const char *ker
 
 	if (k < 0 || !internal || own_bytes > LT2_OWN_BYTES)
 		return 0;
+	/* Re-upload frame->common into the current submission's transient ring whenever
+	 * a submission boundary (e.g. DLSS-RR or an upload flush) happened since the last
+	 * upload so post-RR dispatches never read a stale ring offset. */
+	if (internal->uniforms_ok && internal->uniforms_serial != xgpu_vulkan_serial() && frame->common)
+	{
+		unsigned char *bytes = xgpu_vulkan_upload(sizeof(*frame->common), 256, &internal->uniforms);
+
+		if (!bytes)
+			return 0;
+		memcpy(bytes, frame->common, sizeof(*frame->common));
+		internal->uniforms_serial = xgpu_vulkan_serial();
+	}
 	/* (a slot it writes whose image is no storage image: its writes go to
 	the stand-in, lost; said once a slot, as an AMD GPU's black world was
 	not: its images made without storage, xgpu_vulkan.h's
@@ -2523,14 +2536,20 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	if (!path_traced)
 		xgpu_vulkan_lt2_movers_begin(&frame);
 	xgpu_vulkan_lt2_reflect_begin(&frame);
-	if (path_traced && pt.wavefront && pt.sharc && !pt.reference && pt.bounces == 1 && frame.scale == 1 &&
+	if (path_traced && pt.wavefront && pt.sharc_on && !pt.reference && pt.bounces == 1 && frame.scale == 1 &&
 		!pt.feedback_mode && !pt.native_width && pt.samples <= 3)
-		common.lane[LT2_LANE_REFLECT][2] |= LT2_REFLECT_PT_SHARC;
+	{
+		if (!pt.sharc)
+			pt.sharc = xgpu_vulkan_lt2_buffer(262144u * 32u);
+		if (pt.sharc)
+			common.lane[LT2_LANE_REFLECT][2] |= LT2_REFLECT_PT_SHARC;
+	}
 	/* (the uniforms uploaded once, after every lane's row) */
 	bytes = xgpu_vulkan_upload(sizeof(common), 256, &internal.uniforms);
 	if (!bytes)
 		return 0;
 	memcpy(bytes, &common, sizeof(common));
+	internal.uniforms_serial = xgpu_vulkan_serial();
 	internal.uniforms_ok = 1;
 	/* (the loading screen holding for the bake, its frames unseen: only what
 	the bake reads, lane D's lights (their rows, no air) and the bake's own
