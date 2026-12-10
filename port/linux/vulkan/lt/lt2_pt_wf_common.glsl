@@ -180,6 +180,17 @@ float wf_lift(vec3 p)
     return 0.004 + 2.0e-6 * max(max(abs(p.x), abs(p.y)), abs(p.z));
 }
 
+vec3 wf_primary_origin(vec3 p, vec3 face, uint owner)
+{
+    if (owner == 0u)
+    {
+        float lift = max(0.0006, 4.0e-6 * max(max(abs(p.x), abs(p.y)),
+            max(abs(p.z), max(abs(pass.camera[0].x), max(abs(pass.camera[0].y), abs(pass.camera[0].z))))));
+        return p + face * lift;
+    }
+    return p + face * wf_lift(p);
+}
+
 float wf_cone_spread(float omega)
 {
     return 2.0 * sqrt(max(omega, 0.0) / 3.14159265);
@@ -410,9 +421,22 @@ bool wf_primary_vertex(ivec2 pixel, out PtVertex v, out uvec4 words, out uvec4 g
 }
 #endif
 
+vec2 wf_oct_encode(vec3 n)
+{
+    vec2 p = n.xy / max(abs(n.x) + abs(n.y) + abs(n.z), 1.0e-12);
+    if (n.z < 0.0)
+        p = (1.0 - abs(p.yx)) * vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    return p;
+}
+
+uint wf_pack_bump16(vec3 n)
+{
+    return packSnorm4x8(vec4(wf_oct_encode(n), 0.0, 0.0)) & 0xFFFFu;
+}
+
 // ---------- WF_IMG_DI_SURF validation
-// Surface texel layout: uvec4(words.x, words.z, words.w, guide.z)
-bool wf_di_surf_match(uvec4 curr, uvec4 other, float expected_depth)
+// Surface texel layout: uvec4(words.x, words.z, words.w, (guide.z & 0xFFFFu) | (bump16 << 16u))
+bool wf_di_surf_match(uvec4 curr, uvec4 other, float expected_depth, float rough0)
 {
     float other_depth = uintBitsToFloat(other.y);
     if (!(other_depth > 0.0) || isinf(other_depth) || isnan(other_depth))
@@ -423,15 +447,11 @@ bool wf_di_surf_match(uvec4 curr, uvec4 other, float expected_depth)
         return false;
     vec3 n0 = lt2_unfold(unpackSnorm2x16(curr.x));
     vec3 n1 = lt2_unfold(unpackSnorm2x16(other.x));
-    return dot(n0, n1) > 0.9;
-}
-
-vec2 wf_oct_encode(vec3 n)
-{
-    vec2 p = n.xy / max(abs(n.x) + abs(n.y) + abs(n.z), 1.0e-12);
-    if (n.z < 0.0)
-        p = (1.0 - abs(p.yx)) * vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
-    return p;
+    if (!(dot(n0, n1) > 0.9))
+        return false;
+    vec3 nb0 = lt2_unfold(unpackSnorm4x8(curr.w >> 16u).xy);
+    vec3 nb1 = lt2_unfold(unpackSnorm4x8(other.w >> 16u).xy);
+    return dot(nb0, nb1) >= (rough0 < 0.35 ? 0.90 : 0.82);
 }
 
 // ---------- WF_BUF_RAYS (8 uints = 32 B per ray, SoA layout for 100% coalesced 128B warp transactions)
@@ -891,7 +911,7 @@ vec3 pt_wf_lamp_fast(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, o
             if (b1 >= 0.0 && b2 >= 0.0 && b1 + b2 <= 1.0)
                 return vec3(0.0);
             float d_back = dot(rel, facing) * inv_f;
-            float max_back = lift + 0.65;
+            float max_back = lift + 0.06;
             if (d_back >= max_back)
                 return vec3(0.0);
             fixture_fade = 1.0 - smoothstep(lift * 0.5, max_back, d_back);
@@ -966,7 +986,7 @@ vec3 pt_wf_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool qu
             if (b1 >= 0.0 && b2 >= 0.0 && b1 + b2 <= 1.0)
                 return vec3(0.0);
             float d_back = dot(rel, facing) * inv_f;
-            float max_back = lift + 0.65;
+            float max_back = lift + 0.06;
             if (d_back >= max_back)
                 return vec3(0.0);
             fixture_fade = 1.0 - smoothstep(lift * 0.5, max_back, d_back);
@@ -1644,7 +1664,8 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
                             uint bcorners = table.words[rec] + bprim * 3u;
                             uint btris = (attrs - table.words[rec]) / 3u;
                             uint bpos = table.words[rec + 2u] + (btris + 1u) / 2u;
-                            uint w0 = bpos + table.words[bcorners + 0u] * 3u;
+                            uint bi0 = table.words[bcorners + 0u];
+                            uint w0 = bpos + bi0 * 3u;
                             uint w1 = bpos + table.words[bcorners + 1u] * 3u;
                             uint w2 = bpos + table.words[bcorners + 2u] * 3u;
                             vec3 bp0 = uintBitsToFloat(uvec3(table.words[w0], table.words[w0 + 1u], table.words[w0 + 2u]));
@@ -1659,19 +1680,34 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
                             }
                             vec3 bface = cross(bp1 - bp0, bp2 - bp0);
                             float bf2 = dot(bface, bface);
-                            bface = bf2 > 0.0 ? bface * inversesqrt(bf2) : -b_ray;
-                            if (dot(bface, b_ray) > 0.0)
-                                bface = -bface;
-                            vec3 bp = origin + b_ray * bt;
-                            vec3 bquery = sharc_jitter_pos(bp, bface, pass.camera[0].xyz, wf_random_pair(h));
-                            vec3 brad;
-                            if (sharc_query(bquery, bface, pass.camera[0].xyz, brad) ||
-                                sharc_query_lod(bp, bface, pass.camera[0].xyz, 1, brad))
+                            bool b_backface = false;
+                            if (b_is_bsp)
                             {
-                                vec3 through = nearest_glass <= bt ? wf_transmission(origin, b_ray, bt, b_cone) : vec3(1.0);
-                                // Strict spectral-radius contraction (<= 0.72) prevents multi-bounce energy runaway.
-                                vec3 mb_w = min(v.diffuse * pt_diffuse_share(v, b_ray), vec3(0.72));
-                                rad += mb_w * min(brad, vec3(8.0)) * through;
+                                vec3 bn0 = lt2_unfold(unpackSnorm2x16(table.words[attrs + bi0 * 6u + 2u]));
+                                bface = bf2 > 0.0 ? bface * inversesqrt(bf2) : bn0;
+                                if (dot(bface, bn0) < 0.0)
+                                    bface = -bface;
+                                b_backface = dot(bface, b_ray) > 0.0;
+                            }
+                            else
+                            {
+                                bface = bf2 > 0.0 ? bface * inversesqrt(bf2) : -b_ray;
+                                if (dot(bface, b_ray) > 0.0)
+                                    bface = -bface;
+                            }
+                            if (!b_backface)
+                            {
+                                vec3 bp = origin + b_ray * bt;
+                                vec3 bquery = sharc_jitter_pos(bp, bface, pass.camera[0].xyz, wf_random_pair(h));
+                                vec3 brad;
+                                if (sharc_query(bquery, bface, pass.camera[0].xyz, brad) ||
+                                    sharc_query_lod(bp, bface, pass.camera[0].xyz, 1, brad))
+                                {
+                                    vec3 through = nearest_glass <= bt ? wf_transmission(origin, b_ray, bt, b_cone) : vec3(1.0);
+                                    // Strict spectral-radius contraction (<= 0.72) prevents multi-bounce energy runaway.
+                                    vec3 mb_w = min(v.diffuse * pt_diffuse_share(v, b_ray), vec3(0.72));
+                                    rad += mb_w * min(brad, vec3(8.0)) * through;
+                                }
                             }
                         }
                     }

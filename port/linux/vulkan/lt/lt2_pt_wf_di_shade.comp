@@ -41,19 +41,25 @@ void main()
     uvec4 r0 = uvec4(0u), r1 = uvec4(0u), r2 = uvec4(0u);
     uint r0_w1 = 0u, r1_w1 = 0u, r2_w1 = 0u;
 
+    bool default_light = (own.read.y & 32) != 0;
+    if (default_light
+        ? (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u)
+        : (in_stripe && all(equal(pixel, pass.rectangle.xy))))
+    {
+        int row = pass.size.y;
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(0, row), vec4(pass.corners));
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(1, row), vec4(pass.rectangle));
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(2, row), vec4(pass.size.x, own.read.x, own.read.y, 0));
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(3, row), vec4(own.full_corners));
+        for (int k = 0; k < 4; k++)
+            imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(4 + k, row), pass.camera[k]);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(8, row), vec4(1.0, 1.0, 0.0, 0.0));
+    }
+    if (default_light)
+        return;
+
     if (in_stripe)
     {
-        if (all(equal(pixel, pass.rectangle.xy)))
-        {
-            int row = pass.size.y;
-            imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(0, row), vec4(pass.corners));
-            imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(1, row), vec4(pass.rectangle));
-            imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(2, row), vec4(pass.size.x, own.read.x, own.read.y, 0));
-            imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(3, row), vec4(own.full_corners));
-            for (int k = 0; k < 4; k++)
-                imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(4 + k, row), pass.camera[k]);
-            imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(8, row), vec4(1.0, 1.0, 0.0, 0.0));
-        }
 
         ivec2 offset = ivec2(pass.size.x, 0);
         PtVertex v;
@@ -67,7 +73,7 @@ void main()
         else
         {
             wf_ray_mask = wf_path_mask(v.owner);
-            origin = v.p + v.face * wf_lift(v.p);
+            origin = wf_primary_origin(v.p, v.face, v.owner);
             vec3 diffuse = vec3(0.0), specular = vec3(0.0);
             uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x53504154u)).x;
 
@@ -142,7 +148,7 @@ void main()
                         if (all(equal(q, pixel)) || !inside(q, pass.rectangle) || !inside(q, pass.corners))
                             continue;
                         uvec4 sn = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
-                        if (!wf_di_surf_match(surf0, sn, depth0))
+                        if (!wf_di_surf_match(surf0, sn, depth0, v.roughness))
                             continue;
                         // Reject neighbors across parallel wall seams / doorway steps (prevents
                         // light leaking & flickering where two surfaces meet at a corner).
@@ -151,7 +157,7 @@ void main()
                             continue;
                         uint gx = lt2_fetch_uint(LT2_IMAGE_GUIDES, q).x;
                         vec3 ng = lt2_unfold(unpackSnorm2x16(gx));
-                        bool bump_ok = v.roughness >= 0.35 || dot(ng, ng) < 0.5 || dot(v.n, ng) > 0.75;
+                        bool bump_ok = dot(ng, ng) < 0.5 || dot(v.n, ng) > (v.roughness < 0.35 ? 0.90 : 0.80);
                         uvec4 rn = bump_ok ? lt2_fetch_uint(WF_IMG_DI_RES_CURR, q) : uvec4(0u);
                         uint Mn = min(rn.w & 0xFFFFu, 16u);
                         if (Mn == 0u)
@@ -180,7 +186,10 @@ void main()
                             vec3 fn = pt_wf_lamp_fast(kn, v.p, v.n, v.face, un, yn, dn, bn);
                             float tn = wf_luminance(fn);
                             if (tn > 0.0)
+                            {
                                 tn = pt_lamp_target_ris(v, fn, yn, kn);
+                                Wn = min(Wn, min(4.0 * bn, 16.0) / max(tn, 1.0e-6));
+                            }
                             float wn = tn * Wn * float(Mn);
                             if (wn > 0.0 && !isinf(wn))
                             {
@@ -238,7 +247,7 @@ void main()
                         {
                             if ((own.seed.w & (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY)) != 0u)
                             {
-                                float max_contrib = clamp(12.0 * chosen_bound, 0.15, 16.0);
+                                float max_contrib = min(4.0 * chosen_bound, 16.0);
                                 if (W_final * chosen_target > max_contrib)
                                     W_final = max_contrib / chosen_target;
                             }
@@ -346,8 +355,8 @@ void main()
                                 ray = reflect(-v.v, v.face);
                             }
                             float face_r = dot(v.face, ray);
-                            if (face_r <= 0.01)
-                                ray = normalize(ray + v.face * (0.02 - face_r));
+                            if (face_r < 0.08)
+                                ray = normalize(ray + v.face * (0.08 - face_r));
                         }
                         float nv = max(dot(shade_n, v.v), 1.0e-4), nl = max(dot(shade_n, ray), 1.0e-4);
                         float sv = pt_smith(nv, alpha * alpha), sl = pt_smith(nl, alpha * alpha);

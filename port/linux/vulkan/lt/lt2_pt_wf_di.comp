@@ -99,7 +99,7 @@ void main()
         }
     }
 
-    uvec4 surf = uvec4(words.x, words.z, words.w, guide.z);
+    uvec4 surf = uvec4(words.x, words.z, words.w, (guide.z & 0xFFFFu) | (wf_pack_bump16(v.n) << 16u));
     imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf);
 
     uint count = wf_lamp_word(0u);
@@ -126,7 +126,7 @@ void main()
         uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, prev);
         float depth = uintBitsToFloat(words.z);
         float expected = lt2_first_person(v.owner) ? depth : length(v.p - pass.previous[0].xyz);
-        if (wf_di_surf_match(surf, prev_surf, expected))
+        if (wf_di_surf_match(surf, prev_surf, expected, v.roughness))
         {
             prev_res = lt2_fetch_uint(WF_IMG_DI_RES_PREV, prev);
             prev_M = min(prev_res.w & 0xFFFFu, 16u);
@@ -188,7 +188,7 @@ void main()
         // Cap candidate RIS weight by distance-attenuated irradiance bound (never divide by tiny
         // chance, which created 10,000x outliers that froze in temporal ReSTIR and defeated DLSS RR).
         float max_w = (own.seed.w & WF_FLAG_PLAYABLE) != 0u
-            ? clamp(16.0 * bound * min(brdf_ratio, 6.0), 0.25, 64.0)
+            ? min(4.0 * bound * min(brdf_ratio, 4.0), 32.0)
             : (bound * min(brdf_ratio, 6.0)) / max(chance, 1.0e-6);
         float w = q > 0.0 ? min(target / q, max_w) : 0.0;
         if (!(w > 0.0) || isinf(w))
@@ -209,13 +209,12 @@ void main()
     if (isnan(W_curr) || isinf(W_curr))
         W_curr = 0.0;
 
-    // Unbiased Russian Roulette bounded by post-RR cap (0.006): real indoor lamps (est >= 0.006)
-    // always keep p_keep = 1.0 (zero variance), while tiny distant lamps on outdoor pixels
-    // (est ~ 1e-5) skip 99% of cross-map shadow rays and never spike above 0.006 if kept.
-    if (W_curr > 0.0 && chosen_k != LT2_BAKE_NO_LAMP && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+    // Unbiased Russian Roulette bounded by post-RR cap (0.0005), skipped on disoccluded pixels
+    // (!has_prev) so dark-room seam pixels never strobe 0 vs 6x.
+    if (has_prev && W_curr > 0.0 && chosen_k != LT2_BAKE_NO_LAMP && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
     {
         float est = W_curr * chosen_target;
-        const float rr_cap = 0.006;
+        const float rr_cap = 0.0005;
         if (est < rr_cap)
         {
             float p_keep = clamp(est / rr_cap, 0.01, 1.0);
@@ -231,7 +230,7 @@ void main()
     bool init_verified_clear = false;
     if (W_curr > 0.0 && chosen_k != LT2_BAKE_NO_LAMP)
     {
-        vec3 origin = v.p + v.face * wf_lift(v.p);
+        vec3 origin = wf_primary_origin(v.p, v.face, v.owner);
         vec3 ray = chosen_y - origin;
         float dist = length(ray);
         if (dist > 0.0)
@@ -264,7 +263,10 @@ void main()
                 vec3 pf = pt_wf_lamp_fast(pk, v.p, v.n, v.face, pu, py, pdensity, pbound);
                 float ptarget = wf_luminance(pf);
                 if (ptarget > 0.0)
+                {
                     ptarget = pt_lamp_target_ris(v, pf, py, pk);
+                    pW = min(pW, min(4.0 * pbound, 16.0) / max(ptarget, 1.0e-6));
+                }
                 float pw = ptarget * pW * float(prev_M);
                 if (pw > 0.0 && !isinf(pw))
                 {
@@ -294,7 +296,7 @@ void main()
     bool verified_clear = chosen_from_init && init_verified_clear;
     if (!chosen_from_init && W_curr > 0.0 && chosen_k != LT2_BAKE_NO_LAMP)
     {
-        vec3 origin = v.p + v.face * wf_lift(v.p);
+        vec3 origin = wf_primary_origin(v.p, v.face, v.owner);
         vec3 ray = chosen_y - origin;
         float dist = length(ray);
         if (dist > 0.0)
@@ -321,7 +323,7 @@ void main()
     // never lock onto a pixel across frames and fool DLSS Ray Reconstruction into keeping stars.
     if (W_curr > 0.0 && chosen_target > 0.0 && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
     {
-        float res_cap = clamp(12.0 * chosen_bound, 0.15, 16.0);
+        float res_cap = min(4.0 * chosen_bound, 16.0);
         if (W_curr * chosen_target > res_cap)
             W_curr = res_cap / chosen_target;
     }

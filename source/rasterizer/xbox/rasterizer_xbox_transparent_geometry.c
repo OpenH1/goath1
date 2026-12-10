@@ -1644,7 +1644,7 @@ void rasterizer_transparent_geometry_group_draw(
 						D3DRS_ZBIAS,
 						shader_is_decal(group->shader) ?
 							rasterizer_debug_options.zbias :
-							0);
+							((group->plane.n.i != 0.0f || group->plane.n.j != 0.0f || group->plane.n.k != 0.0f) ? 2 : 0));
 				}
 
 				for (pass = 0;

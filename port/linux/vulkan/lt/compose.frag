@@ -326,6 +326,17 @@ void main()
     if (pass.sizes.y == 1)
     {
         read = lt2_read_parameters();
+        if ((read.flags & LT2_READ_PT) != 0u && (read.flags & LT2_READ_PT_DEFAULT_LIGHT) != 0u)
+        {
+            // No-lattice skybox map (e.g. ui.map): compose directly from Halo's classic model_still_light()
+            // + emission without PT reflections or shoulder curve so the 3D Halo ring stays clean.
+            vec4 sp = texelFetch(specular_pass_albedo, pixel, 0);
+            vec3 em = texelFetch(emission, pixel, 0).rgb;
+            vec3 base_lit = (sp.a < MODEL_STILL_BELOW ? pow(max(sp.rgb, vec3(0.0)), vec3(2.2)) : vec3(1.0)) * albedo.rgb;
+            vec3 seen = fogged_linear(pixel, words, base_lit + max(em, vec3(0.0)), vec3(0.0));
+            result = vec4(pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
+            return;
+        }
         lt2_light_both(read, pixel, diffuse_light, reflected_light, air);
     }
     else
@@ -333,12 +344,6 @@ void main()
     vec3 lit = max(diffuse_light.rgb + decal.rgb, vec3(0.0)) * albedo.rgb, emitted = texelFetch(emission, pixel, 0).rgb;
     if (pass.sizes.y == 1 && (read.flags & LT2_READ_PT) != 0u)
     {
-        if ((read.flags & LT2_READ_PT_DEFAULT_LIGHT) != 0u)
-        {
-            vec4 sp = texelFetch(specular_pass_albedo, pixel, 0);
-            if (sp.a < MODEL_STILL_BELOW)
-                lit = max(diffuse_light.rgb + decal.rgb, pow(max(sp.rgb, vec3(0.0)), vec3(2.2))) * albedo.rgb;
-        }
         // The integrator returns E/pi for the diffuse lobe and outgoing radiance for the glossy lobe.
         // Both lobes, the surface's own light and the intervening medium are combined in scene-linear RGB.
         vec3 radiance = lit + max(reflected_light.rgb, vec3(0.0)) + max(emitted, vec3(0.0));

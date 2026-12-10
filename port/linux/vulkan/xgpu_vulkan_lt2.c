@@ -2534,8 +2534,9 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		if (!xgpu_vulkan_lt2_pt_sources_draw(&frame, need_near))
 			return 0;
 		/* The camera medium uses the window's fog and the air grid already
-		drawn for transparents. PT provides its own surface light. */
-		lt2.volume = xgpu_vulkan_lt2_volume_draw(&frame);
+		drawn for transparents. PT provides its own surface light. Skip
+		volumetric fog beams on no-lattice skybox maps (e.g. ui.map). */
+		lt2.volume = xgpu_vulkan_lt2_bake_lattice() ? xgpu_vulkan_lt2_volume_draw(&frame) : 0;
 	}
 	else
 	{
@@ -2566,7 +2567,22 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	lt2.light_read.reads[5] = NULL;
 	lt2.light_read.reads[6] = NULL;
 	lt2.light_read.reads[7] = NULL;
-	if (path_traced)
+	if (path_traced && !xgpu_vulkan_lt2_bake_lattice())
+	{
+		/* No-lattice skybox map (e.g. ui.map): write only the 9-texel parameter row with
+		 * LT2_READ_PT | LT2_READ_PT_DEFAULT_LIGHT so compose.frag uses classic model_still_light()
+		 * without running Wavefront PT reflections or DLSS Ray Reconstruction over the menu. */
+		struct pt_wf_args wf_default = { 0 };
+		uint32_t one[3] = { 1u, 1u, 1u };
+
+		memcpy(wf_default.full_corners, pass->corners, sizeof(wf_default.full_corners));
+		wf_default.read[0] = frame.scale;
+		wf_default.read[1] = 8 | 32; /* LT2_READ_PT | LT2_READ_PT_DEFAULT_LIGHT */
+		if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt_wf_di_shade.comp", one, &wf_default,
+			sizeof(wf_default), &written, 1))
+			return 0;
+	}
+	else if (path_traced)
 	{
 		struct pt_trace_args args = { 0 };
 		struct xgpu_vulkan_image *resolved = NULL;
@@ -2584,7 +2600,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		memcpy(args.full_corners, pass->corners, sizeof(args.full_corners));
 		args.read[0] = frame.scale;
 		lt2.light_read.reads[7] = xgpu_vulkan_lt2_volume_sun();
-		args.read[1] = 8 | (lt2.light_read.reads[7] ? 4 : 0) | (!xgpu_vulkan_lt2_bake_lattice() ? 32 : 0); /* LT2_READ_PT, LT2_READ_AIR, LT2_READ_PT_DEFAULT_LIGHT */
+		args.read[1] = 8 | (lt2.light_read.reads[7] ? 4 : 0); /* LT2_READ_PT, LT2_READ_AIR */
 		if (!pt_wavefront_trace(&frame, groups, rr, &args, &rr_guides_done) &&
 			(!(pt.feedback_mode || pt.secondary_mode) || !pt_feedback_trace(&frame, groups, rr, &args)))
 		{

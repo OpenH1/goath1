@@ -2446,7 +2446,11 @@ static uint32_t rt_store_make(uint32_t most, uint64_t *made)
 		most = RT_STORE_MOST_TEXELS;
 	id = rt_store_structure();
 	if (!id)
+	{
+		if (rt.store_mesh)
+			rt_store_forget();
 		return 0;
+	}
 	/* (made by one spacing while the lightmap's sizes were not known: made
 	again by them once they are, the page of the first lit material's the
 	sign) */
@@ -2564,7 +2568,11 @@ uint32_t xgpu_vulkan_rt_store_metadata_only(uint64_t *made)
 		return 0;
 	id = rt_store_structure();
 	if (!id)
+	{
+		if (rt.store_mesh)
+			rt_store_forget();
 		return 0;
+	}
 	if (id == rt.store_mesh && rt.store_texels)
 	{
 		rt_store_header_write(1u, &id, 1u);

@@ -88,7 +88,7 @@ float lamp_cell_bound(uint k, vec3 cmin, vec3 cmax, out float out_dist, out bool
             float lift = float(kind_word >> LT2_BAKE_LAMP_KIND_BITS) * LT2_BAKE_LAMP_LIFT_UNIT;
             vec3 near_corner = mix(cmin, cmax, lessThan(lit, vec3(0.0)));
             float near_d = dot(near_corner - w0.xyz, lit) * inversesqrt(f2);
-            float max_back = lift + 0.65;
+            float max_back = lift + 0.06;
             if (near_d >= max_back)
                 return 0.0;
             fixture_fade = 1.0 - smoothstep(lift * 0.5, max_back, max(near_d, 0.0));
@@ -222,7 +222,7 @@ void main()
     // Pass 1 evaluates local lamps within 20 world units FIRST (4 stratified visibility probes)
     // so gigantic off-room emitters behind walls (e.g. b40_shaftenergy at 92% of map power) can
     // never evict visible corridor lamps from the candidate pool. Pass 2 then considers top-24
-    // distant lamps (>= 20 units) with the same 4-probe visibility test (1e-4 penalty if occluded).
+    // distant lamps (>= 20 units) with the same 4-probe visibility test (1e-6 penalty if occluded).
     // 8 stratified corner-inset visibility probes so cells straddling walls or doorways
     // still accurately score visible corridor lamps and suppress occluded off-room emitters.
     vec3 probes[8];
@@ -276,7 +276,7 @@ void main()
                 if (lamp_grid_ray_clear(probes[p], target))
                     vis += 0.125;
             }
-            float score = vis > 0.0 ? raw * vis : raw * 1.0e-4;
+            float score = vis > 0.0 ? raw * vis : raw * 1.0e-6;
             if (!is_fix || fix_count < WF_GRID_MAX_FIXTURES)
             {
                 if (score > top_min_w)
@@ -359,7 +359,7 @@ void main()
             if (lamp_grid_ray_clear(probes[p], target))
                 vis += 0.125;
         }
-        float score = vis > 0.0 ? far_w[c] * vis : far_w[c] * 1.0e-4;
+        float score = vis > 0.0 ? far_w[c] * vis : far_w[c] * 1.0e-6;
         if (score > top_min_w)
         {
             top_k[top_min_slot] = far_k[c];

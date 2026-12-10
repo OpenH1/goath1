@@ -2915,9 +2915,16 @@ static int uniforms_update(const struct stream_pipeline *entry)
 	/* (the water's refraction: the window's view, refraction_uniforms) */
 	int refracted = !effect && refraction_drawn(entry);
 	/* (the constant depth bias, reversed depth's: the pipeline's and the
-	dynamic state's) */
+	dynamic state's; for non-biased blended LESSEQUAL non-depth-writing draws,
+	add a 2-ULP D24 tie-breaker so coplanar transparent strips/overlays do not
+	Z-fight on D32_SFLOAT reversed-Z where Xbox's D24_UNORM quantized equal) */
 	float depth_bias = XGPU_VULKAN_REVERSED_DEPTH && stream.definition ?
-		xgpu_reversed_depth_bias(stream.definition->key.depth_bias, stream.dynamic.depth_bias[1]) : 0.0f;
+		(stream.definition->key.depth_bias ?
+			xgpu_reversed_depth_bias(1, stream.dynamic.depth_bias[1]) :
+			(!stream.definition->key.depth_write && stream.definition->key.depth_test &&
+				stream.definition->key.depth_function == XGPU_COMPARE_LESS_EQUAL &&
+				(stream.definition->key.blend || XGPU_HDR_SHADER_BLENDS(stream.definition->key.pixel.hdr)) ?
+				xgpu_reversed_depth_bias(1, -2.0f) : 0.0f)) : 0.0f;
 
 	if (effect && stream.uniforms_effect != 1 + effect_flat)
 		stream.uniforms_dirty = 1;

@@ -912,7 +912,7 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 		}
 		return;
 	}
-	if (!xgpu_vulkan_lt2_bake_lattice() && !lt2_lights.suns && !lt2_lights.changing)
+	if (!xgpu_vulkan_lt2_bake_lattice())
 	{
 		xgpu_vulkan_lt_grid_set(NULL);
 		return;

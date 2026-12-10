@@ -192,6 +192,8 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 	 * command buffer right before stream_tone_map(), incrementing xgpu_vulkan_serial(). */
 	if (!target || !corners || !visibility.kept_valid || visibility.kept_frame != xgpu_vulkan_frame_number())
 		return 0;
+	if (!xgpu_vulkan_lt2_bake_lattice())
+		return 0;
 	if (visibility.sun_frame == xgpu_vulkan_frame_number())
 		return 0;
 	if (!visibility.sun_enabled)

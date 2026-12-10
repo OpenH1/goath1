@@ -241,8 +241,10 @@ void main()
                 (table.words[inst_at + SCENE_INSTANCE_FLAGS] & SCENE_INSTANCE_STILL_BIT) != 0u &&
                 table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
             bool cached_hit = false;
+            bool bsp_backface = false;
             bool sharc_eligible = (is_bsp || is_still_scenery) && (!specular_path || (!delta && cone.y >= 0.25));
-            if (sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u && ((task ^ own.seed.x) & 31u) != 0u)
+            bool try_sharc = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u && ((task ^ own.seed.x) & 31u) != 0u;
+            if (is_bsp || try_sharc)
             {
                 uint record = mesh << 2, attributes = table.words[record + 1u];
                 if (attributes != 0u)
@@ -252,8 +254,9 @@ void main()
                     uint corners = table.words[record] + prim * 3u;
                     uint triangles = (attributes - table.words[record]) / 3u;
                     uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
+                    uint i0 = table.words[corners + 0u];
                     vec3 p0, p1, p2;
-                    uint w0 = positions + table.words[corners + 0u] * 3u;
+                    uint w0 = positions + i0 * 3u;
                     uint w1 = positions + table.words[corners + 1u] * 3u;
                     uint w2 = positions + table.words[corners + 2u] * 3u;
                     p0 = uintBitsToFloat(uvec3(table.words[w0], table.words[w0 + 1u], table.words[w0 + 2u]));
@@ -267,30 +270,45 @@ void main()
                     }
                     vec3 hit_face = cross(p1 - p0, p2 - p0);
                     float f2 = dot(hit_face, hit_face);
-                    hit_face = f2 > 0.0 ? hit_face * inversesqrt(f2) : -dir;
-                    if (dot(hit_face, dir) > 0.0)
-                        hit_face = -hit_face;
-                    vec3 hit_p = origin + dir * hit_t;
-                    float cell_sz = sharc_cell_size(hit_p, pass.camera[0].xyz);
-                    bool footprint_ok = hit_t >= 0.06 && (!specular_path || (cone.x + cone.y * hit_t) >= cell_sz);
-                    if (footprint_ok)
+                    if (is_bsp)
                     {
-                        uint jseed = h_seed ^ 0x53484A54u;
-                        float jscale = clamp(hit_t / max(cell_sz, 1.0e-4), 0.0, 1.0);
-                        vec2 jxi = mix(vec2(0.5), wf_random_pair(jseed), jscale);
-                        vec3 query_p = sharc_jitter_pos(hit_p, hit_face, pass.camera[0].xyz, jxi);
-                        vec3 cached_rad;
-                        if (sharc_query(query_p, hit_face, pass.camera[0].xyz, cached_rad))
+                        vec3 n0 = lt2_unfold(unpackSnorm2x16(table.words[attributes + i0 * 6u + 2u]));
+                        hit_face = f2 > 0.0 ? hit_face * inversesqrt(f2) : n0;
+                        if (dot(hit_face, n0) < 0.0)
+                            hit_face = -hit_face;
+                        if (dot(hit_face, dir) > 0.0)
+                            bsp_backface = true;
+                    }
+                    else
+                    {
+                        hit_face = f2 > 0.0 ? hit_face * inversesqrt(f2) : -dir;
+                        if (dot(hit_face, dir) > 0.0)
+                            hit_face = -hit_face;
+                    }
+                    if (!bsp_backface && try_sharc)
+                    {
+                        vec3 hit_p = origin + dir * hit_t;
+                        float cell_sz = sharc_cell_size(hit_p, pass.camera[0].xyz);
+                        bool footprint_ok = hit_t >= 0.06 && (!specular_path || (cone.x + cone.y * hit_t) >= cell_sz);
+                        if (footprint_ok)
                         {
-                            rgb += weight * h_through * cached_rad;
-                            cached_hit = true;
+                            uint jseed = h_seed ^ 0x53484A54u;
+                            float jscale = clamp(hit_t / max(cell_sz, 1.0e-4), 0.0, 1.0);
+                            vec2 jxi = mix(vec2(0.5), wf_random_pair(jseed), jscale);
+                            vec3 query_p = sharc_jitter_pos(hit_p, hit_face, pass.camera[0].xyz, jxi);
+                            vec3 cached_rad;
+                            if (sharc_query(query_p, hit_face, pass.camera[0].xyz, cached_rad))
+                            {
+                                rgb += weight * h_through * cached_rad;
+                                cached_hit = true;
+                            }
                         }
                     }
                 }
             }
 
             wf_result_write(task, rgb, res_w);
-            if (!cached_hit)
+            if (!cached_hit && !bsp_backface)
             {
                 if (is_bsp)
                     push_bsp = true;
