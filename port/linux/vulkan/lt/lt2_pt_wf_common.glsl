@@ -1526,7 +1526,11 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
 #endif
         float q = chance * density;
         float brdf_ratio = target / max(f_lum, 1.0e-12);
-        float max_w = (bound * min(brdf_ratio, 8.0)) / max(chance, 1.0e-6);
+        // Bound secondary RIS weight by irradiance in playable mode (never divide by tiny chance,
+        // which injected 100x fireflies into SHaRC voxels and flashed walls behind panels).
+        float max_w = (own.seed.w & WF_FLAG_PLAYABLE) != 0u
+            ? min(4.0 * bound * min(brdf_ratio, 4.0), 32.0)
+            : (bound * min(brdf_ratio, 8.0)) / max(chance, 1.0e-6);
         float weight = q > 0.0 ? min(target / q, max_w) : 0.0;
         if (!(weight > 0.0) || isinf(weight))
             continue;
@@ -1562,9 +1566,9 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
         if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
         {
             float rad_lum = wf_luminance(v.diffuse * diffuse + specular);
-            if (rad_lum > 20.0)
+            if (rad_lum > 8.0)
             {
-                float scale = 20.0 / rad_lum;
+                float scale = 8.0 / rad_lum;
                 diffuse *= scale;
                 specular *= scale;
             }
@@ -1603,6 +1607,9 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
     wf_direct_suns_and_changing(v, origin, h, false, diffuse, specular, unused_wl);
 
     vec3 rad = (delta ? max(emission_if_delta, vec3(0.0)) : vec3(0.0)) + v.diffuse * diffuse + specular;
+    // View-independent diffuse radiance for SHaRC accumulation (never poison diffuse cache voxels
+    // with view-dependent glossy specular highlights from random incoming bounce directions).
+    vec3 sharc_rad = v.diffuse * diffuse;
 
     // Unified terminal bounce ray: handles both sky visibility (on miss) AND recursive
     // multi-bounce SHaRC GI (on hit) in a SINGLE rayQueryEXT. On outdoor maps this costs
@@ -1673,7 +1680,10 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
                     {
                         vec3 through = nearest_glass <= LT2_BAKE_REACH ?
                             wf_transmission(origin, b_ray, LT2_BAKE_REACH, b_cone) : vec3(1.0);
-                        rad += b_w * sky * through;
+                        vec3 sky_add = b_w * sky * through;
+                        rad += sky_add;
+                        if (!glossy)
+                            sharc_rad += sky_add;
                     }
                 }
 #ifdef WF_USE_SHARC
@@ -1745,7 +1755,9 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
                                     vec3 through = nearest_glass <= bt ? wf_transmission(origin, b_ray, bt, b_cone) : vec3(1.0);
                                     // Strict spectral-radius contraction (<= 0.72) prevents multi-bounce energy runaway.
                                     vec3 mb_w = min(v.diffuse * pt_diffuse_share(v, b_ray), vec3(0.72));
-                                    rad += mb_w * min(brad, vec3(8.0)) * through;
+                                    vec3 mb_add = mb_w * min(brad, vec3(8.0)) * through;
+                                    rad += mb_add;
+                                    sharc_rad += mb_add;
                                 }
                             }
                         }
@@ -1758,7 +1770,9 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
 #ifdef WF_USE_SHARC
     if (sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u)
     {
-        sharc_accumulate(v.p, v.face, pass.camera[0].xyz, rad);
+        float s_lum = wf_luminance(sharc_rad);
+        vec3 s_clamped = s_lum > 8.0 ? sharc_rad * (8.0 / s_lum) : sharc_rad;
+        sharc_accumulate(v.p, v.face, pass.camera[0].xyz, s_clamped);
         // On 1/32 refresh rays, return the smooth jittered SHaRC radiance if the cell is already
         // warm so refresh pixels don't pop as single-pixel sparkles against 31/32 cached neighbors.
         vec3 query_p = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));

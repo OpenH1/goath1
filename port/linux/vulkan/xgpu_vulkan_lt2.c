@@ -1916,7 +1916,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	int use_secondary = 0, sec_budget = 0, sec_history = 0, use_sharc = 0, use_lamp_grid = 0, fuse_rr_guides = 0, k;
 	struct pt_wf_args wf;
 	uint32_t sharc_groups[3] = { 262144u / 64u, 1u, 1u };
-	uint32_t sharc_params[4] = { 0u, 16u, 32u, 0u };
+	uint32_t sharc_params[4] = { 0u, 64u, 180u, 0u };
 	int writes_di[5];
 	int writes_di_raygen[4];
 	int writes_trace[4];

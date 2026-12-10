@@ -63,8 +63,19 @@ void main()
             float(lt2_buffers[SHARC_BUF].words[at + 3u]),
             float(lt2_buffers[SHARC_BUF].words[at + 4u])) / (SHARC_SCALE * float(n_new));
 
+        // Soft-clamp per-frame outlier spikes against converged cell history so a single noisy
+        // secondary ray can never flash an entire wall voxel while real lighting changes still adapt.
+        if (hist_n >= 8u)
+        {
+            float old_lum = dot(rad_old, vec3(0.2126, 0.7152, 0.0722));
+            float new_lum = dot(rad_new, vec3(0.2126, 0.7152, 0.0722));
+            float max_lum = max(old_lum * 3.0, 0.35);
+            if (new_lum > max_lum)
+                rad_new *= max_lum / new_lum;
+        }
+
         float prev_w = float(min(hist_n, max_h));
-        float new_w = float(min(n_new, max_h));
+        float new_w = float(hist_n >= 8u ? min(n_new, 4u) : min(n_new, max_h));
         float total_w = prev_w + new_w;
         vec3 rad_out = (rad_old * prev_w + rad_new * new_w) / max(total_w, 1.0);
         uint next_h = min(uint(round(total_w)), max_h);

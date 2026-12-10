@@ -27,16 +27,16 @@
 #define SHARC_BUFFER_BYTES        (SHARC_BUCKETS * SHARC_WORDS_PER_BUCKET * 4u)
 
 #define SHARC_SCALE               1024.0
-#define SHARC_MIN_SAMPLES         2u
+#define SHARC_MIN_SAMPLES         6u
 #define SHARC_PROBE_LIMIT         4u
-#define SHARC_MAX_RADIANCE        64.0
+#define SHARC_MAX_RADIANCE        16.0
 #define SHARC_MAX_ACCUM_SAMPLES   4096u
 
 #define SHARC_BASE_CELL           0.30
 #define SHARC_DIST_SCALE          0.025
 #define SHARC_MAX_LOD             7
 
-#define SHARC_DEFAULT_MAX_HISTORY 32u
+#define SHARC_DEFAULT_MAX_HISTORY 64u
 #define SHARC_DEFAULT_MAX_AGE     180u
 
 // Quantize geometric face normal into 6 axis-aligned directions (0..5: +X, -X, +Y, -Y, +Z, -Z)
