@@ -165,6 +165,7 @@ void main()
         bool first_glossy = specular_path && (packed_flags & WF_RAY_FLAG_FIRST_GLOSSY) != 0u;
         bool first_diffuse = !specular_path && (packed_flags & WF_RAY_FLAG_FIRST_DIFFUSE) != 0u;
         bool gi_capture = first_diffuse && (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
+        bool spec_capture = first_glossy && !delta && (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u && cone.y >= 0.0064;
         ivec2 ray_pixel = ivec2(int(packed_flags & 0x3FFFu), int((packed_flags >> 14u) & 0x3FFFu));
         wf_ray_mask = wf_path_mask_fp((packed_flags & WF_RAY_FLAG_FIRST_PERSON) != 0u);
 
@@ -217,6 +218,12 @@ void main()
                 wf_gi_store_init(ray_pixel, dir, -1.0, h_through * sky_col, -dir);
                 wf_result_write(task, vec3(0.0), false, 0.0);
             }
+            else if (spec_capture)
+            {
+                wf_spec_store_init(ray_pixel, dir, -1.0, h_through * sky_col, -dir);
+                // Preserve direct wf_path_glow residual in rgb (zero otherwise) and dist_clamped for DLSS-RR.
+                wf_result_write(task, rgb, true, dist_clamped);
+            }
             else
             {
                 rgb += weight * h_through * sky_col;
@@ -246,9 +253,11 @@ void main()
             bool bsp_backface = false;
             bool sharc_eligible = (is_bsp || is_still_scenery) && (!specular_path || (!delta && cone.y >= 0.25));
             bool try_sharc = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u && ((task ^ own.seed.x) & 31u) != 0u;
+            bool need_spec_pre = spec_capture && (is_bsp || is_still_scenery) &&
+                cone.y >= 0.09 && cone.y < 0.25 && (own.seed.w & WF_FLAG_SHARC) != 0u;
             uint record = mesh << 2;
             uint attributes = table.words[record + 1u];
-            if ((is_bsp || try_sharc) && attributes != 0u)
+            if ((is_bsp || try_sharc || need_spec_pre) && attributes != 0u)
             {
                 uint prim = h_primitive + (h_geom == 1u ? table.words[record + 3u] : 0u);
                 if (is_bsp)
@@ -306,11 +315,22 @@ void main()
                         {
                             if (gi_capture)
                                 wf_gi_store_init(ray_pixel, hit_p, max(hit_t, 1.0e-4), h_through * cached_rad, hit_face);
+                            else if (spec_capture)
+                                wf_spec_store_init(ray_pixel, hit_p, max(hit_t, 1.0e-4), h_through * cached_rad, hit_face);
                             else
                                 rgb += weight * h_through * cached_rad;
                             cached_hit = true;
                         }
                     }
+                }
+                if (!bsp_backface && !cached_hit && need_spec_pre)
+                {
+                    // Pre-record hit geometry (M = 0, elig = false) in case shade_bsp/shade_model
+                    // takes its early SHaRC fast-path and completes WF_IMG_SPEC_INIT_RAD in wf_result_add.
+                    vec3 hit_p = origin + dir * hit_t;
+                    imageStore(lt2_float_out[WF_IMG_SPEC_INIT_POS], ray_pixel, vec4(hit_p, max(hit_t, 1.0e-4)));
+                    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], ray_pixel,
+                        wf_spec_pack_rad(vec3(0.0), hit_face, 0.0, 0u, 0.0, false));
                 }
             }
 

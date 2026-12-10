@@ -69,11 +69,13 @@ loading screen for those it asked for (xgpu_vulkan_textures_thickness_settle).
 #include "xgpu_astc.h"
 #endif
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 #define BUCKET_COUNT 4096
 /* the textures are looked over every SWEEP_SECONDS, and those no stage
@@ -558,6 +560,310 @@ static void image_release(struct entry *entry)
 #endif
 }
 
+/* ---------- multi-threaded texture decode worker pool */
+
+/* Up to 4 concurrent decode threads (calling thread + up to 3 background
+workers), gated by HALO_MT_TEXTURE_DECODE (default 1). All Vulkan image
+uploads remain strictly sequential on the calling render thread. */
+#define DECODE_POOL_MAX_WORKERS 3
+#define DECODE_MT_MIN_TEXELS 65536u
+
+struct decode_job
+{
+	const struct xgpu_texture_description *description;
+	unsigned long level;
+	const unsigned char *source;
+	const D3DCOLOR *palette;
+	DWORD *destination;
+	unsigned long total_units; /* block rows for compressed, texel rows for uncompressed */
+	unsigned long width;
+	unsigned long height;
+	unsigned long face_size;
+	size_t face_texels;
+	unsigned long num_slices;
+	int compressed;
+	int swap_rb;
+	int cubemap;
+	int failed;
+};
+
+static struct
+{
+	pthread_mutex_t lock;
+	pthread_cond_t work_ready;
+	pthread_cond_t work_done;
+	pthread_t threads[DECODE_POOL_MAX_WORKERS];
+	int initialized;
+	int atexit_registered;
+	int worker_count;
+	int shutdown;
+	uint64_t generation;
+	int active_workers;
+	unsigned long next_face;
+	struct decode_job job;
+} decode_pool = {
+	.lock = PTHREAD_MUTEX_INITIALIZER,
+	.work_ready = PTHREAD_COND_INITIALIZER,
+	.work_done = PTHREAD_COND_INITIALIZER,
+};
+
+void xgpu_vulkan_textures_shutdown(void);
+
+static int decode_run_slice(const struct decode_job *job, unsigned long slice)
+{
+	if (job->cubemap)
+	{
+		unsigned long face;
+
+		while ((face = __atomic_fetch_add(&decode_pool.next_face, 1ul, __ATOMIC_RELAXED)) < 6ul)
+		{
+			const unsigned char *face_source = job->source + face * job->face_size;
+			DWORD *face_dest = job->destination + face * job->face_texels;
+
+			if (job->compressed)
+				xgpu_texture_decode_dxt(job->description, job->level, face_source, face_dest);
+			else if (!xgpu_texture_decode_level(job->description, job->level, face_source, job->palette, face_dest))
+				return 0;
+		}
+		return 1;
+	}
+	{
+		unsigned long u0 = (job->total_units * slice) / job->num_slices;
+		unsigned long u1 = (job->total_units * (slice + 1)) / job->num_slices;
+
+		if (u0 >= u1)
+			return 1;
+		if (job->compressed)
+			xgpu_texture_decode_dxt_rows(job->description, job->level, job->source, job->destination, u0, u1);
+		else if (!xgpu_texture_decode_level_rows(job->description, job->level, job->source, job->palette,
+			job->destination, u0, u1))
+			return 0;
+		if (job->swap_rb)
+		{
+			unsigned long y_start = job->compressed ? u0 * 4 : u0;
+			unsigned long y_end = job->compressed ? u1 * 4 : u1;
+			size_t index, end;
+
+			if (y_end > job->height)
+				y_end = job->height;
+			end = (size_t)y_end * job->width;
+			for (index = (size_t)y_start * job->width; index < end; index++)
+			{
+				DWORD value = job->destination[index];
+
+				job->destination[index] = (value & 0xff00ff00UL) | ((value >> 16) & 0xffUL) | ((value & 0xffUL) << 16);
+			}
+		}
+		return 1;
+	}
+}
+
+static void *decode_pool_worker(void *argument)
+{
+	unsigned long slice = (unsigned long)(uintptr_t)argument;
+	uint64_t seen = 0;
+
+	pthread_mutex_lock(&decode_pool.lock);
+	for (;;)
+	{
+		struct decode_job job;
+		int ok;
+
+		while (!decode_pool.shutdown && decode_pool.generation == seen)
+			pthread_cond_wait(&decode_pool.work_ready, &decode_pool.lock);
+		if (decode_pool.shutdown)
+			break;
+		seen = decode_pool.generation;
+		job = decode_pool.job;
+		pthread_mutex_unlock(&decode_pool.lock);
+		ok = decode_run_slice(&job, slice);
+		pthread_mutex_lock(&decode_pool.lock);
+		if (!ok)
+			decode_pool.job.failed = 1;
+		decode_pool.active_workers--;
+		if (decode_pool.active_workers == 0)
+			pthread_cond_signal(&decode_pool.work_done);
+	}
+	pthread_mutex_unlock(&decode_pool.lock);
+	return NULL;
+}
+
+static int decode_pool_ensure_init(void)
+{
+	const char *env;
+	long processors;
+	int total, wanted, i;
+
+	if (decode_pool.initialized)
+		return decode_pool.worker_count;
+	decode_pool.initialized = 1;
+	decode_pool.worker_count = 0;
+	env = getenv("HALO_MT_TEXTURE_DECODE");
+	if (env && (!strcmp(env, "0") || !strcmp(env, "false") || !strcmp(env, "off")))
+		return 0;
+	processors = sysconf(_SC_NPROCESSORS_ONLN);
+	total = processors > 0 ? (int)(processors / 2) : 1;
+	if (total < 1)
+		total = 1;
+	if (total > DECODE_POOL_MAX_WORKERS + 1)
+		total = DECODE_POOL_MAX_WORKERS + 1;
+	wanted = total - 1;
+	for (i = 0; i < wanted; i++)
+	{
+		pthread_attr_t attributes;
+		int made;
+
+		pthread_attr_init(&attributes);
+		pthread_attr_setstacksize(&attributes, 512u << 10);
+		made = pthread_create(&decode_pool.threads[decode_pool.worker_count], &attributes, decode_pool_worker,
+			(void *)(uintptr_t)(decode_pool.worker_count + 1)) == 0;
+		pthread_attr_destroy(&attributes);
+		if (!made)
+			break;
+		decode_pool.worker_count++;
+	}
+	if (decode_pool.worker_count > 0 && !decode_pool.atexit_registered)
+	{
+		decode_pool.atexit_registered = 1;
+		atexit(xgpu_vulkan_textures_shutdown);
+	}
+	return decode_pool.worker_count;
+}
+
+void xgpu_vulkan_textures_shutdown(void)
+{
+	int count, i;
+
+	pthread_mutex_lock(&decode_pool.lock);
+	if (!decode_pool.worker_count || decode_pool.shutdown)
+	{
+		pthread_mutex_unlock(&decode_pool.lock);
+		return;
+	}
+	decode_pool.shutdown = 1;
+	count = decode_pool.worker_count;
+	pthread_cond_broadcast(&decode_pool.work_ready);
+	pthread_mutex_unlock(&decode_pool.lock);
+	for (i = 0; i < count; i++)
+		pthread_join(decode_pool.threads[i], NULL);
+	pthread_mutex_lock(&decode_pool.lock);
+	decode_pool.worker_count = 0;
+	decode_pool.initialized = 0;
+	decode_pool.shutdown = 0;
+	decode_pool.generation = 0;
+	decode_pool.active_workers = 0;
+	pthread_mutex_unlock(&decode_pool.lock);
+}
+
+static int decode_dispatch(const struct decode_job *job)
+{
+	int ok, failed;
+
+	pthread_mutex_lock(&decode_pool.lock);
+	if (decode_pool.shutdown || !decode_pool.worker_count)
+	{
+		pthread_mutex_unlock(&decode_pool.lock);
+		return 0;
+	}
+	decode_pool.job = *job;
+	decode_pool.job.failed = 0;
+	decode_pool.next_face = 0;
+	decode_pool.active_workers = decode_pool.worker_count;
+	decode_pool.generation++;
+	pthread_cond_broadcast(&decode_pool.work_ready);
+	pthread_mutex_unlock(&decode_pool.lock);
+	ok = decode_run_slice(job, 0);
+	pthread_mutex_lock(&decode_pool.lock);
+	while (decode_pool.active_workers > 0)
+		pthread_cond_wait(&decode_pool.work_done, &decode_pool.lock);
+	failed = !ok || decode_pool.job.failed;
+	pthread_mutex_unlock(&decode_pool.lock);
+	return !failed;
+}
+
+static int decode_level_parallel(const struct xgpu_texture_description *description, unsigned long level,
+	const unsigned char *source, const D3DCOLOR *palette, DWORD *destination, int swap_rb)
+{
+	unsigned long width = xgpu_texture_level_dimension(description->width, level);
+	unsigned long height = xgpu_texture_level_dimension(description->height, level);
+	unsigned long depth = xgpu_texture_level_dimension(description->depth, level);
+	unsigned long total_units = description->compressed ? (height + 3) / 4 : height;
+	uint64_t texels = (uint64_t)width * height * depth;
+	int workers = texels >= DECODE_MT_MIN_TEXELS && total_units >= 4 ? decode_pool_ensure_init() : 0;
+
+	if (workers > 0)
+	{
+		struct decode_job job;
+
+		memset(&job, 0, sizeof(job));
+		job.description = description;
+		job.level = level;
+		job.source = source;
+		job.palette = palette;
+		job.destination = destination;
+		job.total_units = total_units;
+		job.width = width;
+		job.height = height;
+		job.num_slices = (unsigned long)workers + 1ul;
+		job.compressed = description->compressed ? 1 : 0;
+		job.swap_rb = swap_rb;
+		return decode_dispatch(&job);
+	}
+	if (description->compressed)
+		xgpu_texture_decode_dxt(description, level, source, destination);
+	else if (!xgpu_texture_decode_level(description, level, source, palette, destination))
+		return 0;
+	if (swap_rb)
+	{
+		size_t index, count = (size_t)width * height;
+
+		for (index = 0; index < count; index++)
+		{
+			DWORD value = destination[index];
+
+			destination[index] = (value & 0xff00ff00UL) | ((value >> 16) & 0xffUL) | ((value & 0xffUL) << 16);
+		}
+	}
+	return 1;
+}
+
+static int decode_cubemap_level_parallel(const struct xgpu_texture_description *description, unsigned long level,
+	const unsigned char *level_base, unsigned long face_size, const D3DCOLOR *palette, DWORD *destination,
+	size_t face_texels)
+{
+	uint64_t total_texels = (uint64_t)face_texels * 6u;
+	int workers = total_texels >= DECODE_MT_MIN_TEXELS ? decode_pool_ensure_init() : 0;
+	unsigned long face;
+
+	if (workers > 0)
+	{
+		struct decode_job job;
+
+		memset(&job, 0, sizeof(job));
+		job.description = description;
+		job.level = level;
+		job.source = level_base;
+		job.palette = palette;
+		job.destination = destination;
+		job.face_size = face_size;
+		job.face_texels = face_texels;
+		job.compressed = description->compressed ? 1 : 0;
+		job.cubemap = 1;
+		return decode_dispatch(&job);
+	}
+	for (face = 0; face < 6; face++)
+	{
+		const unsigned char *face_source = level_base + face * face_size;
+		DWORD *face_dest = destination + face * face_texels;
+
+		if (description->compressed)
+			xgpu_texture_decode_dxt(description, level, face_source, face_dest);
+		else if (!xgpu_texture_decode_level(description, level, face_source, palette, face_dest))
+			return 0;
+	}
+	return 1;
+}
+
 static double seconds(void);
 
 /* reads the texture's texels into it */
@@ -592,45 +898,68 @@ static void xbox_texture_upload(struct entry *entry, const D3DCOLOR *palette)
 	blocks = description->compressed && !entry->decoded;
 #endif
 	xgpu_texture_coverage_begin(&coverage, pass);
-	for (face = 0; face < faces; face++)
+	if (description->cube_map && !blocks)
 	{
 		for (level = 0; level < levels; level++)
 		{
-			const unsigned char *source = base + face * face_size + xgpu_texture_level_offset(description, level);
+			const unsigned char *level_base = base + xgpu_texture_level_offset(description, level);
 			uint32_t width = (uint32_t)xgpu_texture_level_dimension(description->width, level);
 			uint32_t height = (uint32_t)xgpu_texture_level_dimension(description->height, level);
-			uint32_t depth = (uint32_t)xgpu_texture_level_dimension(description->depth, level);
-			DWORD *converted;
+			size_t face_texels = (size_t)width * height;
+			DWORD *converted = converted_get(faces * face_texels);
 
-			if (blocks)
-			{
-				uint32_t row = (uint32_t)xgpu_texture_level_pitch(description, level);
-
-				xgpu_vulkan_image_upload(entry->image, (uint32_t)level, (uint32_t)face, 0, 0, 0, width, height, 1, source, row,
-					0);
-				/* (decoded to be written out) */
-				if (dump && !level && (converted = converted_get((size_t)width * height)) != NULL)
-				{
-					xgpu_texture_decode_dxt(description, level, source, converted);
-					texture_dump(description, converted);
-				}
-				continue;
-			}
-			converted = converted_get((size_t)width * height * depth);
-			if (!converted || (!description->compressed &&
-				!xgpu_texture_decode_level(description, level, source, palette, converted)))
+			if (!converted || !decode_cubemap_level_parallel(description, level, level_base, face_size, palette,
+				converted, face_texels))
 			{
 				xgpu_texture_coverage_end(&coverage);
 				return;
 			}
-			if (description->compressed)
-				xgpu_texture_decode_dxt(description, level, source, converted);
-			if (dump && !level)
-				texture_dump(description, converted);
-			if (pass)
-				xgpu_texture_coverage_level(&coverage, level, width, height, converted);
-			xgpu_vulkan_image_upload(entry->image, (uint32_t)level, (uint32_t)face, 0, 0, 0, width, height, depth, converted,
-				width * 4, width * height * 4);
+			for (face = 0; face < faces; face++)
+			{
+				xgpu_vulkan_image_upload(entry->image, (uint32_t)level, (uint32_t)face, 0, 0, 0, width, height, 1,
+					converted + face * face_texels, width * 4, width * height * 4);
+			}
+		}
+	}
+	else
+	{
+		for (face = 0; face < faces; face++)
+		{
+			for (level = 0; level < levels; level++)
+			{
+				const unsigned char *source = base + face * face_size + xgpu_texture_level_offset(description, level);
+				uint32_t width = (uint32_t)xgpu_texture_level_dimension(description->width, level);
+				uint32_t height = (uint32_t)xgpu_texture_level_dimension(description->height, level);
+				uint32_t depth = (uint32_t)xgpu_texture_level_dimension(description->depth, level);
+				DWORD *converted;
+
+				if (blocks)
+				{
+					uint32_t row = (uint32_t)xgpu_texture_level_pitch(description, level);
+
+					xgpu_vulkan_image_upload(entry->image, (uint32_t)level, (uint32_t)face, 0, 0, 0, width, height, 1,
+						source, row, 0);
+					/* (decoded to be written out) */
+					if (dump && !level && (converted = converted_get((size_t)width * height)) != NULL)
+					{
+						xgpu_texture_decode_dxt(description, level, source, converted);
+						texture_dump(description, converted);
+					}
+					continue;
+				}
+				converted = converted_get((size_t)width * height * depth);
+				if (!converted || !decode_level_parallel(description, level, source, palette, converted, 0))
+				{
+					xgpu_texture_coverage_end(&coverage);
+					return;
+				}
+				if (dump && !level)
+					texture_dump(description, converted);
+				if (pass)
+					xgpu_texture_coverage_level(&coverage, level, width, height, converted);
+				xgpu_vulkan_image_upload(entry->image, (uint32_t)level, (uint32_t)face, 0, 0, 0, width, height, depth,
+					converted, width * 4, width * height * 4);
+			}
 		}
 	}
 	xgpu_texture_coverage_end(&coverage);
@@ -1109,10 +1438,11 @@ static struct xgpu_vulkan_image *image_get(const struct xgpu_stream_texture_stag
 		{
 			uint32_t level_width = width >> level ? width >> level : 1;
 			uint32_t level_height = height >> level ? height >> level : 1;
+			const unsigned char *level_source = source + xgpu_texture_level_offset(&texels_description, level);
 			DWORD *converted = converted_get((size_t)level_width * level_height);
 
 			/* (drawn again as it is next used) */
-			if (!converted || !xgpu_texture_decode_rgba(&texels_description, level, source, converted))
+			if (!converted || !decode_level_parallel(&texels_description, level, level_source, NULL, converted, 1))
 			{
 				entry->format_word = 0;
 				return NULL;
@@ -1181,10 +1511,19 @@ struct xgpu_vulkan_image *xgpu_vulkan_textures_header(uint32_t header)
 static uint64_t texture_fnv1a(uint64_t hash, const void *bytes, size_t size)
 {
 	const unsigned char *at = bytes;
-	size_t k;
+	const uint64_t prime = 0x100000001b3ull;
+	size_t limit = size & ~(size_t)3u;
+	size_t k = 0;
 
-	for (k = 0; k < size; k++)
-		hash = (hash ^ at[k]) * 0x100000001b3ull;
+	for (; k < limit; k += 4)
+	{
+		hash = (hash ^ at[k]) * prime;
+		hash = (hash ^ at[k + 1]) * prime;
+		hash = (hash ^ at[k + 2]) * prime;
+		hash = (hash ^ at[k + 3]) * prime;
+	}
+	for (; k < size; k++)
+		hash = (hash ^ at[k]) * prime;
 	return hash;
 }
 

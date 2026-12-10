@@ -193,7 +193,10 @@ void main()
     if (own.wf.x == 2u)
     {
         if (gl_GlobalInvocationID.x == 0u)
-            lt2_buffers[WF_BUF_LAMP_GRID].words[3u] = count;
+        {
+            bool use_vose = (own.seed.w & WF_FLAG_LIGHT_CDF) != 0u;
+            lt2_buffers[WF_BUF_LAMP_GRID].words[3u] = use_vose ? (count | WF_LAMP_GRID_VOSE_FLAG) : count;
+        }
         return;
     }
 
@@ -212,7 +215,10 @@ void main()
     if (own.wf.x == 5u)
     {
         if (gl_GlobalInvocationID.x == 0u)
-            lt2_buffers[WF_BUF_LAMP_GRID].words[15u] = count;
+        {
+            bool use_vose = (own.seed.w & WF_FLAG_LIGHT_CDF) != 0u;
+            lt2_buffers[WF_BUF_LAMP_GRID].words[15u] = use_vose ? (count | WF_LAMP_GRID_VOSE_FLAG) : count;
+        }
         return;
     }
 
@@ -220,21 +226,28 @@ void main()
         return;
 
     bool is_c0 = (own.wf.x == 4u);
+    bool use_vose = (own.seed.w & WF_FLAG_LIGHT_CDF) != 0u;
     uint gx = is_c0 ? WF_LAMP_GRID_C0_X : WF_LAMP_GRID_X;
     uint gy = is_c0 ? WF_LAMP_GRID_C0_Y : WF_LAMP_GRID_Y;
     uint gz = is_c0 ? WF_LAMP_GRID_C0_Z : WF_LAMP_GRID_Z;
-    uint base_at = is_c0 ? WF_LAMP_GRID_C0_BASE : WF_LAMP_GRID_HEADER;
+    uint stride = use_vose ? WF_LAMP_GRID_STRIDE : WF_LAMP_GRID_NEAR;
+    uint base_at = is_c0 ? (use_vose ? WF_LAMP_GRID_C0_BASE : WF_LAMP_GRID_C0_BASE_LEGACY) : WF_LAMP_GRID_HEADER;
 
     uint cell = own.wf.y + gl_GlobalInvocationID.x;
     uint total_cells = gx * gy * gz;
     if (cell >= total_cells)
         return;
 
-    uint out_at = base_at + cell * WF_LAMP_GRID_NEAR;
+    uint out_at = base_at + cell * stride;
     if (count == 0u)
     {
         for (uint i = 0u; i < WF_LAMP_GRID_NEAR; ++i)
             lt2_buffers[WF_BUF_LAMP_GRID].words[out_at + i] = 0xFFFFu;
+        if (use_vose)
+        {
+            for (uint i = 0u; i < WF_LAMP_GRID_NEAR; ++i)
+                lt2_buffers[WF_BUF_LAMP_GRID].words[out_at + WF_LAMP_GRID_NEAR + i] = 0u;
+        }
         return;
     }
 
@@ -442,23 +455,150 @@ void main()
     {
         for (uint i = 0u; i < WF_LAMP_GRID_NEAR; ++i)
             lt2_buffers[WF_BUF_LAMP_GRID].words[out_at + i] = 0xFFFFu;
+        if (use_vose)
+        {
+            for (uint i = 0u; i < WF_LAMP_GRID_NEAR; ++i)
+                lt2_buffers[WF_BUF_LAMP_GRID].words[out_at + WF_LAMP_GRID_NEAR + i] = 0u;
+        }
         return;
     }
 
-    float acc = 0.0;
-    uint prev_q = 0u;
+    if (!use_vose)
+    {
+        float acc = 0.0;
+        uint prev_q = 0u;
+        for (uint i = 0u; i < WF_LAMP_GRID_NEAR; ++i)
+        {
+            if (i < kept)
+            {
+                acc += top_w[i];
+                uint q = (i + 1u == kept) ? 65535u : clamp(uint(round(acc / sum * 65535.0)), prev_q + 1u, 65535u - (kept - 1u - i));
+                prev_q = q;
+                lt2_buffers[WF_BUF_LAMP_GRID].words[out_at + i] = (q << 16u) | (top_k[i] & 0xFFFFu);
+            }
+            else
+            {
+                lt2_buffers[WF_BUF_LAMP_GRID].words[out_at + i] = (65535u << 16u) | 0xFFFFu;
+            }
+        }
+        return;
+    }
+
+    // Sort kept lamps ascending by lamp_id for O(log 32) binary search in wf_grid_near_chance().
+    for (uint i = 1u; i < kept; ++i)
+    {
+        uint ck = top_k[i];
+        float cw = top_w[i];
+        uint j = i;
+        while (j > 0u && top_k[j - 1u] > ck)
+        {
+            top_k[j] = top_k[j - 1u];
+            top_w[j] = top_w[j - 1u];
+            j--;
+        }
+        top_k[j] = ck;
+        top_w[j] = cw;
+    }
+
+    // Exact integer PMF quantization summing to 65535u so Vose alias draw matches PMF lookup with 0% MIS bias.
+    uint pmf_q[WF_LAMP_GRID_NEAR];
+    uint q_sum = 0u;
+    uint max_i = 0u;
+    uint max_q = 0u;
+    for (uint i = 0u; i < kept; ++i)
+    {
+        uint q = max(uint(round((top_w[i] / sum) * 65535.0)), 1u);
+        pmf_q[i] = q;
+        q_sum += q;
+        if (q > max_q)
+        {
+            max_q = q;
+            max_i = i;
+        }
+    }
+    while (q_sum > 65535u)
+    {
+        uint best_i = 0u;
+        uint best_q = 0u;
+        for (uint i = 0u; i < kept; ++i)
+        {
+            if (pmf_q[i] > best_q)
+            {
+                best_q = pmf_q[i];
+                best_i = i;
+            }
+        }
+        if (best_q <= 1u)
+            break;
+        uint dec = min(q_sum - 65535u, best_q - 1u);
+        pmf_q[best_i] -= dec;
+        q_sum -= dec;
+    }
+    if (q_sum < 65535u)
+        pmf_q[max_i] += (65535u - q_sum);
+
+    // Words 0..31: sorted (pmf16 << 16) | lamp_id, 0x0000FFFFu empty sentinel.
     for (uint i = 0u; i < WF_LAMP_GRID_NEAR; ++i)
     {
         if (i < kept)
+            lt2_buffers[WF_BUF_LAMP_GRID].words[out_at + i] = (pmf_q[i] << 16u) | (top_k[i] & 0xFFFFu);
+        else
+            lt2_buffers[WF_BUF_LAMP_GRID].words[out_at + i] = 0xFFFFu;
+    }
+
+    // Words 32..63: 32-bucket Vose alias table built from exact quantized pmf_q[0..kept-1]
+    // (empty buckets i >= kept have weight 0 -> prob = 0, alias < kept -> exact P(slot) == pmf_q[slot] / 65535).
+    float scaled[WF_LAMP_GRID_NEAR];
+    float prob[WF_LAMP_GRID_NEAR];
+    uint alias_slot[WF_LAMP_GRID_NEAR];
+    uint v_small[WF_LAMP_GRID_NEAR];
+    uint v_large[WF_LAMP_GRID_NEAR];
+    uint ns = 0u, nl = 0u;
+    for (uint i = 0u; i < WF_LAMP_GRID_NEAR; ++i)
+    {
+        float sc = (i < kept) ? (float(pmf_q[i]) * (32.0 / 65535.0)) : 0.0;
+        scaled[i] = sc;
+        if (sc < 1.0)
+            v_small[ns++] = i;
+        else
+            v_large[nl++] = i;
+    }
+    while (ns > 0u && nl > 0u)
+    {
+        uint l = v_small[--ns];
+        uint g = v_large[--nl];
+        prob[l] = scaled[l];
+        alias_slot[l] = g;
+        scaled[g] = (scaled[g] + scaled[l]) - 1.0;
+        if (scaled[g] < 1.0)
+            v_small[ns++] = g;
+        else
+            v_large[nl++] = g;
+    }
+    while (nl > 0u)
+    {
+        uint g = v_large[--nl];
+        prob[g] = 1.0;
+        alias_slot[g] = g;
+    }
+    while (ns > 0u)
+    {
+        uint l = v_small[--ns];
+        if (l < kept)
         {
-            acc += top_w[i];
-            uint q = (i + 1u == kept) ? 65535u : clamp(uint(round(acc / sum * 65535.0)), prev_q + 1u, 65535u - (kept - 1u - i));
-            prev_q = q;
-            lt2_buffers[WF_BUF_LAMP_GRID].words[out_at + i] = (q << 16u) | (top_k[i] & 0xFFFFu);
+            prob[l] = 1.0;
+            alias_slot[l] = l;
         }
         else
         {
-            lt2_buffers[WF_BUF_LAMP_GRID].words[out_at + i] = (65535u << 16u) | 0xFFFFu;
+            prob[l] = 0.0;
+            alias_slot[l] = 0u;
         }
+    }
+    for (uint i = 0u; i < WF_LAMP_GRID_NEAR; ++i)
+    {
+        uint pq = (i >= kept) ? 0u : uint(clamp(round(prob[i] * 65535.0), 0.0, 65535.0));
+        lt2_buffers[WF_BUF_LAMP_GRID].words[out_at + WF_LAMP_GRID_NEAR + i] =
+            (pq << 16u) | (alias_slot[i] & 0x1Fu);
     }
 }

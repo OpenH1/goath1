@@ -352,6 +352,7 @@ static struct
 	struct xgpu_stream_draw_uniforms uniforms;
 	uint32_t uniforms_serial;
 	int uniforms_set, uniforms_dirty;
+	uint32_t uniforms_dirty_mask;
 	/* (the constant depth bias the uniforms were made with) */
 	float depth_bias;
 	/* (the draw's fog register's function: material_fog; its twin words'
@@ -379,7 +380,14 @@ static struct
 	the world's projection would have it, xgpu_stream.h's
 	xgpu_depth_remap), uploaded for the serial of the first */
 	struct xgpu_spirv_uniforms made;
+	int made_valid, made_has_effect, made_is_sky_draw;
+	uint32_t made_rt_eval_frame_at, made_visibility_counter;
+	int32_t made_vr_viewport[4];
 	uint32_t made_count, first_person_made;
+	/* last target binding seen by targets_bind (-1 invalidated) */
+	struct xgpu_vulkan_image *bound_color, *bound_depth;
+	uint32_t bound_base, bound_views;
+	int bound_mode;
 	struct xgpu_vulkan_range first_person_range;
 	uint64_t first_person_uploaded;
 	float first_person_remap[2];
@@ -973,6 +981,63 @@ static void program_keep(struct program_entry **buckets, uint64_t hash, const vo
 	entry->record = copy;
 }
 
+/* ---------- incremental shadow uniform dirty bits & draw coalescer */
+
+enum
+{
+	UNIFORMS_DIRTY_BASE = 1u << 0,
+	UNIFORMS_DIRTY_MATERIAL = 1u << 1,
+	UNIFORMS_DIRTY_DEPTH_BIAS = 1u << 2,
+	UNIFORMS_DIRTY_BLEND = 1u << 3,
+	UNIFORMS_DIRTY_SAMPLERS = 1u << 4,
+	UNIFORMS_DIRTY_LIGHTS = 1u << 5,
+	UNIFORMS_DIRTY_VR = 1u << 6,
+	UNIFORMS_DIRTY_VISIBILITY = 1u << 7,
+	UNIFORMS_DIRTY_EFFECT = 1u << 8,
+	UNIFORMS_DIRTY_ALL = 0x1ffu
+};
+
+/* stream-level adjacent indexed-draw coalescer (HALO_DRAW_COALESCE, default 1) */
+struct coalesced_draw
+{
+	int active;
+	uint64_t serial;
+	struct xgpu_vulkan_draw draw;
+	struct xgpu_vulkan_dynamic_state dynamic;
+};
+
+static struct coalesced_draw coalesced;
+
+static int draw_coalesce_enabled(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		const char *env = getenv("HALO_DRAW_COALESCE");
+
+		enabled = !env || !*env || strcmp(env, "0") != 0;
+	}
+	return enabled;
+}
+
+static void coalesced_draw_flush(void)
+{
+	if (!coalesced.active)
+		return;
+	coalesced.active = 0;
+	coalesced.draw.dynamic = &coalesced.dynamic;
+	xgpu_vulkan_draw(&coalesced.draw);
+}
+
+/* flush any pending coalesced draw before uploading to the ring so a ring-wrap
+submission can never split a pending draw from its submission's ring ranges */
+static void *stream_upload(uint32_t size, uint32_t alignment, struct xgpu_vulkan_range *range)
+{
+	coalesced_draw_flush();
+	return xgpu_vulkan_upload(size, alignment, range);
+}
+
 /* ---------- targets */
 
 static struct stream_target *target_get(uint32_t number)
@@ -995,6 +1060,7 @@ static void target_resolve(struct stream_target *target)
 {
 	if (!target || !target->multisampled || (!target->unresolved && !target->resolved_kept))
 		return;
+	coalesced_draw_flush();
 	target->unresolved = target->resolved_kept = 0;
 	xgpu_vulkan_image_resolve(target->multisampled, target->image);
 }
@@ -1008,6 +1074,7 @@ static void target_resolve_kept(struct stream_target *target)
 {
 	if (!target || !target->unresolved || !target->multisampled)
 		return;
+	coalesced_draw_flush();
 	target->unresolved = 0;
 	target->resolved_kept = 1;
 	xgpu_vulkan_image_resolve_kept(target->multisampled, target->image);
@@ -1133,9 +1200,12 @@ static int depth_copy_make(struct xgpu_vulkan_image *from, struct xgpu_vulkan_im
 		depth_copy_pipeline(&pipeline))
 		draw.pipeline = stream.prepared ? xgpu_vulkan_pipeline_ready(&pipeline) : xgpu_vulkan_pipeline(&pipeline);
 	if (draw.pipeline)
-		uniforms = xgpu_vulkan_upload(UNIFORMS_RANGE, 256, &draw.uniforms);
+		uniforms = stream_upload(UNIFORMS_RANGE, 256, &draw.uniforms);
 	if (!draw.pipeline || !uniforms)
+	{
+		coalesced_draw_flush();
 		return xgpu_vulkan_image_copy_depth(from, into);
+	}
 	memset(uniforms, 0, sizeof(struct depth_copy_uniforms));
 	memset(&dynamic, 0, sizeof(dynamic));
 	dynamic.viewport[2] = dynamic.scissor[2] = (int32_t)destination->width;
@@ -1153,6 +1223,8 @@ static int depth_copy_make(struct xgpu_vulkan_image *from, struct xgpu_vulkan_im
 	draw.writes_depth = 1;
 	/* (HALO_VULKAN_DRAW_TIMES: its own kind) */
 	draw.kind[0] = 0xfb;
+	coalesced_draw_flush();
+	stream.bound_mode = -1;
 	xgpu_vulkan_set_target_views(NULL, into, 0, 1);
 	xgpu_vulkan_draw(&draw);
 	/* (the stream's targets again, for what follows) */
@@ -1198,8 +1270,8 @@ static int depth_upsample_make(struct xgpu_vulkan_image *from, struct xgpu_vulka
 	{
 		uint64_t serial = xgpu_vulkan_serial();
 
-		depth_u = xgpu_vulkan_upload(UNIFORMS_RANGE, 256, &depth_range);
-		stencil_u = depth_u ? xgpu_vulkan_upload(UNIFORMS_RANGE, 256, &stencil_range) : NULL;
+		depth_u = stream_upload(UNIFORMS_RANGE, 256, &depth_range);
+		stencil_u = depth_u ? stream_upload(UNIFORMS_RANGE, 256, &stencil_range) : NULL;
 		if (!depth_u || !stencil_u)
 			return 0;
 		if (serial == xgpu_vulkan_serial())
@@ -1240,6 +1312,8 @@ static int depth_upsample_make(struct xgpu_vulkan_image *from, struct xgpu_vulka
 	draw.count = 3;
 	draw.writes_depth = 1;
 	draw.kind[0] = 0xfb;
+	coalesced_draw_flush();
+	stream.bound_mode = -1;
 	xgpu_vulkan_set_target_views(NULL, into, 0, 1);
 	xgpu_vulkan_clear((const int32_t (*)[4])clear_rect, 1, XGPU_VULKAN_CLEAR_STENCIL, zero, 1.0f, 0);
 	draw.pipeline = depth_pipe;
@@ -1313,6 +1387,7 @@ static struct xgpu_vulkan_image *target_stencil_sampled(struct stream_target *ta
 	if (target->stencil_copy != copy || target->stencil_copied_from != target->image ||
 		target->stencil_copied != target->depth_writes || target->stencil_copied_clears != target->stencil_clears)
 	{
+		coalesced_draw_flush();
 		if (!xgpu_vulkan_image_copy_stencil(target->image, copy))
 			return NULL;
 		target->stencil_copy = copy;
@@ -1427,6 +1502,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_stream_target(uint32_t number)
 {
 	struct stream_target *target = target_get(number);
 
+	coalesced_draw_flush();
 	target_resolve(target);
 	return target ? target->image : NULL;
 }
@@ -1436,6 +1512,7 @@ unsigned char *xgpu_vulkan_stream_read(uint32_t number, uint32_t *width, uint32_
 	struct stream_target *target = target_get(number);
 	unsigned char *pixels;
 
+	coalesced_draw_flush();
 	if (!target || target->depth)
 		return NULL;
 	target_resolve(target);
@@ -1455,6 +1532,7 @@ uint16_t *xgpu_vulkan_stream_read_halves(uint32_t number, uint32_t *width, uint3
 	struct stream_target *target = target_get(number);
 	uint16_t *halves = NULL;
 
+	coalesced_draw_flush();
 	if (!target || target->depth || target->format != XGPU_VULKAN_FORMAT_RGBA16F)
 		return NULL;
 	target_resolve(target);
@@ -1492,6 +1570,7 @@ static uint32_t ids_target;
 
 int xgpu_vulkan_stream_ids_begin(uint32_t number, uint32_t depth)
 {
+	coalesced_draw_flush();
 	ids_target = number;
 	return xgpu_vulkan_inspect_begin(depth);
 }
@@ -1500,6 +1579,7 @@ void xgpu_vulkan_stream_ids_draw(uint32_t index)
 {
 	struct stream_target *target = target_get(ids_target);
 
+	coalesced_draw_flush();
 	xgpu_vulkan_inspect_next(index, target ? target->image : NULL, target ? target->multisampled : NULL);
 }
 
@@ -1507,11 +1587,13 @@ uint32_t *xgpu_vulkan_stream_ids_read(uint32_t number, uint32_t *width, uint32_t
 {
 	struct stream_target *target = target_get(number);
 
+	coalesced_draw_flush();
 	return target ? xgpu_vulkan_inspect_read(target->image, width, height) : NULL;
 }
 
 void xgpu_vulkan_stream_ids_end(void)
 {
+	coalesced_draw_flush();
 	ids_target = 0;
 	xgpu_vulkan_inspect_end();
 }
@@ -1521,6 +1603,7 @@ void xgpu_vulkan_stream_set_vr_target(uint32_t number, struct xgpu_vulkan_image 
 	const struct xgpu_vulkan_image_description *description;
 	struct stream_target *target;
 
+	coalesced_draw_flush();
 	if (!image || !number)
 		return;
 	description = xgpu_vulkan_image_description(image);
@@ -1551,20 +1634,27 @@ void xgpu_vulkan_stream_set_vr_target(uint32_t number, struct xgpu_vulkan_image 
 	target->layers = description->type == XGPU_VULKAN_IMAGE_2D_ARRAY ? description->depth_or_layers : 1;
 	target->written++;
 	stream.textures_dirty = TEXTURES_ALL;
+	stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_VR;
 	stream.uniforms_dirty = 1;
 	stream.uniforms_effect = stream.effect_valid = 0;
+	stream.bound_mode = -1;
 }
 
 void xgpu_vulkan_stream_vr_changed(void)
 {
+	coalesced_draw_flush();
+	stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_VR;
 	stream.uniforms_dirty = 1;
 	stream.textures_dirty = TEXTURES_ALL;
 	stream.uniforms_effect = stream.effect_valid = 0;
+	stream.bound_mode = -1;
 }
 
 static void stream_target_delete(void *context, uint32_t target)
 {
 	(void)context;
+	coalesced_draw_flush();
+	stream.bound_mode = -1;
 	target_forget(target);
 }
 
@@ -1576,6 +1666,8 @@ static void stream_target_multisample(void *context, const struct xgpu_stream_ta
 	(void)context;
 	if (!target || target->samples == samples)
 		return;
+	coalesced_draw_flush();
+	stream.bound_mode = -1;
 	/* (its pixels resolved first; the new attachment's are cleared: the
 	front end changes it between frames, which clear the screen's targets
 	before they draw) */
@@ -1589,6 +1681,7 @@ static void stream_target_multisample(void *context, const struct xgpu_stream_ta
 static void stream_target_resolve(void *context, uint32_t number)
 {
 	(void)context;
+	coalesced_draw_flush();
 	/* (debug.pass_times: display.anti_aliasing's MSAA, its resolve where
 	it is no part of the pass before it) */
 	xgpu_vulkan_pass_owner(PASS_OWNER_MSAA_RESOLVE);
@@ -1607,15 +1700,30 @@ static void targets_bind(void)
 	targets now draws, clears or reads others, so the run ends) */
 	if (decal.run && !decal.drawing)
 	{
+		coalesced_draw_flush();
 		decal.run = 0;
 		decal.depth = NULL;
+		stream.bound_mode = -1;
 		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 	}
 	/* (display.ambient_occlusion "world"'s pre-pass draws into its own; the
 	material pass's into the material's) */
 	if (prepass.active)
 	{
-		xgpu_vulkan_set_target_views(material.bound ? material.targets[0] : prepass.inputs, prepass.depth, 0, 1);
+		struct xgpu_vulkan_image *prepass_color = material.bound ? material.targets[0] : prepass.inputs;
+		int mode = material.bound ? 5 : 1;
+
+		if (stream.bound_mode != mode || stream.bound_color != prepass_color ||
+			stream.bound_depth != prepass.depth || stream.bound_base != 0 || stream.bound_views != 1)
+		{
+			coalesced_draw_flush();
+			stream.bound_mode = mode;
+			stream.bound_color = prepass_color;
+			stream.bound_depth = prepass.depth;
+			stream.bound_base = 0;
+			stream.bound_views = 1;
+		}
+		xgpu_vulkan_set_target_views(prepass_color, prepass.depth, 0, 1);
 		return;
 	}
 	/* (a deferred decal's variant drawn: the material pass's targets, as
@@ -1626,6 +1734,16 @@ static void targets_bind(void)
 	{
 		struct xgpu_vulkan_image *extras[3] = { material.targets[2], material.targets[1], decal.light };
 
+		if (stream.bound_mode != 2 || stream.bound_color != material.targets[0] ||
+			stream.bound_depth != decal.depth || stream.bound_base != 0 || stream.bound_views != 1)
+		{
+			coalesced_draw_flush();
+			stream.bound_mode = 2;
+			stream.bound_color = material.targets[0];
+			stream.bound_depth = decal.depth;
+			stream.bound_base = 0;
+			stream.bound_views = 1;
+		}
 		xgpu_vulkan_set_extra_targets(extras, 3, material.targets[0]);
 		xgpu_vulkan_set_target_views(material.targets[0], decal.depth, 0, 1);
 		return;
@@ -1633,12 +1751,32 @@ static void targets_bind(void)
 	/* (forward glass's layer, its variant drawn: glass_trace) */
 	if (glass.drawing && glass.layer && !stream.preparing)
 	{
+		if (stream.bound_mode != 3 || stream.bound_color != glass.layer ||
+			stream.bound_depth != depth_image || stream.bound_base != 0 || stream.bound_views != 1)
+		{
+			coalesced_draw_flush();
+			stream.bound_mode = 3;
+			stream.bound_color = glass.layer;
+			stream.bound_depth = depth_image;
+			stream.bound_base = 0;
+			stream.bound_views = 1;
+		}
 		xgpu_vulkan_set_target_views(glass.layer, depth_image, 0, 1);
 		return;
 	}
 	/* (the sky's faces: sky_capture) */
 	if (sky.capturing)
 	{
+		if (stream.bound_mode != 4 || stream.bound_color != sky.atlas ||
+			stream.bound_depth != sky.depth || stream.bound_base != 0 || stream.bound_views != 1)
+		{
+			coalesced_draw_flush();
+			stream.bound_mode = 4;
+			stream.bound_color = sky.atlas;
+			stream.bound_depth = sky.depth;
+			stream.bound_base = 0;
+			stream.bound_views = 1;
+		}
 		xgpu_vulkan_set_target_views(sky.atlas, sky.depth, 0, 1);
 		return;
 	}
@@ -1665,6 +1803,17 @@ static void targets_bind(void)
 			color_image = group;
 	}
 #endif
+	if (stream.bound_mode != 0 || stream.bound_color != color_image ||
+		stream.bound_depth != depth_image || stream.bound_base != stream.base ||
+		stream.bound_views != stream.views)
+	{
+		coalesced_draw_flush();
+		stream.bound_mode = 0;
+		stream.bound_color = color_image;
+		stream.bound_depth = depth_image;
+		stream.bound_base = stream.base;
+		stream.bound_views = stream.views;
+	}
 	xgpu_vulkan_set_target_views(color_image, depth_image, stream.base, stream.views);
 }
 
@@ -1706,6 +1855,8 @@ static void stream_set_targets(void *context, const struct xgpu_stream_set_targe
 		(record->views == -2 ? 1 : record->base) == stream.base && record->hud_group == stream.hud_group;
 
 	(void)context;
+	if (!same)
+		coalesced_draw_flush();
 	/* (M3: another window's colour, not the composed one's view; the
 	composed view's own again, its composed and owned given back: a draw
 	into another target between its draws (a transparent's copy of the
@@ -1786,6 +1937,7 @@ static void stream_clear(void *context, const struct xgpu_stream_clear *record)
 	/* (none in the pre-pass) */
 	if (prepass.active)
 		return;
+	coalesced_draw_flush();
 	/* (the first-person weapon's marks cleared: its pixels the world's) */
 	if (parts & XGPU_VULKAN_CLEAR_STENCIL)
 	{
@@ -1859,6 +2011,7 @@ static void stream_clear_target(void *context, const struct xgpu_stream_clear_ta
 	(void)context;
 	if (!target || prepass.active)
 		return;
+	coalesced_draw_flush();
 	target->written++;
 	/* (not while preparing, as stream_clear) */
 	if (stream.preparing)
@@ -1866,6 +2019,7 @@ static void stream_clear_target(void *context, const struct xgpu_stream_clear_ta
 	whole[0][0] = whole[0][1] = 0;
 	whole[0][2] = (int32_t)target->width;
 	whole[0][3] = (int32_t)target->height;
+	stream.bound_mode = -1;
 	xgpu_vulkan_set_targets(target->image, NULL, 0);
 	xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, record->color,
 		1.0f, 0);
@@ -1877,6 +2031,7 @@ static int stream_read_target(void *context, const struct xgpu_stream_read_targe
 	struct stream_target *target = target_get(record->target);
 
 	(void)context;
+	coalesced_draw_flush();
 	if (!target || target->depth || !record->pixels || (uint64_t)target->width * target->height * 4 > record->size)
 		return 0;
 	/* (debug.screenshot_halves: the half floats as they are) */
@@ -1908,6 +2063,7 @@ static int stream_read_target_halves(void *context, uint32_t number, uint32_t wi
 	struct stream_target *target = target_get(number);
 
 	(void)context;
+	coalesced_draw_flush();
 	*halves = NULL;
 	if (!target || target->depth || target->width != width || target->height != height)
 		return 0;
@@ -1943,6 +2099,7 @@ static struct host_render_later_pixels *stream_read_target_later(void *context, 
 	int format;
 
 	(void)context;
+	coalesced_draw_flush();
 	if (!target || target->depth || target->width != width || target->height != height ||
 		!(later = calloc(1, sizeof(*later))))
 	{
@@ -2046,7 +2203,10 @@ static void stream_set_textures(void *context, const struct host_render_texture_
 			continue;
 		}
 		if (memcmp(&stream.stages[index].stage.sampler, &stage->sampler, sizeof(stage->sampler)))
+		{
+			stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_SAMPLERS;
 			stream.uniforms_dirty = 1;
+		}
 		stream.textures_dirty |= 1u << index;
 		stream.stages[index] = stages[index];
 		/* (the shader draws the border of a 2D or 3D texture's sampler) */
@@ -2071,6 +2231,7 @@ static struct xgpu_vulkan_image *feedback_copy(uint32_t number, struct stream_ta
 	{
 		struct xgpu_vulkan_image_description made;
 
+		coalesced_draw_flush();
 		xgpu_vulkan_image_destroy(stream.feedback);
 		memset(&made, 0, sizeof(made));
 		made.type = target->layers > 1 ? XGPU_VULKAN_IMAGE_2D_ARRAY : XGPU_VULKAN_IMAGE_2D;
@@ -2087,6 +2248,7 @@ static struct xgpu_vulkan_image *feedback_copy(uint32_t number, struct stream_ta
 	{
 		uint32_t layer;
 
+		coalesced_draw_flush();
 		for (layer = 0; layer < target->layers; layer++)
 			xgpu_vulkan_image_copy(target->image, 0, layer, stream.feedback, 0, layer);
 		stream.feedback_target = number;
@@ -2164,6 +2326,7 @@ static struct xgpu_vulkan_image *composite_get(const struct host_render_texture_
 		if (!target)
 			continue;
 		target_resolve_kept(target);
+		coalesced_draw_flush();
 		{
 			uint32_t layer;
 
@@ -2173,7 +2336,10 @@ static struct xgpu_vulkan_image *composite_get(const struct host_render_texture_
 	}
 	/* levels the game did not render come from the ones it did */
 	if (rendered < composite->levels)
+	{
+		coalesced_draw_flush();
 		xgpu_vulkan_image_make_levels(composite->image, rendered ? rendered : 1);
+	}
 	return composite->image;
 }
 
@@ -2253,6 +2419,7 @@ static void textures_bind(void)
 		}
 		else if (stage->source == _source_texture || stage->source == XGPU_STREAM_SOURCE_IMAGE)
 		{
+			coalesced_draw_flush();
 			texture->image = xgpu_vulkan_textures_get(stage);
 		}
 		/* (an image of another kind than the shader samples: none) */
@@ -2345,7 +2512,10 @@ static void stream_set_constants(void *context, const struct xgpu_stream_constan
 		stream.uniforms_effect = stream.effect_valid = 0;
 	if ((record->first <= MODEL_LIGHT_LAST && record->first + count > MODEL_LIGHT_FIRST) ||
 		(record->first <= MODEL_LIGHT_OWN_LIGHTS && record->first + count > MODEL_LIGHT_OWN_LIGHTS))
+	{
+		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_LIGHTS;
 		stream.uniforms_dirty = 1;
+	}
 }
 
 static void stream_vertex_program(void *context, const struct xgpu_stream_vertex_program *record)
@@ -2931,9 +3101,13 @@ static void stream_draw_state(void *context, const struct xgpu_stream_dynamic_st
 	if (dynamic)
 	{
 		if (memcmp(stream.dynamic.blend_color, dynamic->blend_color, sizeof(stream.dynamic.blend_color)))
+		{
+			stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_BLEND;
 			stream.uniforms_dirty = 1;
+		}
 		if (memcmp(stream.dynamic.viewport, dynamic->viewport, sizeof(stream.dynamic.viewport)))
 		{
+			stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_VR;
 			stream.uniforms_dirty = 1;
 			stream.effect_valid = 0;
 		}
@@ -2944,10 +3118,24 @@ static void stream_draw_state(void *context, const struct xgpu_stream_dynamic_st
 	}
 	if (uniforms && (!stream.uniforms_set || uniforms_serial != stream.uniforms_serial))
 	{
-		stream.uniforms = *uniforms;
+		if (stream.uniforms_set &&
+			!memcmp(&stream.uniforms, uniforms, offsetof(struct xgpu_stream_draw_uniforms, material)))
+		{
+			if (memcmp(stream.uniforms.material, uniforms->material, sizeof(stream.uniforms.material)))
+			{
+				memcpy(stream.uniforms.material, uniforms->material, sizeof(stream.uniforms.material));
+				stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_MATERIAL;
+				stream.uniforms_dirty = 1;
+			}
+		}
+		else
+		{
+			stream.uniforms = *uniforms;
+			stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_BASE | UNIFORMS_DIRTY_MATERIAL;
+			stream.uniforms_dirty = 1;
+		}
 		stream.uniforms_serial = uniforms_serial;
 		stream.uniforms_set = 1;
-		stream.uniforms_dirty = 1;
 	}
 }
 
@@ -3028,7 +3216,7 @@ static int constants_update(const struct stream_pipeline *entry, uint64_t serial
 		!(read[1] & (stream.constants_changed[1] | ~stream.constants_valid[1])) &&
 		!(read[2] & (stream.constants_changed[2] | ~stream.constants_valid[2])))
 		return 1;
-	to = xgpu_vulkan_upload(CONSTANTS_RANGE, 256, &stream.constants_range);
+	to = stream_upload(CONSTANTS_RANGE, 256, &stream.constants_range);
 	if (!to)
 		return 0;
 	if (entry->constants_end > entry->constants_first)
@@ -3130,28 +3318,42 @@ static int uniforms_update(const struct stream_pipeline *entry)
 			sky_planet_code |= 64u;
 		sky_planet_code |= (alpha_fn & 15u) << 7;
 	}
+	uint32_t rt_eval_frame_at = xgpu_vulkan_rt_eval_frame_at();
+	uint32_t vis_counter = xgpu_vulkan_visibility_counter();
+	int lt_mode_on = xgpu_vulkan_lt_mode() != 0;
+
 	if (sky_planet_code != stream.sky_planet_code)
 	{
 		stream.sky_planet_code = sky_planet_code;
+		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_MATERIAL;
 		stream.uniforms_dirty = 1;
 	}
 	if (effect && stream.uniforms_effect != 1 + effect_flat)
+	{
+		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_EFFECT;
 		stream.uniforms_dirty = 1;
+	}
 	if (refracted && stream.uniforms_effect != UNIFORMS_REFRACTION)
+	{
+		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_EFFECT;
 		stream.uniforms_dirty = 1;
+	}
 	if (depth_bias != stream.depth_bias)
 	{
 		stream.depth_bias = depth_bias;
+		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_DEPTH_BIAS;
 		stream.uniforms_dirty = 1;
 	}
 	if (material_fog() != stream.material_fog)
 	{
 		stream.material_fog = material_fog();
+		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_MATERIAL;
 		stream.uniforms_dirty = 1;
 	}
 	if (material.flags != stream.material_flags)
 	{
 		stream.material_flags = material.flags;
+		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_MATERIAL;
 		stream.uniforms_dirty = 1;
 	}
 	if (material.is_model != stream.material_is_model ||
@@ -3159,91 +3361,147 @@ static int uniforms_update(const struct stream_pipeline *entry)
 	{
 		stream.material_is_model = material.is_model;
 		memcpy(stream.material_relief, material.relief, sizeof(stream.material_relief));
+		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_MATERIAL;
 		stream.uniforms_dirty = 1;
 	}
+	if (!stream.made_valid || stream.made_is_sky_draw != is_sky_draw ||
+		(!is_sky_draw && stream.made_rt_eval_frame_at != rt_eval_frame_at))
+	{
+		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_MATERIAL;
+		stream.uniforms_dirty = 1;
+	}
+	if (stream.made_visibility_counter != vis_counter)
+	{
+		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_VISIBILITY;
+		stream.uniforms_dirty = 1;
+	}
+	if (!stream.tint_valid || stream.tint_valid != 1 + lt_mode_on)
+	{
+		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_BASE;
+		stream.uniforms_dirty = 1;
+	}
+#ifdef HALO_VR
+	if (memcmp(stream.made_vr_viewport, stream.dynamic.viewport, sizeof(stream.made_vr_viewport)))
+	{
+		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_VR;
+		stream.uniforms_dirty = 1;
+	}
+#endif
 	if (stream.uniforms_dirty || stream.uniforms_uploaded != serial)
 	{
 		const struct xgpu_stream_draw_uniforms *from = &stream.uniforms;
-		struct xgpu_spirv_uniforms *ring = xgpu_vulkan_upload(UNIFORMS_RANGE, 256, &stream.uniforms_range);
-		/* (a flat screen's soft effect's made in stream.made first, kept for
-		its first-person copy: effect_first_person_uniforms) */
-		struct xgpu_spirv_uniforms *to = effect_flat ? &stream.made : ring;
+		struct xgpu_spirv_uniforms *ring = stream_upload(UNIFORMS_RANGE, 256, &stream.uniforms_range);
+		/* Incremental shadow copy in stream.made: only re-copy/re-convert
+		sections whose dirty bits are set, avoiding full memset + ps_c0/c1 +
+		texture_border + model_lights work when only material[] or depth_bias
+		changed between consecutive draws. */
+		struct xgpu_spirv_uniforms *to = &stream.made;
+		uint32_t dirty = stream.uniforms_dirty_mask;
 		int stage, light;
 
 		if (!ring)
 			return 0;
-		memset(to, 0, sizeof(*to));
-		memcpy(to->viewport_scale, from->viewport_scale, sizeof(to->viewport_scale));
-		memcpy(to->viewport_offset, from->viewport_offset, sizeof(to->viewport_offset));
-		to->point_size = from->point_size;
-		to->screen_offset = from->screen_offset;
-		to->alpha_reference = from->alpha_reference;
-#ifdef HALO_VR
-		host_vulkan_vr_uniforms(to, stream.dynamic.viewport);
-#endif
-		to->visibility_counter = (float)xgpu_vulkan_visibility_counter();
-		to->depth_bias = stream.depth_bias;
-		memcpy(to->ps_c0, from->ps_c0, sizeof(to->ps_c0));
-		memcpy(to->ps_c1, from->ps_c1, sizeof(to->ps_c1));
-		memcpy(to->ps_final_c0, from->ps_final_c0, sizeof(to->ps_final_c0));
-		memcpy(to->ps_final_c1, from->ps_final_c1, sizeof(to->ps_final_c1));
-		memcpy(to->fog_color, from->fog_color, sizeof(to->fog_color));
-		memcpy(to->fog_parameters, from->fog_parameters, sizeof(to->fog_parameters));
-		memcpy(to->bump_matrix, from->bump_matrix, sizeof(to->bump_matrix));
-		memcpy(to->bump_luminance, from->bump_luminance, sizeof(to->bump_luminance));
-		memcpy(to->texture_scale, from->texture_scale, sizeof(to->texture_scale));
-		/* (display.ambient_occlusion "world": the draw's object) */
-		to->world_ao[0] = from->world_ao[0];
-		to->world_ao[1] = from->world_ao[1];
-		to->world_ao[2] = from->world_ao[2];
-		to->world_ao[3] = from->world_ao[3];
-		/* (the material pass's: the draw's material, and where the frame's
-		animated values start: lt/material_draw.frag; on sky draws preserve
-		from->material[0..7] intact for lt/sky_planet.frag) */
-		memcpy(to->material, from->material, sizeof(to->material));
-		if (is_sky_draw)
+		if (!stream.made_valid)
 		{
-			if (sky_planet_code)
-				to->material[0] = (float)sky_planet_code;
+			memset(to, 0, sizeof(*to));
+			dirty = UNIFORMS_DIRTY_ALL;
+			stream.made_valid = 1;
 		}
-		else
+		if (dirty & UNIFORMS_DIRTY_BASE)
 		{
-			to->material[1] = (float)xgpu_vulkan_rt_eval_frame_at();
-			to->material[3] = stream.material_fog;
-			if (stream.material_is_model)
+			memcpy(to->viewport_scale, from->viewport_scale, sizeof(to->viewport_scale));
+			memcpy(to->viewport_offset, from->viewport_offset, sizeof(to->viewport_offset));
+			to->point_size = from->point_size;
+			to->screen_offset = from->screen_offset;
+			to->alpha_reference = from->alpha_reference;
+			memcpy(to->ps_c0, from->ps_c0, sizeof(to->ps_c0));
+			memcpy(to->ps_c1, from->ps_c1, sizeof(to->ps_c1));
+			memcpy(to->ps_final_c0, from->ps_final_c0, sizeof(to->ps_final_c0));
+			memcpy(to->ps_final_c1, from->ps_final_c1, sizeof(to->ps_final_c1));
+			memcpy(to->fog_color, from->fog_color, sizeof(to->fog_color));
+			memcpy(to->fog_parameters, from->fog_parameters, sizeof(to->fog_parameters));
+			memcpy(to->bump_matrix, from->bump_matrix, sizeof(to->bump_matrix));
+			memcpy(to->bump_luminance, from->bump_luminance, sizeof(to->bump_luminance));
+			memcpy(to->texture_scale, from->texture_scale, sizeof(to->texture_scale));
+			/* (display.ambient_occlusion "world": the draw's object) */
+			to->world_ao[0] = from->world_ao[0];
+			to->world_ao[1] = from->world_ao[1];
+			to->world_ao[2] = from->world_ao[2];
+			to->world_ao[3] = from->world_ao[3];
+			/* (the enhanced dynamic lights' tint: in linear light, or, with the
+			ray-traced lighting's light model (xgpu_vulkan_lt_mode), gamma, as
+			the gel pass multiplies it; worked out again where the colour or the
+			model changed) */
+			if (!stream.tint_valid || stream.tint_valid != 1 + lt_mode_on ||
+				memcmp(stream.tint_from, from->ps_final_c0, sizeof(stream.tint_from)))
 			{
-				to->material[4] = stream.material_relief[0];
-				to->material[5] = stream.material_relief[1];
-				to->material[6] = stream.material_relief[2];
+				for (stage = 0; stage < 3; stage++)
+					stream.tint[stage] = lt_mode_on ? from->ps_final_c0[stage] : powf(from->ps_final_c0[stage], 2.2f);
+				memcpy(stream.tint_from, from->ps_final_c0, sizeof(stream.tint_from));
+				stream.tint_valid = 1 + lt_mode_on;
 			}
-			to->material[7] = stream.material_flags;
+			memcpy(to->dynamic_light_tint, stream.tint, 3 * sizeof(to->dynamic_light_tint[0]));
+			to->dynamic_light_tint[3] = 1.0f;
 		}
-		/* (the enhanced dynamic lights' tint: in linear light, or, with the
-		ray-traced lighting's light model (xgpu_vulkan_lt_mode), gamma, as
-		the gel pass multiplies it; worked out again where the colour or the
-		model changed) */
-		if (!stream.tint_valid || stream.tint_valid != 1 + (xgpu_vulkan_lt_mode() != 0) ||
-			memcmp(stream.tint_from, from->ps_final_c0, sizeof(stream.tint_from)))
+#ifdef HALO_VR
+		if (dirty & UNIFORMS_DIRTY_VR)
 		{
-			for (stage = 0; stage < 3; stage++)
-				stream.tint[stage] = xgpu_vulkan_lt_mode() ? from->ps_final_c0[stage] : powf(from->ps_final_c0[stage], 2.2f);
-			memcpy(stream.tint_from, from->ps_final_c0, sizeof(stream.tint_from));
-			stream.tint_valid = 1 + (xgpu_vulkan_lt_mode() != 0);
+			host_vulkan_vr_uniforms(to, stream.dynamic.viewport);
+			memcpy(stream.made_vr_viewport, stream.dynamic.viewport, sizeof(stream.made_vr_viewport));
 		}
-		memcpy(to->dynamic_light_tint, stream.tint, 3 * sizeof(to->dynamic_light_tint[0]));
-		to->dynamic_light_tint[3] = 1.0f;
-		memcpy(to->blend_constant, stream.dynamic.blend_color, sizeof(to->blend_constant));
-		for (stage = 0; stage < 4; stage++)
+#endif
+		if (dirty & UNIFORMS_DIRTY_VISIBILITY)
 		{
-			const struct xgpu_stream_sampler *sampler = &stream.stages[stage].stage.sampler;
+			to->visibility_counter = (float)vis_counter;
+			stream.made_visibility_counter = vis_counter;
+		}
+		if (dirty & UNIFORMS_DIRTY_DEPTH_BIAS)
+			to->depth_bias = stream.depth_bias;
+		if (dirty & UNIFORMS_DIRTY_MATERIAL)
+		{
+			/* (the material pass's: the draw's material, and where the frame's
+			animated values start: lt/material_draw.frag; on sky draws preserve
+			from->material[0..7] intact for lt/sky_planet.frag) */
+			memcpy(to->material, from->material, sizeof(to->material));
+			if (is_sky_draw)
+			{
+				if (sky_planet_code)
+					to->material[0] = (float)sky_planet_code;
+			}
+			else
+			{
+				to->material[1] = (float)rt_eval_frame_at;
+				to->material[3] = stream.material_fog;
+				if (stream.material_is_model)
+				{
+					to->material[4] = stream.material_relief[0];
+					to->material[5] = stream.material_relief[1];
+					to->material[6] = stream.material_relief[2];
+				}
+				to->material[7] = stream.material_flags;
+			}
+			stream.made_is_sky_draw = is_sky_draw;
+			stream.made_rt_eval_frame_at = rt_eval_frame_at;
+		}
+		if (dirty & UNIFORMS_DIRTY_BLEND)
+			memcpy(to->blend_constant, stream.dynamic.blend_color, sizeof(to->blend_constant));
+		if (dirty & UNIFORMS_DIRTY_SAMPLERS)
+		{
+			for (stage = 0; stage < 4; stage++)
+			{
+				const struct xgpu_stream_sampler *sampler = &stream.stages[stage].stage.sampler;
 
-			color_from_argb(sampler->border_color, to->texture_border[stage]);
-			to->texture_border_linear[stage] = sampler->magnify >= _filter_linear || sampler->minify >= _filter_linear ?
-				1.0f : 0.0f;
+				color_from_argb(sampler->border_color, to->texture_border[stage]);
+				to->texture_border_linear[stage] = sampler->magnify >= _filter_linear || sampler->minify >= _filter_linear ?
+					1.0f : 0.0f;
+			}
 		}
-		/* the per-pixel lighting's lights: vertex constants (xgpu_backend.h) */
-		for (light = 0; light < XGPU_MODEL_LIGHT_COUNT; light++)
-			memcpy(to->model_lights[light], stream.constants[XGPU_MODEL_LIGHT_REGISTER(light)], sizeof(to->model_lights[0]));
+		if (dirty & UNIFORMS_DIRTY_LIGHTS)
+		{
+			/* the per-pixel lighting's lights: vertex constants (xgpu_backend.h) */
+			for (light = 0; light < XGPU_MODEL_LIGHT_COUNT; light++)
+				memcpy(to->model_lights[light], stream.constants[XGPU_MODEL_LIGHT_REGISTER(light)], sizeof(to->model_lights[0]));
+		}
 		stream.uniforms_effect = 0;
 		if (effect)
 		{
@@ -3271,18 +3529,26 @@ static int uniforms_update(const struct stream_pipeline *entry)
 			memcpy(to->effect_unproject, stream.effect_unproject, sizeof(to->effect_unproject));
 			memcpy(to->effect_eye, stream.effect_eye, sizeof(to->effect_eye));
 			stream.uniforms_effect = 1 + effect_flat;
+			stream.made_has_effect = 1;
 		}
 		else if (refracted)
 		{
+			memset(to->effect_unproject, 0, sizeof(to->effect_unproject));
+			memset(to->effect_eye, 0, sizeof(to->effect_eye));
 			refraction_uniforms(to, from);
 			stream.uniforms_effect = UNIFORMS_REFRACTION;
+			stream.made_has_effect = 1;
 		}
-		if (to != ring)
+		else if (stream.made_has_effect)
 		{
-			memcpy(ring, to, sizeof(*to));
-			stream.made_count++;
+			memset(to->effect_unproject, 0, sizeof(to->effect_unproject));
+			memset(to->effect_eye, 0, sizeof(to->effect_eye));
+			stream.made_has_effect = 0;
 		}
+		memcpy(ring, to, sizeof(*to));
+		stream.made_count++;
 		stream.uniforms_dirty = 0;
+		stream.uniforms_dirty_mask = 0;
 		stream.uniforms_uploaded = serial;
 	}
 	if (!constants_update(entry, serial))
@@ -3307,6 +3573,7 @@ static void stream_mirror_write(void *context, const struct xgpu_stream_mirror_w
 	(void)context;
 	if ((uint64_t)record->offset + record->size > MIRROR_SEGMENT_SIZE)
 		return;
+	coalesced_draw_flush();
 	xgpu_vulkan_buffer_write(segment_buffer((int32_t)record->segment), record->offset, host_pointer(record->data),
 		record->size, record->unused != 0);
 }
@@ -3424,7 +3691,7 @@ static int source_range(struct vertex_source *source, struct xgpu_vulkan_range *
 
 		if (!source->data || !source->bytes)
 			return 0;
-		to = xgpu_vulkan_upload(source->bytes, 16, &source->range);
+		to = stream_upload(source->bytes, 16, &source->range);
 		if (!to)
 			return 0;
 		memcpy(to, source->data, source->bytes);
@@ -3482,7 +3749,7 @@ static int indices_upload(const struct draw_input *input, struct xgpu_vulkan_dra
 	{
 		if (count < 2 || count > 65536)
 			return 0;
-		to = xgpu_vulkan_upload(count * 2 * sizeof(*to), 16, &draw->indices);
+		to = stream_upload(count * 2 * sizeof(*to), 16, &draw->indices);
 		if (!to)
 			return 0;
 		for (index = 0; index < count; index++)
@@ -3500,7 +3767,7 @@ static int indices_upload(const struct draw_input *input, struct xgpu_vulkan_dra
 	}
 	if (!input->indices)
 		return 1;
-	to = xgpu_vulkan_upload(count * 2, 16, &draw->indices);
+	to = stream_upload(count * 2, 16, &draw->indices);
 	if (!to)
 		return 0;
 	memcpy(to, input->indices, count * 2);
@@ -3697,7 +3964,7 @@ static int effect_first_person_uniforms(void)
 	if (stream.first_person_uploaded == serial && stream.first_person_made == stream.made_count &&
 		!memcmp(remap, stream.first_person_remap, sizeof(remap)))
 		return 1;
-	to = xgpu_vulkan_upload(UNIFORMS_RANGE, 256, &stream.first_person_range);
+	to = stream_upload(UNIFORMS_RANGE, 256, &stream.first_person_range);
 	if (!to)
 		return 0;
 	memcpy(to, &stream.made, sizeof(*to));
@@ -4088,7 +4355,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		}
 		if (draw.bindings & (1u << XGPU_VULKAN_BINDING_CONSTANT))
 		{
-			void *to = xgpu_vulkan_upload(16 * 16, 16, &draw.vertices[XGPU_VULKAN_BINDING_CONSTANT]);
+			void *to = stream_upload(16 * 16, 16, &draw.vertices[XGPU_VULKAN_BINDING_CONSTANT]);
 
 			if (!to)
 			{
@@ -4110,7 +4377,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 			previous_range = stream.constants_both_range;
 		else if (previous_constants)
 		{
-			void *to = xgpu_vulkan_upload((uint32_t)sizeof(stream.constants), 256, &previous_range);
+			void *to = stream_upload((uint32_t)sizeof(stream.constants), 256, &previous_range);
 
 			if (!to)
 			{
@@ -4182,7 +4449,10 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		/* (with the light-transport pass on, the scene its pass built this
 		frame, not built again: below) */
 		if (!xgpu_vulkan_lt_mode())
+		{
+			coalesced_draw_flush();
 			(void)xgpu_vulkan_rt_build();
+		}
 		draw.ambient_occlusion = 1;
 	}
 	/* (the light-transport pass on: a draw lit by the dynamic lights reads
@@ -4250,12 +4520,81 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	}
 	if (material.drawing)
 		material.recorded = 1;
-	xgpu_vulkan_draw(&draw);
-	if (first_person)
 	{
-		split_dynamic.stencil_reference = 1;
-		draw.uniforms = stream.first_person_range;
-		xgpu_vulkan_draw(&draw);
+		int coalescable = draw_coalesce_enabled() && !ids_target &&
+			!stream.definition->key.immediate &&
+			!stream.definition->pixel_program.alpha_test &&
+			!stream.definition->pixel_program.coverage_alpha &&
+			!entry->effect && !refraction_drawn(entry) && !sky_planet &&
+			!draw.reads_color && !draw.stores_color &&
+			!split && !first_person &&
+			draw.topology == XGPU_VULKAN_TOPOLOGY_TRIANGLES &&
+			draw.indices.buffer != VK_NULL_HANDLE &&
+			draw.first_index == 0 &&
+			!(draw.bindings & (1u << XGPU_VULKAN_BINDING_CONSTANT));
+		int merged = 0;
+
+		if (coalescable && coalesced.active && coalesced.serial == xgpu_vulkan_serial() &&
+			draw.pipeline == coalesced.draw.pipeline &&
+			draw.topology == coalesced.draw.topology &&
+			draw.bindings == coalesced.draw.bindings &&
+			draw.vertex_offset == coalesced.draw.vertex_offset &&
+			draw.constants.buffer == coalesced.draw.constants.buffer &&
+			draw.constants.offset == coalesced.draw.constants.offset &&
+			draw.uniforms.buffer == coalesced.draw.uniforms.buffer &&
+			draw.uniforms.offset == coalesced.draw.uniforms.offset &&
+			draw.indices.buffer == coalesced.draw.indices.buffer &&
+			draw.indices.offset == coalesced.draw.indices.offset + (VkDeviceSize)coalesced.draw.count * sizeof(uint16_t) &&
+			draw.ambient_occlusion == coalesced.draw.ambient_occlusion &&
+			draw.dynamic_lights == coalesced.draw.dynamic_lights &&
+			draw.writes_depth == coalesced.draw.writes_depth &&
+			draw.reads_depth == coalesced.draw.reads_depth &&
+			coalesced.draw.count <= UINT32_MAX - draw.count &&
+			!memcmp(draw.kind, coalesced.draw.kind, sizeof(draw.kind)) &&
+			!memcmp(draw.dynamic, &coalesced.dynamic, sizeof(coalesced.dynamic)) &&
+			!memcmp(draw.textures, coalesced.draw.textures, sizeof(draw.textures)))
+		{
+			uint32_t mask = draw.bindings & ((1u << XGPU_VULKAN_BINDINGS) - 1u);
+
+			merged = 1;
+			for (; mask; mask &= mask - 1u)
+			{
+				uint32_t b = (uint32_t)__builtin_ctz(mask);
+
+				if (draw.vertices[b].buffer != coalesced.draw.vertices[b].buffer ||
+					draw.vertices[b].offset != coalesced.draw.vertices[b].offset)
+				{
+					merged = 0;
+					break;
+				}
+			}
+		}
+		if (merged)
+		{
+			coalesced.draw.count += draw.count;
+		}
+		else
+		{
+			coalesced_draw_flush();
+			if (coalescable)
+			{
+				coalesced.active = 1;
+				coalesced.serial = xgpu_vulkan_serial();
+				coalesced.draw = draw;
+				coalesced.dynamic = *draw.dynamic;
+				coalesced.draw.dynamic = &coalesced.dynamic;
+			}
+			else
+			{
+				xgpu_vulkan_draw(&draw);
+				if (first_person)
+				{
+					split_dynamic.stencil_reference = 1;
+					draw.uniforms = stream.first_person_range;
+					xgpu_vulkan_draw(&draw);
+				}
+			}
+		}
 	}
 	preparation_end(3, traced);
 	return 1;
@@ -4397,6 +4736,7 @@ fog constants and the fog pass's colours, fog_pass_take) */
 static void stream_fog(void *context, const struct xgpu_stream_fog *record)
 {
 	(void)context;
+	coalesced_draw_flush();
 	xgpu_vulkan_lt_fog_record(record->plane, record->atmospheric, record->planar, record->colours,
 		record->classic);
 }
@@ -5141,6 +5481,8 @@ static void glass_trace(const struct draw_input *input)
 		}
 		if (rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1])
 		{
+			coalesced_draw_flush();
+			stream.bound_mode = -1;
 			xgpu_vulkan_set_target_views(glass.layer, depth->image, 0, 1);
 			/* (cleared whole once a submission: after, lt2's kernel clears each
 			texel it takes, and a draw writes the layer nowhere else) */
@@ -5162,6 +5504,8 @@ static void glass_trace(const struct draw_input *input)
 				struct xgpu_vulkan_image *screen = can_in_place ? color :
 					((kind == XGPU_RT_REFLECTION_GLASS || water_under) &&
 						size->samples <= 1 && size->depth_or_layers <= 1 ? traced_screen(size) : NULL);
+
+				coalesced_draw_flush();
 
 				/* (glass's own (shader_transparent_glass): its reflection by
 				glass's Fresnel added to the window here, the draw's own then
@@ -5241,6 +5585,7 @@ static void traced_glass(void)
 		}
 		if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
 			return;
+		coalesced_draw_flush();
 		if (!can_in_place)
 			xgpu_vulkan_image_copy_rectangle(color, 0, screen, rectangle);
 		if (xgpu_vulkan_lt2_reflect_traced_glass(screen, rectangle, glass.corners))
@@ -5301,6 +5646,7 @@ static int refraction_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_T
 		xgpu_vulkan_fail("water refraction: not drawn (pipeline %u): %s", (unsigned)stream.pipeline_id, why);
 		return 0;
 	}
+	coalesced_draw_flush();
 	xgpu_vulkan_image_copy(color, 0, 0, refraction.screen, 0, 0);
 	memset(&sampler, 0, sizeof(sampler));
 	sampler.address[0] = sampler.address[1] = sampler.address[2] = XGPU_VULKAN_ADDRESS_CLAMP;
@@ -5513,11 +5859,22 @@ static int decal_draw(const struct draw_input *input)
 		static const float zero[4];
 		int32_t whole[1][4] = { { 0, 0, (int32_t)prepass.width, (int32_t)prepass.height } };
 
+		coalesced_draw_flush();
+		stream.bound_mode = -1;
 		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 		xgpu_vulkan_set_target_views(decal.light, NULL, 0, 1);
 		xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR |
 			XGPU_VULKAN_CLEAR_CHANNELS, zero, 1.0f, 0);
 		decal.cleared = 1;
+	}
+	if (stream.bound_mode != 2 || stream.bound_color != material.targets[0] || stream.bound_depth != depth->image)
+	{
+		coalesced_draw_flush();
+		stream.bound_mode = 2;
+		stream.bound_color = material.targets[0];
+		stream.bound_depth = depth->image;
+		stream.bound_base = 0;
+		stream.bound_views = 1;
 	}
 	extras[0] = material.targets[2];
 	extras[1] = material.targets[1];
@@ -5562,6 +5919,7 @@ static void decal_run_end(void)
 after the decals' categories (pending) */
 static void decal_compose_again(void)
 {
+	coalesced_draw_flush();
 	decal_run_end();
 	if (!decal.pending)
 		return;
@@ -6208,6 +6566,7 @@ static void stream_dynamic_lights_upload(void *context, const struct xgpu_stream
 	const void *cells = host_pointer(record->cells);
 
 	(void)context;
+	coalesced_draw_flush();
 	lights_restart();
 	if (!cells || record->size != DYNAMIC_LIGHTS_CELLS_SIZE)
 		return;
@@ -6220,6 +6579,7 @@ static void stream_dynamic_lights_change(void *context, const struct xgpu_stream
 	const void *cells = record->size ? host_pointer(record->cells) : NULL;
 
 	(void)context;
+	coalesced_draw_flush();
 	lights_restart();
 	if (record->size && !cells)
 		return;
@@ -6232,6 +6592,7 @@ static void stream_dynamic_lights_world(void *context, const struct xgpu_stream_
 	const void *texels = host_pointer(record->texels);
 
 	(void)context;
+	coalesced_draw_flush();
 	lights_restart();
 	if (!texels || !record->count || record->count > XGPU_STREAM_DYNAMIC_LIGHTS_WORLD_TEXELS)
 		return;
@@ -6406,6 +6767,7 @@ static void stream_dynamic_lights_halos(void *context, const struct xgpu_stream_
 	uint64_t before;
 
 	(void)context;
+	coalesced_draw_flush();
 	if (!color || !depth || color->depth || !depth->depth || record->count <= 0 ||
 		(layers != 1 && layers != 2 && layers != 4) || color->layers != layers || depth->layers != layers ||
 		!halo_shaders(slot))
@@ -6499,11 +6861,11 @@ static void stream_dynamic_lights_halos(void *context, const struct xgpu_stream_
 	for (attempt = 0; attempt < 3; attempt++)
 	{
 		uint64_t serial = xgpu_vulkan_serial();
-		struct halo_vertex *vertices = xgpu_vulkan_upload(draw.count * (uint32_t)sizeof(*vertices), 16, &draw.vertices[0]);
-		float (*constants)[4] = xgpu_vulkan_upload(CONSTANTS_RANGE, 256, &draw.constants);
-		struct xgpu_spirv_uniforms *uniforms = xgpu_vulkan_upload(UNIFORMS_RANGE, 256, &draw.uniforms);
+		struct halo_vertex *vertices = stream_upload(draw.count * (uint32_t)sizeof(*vertices), 16, &draw.vertices[0]);
+		float (*constants)[4] = stream_upload(CONSTANTS_RANGE, 256, &draw.constants);
+		struct xgpu_spirv_uniforms *uniforms = stream_upload(UNIFORMS_RANGE, 256, &draw.uniforms);
 		/* (and the weapon's pixels' own: their depth's line) */
-		float (*weapon)[4] = first_person ? xgpu_vulkan_upload(CONSTANTS_RANGE, 256, &first_person_constants) : NULL;
+		float (*weapon)[4] = first_person ? stream_upload(CONSTANTS_RANGE, 256, &first_person_constants) : NULL;
 
 		if (!vertices || !constants || !uniforms || (first_person && !weapon))
 			return;
@@ -6552,6 +6914,8 @@ static void stream_dynamic_lights_halos(void *context, const struct xgpu_stream_
 	if (color->multisampled)
 		color->unresolved = 1;
 	color->written++;
+	coalesced_draw_flush();
+	stream.bound_mode = -1;
 	xgpu_vulkan_set_target_views(color->multisampled ? color->multisampled : color->image, merged ? depth->image :
 		split ? (depth->multisampled ? depth->multisampled : depth->image) : NULL, 0, layers);
 	draw.reads_depth = (uint8_t)reads_depth;
@@ -6786,6 +7150,7 @@ int xgpu_vulkan_shadows_window(const struct xgpu_stream_rt_shadows *record,
 static void stream_rt_bounce(void *context, const struct xgpu_stream_rt_bounce *record)
 {
 	(void)context;
+	coalesced_draw_flush();
 	if (stream.preparing || !stream.capabilities.ray_queries)
 		return;
 	xgpu_vulkan_rt_bounce_lights(record);
@@ -6803,6 +7168,7 @@ static void stream_rt_shadows(void *context, const struct xgpu_stream_rt_shadows
 	struct xgpu_vulkan_image *copy;
 
 	(void)context;
+	coalesced_draw_flush();
 	if (!stream.capabilities.ray_queries)
 		return;
 	if (stream.preparing)
@@ -6865,8 +7231,8 @@ static void stream_rt_shadows(void *context, const struct xgpu_stream_rt_shadows
 	for (attempt = 0; attempt < 3; attempt++)
 	{
 		serial = xgpu_vulkan_serial();
-		header = xgpu_vulkan_upload(UNIFORMS_RANGE, 256, &draw.uniforms);
-		casters = xgpu_vulkan_upload(CONSTANTS_RANGE, 256, &draw.constants);
+		header = stream_upload(UNIFORMS_RANGE, 256, &draw.uniforms);
+		casters = stream_upload(CONSTANTS_RANGE, 256, &draw.constants);
 		if (!header || !casters)
 			return;
 		if (serial == xgpu_vulkan_serial())
@@ -6890,6 +7256,8 @@ static void stream_rt_shadows(void *context, const struct xgpu_stream_rt_shadows
 	if (multisampled)
 		color->unresolved = 1;
 	color->written++;
+	coalesced_draw_flush();
+	stream.bound_mode = -1;
 	xgpu_vulkan_set_target_views(multisampled ? color->multisampled : color->image,
 		multisampled ? depth->multisampled : depth->image, 0, 1);
 	draw.reads_depth = (uint8_t)reads_depth;
@@ -6996,6 +7364,7 @@ static void stream_contact_shadows(void *context, const struct xgpu_stream_rt_sh
 	struct xgpu_vulkan_image *copy;
 
 	(void)context;
+	coalesced_draw_flush();
 	if (stream.preparing)
 	{
 		contact_shadows.preparing = 1;
@@ -7068,7 +7437,7 @@ static void stream_contact_shadows(void *context, const struct xgpu_stream_rt_sh
 	for (attempt = 0; attempt < 3; attempt++)
 	{
 		serial = xgpu_vulkan_serial();
-		block = xgpu_vulkan_upload(UNIFORMS_RANGE, 256, &draw.uniforms);
+		block = stream_upload(UNIFORMS_RANGE, 256, &draw.uniforms);
 		if (!block)
 			return;
 		if (serial == xgpu_vulkan_serial())
@@ -7079,6 +7448,8 @@ static void stream_contact_shadows(void *context, const struct xgpu_stream_rt_sh
 	if (multisampled)
 		color->unresolved = 1;
 	color->written++;
+	coalesced_draw_flush();
+	stream.bound_mode = -1;
 	xgpu_vulkan_set_target_views(multisampled ? color->multisampled : color->image,
 		multisampled ? depth->multisampled : depth->image, 0, 1);
 	draw.reads_depth = (uint8_t)reads_depth;
@@ -7128,6 +7499,7 @@ static void stream_anti_alias(void *context, const struct xgpu_stream_anti_alias
 	struct xgpu_vulkan_image *was;
 
 	(void)context;
+	coalesced_draw_flush();
 	if (!target || target->depth)
 		return;
 	if (stream.preparing)
@@ -7161,6 +7533,7 @@ static void stream_panini(void *context, const struct xgpu_stream_panini *record
 	struct xgpu_vulkan_image *into, *was;
 
 	(void)context;
+	coalesced_draw_flush();
 	if (!target || target->depth || target->layers > 1)
 		return;
 	into = target->multisampled ? target->multisampled : target->image;
@@ -7194,6 +7567,7 @@ for the occlusion set the draws that light by it bind. */
 static void stream_world_ao_cascades(void *context, const struct xgpu_stream_world_ao_cascades *record)
 {
 	(void)context;
+	coalesced_draw_flush();
 	xgpu_vulkan_world_ao_cascades(record->x, record->y, record->z, record->width, record->height, record->depth,
 		record->width && record->size ? host_pointer(record->data) : NULL);
 }
@@ -7201,6 +7575,7 @@ static void stream_world_ao_cascades(void *context, const struct xgpu_stream_wor
 static void stream_world_ao_field(void *context, const struct xgpu_stream_world_ao_field *record)
 {
 	(void)context;
+	coalesced_draw_flush();
 	xgpu_vulkan_world_ao_field(record->part, record->width, record->height, record->depth, record->z_first,
 		record->z_count, record->width && record->size ? host_pointer(record->data) : NULL);
 }
@@ -7208,12 +7583,14 @@ static void stream_world_ao_field(void *context, const struct xgpu_stream_world_
 static void stream_world_ao_window(void *context, const struct xgpu_stream_world_ao_window *record)
 {
 	(void)context;
+	coalesced_draw_flush();
 	xgpu_vulkan_world_ao_window(record->active ? &record->block : NULL);
 }
 
 static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_ao_mesh *record)
 {
 	(void)context;
+	coalesced_draw_flush();
 	lights_restart();
 	if (record->kind == XGPU_WORLD_AO_MESH_RELEASE)
 		xgpu_vulkan_rt_mesh_release(record->id);
@@ -7256,6 +7633,7 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 static void stream_world_ao_instances(void *context, const struct xgpu_stream_world_ao_instances *record)
 {
 	(void)context;
+	coalesced_draw_flush();
 	lights_restart();
 	xgpu_vulkan_rt_instances(record->size ? host_pointer(record->data) : NULL, record->count);
 }
@@ -7383,7 +7761,7 @@ static void motion_pass_draw(VkShaderModule pixel_shader, struct xgpu_vulkan_ima
 		draw.textures[stage].sampler = motion.sampler;
 	}
 	/* (the draw set's constants' range, which the uniforms' share) */
-	bytes = xgpu_vulkan_upload(192 * 16, 256, &draw.uniforms);
+	bytes = stream_upload(192 * 16, 256, &draw.uniforms);
 	if (!bytes)
 		return;
 	memset(bytes, 0, 192 * 16);
@@ -7398,6 +7776,8 @@ static void motion_pass_draw(VkShaderModule pixel_shader, struct xgpu_vulkan_ima
 	draw.dynamic = &dynamic;
 	draw.topology = XGPU_VULKAN_TOPOLOGY_TRIANGLES;
 	draw.count = 3;
+	coalesced_draw_flush();
+	stream.bound_mode = -1;
 	xgpu_vulkan_set_target_views(into, NULL, 0, 1);
 	xgpu_vulkan_draw(&draw);
 }
@@ -7448,6 +7828,7 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 	struct xgpu_temporal_pass upscale;
 
 	(void)context;
+	coalesced_draw_flush();
 	/* (display.render_scale's stretch: no motion's) */
 	memcpy(&upscale, &record->pass, sizeof(upscale));
 	if (record->phase == XGPU_MOTION_UPSCALE && upscale.technique == 0)
@@ -7695,6 +8076,7 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 			frame.destination_rectangle[0];
 		stream.dynamic.viewport[3] = stream.dynamic.scissor[3] = frame.destination_rectangle[3] -
 			frame.destination_rectangle[1];
+		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_VR;
 		stream.uniforms_dirty = 1;
 		stream.effect_valid = 0;
 		motion.jitter[0] = motion.jitter[1] = 0.0f;
@@ -7922,6 +8304,8 @@ static void material_bind(int into)
 
 	if (into == material.bound)
 		return;
+	coalesced_draw_flush();
+	stream.bound_mode = -1;
 	whole[0][0] = whole[0][1] = 0;
 	whole[0][2] = (int32_t)prepass.width;
 	whole[0][3] = (int32_t)prepass.height;
@@ -8166,11 +8550,14 @@ static int material_draw(const struct draw_input *input)
 	check's classic image, then the material's targets again) */
 	if (material.check > 0 && !stream.preparing && material.check_images[1])
 	{
+		coalesced_draw_flush();
+		stream.bound_mode = -1;
 		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 		xgpu_vulkan_set_target_views(material.check_images[1], prepass.depth, 0, 1);
 		material.check_drawing = &material.check_entries[id];
 		stream.definition = &material.check_definitions[id];
 		(void)draw_pipeline(input, 0);
+		coalesced_draw_flush();
 		material.check_drawing = NULL;
 		stream.definition = definition;
 		stream.pipeline = pipeline;
@@ -8209,6 +8596,8 @@ static void material_illumination_check(const struct draw_input *input)
 		material.black = prepass_image(NULL, XGPU_VULKAN_FORMAT_RGBA16F, 1, 1);
 		if (!material.black)
 			return;
+		coalesced_draw_flush();
+		stream.bound_mode = -1;
 		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 		xgpu_vulkan_set_target_views(material.black, NULL, 0, 1);
 		xgpu_vulkan_clear((const int32_t (*)[4])one, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, zero,
@@ -8225,6 +8614,8 @@ static void material_illumination_check(const struct draw_input *input)
 		material.check_definitions[id] = classic;
 		memset(&material.check_entries[id], 0, sizeof(material.check_entries[id]));
 	}
+	coalesced_draw_flush();
+	stream.bound_mode = -1;
 	xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 	xgpu_vulkan_set_target_views(material.check_images[3], prepass.depth, 0, 1);
 	material.check_drawing = &material.check_entries[id];
@@ -8232,6 +8623,8 @@ static void material_illumination_check(const struct draw_input *input)
 	stream.definition = &material.check_definitions[id];
 	stream.world_now = 1;
 	(void)draw_pipeline(input, 0);
+	coalesced_draw_flush();
+	stream.bound_mode = -1;
 	stream.world_now = 0;
 	material.check_black = 0;
 	material.check_drawing = NULL;
@@ -8248,6 +8641,7 @@ static void material_illumination_check(const struct draw_input *input)
 xgpu_vulkan_lt.h); 0 none */
 int xgpu_vulkan_stream_material_targets(struct xgpu_vulkan_image *out[3])
 {
+	coalesced_draw_flush();
 	if (!material.drawn)
 		return 0;
 	out[0] = material.targets[0];
@@ -8399,7 +8793,7 @@ static void prepass_pass_draw(struct xgpu_vulkan_image *into, const int32_t rect
 	draw.textures[XGPU_SPIRV_WORLD_AO_PASS_CASCADES].kind = XGPU_VULKAN_IMAGE_3D;
 	draw.textures[XGPU_SPIRV_WORLD_AO_PASS_CASCADES].sampler = prepass.linear;
 	/* (the draw set's uniforms' range, which the constants' share) */
-	bytes = xgpu_vulkan_upload(192 * 16, 256, &draw.uniforms);
+	bytes = stream_upload(192 * 16, 256, &draw.uniforms);
 	if (!bytes)
 		return;
 	memset(bytes, 0, 192 * 16);
@@ -8427,6 +8821,8 @@ static void prepass_pass_draw(struct xgpu_vulkan_image *into, const int32_t rect
 	draw.ambient_occlusion = 1;
 	/* (HALO_VULKAN_DRAW_TIMES: the pass's own kind, "aofe") */
 	draw.kind[0] = 0xfe;
+	coalesced_draw_flush();
+	stream.bound_mode = -1;
 	xgpu_vulkan_set_target_views(into, NULL, 0, 1);
 	xgpu_vulkan_draw(&draw);
 }
@@ -8558,6 +8954,7 @@ static void material_words_check(void)
 
 	if (!path || !*path || material.check <= 0 || !material.drawn || !prepass.guides || !material.check_images[2])
 		return;
+	coalesced_draw_flush();
 	if (xgpu_vulkan_read_words(prepass.inputs, 0, &twin_inputs) != 1 ||
 		xgpu_vulkan_read_words(prepass.guides, 0, &twin_guides) != 1 ||
 		xgpu_vulkan_read_words(material.words[0], 0, &mine_inputs) != 1 ||
@@ -8802,6 +9199,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 	struct stream_target *target = target_get(record->target);
 
 	(void)context;
+	coalesced_draw_flush();
+	stream.bound_mode = -1;
 	lights_restart();
 	/* (a map prepared: whether its draws are the pre-pass's in play, their
 	twins made with them, prepass_twin_prepare) */
@@ -9140,6 +9539,7 @@ static void stream_pass_times(void *context, uint32_t frames)
 static void stream_category(void *context, uint32_t category)
 {
 	(void)context;
+	coalesced_draw_flush();
 	/* (the decals' categories ended: compose once after all decal layers, skipping
 	XGPU_STREAM_CATEGORY_NONE between decal layers; flush before traced_glass so glass
 	composites over decals) */
@@ -9150,7 +9550,10 @@ static void stream_category(void *context, uint32_t category)
 		traced_glass();
 	if ((sky.category == SKY_CATEGORY || sky.category == SKY_LIGHT_CATEGORY) !=
 		(category == SKY_CATEGORY || category == SKY_LIGHT_CATEGORY))
+	{
+		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_MATERIAL;
 		stream.uniforms_dirty = 1;
+	}
 	sky.category = category;
 	xgpu_vulkan_pass_category(category);
 }
@@ -9214,6 +9617,7 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 	float hdr[4];
 
 	(void)context;
+	coalesced_draw_flush();
 	if (!target || target->depth || target->format != XGPU_VULKAN_FORMAT_RGBA16F || target->layers > 1)
 		return;
 	/* (the attachments the view was drawn into: multisampled where they
@@ -9287,13 +9691,16 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 static void stream_visibility_begin(void *context)
 {
 	(void)context;
+	coalesced_draw_flush();
 	xgpu_vulkan_visibility_begin();
+	stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_VISIBILITY;
 	stream.uniforms_dirty = 1;
 }
 
 static void stream_visibility_end(void *context, const struct xgpu_stream_visibility_end *record)
 {
 	(void)context;
+	coalesced_draw_flush();
 	/* (the count written for the game is of its pixels: divided by the
 	samples one of them is) */
 #ifdef HALO_VR
@@ -9304,6 +9711,7 @@ static void stream_visibility_end(void *context, const struct xgpu_stream_visibi
 #endif
 		xgpu_vulkan_visibility_end(record->slot, record->area * (float)(record->samples > 1 ? record->samples : 1),
 			record->test);
+	stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_VISIBILITY;
 	stream.uniforms_dirty = 1;
 }
 
@@ -9316,6 +9724,7 @@ static void stream_visibility_rays(void *context, const struct xgpu_stream_visib
 	int64_t counter;
 
 	(void)context;
+	coalesced_draw_flush();
 	if (stream.preparing)
 		return;
 	counter = xgpu_vulkan_visibility_counter_take(record->slot, record->test);
@@ -9325,6 +9734,7 @@ static void stream_visibility_rays(void *context, const struct xgpu_stream_visib
 	the ray-traced lighting is on, as the game sends the record only then) */
 	if (xgpu_vulkan_lt2_on() && xgpu_vulkan_lt2_visibility_rays(record, (uint32_t)counter))
 		targets_bind();
+	stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_VISIBILITY;
 	stream.uniforms_dirty = 1;
 }
 
@@ -9332,6 +9742,7 @@ static void stream_visibility_rays(void *context, const struct xgpu_stream_visib
 static void stream_dev_command(void *context, const char *text, uint32_t bytes)
 {
 	(void)context;
+	coalesced_draw_flush();
 	xgpu_vulkan_dev_command(text, bytes);
 }
 
@@ -9339,6 +9750,7 @@ static void stream_dev_command(void *context, const char *text, uint32_t bytes)
 static void stream_lt_material_names(void *context, const struct xgpu_stream_lt_material_names *record)
 {
 	(void)context;
+	coalesced_draw_flush();
 	xgpu_vulkan_lt2_materials_names(record, record->size ? host_pointer(record->data) : NULL);
 }
 
@@ -9346,6 +9758,7 @@ static void stream_lt_material_names(void *context, const struct xgpu_stream_lt_
 static void stream_lt_effects(void *context, const struct xgpu_stream_lt_effects *record)
 {
 	(void)context;
+	coalesced_draw_flush();
 	xgpu_vulkan_lt2_effects_capture(record, host_pointer(record->data));
 }
 
@@ -9359,6 +9772,7 @@ static uint32_t stream_bake_hold(void *context, int screen)
 static void stream_present(void *context, uint32_t back_buffer)
 {
 	(void)context;
+	coalesced_draw_flush();
 	stream.back_buffer = host_render_stream_loading_holds() ? 0 : back_buffer;
 }
 
@@ -9368,6 +9782,7 @@ static void stream_frame_end(void *context)
 	int present_window = !host_render_stream_loading_holds();
 
 	(void)context;
+	coalesced_draw_flush();
 	/* (lt2's visibility tests of the frame traced, before its counts are
 	read) */
 	if (xgpu_vulkan_lt2_visibility_flush())
@@ -9477,6 +9892,8 @@ static void stream_frame_end(void *context)
 static void stream_open(void *context, void *ring, uint32_t ring_size, volatile uint32_t *visibility)
 {
 	(void)context;
+	coalesced_draw_flush();
+	stream.bound_mode = -1;
 	stream.ring = ring;
 	stream.ring_size = ring_size;
 	xgpu_vulkan_set_visibility_output(visibility);
@@ -9485,12 +9902,14 @@ static void stream_open(void *context, void *ring, uint32_t ring_size, volatile 
 static uint64_t stream_fence(void *context)
 {
 	(void)context;
+	coalesced_draw_flush();
 	return xgpu_vulkan_fence();
 }
 
 static void stream_wait(void *context, uint64_t fence)
 {
 	(void)context;
+	coalesced_draw_flush();
 	xgpu_vulkan_wait(fence);
 }
 
@@ -9585,6 +10004,7 @@ static void stream_prepare(void *context)
 	const char *detail = getenv("HALO_LOAD_TRACE_DETAIL");
 
 	(void)context;
+	coalesced_draw_flush();
 	stream.trace_pipeline_descriptions = host_load_trace_enabled() && detail && *detail && strcmp(detail, "0");
 	/* (called only from the preparation's waits for its compilers and lt2's
 	kernels: the render thread idle, its picture at its own pace) */
@@ -9606,6 +10026,7 @@ static uint32_t stream_prepared(void *context)
 	double started = host_load_trace_clock(CLOCK_MONOTONIC), finished;
 
 	(void)context;
+	coalesced_draw_flush();
 	xgpu_vulkan_preparation_service(NULL);
 	/* the effects' thicknesses its draws asked for (baked meanwhile, beside
 	the pipelines), made before play: none of its first frames draws an

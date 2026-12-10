@@ -508,6 +508,19 @@ static void structure_render_pass(
 	long *surface_index_end = surface_indices + surface_count;
 	long first_triangle_index = 0;
 	short lightmap_index;
+	/* port: coalesce contiguous same-shader/same-VB draws when no per-lightmap
+	callbacks or transparent draws or render marks are active */
+	boolean can_coalesce = begin_lightmap == NULL && end_lightmap == NULL &&
+		draw_triangles != NULL && draw_transparent_triangles == NULL &&
+		!render_marks_on;
+	struct shader const *pending_shader = NULL;
+	long pending_shader_index = NONE;
+	short pending_permutation_index = 0;
+	short pending_lightmap_index = 0;
+	short pending_material_index = 0;
+	long pending_first_triangle_index = 0;
+	long pending_triangle_count = 0;
+	struct vertex_buffer const *pending_vertex_buffer = NULL;
 
 	for (lightmap_index = 0;
 		lightmap_index < structure_bsp->lightmaps.count;
@@ -579,9 +592,6 @@ static void structure_render_pass(
 
 			chunk_start = surface_index_cursor;
 			shader = shader_definition_get(material->shader.index);
-			/* port: debug.render_marks: the material's draws
-			(port/linux/game/render_marks.c) */
-			render_marks_structure(material->shader.index, lightmap_index, material_index);
 
 			do
 			{
@@ -592,44 +602,111 @@ static void structure_render_pass(
 
 			chunk_count = surface_index_cursor - chunk_start;
 
-			if (breakable_surface_extant(material->breakable_surface_index))
+			if (can_coalesce)
 			{
-				if (!shader_type_is_transparent(shader->base.type))
+				if (breakable_surface_extant(material->breakable_surface_index) &&
+					!shader_type_is_transparent(shader->base.type))
 				{
-					if (draw_triangles)
+					if (pending_triangle_count > 0 &&
+						pending_shader == shader &&
+						pending_permutation_index == material->permutation_index &&
+						pending_vertex_buffer->hardware_format == material->vertices.hardware_format &&
+						pending_vertex_buffer->type == material->vertices.type &&
+						first_triangle_index == pending_first_triangle_index + pending_triangle_count)
 					{
+						pending_triangle_count += chunk_count;
+					}
+					else
+					{
+						if (pending_triangle_count > 0)
+						{
+							render_marks_structure(
+								pending_shader_index,
+								pending_lightmap_index,
+								pending_material_index);
+							draw_triangles(
+								pending_shader,
+								pending_permutation_index,
+								dynamic_triangles_index,
+								pending_first_triangle_index,
+								pending_triangle_count,
+								pending_vertex_buffer);
+						}
+						pending_shader = shader;
+						pending_shader_index = material->shader.index;
+						pending_permutation_index = material->permutation_index;
+						pending_lightmap_index = lightmap_index;
+						pending_material_index = material_index;
+						pending_first_triangle_index = first_triangle_index;
+						pending_triangle_count = chunk_count;
+						pending_vertex_buffer = &material->vertices;
+					}
+				}
+				else
+				{
+					if (pending_triangle_count > 0)
+					{
+						render_marks_structure(
+							pending_shader_index,
+							pending_lightmap_index,
+							pending_material_index);
 						draw_triangles(
+							pending_shader,
+							pending_permutation_index,
+							dynamic_triangles_index,
+							pending_first_triangle_index,
+							pending_triangle_count,
+							pending_vertex_buffer);
+						pending_triangle_count = 0;
+					}
+					render_marks_structure(material->shader.index, lightmap_index, material_index);
+				}
+			}
+			else
+			{
+				/* port: debug.render_marks: the material's draws
+				(port/linux/game/render_marks.c) */
+				render_marks_structure(material->shader.index, lightmap_index, material_index);
+
+				if (breakable_surface_extant(material->breakable_surface_index))
+				{
+					if (!shader_type_is_transparent(shader->base.type))
+					{
+						if (draw_triangles)
+						{
+							draw_triangles(
+								shader,
+								material->permutation_index,
+								dynamic_triangles_index,
+								first_triangle_index,
+								chunk_count,
+								&material->vertices);
+						}
+					}
+					/* port: a breakable pane the ray-traced lighting traces is
+					its traced glass alone (port/linux/game/world_rt.c's panes,
+					lt/lt2_glass.comp), never drawn as raster glass too */
+					else if (draw_transparent_triangles &&
+						!world_rt_pane_traced(material->breakable_surface_index))
+					{
+						draw_transparent_triangles(
 							shader,
 							material->permutation_index,
+							lightmap_bitmap,
 							dynamic_triangles_index,
 							first_triangle_index,
 							chunk_count,
-							&material->vertices);
+							&material->vertices,
+							&material->centroid,
+							TEST_FLAG(material->flags, _structure_material_coplanar_bit)
+								? &material->plane
+								: NULL,
+							TEST_FLAG(material->flags, _structure_material_fog_plane_bit)
+								? &structure_render_globals.fog_offset_vector
+								: global_zero_vector3d,
+							&material->lighting,
+							0);
 					}
-				}
-				/* port: a breakable pane the ray-traced lighting traces is
-				its traced glass alone (port/linux/game/world_rt.c's panes,
-				lt/lt2_glass.comp), never drawn as raster glass too */
-				else if (draw_transparent_triangles &&
-					!world_rt_pane_traced(material->breakable_surface_index))
-				{
-					draw_transparent_triangles(
-						shader,
-						material->permutation_index,
-						lightmap_bitmap,
-						dynamic_triangles_index,
-						first_triangle_index,
-						chunk_count,
-						&material->vertices,
-						&material->centroid,
-						TEST_FLAG(material->flags, _structure_material_coplanar_bit)
-							? &material->plane
-							: NULL,
-						TEST_FLAG(material->flags, _structure_material_fog_plane_bit)
-							? &structure_render_globals.fog_offset_vector
-							: global_zero_vector3d,
-						&material->lighting,
-						0);
 				}
 			}
 
@@ -640,6 +717,22 @@ static void structure_render_pass(
 		{
 			end_lightmap();
 		}
+	}
+
+	if (pending_triangle_count > 0)
+	{
+		render_marks_structure(
+			pending_shader_index,
+			pending_lightmap_index,
+			pending_material_index);
+		draw_triangles(
+			pending_shader,
+			pending_permutation_index,
+			dynamic_triangles_index,
+			pending_first_triangle_index,
+			pending_triangle_count,
+			pending_vertex_buffer);
+		pending_triangle_count = 0;
 	}
 
 	match_vassert(

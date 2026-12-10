@@ -20,18 +20,27 @@
 #define WF_FLAG_LAMP_GRID        128u
 #define WF_FLAG_RESTIR_GI        256u
 #define WF_FLAG_GI_HISTORY       512u
+#define WF_FLAG_RESTIR_SPEC      1024u
+#define WF_FLAG_SPEC_HISTORY     2048u
+#define WF_FLAG_LIGHT_CDF        4096u
 
 // ---------- image slots (unused in PT)
-#define WF_IMG_DI_RES_PREV     (LT2_IMAGE_OWN_DIRECT + 0)
-#define WF_IMG_DI_RES_CURR     (LT2_IMAGE_OWN_DIRECT + 1)
-#define WF_IMG_DI_SURF_PREV    (LT2_IMAGE_OWN_DIRECT + 2)
-#define WF_IMG_DI_SURF_CURR    (LT2_IMAGE_OWN_DIRECT + 3)
-#define WF_IMG_GI_INIT_POS     (LT2_IMAGE_OWN_MOVERS + 0)
-#define WF_IMG_GI_INIT_RAD     (LT2_IMAGE_OWN_MOVERS + 1)
-#define WF_IMG_GI_RES_POS_PREV (LT2_IMAGE_OWN_MOVERS + 2)
-#define WF_IMG_GI_RES_RAD_PREV (LT2_IMAGE_OWN_MOVERS + 3)
-#define WF_IMG_GI_RES_POS_CURR (LT2_IMAGE_OWN_MOVERS + 4)
-#define WF_IMG_GI_RES_RAD_CURR (LT2_IMAGE_OWN_MOVERS + 5)
+#define WF_IMG_DI_RES_PREV       (LT2_IMAGE_OWN_DIRECT + 0)
+#define WF_IMG_DI_RES_CURR       (LT2_IMAGE_OWN_DIRECT + 1)
+#define WF_IMG_DI_SURF_PREV      (LT2_IMAGE_OWN_DIRECT + 2)
+#define WF_IMG_DI_SURF_CURR      (LT2_IMAGE_OWN_DIRECT + 3)
+#define WF_IMG_GI_INIT_POS       (LT2_IMAGE_OWN_MOVERS + 0)
+#define WF_IMG_GI_INIT_RAD       (LT2_IMAGE_OWN_MOVERS + 1)
+#define WF_IMG_GI_RES_POS_PREV   (LT2_IMAGE_OWN_MOVERS + 2)
+#define WF_IMG_GI_RES_RAD_PREV   (LT2_IMAGE_OWN_MOVERS + 3)
+#define WF_IMG_GI_RES_POS_CURR   (LT2_IMAGE_OWN_MOVERS + 4)
+#define WF_IMG_GI_RES_RAD_CURR   (LT2_IMAGE_OWN_MOVERS + 5)
+#define WF_IMG_SPEC_INIT_POS     (LT2_IMAGE_OWN_STILL + 2)
+#define WF_IMG_SPEC_INIT_RAD     (LT2_IMAGE_OWN_STILL + 3)
+#define WF_IMG_SPEC_RES_POS_PREV (LT2_IMAGE_OWN_STILL + 4)
+#define WF_IMG_SPEC_RES_RAD_PREV (LT2_IMAGE_OWN_STILL + 5)
+#define WF_IMG_SPEC_RES_POS_CURR (LT2_IMAGE_OWN_STILL + 6)
+#define WF_IMG_SPEC_RES_RAD_CURR (LT2_IMAGE_OWN_STILL + 7)
 
 // ---------- ray packed_flags & pixel-map bits
 #define WF_RAY_FLAG_SPECULAR      (1u << 28u)
@@ -39,7 +48,8 @@
 #define WF_RAY_FLAG_FIRST_GLOSSY  (1u << 30u) // when WF_RAY_FLAG_SPECULAR is set
 #define WF_RAY_FLAG_FIRST_DIFFUSE (1u << 30u) // when WF_RAY_FLAG_SPECULAR is clear
 #define WF_RAY_FLAG_FIRST_PERSON  (1u << 31u)
-#define WF_PMAP_FLAG_GI_ELIGIBLE  (1u << 29u)
+#define WF_PMAP_FLAG_GI_ELIGIBLE   (1u << 29u)
+#define WF_PMAP_FLAG_SPEC_ELIGIBLE (1u << 30u)
 
 // ---------- buffer slots (unused in PT)
 #define WF_BUF_COUNTS        (LT2_BUFFER_OWN_DIRECT + 0)
@@ -50,20 +60,24 @@
 #define WF_BUF_HITS_MODEL    (LT2_BUFFER_OWN_REFLECT + 0)
 #define WF_BUF_RESULTS       (LT2_BUFFER_OWN_EFFECTS + 3)
 
-// 2-level cascaded 3D world-space static-lamp near grid in one 18 MiB buffer:
+// 2-level cascaded 3D world-space static-lamp near grid in one 36 MiB buffer (stride 64 when WF_FLAG_LIGHT_CDF,
+// else legacy stride 32 in the first 18 MiB):
 // Cascade 1 (coarse): 64x64x32 over world lamp AABB (header words 0..11, cells at WF_LAMP_GRID_HEADER).
-// Cascade 0 (fine):   32x32x16 @ 1.5 wu centered on camera (header words 12..15, cells at WF_LAMP_GRID_C0_BASE).
+// Cascade 0 (fine):   32x32x16 @ 2.5 wu centered on camera (header words 12..15, cells at WF_LAMP_GRID_C0_BASE).
 #define WF_LAMP_GRID_X       64u
 #define WF_LAMP_GRID_Y       64u
 #define WF_LAMP_GRID_Z       32u
 #define WF_LAMP_GRID_NEAR    32u
+#define WF_LAMP_GRID_STRIDE  64u
 #define WF_LAMP_GRID_HEADER  16u
 #define WF_LAMP_GRID_C0_X       32u
 #define WF_LAMP_GRID_C0_Y       32u
 #define WF_LAMP_GRID_C0_Z       16u
 #define WF_LAMP_GRID_C0_CELL    2.5
 #define WF_LAMP_GRID_C0_INV     (1.0 / 2.5)
-#define WF_LAMP_GRID_C0_BASE    (WF_LAMP_GRID_HEADER + WF_LAMP_GRID_X * WF_LAMP_GRID_Y * WF_LAMP_GRID_Z * WF_LAMP_GRID_NEAR)
+#define WF_LAMP_GRID_C0_BASE_LEGACY (WF_LAMP_GRID_HEADER + WF_LAMP_GRID_X * WF_LAMP_GRID_Y * WF_LAMP_GRID_Z * WF_LAMP_GRID_NEAR)
+#define WF_LAMP_GRID_C0_BASE    (WF_LAMP_GRID_HEADER + WF_LAMP_GRID_X * WF_LAMP_GRID_Y * WF_LAMP_GRID_Z * WF_LAMP_GRID_STRIDE)
+#define WF_LAMP_GRID_VOSE_FLAG  0x80000000u
 
 // ---------- shared constants (matching lt2_bake.glsl / lt2_path_hit.glsl / material.glsl)
 #ifndef LT2_INPUT_CARDS
@@ -657,6 +671,130 @@ float wf_gi_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s)
     return clamp(J, 0.1, 4.0);
 }
 
+// ---------- ReSTIR Glossy sample & reservoir packing + exact GGX target/VNDF/Jacobian helpers
+// POS (RGBA32F): same convention as ReSTIR GI (w > 0 surface hit_t, w < 0 sky unit dir, w == 0 invalid).
+// RAD (RGBA32_UINT):
+//   x: packHalf2x16(L_o.rg)
+//   y: bits 0..15 = half(L_o.b), bits 16..22 = M (0..127), bit 23 = spec_eligible, bits 24..31 = rough8
+//   z: floatBitsToUint(W)
+//   w: packSnorm2x16(oct_encode(n_s))
+#define WF_SPEC_RAD_ELIGIBLE_BIT 0x00800000u
+
+uvec4 wf_spec_pack_rad(vec3 L_o, vec3 n_s, float W, uint M, float roughness, bool eligible)
+{
+    vec3 c = (any(isnan(L_o)) || any(isinf(L_o))) ? vec3(0.0) : clamp(L_o, vec3(0.0), vec3(65000.0));
+    float w_clean = (isnan(W) || isinf(W) || !(W > 0.0)) ? 0.0 : W;
+    uint b_lo = packHalf2x16(vec2(c.b, 0.0)) & 0xFFFFu;
+    uint r8 = uint(clamp(round(roughness * 255.0), 0.0, 255.0));
+    uint m_hi = (min(M, 127u) << 16u) | (eligible ? WF_SPEC_RAD_ELIGIBLE_BIT : 0u) | (r8 << 24u);
+    return uvec4(
+        packHalf2x16(c.rg),
+        b_lo | m_hi,
+        floatBitsToUint(w_clean),
+        packSnorm2x16(wf_oct_encode(n_s)));
+}
+
+void wf_spec_unpack_rad(uvec4 raw, out vec3 L_o, out vec3 n_s, out float W, out uint M, out float roughness, out bool eligible)
+{
+    vec2 rg = unpackHalf2x16(raw.x);
+    float b = unpackHalf2x16(raw.y & 0xFFFFu).x;
+    L_o = max(vec3(rg, b), vec3(0.0));
+    M = (raw.y >> 16u) & 0x7Fu;
+    eligible = (raw.y & WF_SPEC_RAD_ELIGIBLE_BIT) != 0u;
+    roughness = float((raw.y >> 24u) & 0xFFu) * (1.0 / 255.0);
+    W = uintBitsToFloat(raw.z);
+    if (isnan(W) || isinf(W) || !(W > 0.0))
+        W = 0.0;
+    n_s = lt2_unfold(unpackSnorm2x16(raw.w));
+}
+
+void wf_spec_store_init(ivec2 pixel, vec3 x_s_or_dir, float signed_t, vec3 L_o, vec3 n_s)
+{
+    vec3 c = wf_gi_clamp_radiance(L_o, 32.0);
+    imageStore(lt2_float_out[WF_IMG_SPEC_INIT_POS], pixel, vec4(x_s_or_dir, signed_t));
+    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], pixel, wf_spec_pack_rad(c, n_s, 0.0, 1u, 0.0, true));
+}
+
+// Pi-scaled GGX VNDF source PDF matching pt_specular()'s E/pi convention:
+//   p_vndf_pi(v, wi) = pi * D(h) * G1(v) / (4 * nv) = alpha^2 / (2 * den^2 * (nv + sv))
+// Exact identity: pt_specular(v, wi) * max(dot(v.n, wi), 0) / p_vndf_pi(v, wi) == F(v.h) * ratio
+// (matches di_shade.comp's GGX VNDF weight bit-for-bit with zero energy bias).
+float wf_spec_vndf_pdf_pi(PtVertex v, vec3 wi)
+{
+    float nv = max(dot(v.n, v.v), 0.0);
+    float nl = max(dot(v.n, wi), 0.0);
+    if (nv <= 1.0e-5 || nl <= 1.0e-5)
+        return 0.0;
+    vec3 h_sum = v.v + wi;
+    float hl2 = dot(h_sum, h_sum);
+    if (!(hl2 > 1.0e-12))
+        return 0.0;
+    vec3 h = h_sum * inversesqrt(hl2);
+    float nh = max(dot(v.n, h), 0.0);
+    float alpha = max(v.roughness * v.roughness, 0.001);
+    float alpha2 = alpha * alpha;
+    float den = (1.0 - nh * nh) + nh * nh * alpha2;
+    float sv = pt_smith(nv, alpha2);
+    return alpha2 / max(2.0 * den * den * (nv + sv), 1.0e-14);
+}
+
+// ReSTIR Glossy target function p_hat(v, r) = lum(L_o * pt_specular(vs, wi)) * max(dot(v.n, wi), 0)
+// using vs.roughness = max(v.roughness, 0.10) for stable pairwise MIS overlap; final shading uses exact v.roughness.
+float wf_spec_target(PtVertex v, vec4 pos, vec3 n_s, vec3 L_o, out vec3 wi)
+{
+    wi = vec3(0.0);
+    if (pos.w == 0.0)
+        return 0.0;
+    if (pos.w < 0.0)
+    {
+        float l2 = dot(pos.xyz, pos.xyz);
+        if (!(l2 > 1.0e-8))
+            return 0.0;
+        wi = pos.xyz * inversesqrt(l2);
+    }
+    else
+    {
+        vec3 to = pos.xyz - v.p;
+        float d2 = dot(to, to);
+        if (!(d2 > 1.0e-6))
+            return 0.0;
+        wi = to * inversesqrt(d2);
+        if (!(dot(n_s, -wi) > 1.0e-3))
+            return 0.0;
+    }
+    if (dot(v.face, wi) <= 0.0)
+        return 0.0;
+    float cos_v = dot(v.n, wi);
+    if (!(cos_v > 0.0))
+        return 0.0;
+    PtVertex vs = v;
+    vs.roughness = max(v.roughness, 0.10);
+    return wf_luminance(L_o * pt_specular(vs, wi)) * cos_v;
+}
+
+// Clamped shift Jacobian for glossy reflections ([0.15, 3.0], 1.0 for distant sky hits).
+float wf_spec_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s)
+{
+    if (pos.w == 0.0)
+        return 0.0;
+    if (pos.w < 0.0)
+        return 1.0;
+    vec3 to_src = pos.xyz - x_src;
+    vec3 to_dst = pos.xyz - x_dst;
+    float d_src2 = dot(to_src, to_src);
+    float d_dst2 = dot(to_dst, to_dst);
+    if (!(d_src2 > 1.0e-6) || !(d_dst2 > 1.0e-6))
+        return 0.0;
+    float cos_src = dot(n_s, -to_src * inversesqrt(d_src2));
+    float cos_dst = dot(n_s, -to_dst * inversesqrt(d_dst2));
+    if (!(cos_src > 1.0e-3) || !(cos_dst > 1.0e-3))
+        return 0.0;
+    float J = (cos_dst / cos_src) * (d_src2 / d_dst2);
+    if (isnan(J) || isinf(J) || J < 0.05 || J > 10.0)
+        return 0.0;
+    return clamp(J, 0.15, 3.0);
+}
+
 // ---------- WF_IMG_DI_SURF validation
 // Surface texel layout: uvec4(words.x, words.z, words.w, (guide.z & 0xFFFFu) | (bump16 << 16u))
 bool wf_di_surf_match(uvec4 curr, uvec4 other, float expected_depth, float rough0)
@@ -739,6 +877,33 @@ void wf_result_add(uint ray_idx, vec3 rgb)
     if (any(isnan(rgb)) || any(isinf(rgb)))
         return;
     uint s = own.wf.z;
+    // Intercept early SHaRC fast-path returns in shade_bsp/shade_model for ReSTIR Glossy capture rays
+    // so unweighted secondary radiance lands in WF_IMG_SPEC_INIT_RAD instead of WF_BUF_RESULTS.
+    if ((own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u)
+    {
+        uint pf = lt2_buffers[WF_BUF_RAYS].words[3u * s + ray_idx];
+        if ((pf & (WF_RAY_FLAG_SPECULAR | WF_RAY_FLAG_FIRST_GLOSSY | WF_RAY_FLAG_DELTA)) ==
+            (WF_RAY_FLAG_SPECULAR | WF_RAY_FLAG_FIRST_GLOSSY))
+        {
+            vec2 w_bc = unpackHalf2x16(lt2_buffers[WF_BUF_RAYS].words[7u * s + ray_idx]);
+            if (w_bc.y >= 0.0064)
+            {
+                vec2 w_rg = unpackHalf2x16(lt2_buffers[WF_BUF_RAYS].words[6u * s + ray_idx]);
+                vec3 pw = vec3(w_rg, w_bc.x);
+                vec3 lo = vec3(
+                    pw.r > 1.0e-5 ? rgb.r / pw.r : 0.0,
+                    pw.g > 1.0e-5 ? rgb.g / pw.g : 0.0,
+                    pw.b > 1.0e-5 ? rgb.b / pw.b : 0.0);
+                ivec2 ray_pixel = ivec2(int(pf & 0x3FFFu), int((pf >> 14u) & 0x3FFFu));
+                uvec4 pre_rad = lt2_fetch_uint(WF_IMG_SPEC_INIT_RAD, ray_pixel);
+                vec3 n_s = lt2_unfold(unpackSnorm2x16(pre_rad.w));
+                vec3 c = wf_gi_clamp_radiance(lo, 32.0);
+                imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], ray_pixel,
+                    wf_spec_pack_rad(c, n_s, 0.0, 1u, 0.0, true));
+                return;
+            }
+        }
+    }
     uint w0 = lt2_buffers[WF_BUF_RESULTS].words[0u * s + ray_idx];
     uint w1 = lt2_buffers[WF_BUF_RESULTS].words[1u * s + ray_idx];
     vec2 cur_rg = unpackHalf2x16(w0);
@@ -1101,7 +1266,11 @@ bool wf_grid_near_list(vec3 p, uint count, out uint at)
     at = 0u;
     if (count == 0u)
         return false;
-    if (lt2_buffers[WF_BUF_LAMP_GRID].words[15u] == count)
+    bool vose = (own.seed.w & WF_FLAG_LIGHT_CDF) != 0u;
+    uint want_count = vose ? (count | WF_LAMP_GRID_VOSE_FLAG) : count;
+    uint stride = vose ? WF_LAMP_GRID_STRIDE : WF_LAMP_GRID_NEAR;
+    uint c0_base = vose ? WF_LAMP_GRID_C0_BASE : WF_LAMP_GRID_C0_BASE_LEGACY;
+    if (lt2_buffers[WF_BUF_LAMP_GRID].words[15u] == want_count)
     {
         vec3 c0_min = uintBitsToFloat(uvec3(
             lt2_buffers[WF_BUF_LAMP_GRID].words[12u],
@@ -1113,15 +1282,18 @@ bool wf_grid_near_list(vec3 p, uint count, out uint at)
         {
             uint cell0 = uint(c0.x) + uint(c0.y) * WF_LAMP_GRID_C0_X +
                 uint(c0.z) * (WF_LAMP_GRID_C0_X * WF_LAMP_GRID_C0_Y);
-            uint at0 = WF_LAMP_GRID_C0_BASE + cell0 * WF_LAMP_GRID_NEAR;
-            if ((lt2_buffers[WF_BUF_LAMP_GRID].words[at0 + WF_LAMP_GRID_NEAR - 1u] >> 16u) == 65535u)
+            uint at0 = c0_base + cell0 * stride;
+            bool valid0 = vose
+                ? ((lt2_buffers[WF_BUF_LAMP_GRID].words[at0] & 0xFFFFu) != 0xFFFFu)
+                : ((lt2_buffers[WF_BUF_LAMP_GRID].words[at0 + WF_LAMP_GRID_NEAR - 1u] >> 16u) == 65535u);
+            if (valid0)
             {
                 at = at0;
                 return true;
             }
         }
     }
-    if (lt2_buffers[WF_BUF_LAMP_GRID].words[3u] != count)
+    if (lt2_buffers[WF_BUF_LAMP_GRID].words[3u] != want_count)
         return false;
     vec3 gmin = uintBitsToFloat(uvec3(
         lt2_buffers[WF_BUF_LAMP_GRID].words[0u],
@@ -1136,12 +1308,32 @@ bool wf_grid_near_list(vec3 p, uint count, out uint at)
         c.z < 0 || c.z >= int(WF_LAMP_GRID_Z))
         return false;
     uint cell = uint(c.x) + uint(c.y) * WF_LAMP_GRID_X + uint(c.z) * (WF_LAMP_GRID_X * WF_LAMP_GRID_Y);
-    at = WF_LAMP_GRID_HEADER + cell * WF_LAMP_GRID_NEAR;
-    return (lt2_buffers[WF_BUF_LAMP_GRID].words[at + WF_LAMP_GRID_NEAR - 1u] >> 16u) == 65535u;
+    at = WF_LAMP_GRID_HEADER + cell * stride;
+    return vose
+        ? ((lt2_buffers[WF_BUF_LAMP_GRID].words[at] & 0xFFFFu) != 0xFFFFu)
+        : ((lt2_buffers[WF_BUF_LAMP_GRID].words[at + WF_LAMP_GRID_NEAR - 1u] >> 16u) == 65535u);
 }
 
 float wf_grid_near_chance(uint at, uint k)
 {
+    if ((own.seed.w & WF_FLAG_LIGHT_CDF) != 0u)
+    {
+        uint w0 = lt2_buffers[WF_BUF_LAMP_GRID].words[at];
+        uint id0 = w0 & 0xFFFFu;
+        if (k < id0 || id0 == 0xFFFFu)
+            return 0.0;
+        if (k == id0)
+            return float(w0 >> 16u) * (1.0 / 65535.0);
+        uint lo = 0u;
+        for (uint step = 16u; step > 0u; step >>= 1u)
+        {
+            uint probe = lo + step;
+            if ((lt2_buffers[WF_BUF_LAMP_GRID].words[at + probe] & 0xFFFFu) <= k)
+                lo = probe;
+        }
+        uint w = lt2_buffers[WF_BUF_LAMP_GRID].words[at + lo];
+        return ((w & 0xFFFFu) == k) ? (float(w >> 16u) * (1.0 / 65535.0)) : 0.0;
+    }
     uint below = 0u;
     for (uint m = 0u; m < WF_LAMP_GRID_NEAR; m++)
     {
@@ -1155,6 +1347,18 @@ float wf_grid_near_chance(uint at, uint k)
 
 uint wf_grid_near_draw(uint at, float u, out float chance)
 {
+    if ((own.seed.w & WF_FLAG_LIGHT_CDF) != 0u)
+    {
+        float su = u * 32.0;
+        uint bucket = min(uint(su), 31u);
+        float u_rem = su - float(bucket);
+        uint aword = lt2_buffers[WF_BUF_LAMP_GRID].words[at + WF_LAMP_GRID_NEAR + bucket];
+        float prob = float(aword >> 16u) * (1.0 / 65535.0);
+        uint slot = (u_rem < prob) ? bucket : (aword & 0x1Fu);
+        uint lword = lt2_buffers[WF_BUF_LAMP_GRID].words[at + slot];
+        chance = float(lword >> 16u) * (1.0 / 65535.0);
+        return lword & 0xFFFFu;
+    }
     uint scaled = min(uint(u * 65535.0), 65534u);
     uint slot = 0u;
     for (uint half_step = WF_LAMP_GRID_NEAR / 2u; half_step > 0u; half_step >>= 1u)
@@ -1717,7 +1921,7 @@ void wf_direct_suns_and_changing_det(PtVertex v, vec3 origin, inout uint h,
     bool glossy_est = v.roughness < 0.50 && any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
     PtVertex vs = v;
     vs.roughness = max(v.roughness, 0.20);
-    uint scan = min(range.y, 32u);
+    uint scan = min(range.y, (own.seed.w & WF_FLAG_LIGHT_CDF) != 0u ? 6u : 32u);
     for (uint i = 0u; i < scan; ++i)
     {
         uint row = lt2_light_row(range.x + i);
@@ -1892,7 +2096,8 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
         return;
     }
     wf_direct_suns(v, origin, h, diffuse, specular);
-    uvec2 range = lt2_lights_at(v.p);
+    uvec3 range_ex = lt2_lights_at_ex(v.p);
+    uvec2 range = range_ex.xy;
     if (range.y == 0u)
         return;
     bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
@@ -1909,9 +2114,9 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
         if (flashlight != 0xffffffffu)
             wf_eval_changing_light(v, origin, flashlight, 1.0, false, false, h, diffuse, specular, weapon_light);
     }
-    // Secondary hits: single CDF sample (flashlight already evaluated above).
+    // Secondary hits: O(1) Vose alias draw when available (falls back to CDF binary search).
     float probability;
-    uint row = lt2_sample_changing(range, wf_next(h), probability);
+    uint row = lt2_sample_changing_fast(range_ex, wf_next(h), probability);
     if (row != 0xffffffffu && probability > 0.0)
         wf_eval_changing_light(v, origin, row, 1.0 / probability, false, true, h, diffuse, specular, weapon_light);
 }
@@ -2342,10 +2547,19 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
 #endif
     bool first_diffuse = (packed_flags & WF_RAY_FLAG_SPECULAR) == 0u &&
         (packed_flags & WF_RAY_FLAG_FIRST_DIFFUSE) != 0u;
+    bool first_glossy = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u &&
+        (packed_flags & WF_RAY_FLAG_FIRST_GLOSSY) != 0u;
+    bool spec_capture = first_glossy && !delta && (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u &&
+        unpackHalf2x16(lt2_buffers[WF_BUF_RAYS].words[7u * own.wf.z + ray_idx]).y >= 0.0064;
     if (first_diffuse && (own.seed.w & WF_FLAG_RESTIR_GI) != 0u)
     {
         ivec2 ray_pixel = ivec2(int(packed_flags & 0x3FFFu), int((packed_flags >> 14u) & 0x3FFFu));
         wf_gi_store_init(ray_pixel, v.p, max(hit_t, 1.0e-4), ray_through * rad, v.face);
+    }
+    else if (spec_capture)
+    {
+        ivec2 ray_pixel = ivec2(int(packed_flags & 0x3FFFu), int((packed_flags >> 14u) & 0x3FFFu));
+        wf_spec_store_init(ray_pixel, v.p, max(hit_t, 1.0e-4), ray_through * rad, v.face);
     }
     else
     {

@@ -250,7 +250,7 @@ static struct
 	uint32_t lists_words;
 	/* GPU-computed changing-light grid (lt/lt2_lights_grid.comp) */
 	struct xgpu_vulkan_buffer *gpu_grid_meta;
-	int gpu_grid_on, gpu_grid_valid, gpu_grid_frame, gpu_grid_used_last;
+	int gpu_grid_on, gpu_grid_valid, gpu_grid_frame, gpu_grid_used_last, light_cdf_on;
 } lt2d;
 
 /* the cells' lists' buffer's slot (lt/lt2_lights.glsl's LT2_LISTS_BUFFER) */
@@ -259,7 +259,7 @@ static struct
 #define LT2_LIST_RUNS_MOST 256
 #define LT2_GPU_GRID_KERNEL "lt2_lights_grid.comp"
 #define LT2_GPU_GRID_MAX_LIGHTS 1024
-#define LT2_GPU_GRID_LISTS_WORDS (4u * 1024u * 1024u)
+#define LT2_GPU_GRID_LISTS_WORDS (6u * 1024u * 1024u)
 
 /* compact 64-byte changing-light descriptor for lt/lt2_lights_grid.comp */
 struct lt2_gpu_light_meta
@@ -739,7 +739,12 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 	{
 		const char *given = getenv("HALO_LT2_LIGHTS_LOG"), *glows = getenv("HALO_LT2_GLOWS");
 		const char *gpu_grid = getenv("HALO_LT2_GPU_GRID");
+		const char *light_cdf = getenv("HALO_LT2_LIGHT_CDF");
+		int new_light_cdf = !(light_cdf && !strcmp(light_cdf, "0"));
 
+		if (lt2d.log_read && new_light_cdf != lt2d.light_cdf_on)
+			lt2d.gpu_grid_valid = 0;
+		lt2d.light_cdf_on = new_light_cdf;
 		lt2d.log_read = 1;
 		lt2d.log = given && atoi(given) > 0;
 		lt2d.glows_on = !glows || atoi(glows) != 0;
@@ -1340,7 +1345,7 @@ static int lt2d_gpu_grid_dispatch(struct xgpu_vulkan_lt2_frame *frame)
 	own.origin_count[3] = active_count;
 	own.flags_cap[0] = (uint32_t)(lt2_lights.path_traced != 0);
 	own.flags_cap[1] = lt2d.lists_words;
-	own.flags_cap[2] = 0u;
+	own.flags_cap[2] = (uint32_t)(lt2d.light_cdf_on != 0);
 	own.flags_cap[3] = 0u;
 
 	groups[0] = LT2_GRID_X / 4u;

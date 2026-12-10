@@ -1594,6 +1594,8 @@ static struct
 	struct
 	{
 		int dynamic;
+		struct xgpu_vulkan_dynamic_state last_dynamic;
+		uint32_t last_pass_width, last_pass_height;
 		VkViewport viewport;
 		VkRect2D scissor;
 		float depth_bias[2];
@@ -10726,79 +10728,106 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 	}
 	if (vk.push_textures && !texture_push(commands, draw->textures))
 		return;
-	viewport.x = (float)dynamic->viewport[0];
-	viewport.y = (float)dynamic->viewport[1];
-	viewport.width = (float)dynamic->viewport[2];
-	viewport.height = (float)dynamic->viewport[3];
-	viewport.minDepth = XGPU_VULKAN_REVERSED_DEPTH ? 1.0f - dynamic->depth_range[1] : dynamic->depth_range[0];
-	viewport.maxDepth = XGPU_VULKAN_REVERSED_DEPTH ? 1.0f - dynamic->depth_range[0] : dynamic->depth_range[1];
-	/* (the scissor rectangle where it is one, else the whole target, as
-	OpenGL's scissor test is enabled; inside the targets) */
-	if (dynamic->scissor[2] > 0 && dynamic->scissor[3] > 0)
 	{
-		left = dynamic->scissor[0];
-		top = dynamic->scissor[1];
-		right = left + dynamic->scissor[2];
-		bottom = top + dynamic->scissor[3];
-	}
-	else
-	{
-		left = top = 0;
-		right = (int32_t)vk.pass_width;
-		bottom = (int32_t)vk.pass_height;
-	}
-	if (left < 0)
-		left = 0;
-	if (top < 0)
-		top = 0;
-	if (right > (int32_t)vk.pass_width)
-		right = (int32_t)vk.pass_width;
-	if (bottom > (int32_t)vk.pass_height)
-		bottom = (int32_t)vk.pass_height;
-	if (right <= left || bottom <= top)
-		return;
-	pass_clear_drawn(left, top, right, bottom);
-	scissor.offset.x = left;
-	scissor.offset.y = top;
-	scissor.extent.width = (uint32_t)(right - left);
-	scissor.extent.height = (uint32_t)(bottom - top);
-	/* (each only where it differs from what the command buffer has: the
-	game's draws mostly repeat their neighbours' state) */
-	if (!vk.bound.dynamic || memcmp(&vk.bound.viewport, &viewport, sizeof(viewport)))
-	{
-		vkCmdSetViewport(commands, 0, 1, &viewport);
-		vk.bound.viewport = viewport;
-	}
-	if (!vk.bound.dynamic || memcmp(&vk.bound.scissor, &scissor, sizeof(scissor)))
-	{
-		vkCmdSetScissor(commands, 0, 1, &scissor);
-		vk.bound.scissor = scissor;
-	}
-	if (!vk.bound.dynamic || memcmp(vk.bound.depth_bias, dynamic->depth_bias, sizeof(vk.bound.depth_bias)))
-	{
-		/* (reversed: the constant bias the shaders', the slope's turned) */
-		if (XGPU_VULKAN_REVERSED_DEPTH)
-			vkCmdSetDepthBias(commands, 0.0f, 0.0f, -dynamic->depth_bias[0]);
+		VkPrimitiveTopology topology = topology_of(draw->topology);
+
+		/* fast path: skip viewport/scissor recomputation and individual dynamic-state
+		memcmp calls when the incoming dynamic state and pass dimensions match the last
+		bound draw */
+		if (vk.bound.dynamic && vk.bound.last_pass_width == vk.pass_width &&
+			vk.bound.last_pass_height == vk.pass_height &&
+			!memcmp(&vk.bound.last_dynamic, dynamic, sizeof(*dynamic)))
+		{
+			if (vk.pass_clear.active)
+				pass_clear_drawn(vk.bound.scissor.offset.x, vk.bound.scissor.offset.y,
+					vk.bound.scissor.offset.x + (int32_t)vk.bound.scissor.extent.width,
+					vk.bound.scissor.offset.y + (int32_t)vk.bound.scissor.extent.height);
+			if (vk.bound.topology != topology)
+			{
+				vkCmdSetPrimitiveTopology(commands, topology);
+				vk.bound.topology = topology;
+			}
+		}
 		else
-			vkCmdSetDepthBias(commands, dynamic->depth_bias[1], 0.0f, dynamic->depth_bias[0]);
-		memcpy(vk.bound.depth_bias, dynamic->depth_bias, sizeof(vk.bound.depth_bias));
+		{
+			viewport.x = (float)dynamic->viewport[0];
+			viewport.y = (float)dynamic->viewport[1];
+			viewport.width = (float)dynamic->viewport[2];
+			viewport.height = (float)dynamic->viewport[3];
+			viewport.minDepth = XGPU_VULKAN_REVERSED_DEPTH ? 1.0f - dynamic->depth_range[1] : dynamic->depth_range[0];
+			viewport.maxDepth = XGPU_VULKAN_REVERSED_DEPTH ? 1.0f - dynamic->depth_range[0] : dynamic->depth_range[1];
+			/* (the scissor rectangle where it is one, else the whole target, as
+			OpenGL's scissor test is enabled; inside the targets) */
+			if (dynamic->scissor[2] > 0 && dynamic->scissor[3] > 0)
+			{
+				left = dynamic->scissor[0];
+				top = dynamic->scissor[1];
+				right = left + dynamic->scissor[2];
+				bottom = top + dynamic->scissor[3];
+			}
+			else
+			{
+				left = top = 0;
+				right = (int32_t)vk.pass_width;
+				bottom = (int32_t)vk.pass_height;
+			}
+			if (left < 0)
+				left = 0;
+			if (top < 0)
+				top = 0;
+			if (right > (int32_t)vk.pass_width)
+				right = (int32_t)vk.pass_width;
+			if (bottom > (int32_t)vk.pass_height)
+				bottom = (int32_t)vk.pass_height;
+			if (right <= left || bottom <= top)
+				return;
+			pass_clear_drawn(left, top, right, bottom);
+			scissor.offset.x = left;
+			scissor.offset.y = top;
+			scissor.extent.width = (uint32_t)(right - left);
+			scissor.extent.height = (uint32_t)(bottom - top);
+			/* (each only where it differs from what the command buffer has: the
+			game's draws mostly repeat their neighbours' state) */
+			if (!vk.bound.dynamic || memcmp(&vk.bound.viewport, &viewport, sizeof(viewport)))
+			{
+				vkCmdSetViewport(commands, 0, 1, &viewport);
+				vk.bound.viewport = viewport;
+			}
+			if (!vk.bound.dynamic || memcmp(&vk.bound.scissor, &scissor, sizeof(scissor)))
+			{
+				vkCmdSetScissor(commands, 0, 1, &scissor);
+				vk.bound.scissor = scissor;
+			}
+			if (!vk.bound.dynamic || memcmp(vk.bound.depth_bias, dynamic->depth_bias, sizeof(vk.bound.depth_bias)))
+			{
+				/* (reversed: the constant bias the shaders', the slope's turned) */
+				if (XGPU_VULKAN_REVERSED_DEPTH)
+					vkCmdSetDepthBias(commands, 0.0f, 0.0f, -dynamic->depth_bias[0]);
+				else
+					vkCmdSetDepthBias(commands, dynamic->depth_bias[1], 0.0f, dynamic->depth_bias[0]);
+				memcpy(vk.bound.depth_bias, dynamic->depth_bias, sizeof(vk.bound.depth_bias));
+			}
+			if (!vk.bound.dynamic || memcmp(vk.bound.blend, dynamic->blend_color, sizeof(vk.bound.blend)))
+			{
+				vkCmdSetBlendConstants(commands, dynamic->blend_color);
+				memcpy(vk.bound.blend, dynamic->blend_color, sizeof(vk.bound.blend));
+			}
+			if (!vk.bound.dynamic || vk.bound.stencil_reference != (dynamic->stencil_reference & 0xff))
+			{
+				vkCmdSetStencilReference(commands, VK_STENCIL_FACE_FRONT_AND_BACK, dynamic->stencil_reference & 0xff);
+				vk.bound.stencil_reference = dynamic->stencil_reference & 0xff;
+			}
+			if (!vk.bound.dynamic || vk.bound.topology != topology)
+			{
+				vkCmdSetPrimitiveTopology(commands, topology);
+				vk.bound.topology = topology;
+			}
+			vk.bound.last_dynamic = *dynamic;
+			vk.bound.last_pass_width = vk.pass_width;
+			vk.bound.last_pass_height = vk.pass_height;
+			vk.bound.dynamic = 1;
+		}
 	}
-	if (!vk.bound.dynamic || memcmp(vk.bound.blend, dynamic->blend_color, sizeof(vk.bound.blend)))
-	{
-		vkCmdSetBlendConstants(commands, dynamic->blend_color);
-		memcpy(vk.bound.blend, dynamic->blend_color, sizeof(vk.bound.blend));
-	}
-	if (!vk.bound.dynamic || vk.bound.stencil_reference != (dynamic->stencil_reference & 0xff))
-	{
-		vkCmdSetStencilReference(commands, VK_STENCIL_FACE_FRONT_AND_BACK, dynamic->stencil_reference & 0xff);
-		vk.bound.stencil_reference = dynamic->stencil_reference & 0xff;
-	}
-	if (!vk.bound.dynamic || vk.bound.topology != topology_of(draw->topology))
-	{
-		vkCmdSetPrimitiveTopology(commands, topology_of(draw->topology));
-		vk.bound.topology = topology_of(draw->topology);
-	}
-	vk.bound.dynamic = 1;
 	/* display.hdr: a draw that reads its colour attachment binds it as its
 	input, and, unless the device orders the reads in rasterization order,
 	sees the pass's draws before it through a framebuffer-local barrier
@@ -10879,25 +10908,31 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 	offsets[1] = (uint32_t)draw->uniforms.offset;
 	if (vk.push_textures)
 	{
-		if (vk.bound.sets[0] != sets[0] || memcmp(vk.bound.offsets, offsets, sizeof(offsets)))
+		if (vk.bound.sets[0] != sets[0] || vk.bound.offsets[0] != offsets[0] || vk.bound.offsets[1] != offsets[1])
 		{
 			vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout, 0, 1, sets, 2, offsets);
 			vk.bound.sets[0] = sets[0];
-			memcpy(vk.bound.offsets, offsets, sizeof(offsets));
+			vk.bound.offsets[0] = offsets[0];
+			vk.bound.offsets[1] = offsets[1];
 		}
 	}
-	else if (memcmp(vk.bound.sets, sets, sizeof(sets)) || memcmp(vk.bound.offsets, offsets, sizeof(offsets)))
+	else if (vk.bound.sets[0] != sets[0] || vk.bound.sets[1] != sets[1] ||
+		vk.bound.offsets[0] != offsets[0] || vk.bound.offsets[1] != offsets[1])
 	{
 		vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout, 0, 2, sets, 2, offsets);
-		memcpy(vk.bound.sets, sets, sizeof(sets));
-		memcpy(vk.bound.offsets, offsets, sizeof(offsets));
+		vk.bound.sets[0] = sets[0];
+		vk.bound.sets[1] = sets[1];
+		vk.bound.offsets[0] = offsets[0];
+		vk.bound.offsets[1] = offsets[1];
 	}
-	for (index = 0; index < XGPU_VULKAN_BINDINGS; index++)
 	{
-		if ((draw->bindings & (1u << index)) && draw->vertices[index].buffer)
-		{
-			uint32_t binding = vertex_binding(draw->bindings, index);
+		uint32_t mask, binding = 0;
 
+		for (mask = draw->bindings & ((1u << XGPU_VULKAN_BINDINGS) - 1u); mask; mask &= mask - 1u, binding++)
+		{
+			index = (uint32_t)__builtin_ctz(mask);
+			if (!draw->vertices[index].buffer)
+				continue;
 			if (vk.bound.vertices[binding] == draw->vertices[index].buffer &&
 				vk.bound.vertex_offsets[binding] == draw->vertices[index].offset)
 				continue;

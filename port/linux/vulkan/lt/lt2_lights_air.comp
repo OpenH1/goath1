@@ -488,31 +488,42 @@ void main()
             {
                 const uint LAMPS_BUF = LT2_BUFFER_OWN_STILL + 1;
                 const uint GRID_BUF = LT2_BUFFER_OWN_MOVERS + 0;
-                const uint C0_BASE = 16u + 64u * 64u * 32u * 32u;
                 uint count = lt2_buffers[LAMPS_BUF].words[0u];
                 if (count > 0u && count <= 65535u)
                 {
                     vec3 p_lamp = p;
                     uint gat = 0u;
                     bool have_grid = false;
-                    if (lt2_buffers[GRID_BUF].words[15u] == count)
+                    bool grid_vose = false;
+                    uint w15 = lt2_buffers[GRID_BUF].words[15u];
+                    if ((w15 & 0x7FFFFFFFu) == count)
                     {
+                        bool c0_vose = (w15 & 0x80000000u) != 0u;
+                        uint stride0 = c0_vose ? 64u : 32u;
+                        uint c0_base = 16u + 64u * 64u * 32u * stride0;
                         vec3 c0_min = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[12u],
                             lt2_buffers[GRID_BUF].words[13u], lt2_buffers[GRID_BUF].words[14u]));
                         ivec3 c0 = ivec3(floor((p_lamp - c0_min) * (1.0 / 2.5)));
                         if (c0.x >= 0 && c0.x < 32 && c0.y >= 0 && c0.y < 32 && c0.z >= 0 && c0.z < 16)
                         {
                             uint cell0 = uint(c0.x) + uint(c0.y) * 32u + uint(c0.z) * 1024u;
-                            uint at0 = C0_BASE + cell0 * 32u;
-                            if ((lt2_buffers[GRID_BUF].words[at0 + 31u] >> 16u) == 65535u)
+                            uint at0 = c0_base + cell0 * stride0;
+                            bool valid0 = c0_vose ?
+                                ((lt2_buffers[GRID_BUF].words[at0] & 0xFFFFu) < count && (lt2_buffers[GRID_BUF].words[at0] >> 16u) > 0u) :
+                                ((lt2_buffers[GRID_BUF].words[at0 + 31u] >> 16u) == 65535u);
+                            if (valid0)
                             {
                                 gat = at0;
                                 have_grid = true;
+                                grid_vose = c0_vose;
                             }
                         }
                     }
-                    if (!have_grid && lt2_buffers[GRID_BUF].words[3u] == count)
+                    uint w3 = lt2_buffers[GRID_BUF].words[3u];
+                    if (!have_grid && (w3 & 0x7FFFFFFFu) == count)
                     {
+                        bool c1_vose = (w3 & 0x80000000u) != 0u;
+                        uint stride1 = c1_vose ? 64u : 32u;
                         vec3 gmin = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[0u],
                             lt2_buffers[GRID_BUF].words[1u], lt2_buffers[GRID_BUF].words[2u]));
                         vec3 inv_cell = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[4u],
@@ -521,19 +532,23 @@ void main()
                         if (gc.x >= 0 && gc.x < 64 && gc.y >= 0 && gc.y < 64 && gc.z >= 0 && gc.z < 32)
                         {
                             uint gcell = uint(gc.x) + uint(gc.y) * 64u + uint(gc.z) * 4096u;
-                            uint at1 = 16u + gcell * 32u;
-                            if ((lt2_buffers[GRID_BUF].words[at1 + 31u] >> 16u) == 65535u)
+                            uint at1 = 16u + gcell * stride1;
+                            bool valid1 = c1_vose ?
+                                ((lt2_buffers[GRID_BUF].words[at1] & 0xFFFFu) < count && (lt2_buffers[GRID_BUF].words[at1] >> 16u) > 0u) :
+                                ((lt2_buffers[GRID_BUF].words[at1 + 31u] >> 16u) == 65535u);
+                            if (valid1)
                             {
                                 gat = at1;
                                 have_grid = true;
+                                grid_vose = c1_vose;
                             }
                         }
                     }
                     if (have_grid)
                     {
-                        // Scan the cell's 32-entry CDF list once to select the top-6 brightest
-                        // lamps by visibility-weighted CDF mass (entries are unsorted), then
-                        // evaluate them deterministically at weight 1.0 (shadowing the top 4).
+                        // Scan the cell's 32-entry list once to select the top-6 brightest
+                        // lamps by visibility-weighted PMF/CDF mass, then evaluate them
+                        // deterministically at weight 1.0 (shadowing the top 4).
                         uint top_k[6] = uint[6](0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu);
                         uint top_m[6] = uint[6](0u, 0u, 0u, 0u, 0u, 0u);
                         uint below = 0u;
@@ -542,7 +557,7 @@ void main()
                             uint word = lt2_buffers[GRID_BUF].words[gat + li];
                             uint upto = word >> 16u;
                             uint k = word & 0xFFFFu;
-                            uint dm = upto > below ? (upto - below) : 0u;
+                            uint dm = grid_vose ? upto : (upto > below ? (upto - below) : 0u);
                             below = upto;
                             if (k >= count || dm == 0u)
                                 break;

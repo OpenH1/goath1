@@ -217,6 +217,20 @@ uvec2 lt2_lights_at(vec3 p)
     return uvec2(head.z, head.y);
 }
 
+// Extended cell query returning (first, count, head_w) where head_w bit 31 indicates an O(1) Vose alias table.
+uvec3 lt2_lights_at_ex(vec3 p)
+{
+    if (pass.lane[LT2_LANE_LIGHTS].y == 0u)
+        return uvec3(0u);
+    ivec3 c = clamp(ivec3(floor(p / LT2_CELL)), ivec3(-1023, -1023, -511), ivec3(1022, 1022, 510));
+    uint key = uint(c.x + 1024) | uint(c.y + 1024) << 11 | uint(c.z + 512) << 22;
+    ivec3 m = c & ivec3(127, 127, 63);
+    uvec4 head = texelFetch(lt2_uint[LT2_IMAGE_OWN_LIGHTS], ivec2(m.x, m.z * 128 + m.y), 0);
+    if (head.x != key)
+        return uvec3(0u);
+    return uvec3(head.z, head.y, head.w);
+}
+
 // the list's index-th light's row in the lights' image (an index of lt2_lights_at's range)
 uint lt2_light_row(uint index)
 {
@@ -253,6 +267,35 @@ uint lt2_sample_changing(uvec2 range, uint random_word, out float probability)
     uint mass = lt2_buffers[LT2_LISTS_BUFFER].words[cdf + low] - before;
     probability = float(mass) * (1.0 / 2147483648.0);
     return lt2_light_row(range.x + low);
+}
+
+// O(1) Vose alias changing-light draw when head.w bit 31 is set; falls back cleanly to binary search otherwise.
+uint lt2_sample_changing_fast(uvec3 range_ex, uint random_word, out float probability)
+{
+    uvec2 range = range_ex.xy;
+    if (range.y == 0u)
+    {
+        probability = 0.0;
+        return 0xffffffffu;
+    }
+    if ((range_ex.z & 0x80000000u) == 0u)
+        return lt2_sample_changing(range, random_word, probability);
+    uint r_hi = random_word >> 16u;
+    uint r_lo = random_word & 0xFFFFu;
+    uint bucket = min((r_hi * range.y) >> 16u, range.y - 1u);
+    uint aword = lt2_buffers[LT2_LISTS_BUFFER].words[range.x + 2u * range.y + 1u + bucket];
+    uint pq = aword >> 16u;
+    uint chosen = (pq == 65535u || r_lo < pq) ? bucket : (aword & 0xFFFFu);
+    if (chosen >= range.y)
+    {
+        probability = 0.0;
+        return 0xffffffffu;
+    }
+    uint cdf = range.x + range.y;
+    uint before = chosen == 0u ? 0u : lt2_buffers[LT2_LISTS_BUFFER].words[cdf + chosen - 1u];
+    uint mass = lt2_buffers[LT2_LISTS_BUFFER].words[cdf + chosen] - before;
+    probability = float(mass) * (1.0 / 2147483648.0);
+    return lt2_light_row(range.x + chosen);
 }
 
 // the list's index-th light (an index of lt2_lights_at's range)
