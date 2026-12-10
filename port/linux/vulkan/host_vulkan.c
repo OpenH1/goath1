@@ -78,6 +78,7 @@ names another file, or none (empty).
 #include "host_render_record.h"
 #include "host_render_stream.h"
 #include "xgpu_vulkan.h"
+#include "../include/acoustic_gpu.h"
 #include "../src/xgpu_hdr.h"
 #include "xgpu_vulkan_framegen.h"
 #include "xgpu_vulkan_loading.h"
@@ -902,4 +903,28 @@ int host_vulkan_window_open(uint32_t window, uint32_t debug, uint32_t shader_fol
 	atexit(vulkan_shutdown);
 	opened = 1;
 	return 1;
+}
+
+int xgpu_vulkan_acoustic_bake(const struct acoustic_gpu_triangle *triangles, uint32_t tri_count,
+	const struct acoustic_gpu_spot *spots, uint32_t spot_count,
+	const struct acoustic_gpu_params *params, struct acoustic_gpu_room *rooms_out,
+	unsigned char *status_out, const volatile int *stop_flag);
+
+/* (a host import: the guest's acoustic_gpu.h, from acoustic_game_bake_thread;
+request is a guest address of struct acoustic_gpu_request) */
+int host_vulkan_acoustic_bake(uint32_t request)
+{
+	const struct acoustic_gpu_request *req = host_pointer(request);
+
+	if (!req)
+		return 0;
+	return xgpu_vulkan_acoustic_bake(
+		(const struct acoustic_gpu_triangle *)host_pointer(req->triangles),
+		req->tri_count,
+		(const struct acoustic_gpu_spot *)host_pointer(req->spots),
+		req->spot_count,
+		(const struct acoustic_gpu_params *)host_pointer(req->params),
+		(struct acoustic_gpu_room *)host_pointer(req->rooms_out),
+		(unsigned char *)host_pointer(req->status_out),
+		(const volatile int *)host_pointer(req->stop_flag));
 }

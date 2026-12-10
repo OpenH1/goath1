@@ -139,7 +139,7 @@ def text(glslang=None, validate=True) -> str:
         "*/",
         "",
     ]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 8) as pool:
         made = list(pool.map(lambda kernel: spirv(FOLDER / kernel[1], kernel[2], glslang, validate),
                              KERNELS + LT2_KERNELS + LT2_RADV_KERNELS))
     for (name, _, _), words in zip(KERNELS + LT2_KERNELS + LT2_RADV_KERNELS, made):
