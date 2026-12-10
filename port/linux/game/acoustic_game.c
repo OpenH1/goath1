@@ -1282,8 +1282,8 @@ bake sooner (b30, 12 threads: 4 workers 43 s, 8 workers 27 s) while each
 game frame's audio costs more. Every bake thread runs at the lowest
 priority, so the game's frames come first; the bake may finish later, what
 it bakes is the same) */
-#define ACOUSTIC_GAME_BAKE_WORKERS_MOST 8
-#define ACOUSTIC_GAME_BAKE_WORKERS_DEFAULT_MOST 4
+#define ACOUSTIC_GAME_BAKE_WORKERS_MOST 16
+#define ACOUSTIC_GAME_BAKE_WORKERS_DEFAULT_MOST 8
 
 long __guest_syscall(long long number, long long a, long long b, long long c, long long d, long long e, long long f);
 
@@ -1328,9 +1328,15 @@ static int acoustic_game_bake_workers(void)
 		workers = (int)sysconf(_SC_NPROCESSORS_ONLN) - 2;
 	else
 	{
-		workers = (int)sysconf(_SC_NPROCESSORS_ONLN) / 4;
+		int cores = (int)sysconf(_SC_NPROCESSORS_ONLN);
+
+		workers = cores / 3;
+		if (workers < 2)
+			workers = 2;
 		if (workers > ACOUSTIC_GAME_BAKE_WORKERS_DEFAULT_MOST)
 			workers = ACOUSTIC_GAME_BAKE_WORKERS_DEFAULT_MOST;
+		if (cores > 0 && workers > cores)
+			workers = cores;
 	}
 	return workers < 1 ? 1 : workers > ACOUSTIC_GAME_BAKE_WORKERS_MOST ? ACOUSTIC_GAME_BAKE_WORKERS_MOST : workers;
 }
@@ -1756,7 +1762,7 @@ static void *acoustic_game_bake_thread(void *argument)
 	if (!from_cache && acoustic_game_bake_workers() > 1 &&
 		(acoustic_game_bake_finished = calloc((size_t)count, 1)) != NULL)
 	{
-		pthread_t helpers[7];
+		pthread_t helpers[ACOUSTIC_GAME_BAKE_WORKERS_MOST - 1];
 		int workers = acoustic_game_bake_workers(), helping = 0, n;
 
 		acoustic_game_bake_next = 0;
@@ -2098,11 +2104,15 @@ static float acoustic_game_open_gate(struct acoustic_room const *own)
 	static float open = -1.0f, gate;
 	struct structure_bsp const *structure = acoustic_game.structure;
 	short listener_cluster = acoustic_game.listener_cluster;
+	boolean use_trace = (acoustic_game.traced || acoustic_game.opened) && !acoustic_game_left_out('t');
+	float room_open;
 	int sky = -1, sheltered;
 
-	if (!own || acoustic_game_left_out('o') || !structure)
+	if ((!own && !use_trace) || acoustic_game_left_out('o') || !structure)
 		return 0.0f;
-	if (cluster == listener_cluster && open == own->open && !memcmp(&at, &acoustic_game.listener_position, sizeof(at)))
+	room_open = use_trace ? acoustic_game.trace_open : own->open;
+	room_open = room_open < 0.0f ? 0.0f : room_open > 1.0f ? 1.0f : room_open;
+	if (cluster == listener_cluster && open == room_open && !memcmp(&at, &acoustic_game.listener_position, sizeof(at)))
 		return gate;
 	if (listener_cluster >= 0 && listener_cluster < structure->clusters.count)
 	{
@@ -2112,8 +2122,8 @@ static float acoustic_game_open_gate(struct acoustic_room const *own)
 	sheltered = acoustic_game_sheltered(&acoustic_game.listener_position);
 	at = acoustic_game.listener_position;
 	cluster = listener_cluster;
-	open = own->open;
-	gate = acoustic_room_openness(own->open, sky, sheltered);
+	open = room_open;
+	gate = acoustic_room_openness(room_open, sky, sheltered);
 	if (getenv("HALO_ACOUSTIC_TRACE") && *getenv("HALO_ACOUSTIC_TRACE"))
 		platform_log("acoustic open: cl %d open %.2f sky %d sheltered %d gate %.2f", cluster, open, sky, sheltered, gate);
 	return gate;
@@ -2498,7 +2508,8 @@ void acoustic_game_channel(
 	if (!acoustic_game_enhanced() || !location || !listener || !acoustic_game_scene())
 	{
 		acoustic_game_off(state, channel_index);
-		acoustic_game_rain_off();
+		if (!acoustic_game_enhanced() || !acoustic_game.built)
+			acoustic_game_rain_off();
 		/* (the room as the game's again, the setting turned off) */
 		if (acoustic_game.shaped && !acoustic_game_enhanced())
 		{
@@ -2720,7 +2731,7 @@ void acoustic_game_channel(
 	it was */
 	/* inhouse (survey #1): open space's far echoes in place of the tail */
 	if (state->reflection_count > 0 && acoustic_inhouse &&
-		acoustic_game_known_room(acoustic_game.listener_cluster))
+		((acoustic_game.traced || acoustic_game.opened) || acoustic_game_known_room(acoustic_game.listener_cluster)))
 	{
 		float gate = acoustic_game_open_gate(acoustic_game_known_room(acoustic_game.listener_cluster));
 
@@ -2855,6 +2866,22 @@ void acoustic_game_channel(
 			/* (survey #2: its decay held to its volume's most, its absorption
 			area grown as much, Sabine's; its mean free path, the tail's
 			delays' size) */
+			if (acoustic_game.traced && !acoustic_game_left_out('t') && acoustic_game.trace_decay[1] > 0.0f)
+			{
+				float decay = acoustic_game.trace_decay[1];
+				float ratio = acoustic_game.trace_decay[2] / decay;
+				float scale = own->decay[1] / decay;
+
+				decay = decay < 0.1f ? 0.1f : decay > 20.0f ? 20.0f : decay;
+				ratio = ratio < 0.1f ? 0.1f : ratio > 1.0f ? 1.0f : ratio;
+				scale = scale < 0.25f ? 0.25f : scale > 4.0f ? 4.0f : scale;
+				coupled[3] = own->absorption_area * scale;
+				coupled[4] = decay;
+				coupled[5] = ratio;
+				if (!acoustic_game_left_out('v'))
+					coupled[9] = own->mean_free_path;
+			}
+			else
 			{
 				float decays[ACOUSTIC_BANDS];
 
@@ -2890,13 +2917,22 @@ void acoustic_game_channel(
 			if (!acoustic_game_left_out('p'))
 			{
 				struct acoustic_room heard = *own;
+				float direction[3];
+				real_vector3d world_dir, local_dir;
 
 				if (acoustic_game.traced || acoustic_game.opened)
 				{
 					heard.open = acoustic_game.trace_open;
 					memcpy(heard.opening, acoustic_game.trace_opening, sizeof(heard.opening));
 				}
-				acoustic_room_tail_direction(&heard, &coupled[10]);
+				acoustic_room_tail_direction(&heard, direction);
+				world_dir.i = direction[0];
+				world_dir.j = direction[1];
+				world_dir.k = direction[2];
+				matrix4x3_inverse_transform_vector(listener, &world_dir, &local_dir);
+				coupled[10] = local_dir.i;
+				coupled[11] = local_dir.k;
+				coupled[12] = local_dir.j;
 			}
 			/* (its distance, world units: the setter's headroom share) */
 			coupled[6] = sqrtf((source[0] - heard_from[0]) * (source[0] - heard_from[0]) +
@@ -3083,6 +3119,7 @@ void acoustic_game_dispose(void)
 		acoustic_game.lod_count = 0;
 		acoustic_game.probe_heard = 0;
 	}
+	acoustic_game_rain_off();
 	acoustic_game_dispose_scene();
 	memset(acoustic_game.channels, 0, sizeof(acoustic_game.channels));
 }

@@ -4175,7 +4175,7 @@ static struct echo_speaker
 	float left, right, pair[MAXIMUM_OUTPUT_CHANNELS];
 } echo_speakers[ECHO_SPEAKERS];
 static unsigned long echo_placed_channels;
-static BOOL echo_placed, echo_placed_hrtf;
+static BOOL echo_placed, echo_placed_hrtf, echo_placed_diffuse_eq, echo_placed_elevation_cues, echo_placed_transaural;
 
 /* inhouse (survey #14): the listener's room's tail on its own six
 directions, heard at two ears (output_channels 2, the HRTF's or panned)
@@ -4453,6 +4453,12 @@ static void room_run(struct tail_network *net, unsigned long frames)
 	unsigned long frame;
 	int line, speaker, k;
 
+	if (!reverb_enabled)
+	{
+		memset(room, 0, sizeof(*room));
+		memset(net, 0, sizeof(*net));
+		return;
+	}
 	if (net->sent && net->weight > 0.0f)
 	{
 		float decay = expf(net->log_decay / net->weight), decay_hf = expf(net->log_decay_hf / net->weight);
@@ -4613,6 +4619,13 @@ static void tail_run(struct tail_network *net, unsigned long frames, BOOL diffus
 	unsigned long frame;
 	int line, speaker, axis;
 
+	if (!reverb_enabled)
+	{
+		if (diffuse)
+			memset(&room_lines, 0, sizeof(room_lines));
+		memset(net, 0, sizeof(*net));
+		return;
+	}
 	if (diffuse && !room_network_off())
 	{
 		room_run(net, frames);
@@ -4952,7 +4965,8 @@ static void echo_mix(struct sdl_stream *stream, const float *input, unsigned lon
 	}
 	/* S5: its share of the other room's tail, from the way it arrives */
 	{
-		float wanted = acoustic->on && acoustic->coupled_gain > 0.0f ? base * fminf(acoustic->coupled_gain, 1.0f) : 0.0f;
+		float wanted = reverb_enabled && acoustic->on && acoustic->coupled_gain > 0.0f ?
+			base * fminf(acoustic->coupled_gain, 1.0f) : 0.0f;
 		float from = restart || !stream->echo_on ? wanted : stream->coupled_now;
 
 		if (from != 0.0f || wanted != 0.0f)
@@ -4982,7 +4996,7 @@ static void echo_mix(struct sdl_stream *stream, const float *input, unsigned lon
 	{
 		float wanted = 0.0f, from, bright = 1.0f;
 
-		if (acoustic->on && acoustic->late_area > 0.0f && acoustic->late_decay > 0.0f)
+		if (reverb_enabled && acoustic->on && acoustic->late_area > 0.0f && acoustic->late_decay > 0.0f)
 		{
 			float distance = sqrtf(dot3(offset, offset)), ratio;
 
@@ -5027,8 +5041,9 @@ static void echo_mix(struct sdl_stream *stream, const float *input, unsigned lon
 				room_tail.log_decay_hf += wanted * logf(fmaxf(acoustic->late_decay_hf, 0.05f));
 				room_tail.log_path += wanted * logf(fmaxf(acoustic->late_path > 0.0f ? acoustic->late_path :
 					343.0f * ROOM_LENGTHS_MEAN, 0.5f));
-				for (axis = 0; axis < 3; axis++)
-					room_tail.direction[axis] += wanted * acoustic->late_direction[axis];
+				room_tail.direction[0] += wanted * dot3(acoustic->late_direction, right_axis);
+				room_tail.direction[1] += wanted * dot3(acoustic->late_direction, listener.top);
+				room_tail.direction[2] += wanted * dot3(acoustic->late_direction, listener.front);
 			}
 			room_tail.sent = TRUE;
 			heard = TRUE;
@@ -5051,13 +5066,28 @@ static void echo_decode(float *output, unsigned long frames)
 
 	if (frames > MIX_CHUNK_FRAMES)
 		frames = MIX_CHUNK_FRAMES;
-	if (coupled.active || coupled.sent)
-		coupled_run(frames);
-	if (room_tail.active || room_tail.sent)
-		tail_run(&room_tail, frames, TRUE);
+	if (reverb_enabled)
+	{
+		if (coupled.active || coupled.sent)
+			coupled_run(frames);
+		if (room_tail.active || room_tail.sent)
+			tail_run(&room_tail, frames, TRUE);
+	}
+	else
+	{
+		if (coupled.active || coupled.sent)
+			memset(&coupled, 0, sizeof(coupled));
+		if (room_tail.active || room_tail.sent || room_lines.active)
+		{
+			memset(&room_tail, 0, sizeof(room_tail));
+			memset(&room_lines, 0, sizeof(room_lines));
+		}
+	}
 	/* (each direction's way to the ears, or its pan, again as the output or
 	the HRTF's choice changes) */
-	if (!echo_placed || echo_placed_channels != output_channels || echo_placed_hrtf != hrtf_enabled)
+	if (!echo_placed || echo_placed_channels != output_channels || echo_placed_hrtf != hrtf_enabled ||
+		echo_placed_diffuse_eq != diffuse_eq_on || echo_placed_elevation_cues != elevation_cues_on ||
+		echo_placed_transaural != transaural_mixing)
 	{
 		for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
 		{
@@ -5089,6 +5119,9 @@ static void echo_decode(float *output, unsigned long frames)
 		echo_placed = TRUE;
 		echo_placed_channels = output_channels;
 		echo_placed_hrtf = hrtf_enabled;
+		echo_placed_diffuse_eq = diffuse_eq_on;
+		echo_placed_elevation_cues = elevation_cues_on;
+		echo_placed_transaural = transaural_mixing;
 	}
 	for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
 	{
@@ -8395,7 +8428,8 @@ static void mix(float *output, unsigned long frames, BOOL wait)
 			reverb_clear();
 	}
 	/* audio.propagation "enhanced": the voices' early reflections */
-	if (echo_bus_used || echo_bus_was_used || coupled.active || coupled.sent || tail_bus_was_used)
+	if (echo_bus_used || echo_bus_was_used || coupled.active || coupled.sent || room_tail.active || room_tail.sent ||
+		tail_bus_was_used)
 		echo_decode(output, frames);
 	if (mix_profile_on)
 		mix_part_end(_mix_part_reverb, &part_at);
