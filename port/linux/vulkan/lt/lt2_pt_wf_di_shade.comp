@@ -452,8 +452,9 @@ void main()
                 float W_final = min(w_sum / (chosen_t * Z), 12.0);
                 if (W_final > 0.0 && !isinf(W_final) && !isnan(W_final))
                 {
+                    bool chosen_glow = (cm.flags & LT2_LIGHT_FLAG_GLOWING) != 0u;
                     float tail_floor = clamp(0.006 * wf_luminance(diffuse), 0.0015, 0.025);
-                    float p_rr = clamp((W_final * chosen_t) / tail_floor, 0.35, 1.0);
+                    float p_rr = chosen_glow ? 1.0 : clamp((W_final * chosen_t) / tail_floor, 0.35, 1.0);
                     if (p_rr >= 1.0 || wf_random(h) < p_rr)
                     {
                         W_final = min(W_final / p_rr, 12.0);
@@ -592,11 +593,21 @@ void main()
         }
     }
 
-    // Coherent 4-bucket workgroup compaction (uniform barriers across all 64 lanes;
-    // s_bucket_count[0..3] was already zeroed before the first barrier above).
+    // Coherent 4-bucket workgroup compaction via subgroup reduction before LDS atomics
+    // (<=4 LDS atomics on Wave64, <=8 on Wave32; s_bucket_count[0..3] was zeroed above).
     uint local_off = 0u;
-    if (ray_count > 0u)
-        local_off = atomicAdd(s_bucket_count[ray_bucket], ray_count);
+    for (uint b = 0u; b < 4u; ++b)
+    {
+        uint c = (ray_count > 0u && ray_bucket == b) ? ray_count : 0u;
+        uint sg_sum = subgroupAdd(c);
+        uint sg_off = subgroupExclusiveAdd(c);
+        uint sg_base = 0u;
+        if (subgroupElect() && sg_sum > 0u)
+            sg_base = atomicAdd(s_bucket_count[b], sg_sum);
+        sg_base = subgroupBroadcastFirst(sg_base);
+        if (ray_count > 0u && ray_bucket == b)
+            local_off = sg_base + sg_off;
+    }
     barrier();
 
     if (lid == 0u)

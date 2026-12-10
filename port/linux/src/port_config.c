@@ -149,7 +149,13 @@ a second, its GPU's 7.6 ms a frame to 8.9; 256 is still twice the Xbox's
 #define GRAPHICS_SHADOW_RESOLUTION "512"
 #endif
 #define GRAPHICS_PER_PIXEL_LIGHTING "true"
+/* (desktop builds match RT by defaulting to "highest" to eliminate 2001 LOD
+popping; mobile and non-macOS ARM64 handhelds keep "native") */
+#if !defined(HALO_ANDROID) && !defined(HALO_IOS) && !(defined(HALO_ARM64_GUEST) && !defined(HALO_MACOS))
+#define GRAPHICS_MODEL_DETAIL "\"highest\""
+#else
 #define GRAPHICS_MODEL_DETAIL "\"native\""
+#endif
 /* (classic on the phones: on a Pixel 11 Pro at 120 Hz the enhanced lights
 were most of the 3D view's GPU time, and a 3-minute game with 7 bots went
 from 90 to 102 frames a second, its 1% low from 18 to 28 and its frames of

@@ -187,7 +187,9 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 	int32_t flare_own[8];
 	int vis_written = LT2_WRITES_BUFFER(VISIBILITY_COUNTS);
 	int flare_written = LT2_IMAGE_OWN_EFFECTS + 1;
-	int sun_ok = 0, bloom_ok = 0, ok = 0, k;
+	int pt_mode = xgpu_vulkan_pt_on();
+	int weather_on = xgpu_vulkan_lt2_weather_kind() != 0;
+	int sun_ok = 0, bloom_ok = 0, weather_ok = 0, ok = 0, k;
 
 	/* Match by frame number rather than submission serial because DLSS RR submits a
 	 * command buffer right before stream_tone_map(), incrementing xgpu_vulkan_serial(). */
@@ -197,18 +199,21 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 		return 0;
 	if (visibility.sun_frame == xgpu_vulkan_frame_number())
 		return 0;
-	if (!visibility.sun_enabled)
+	if (pt_mode)
 	{
-		const char *env = getenv("HALO_PT_SUN_FLARE");
-		visibility.sun_enabled = (!env || env[0] != '0') ? 1 : -1;
+		if (!visibility.sun_enabled)
+		{
+			const char *env = getenv("HALO_PT_SUN_FLARE");
+			visibility.sun_enabled = (!env || env[0] != '0') ? 1 : -1;
+		}
+		if (!visibility.bloom_enabled)
+		{
+			const char *env = getenv("HALO_PT_BLOOM");
+			const char *ref = getenv("HALO_PT_REFERENCE");
+			visibility.bloom_enabled = ((!env || env[0] != '0') && (!ref || atoi(ref) == 0)) ? 1 : -1;
+		}
 	}
-	if (!visibility.bloom_enabled)
-	{
-		const char *env = getenv("HALO_PT_BLOOM");
-		const char *ref = getenv("HALO_PT_REFERENCE");
-		visibility.bloom_enabled = ((!env || env[0] != '0') && (!ref || atoi(ref) == 0)) ? 1 : -1;
-	}
-	if (visibility.sun_enabled < 0 && visibility.bloom_enabled < 0)
+	if (!weather_on && (!pt_mode || (visibility.sun_enabled < 0 && visibility.bloom_enabled < 0)))
 		return 0;
 	desc = xgpu_vulkan_image_description(target);
 	if (!desc || !desc->width || !desc->height || !xgpu_vulkan_image_storage(target))
@@ -220,8 +225,8 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 	if (rect[2] <= rect[0] || rect[3] <= rect[1])
 		return 0;
 
-	/* Prepare 5-mip bloom pyramid images if bloom is enabled. */
-	if (visibility.bloom_enabled > 0)
+	/* Prepare 5-mip bloom pyramid images if bloom is enabled (PT mode). */
+	if (pt_mode && visibility.bloom_enabled > 0)
 	{
 		uint32_t w = (uint32_t)(rect[2] - rect[0]);
 		uint32_t h = (uint32_t)(rect[3] - rect[1]);
@@ -241,7 +246,7 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 		bloom_ok = ready;
 	}
 
-	if (visibility.sun_enabled > 0)
+	if (pt_mode && visibility.sun_enabled > 0)
 	{
 		if (!visibility.sun_buffer)
 		{
@@ -264,7 +269,29 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 		for (k = 0; k < PT_BLOOM_MIPS; k++)
 			xgpu_vulkan_lt2_set_image(&visibility.kept, PT_BLOOM_SLOT_BASE + k, visibility.bloom_mips[k]);
 	}
-	if (visibility.sun_enabled > 0 && visibility.sun_buffer)
+	/* Unified RT weather precipitation, splashes/sparkle, and Spartan visor droplets:
+	 * runs right BEFORE bloom at native output resolution for both PT and Hybrid LT2. */
+	if (weather_on)
+	{
+		struct
+		{
+			int32_t corners[4];
+			int32_t inputs_rect[4];
+		} precip_own;
+		uint32_t precip_groups[3];
+		int precip_written = LT2_IMAGE_OWN_EFFECTS + 1;
+
+		memcpy(precip_own.corners, rect, sizeof(rect));
+		memcpy(precip_own.inputs_rect, visibility.kept.full_rectangle, sizeof(precip_own.inputs_rect));
+		precip_groups[0] = (uint32_t)(rect[2] - rect[0] + 7) / 8u;
+		precip_groups[1] = (uint32_t)(rect[3] - rect[1] + 7) / 8u;
+		precip_groups[2] = 1u;
+		weather_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_weather_precip.comp", precip_groups,
+			&precip_own, sizeof(precip_own), &precip_written, 1);
+		if (weather_ok)
+			ok = 1;
+	}
+	if (pt_mode && visibility.sun_enabled > 0 && visibility.sun_buffer)
 	{
 		memset(vis_own, 0, sizeof(vis_own));
 		vis_own[0] = visibility.sun_reset ? 1u : 0u;
@@ -339,7 +366,7 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 		flare_groups[0] = (uint32_t)(rect[2] - rect[0] + 7) / 8u;
 		flare_groups[1] = (uint32_t)(rect[3] - rect[1] + 7) / 8u;
 		flare_groups[2] = 1u;
-		ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_sun_flare.comp", flare_groups,
+		ok |= xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_sun_flare.comp", flare_groups,
 			flare_own, sizeof(flare_own), &flare_written, 1);
 	}
 	xgpu_vulkan_lt2_section_end();

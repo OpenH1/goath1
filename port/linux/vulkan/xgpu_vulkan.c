@@ -124,7 +124,7 @@ float host_app_render_scale(void);
 	F(vkCreateBuffer) F(vkDestroyBuffer) F(vkGetBufferMemoryRequirements) F(vkBindBufferMemory) \
 	F(vkCreateImage) F(vkDestroyImage) F(vkGetImageMemoryRequirements) F(vkBindImageMemory) \
 	F(vkCreateImageView) F(vkDestroyImageView) F(vkCreateSampler) \
-	F(vkCreateShaderModule) F(vkCreatePipelineCache) \
+	F(vkCreateShaderModule) F(vkCreatePipelineCache) F(vkDestroyPipelineCache) F(vkMergePipelineCaches) \
 	F(vkGetPipelineCacheData) F(vkCreateGraphicsPipelines) F(vkCreatePipelineLayout) \
 	F(vkCreateDescriptorSetLayout) \
 	F(vkCreateDescriptorPool) F(vkResetDescriptorPool) F(vkAllocateDescriptorSets) \
@@ -1507,6 +1507,12 @@ static struct
 	int loading_stereo_drawn;
 
 	VkPipelineCache pipeline_cache;
+	/* (Vulkan 1.3 pipelineCreationCacheControl enabled: externally synchronized
+	per-worker caches and FAIL_ON_PIPELINE_COMPILE_REQUIRED probes) */
+	int pipeline_cache_control;
+	/* (nonzero once vk.pipeline_cache holds valid data from disk or compiled
+	pipelines; read atomically by worker threads before probing) */
+	int pipeline_cache_has_data;
 	/* (display.temporal_aa "fsr": the device has what AMD FSR's passes need) */
 	int fsr_features;
 	uint64_t pipeline_count;
@@ -5180,7 +5186,7 @@ game's slots at the end of frame k (the frame's queries waited for, which
 they have long been): with the guest waiting for each frame's GPU work (as
 a test of the same frames does), the game has the same counts in the same
 frames as it had with OpenGL. */
-static void queries_publish(uint64_t last)
+static void queries_publish(uint64_t last, int wait)
 {
 	/* the latest test of each slot, and its count so far */
 	static uint64_t sums[XGPU_VULKAN_VISIBILITY_SLOTS];
@@ -5208,7 +5214,10 @@ static void queries_publish(uint64_t last)
 		}
 		if (!frame)
 			return;
-		serial_wait(frame->serial);
+		if (!wait && !serial_passed(frame->serial))
+			return;
+		if (wait)
+			serial_wait(frame->serial);
 		memset(seen, 0, sizeof(seen));
 		/* (in the order the tests were made: a slot tested twice in a frame
 		has the later's count, a test of several queries their sum) */
@@ -5330,7 +5339,7 @@ static struct query_frame *queries_current(void)
 			}
 			if (!found)
 				return NULL;
-			queries_publish(oldest);
+			queries_publish(oldest, 1);
 		}
 	}
 }
@@ -7746,12 +7755,16 @@ static void pipeline_stats_log(VkPipeline pipeline, const char *name)
 
 static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *description,
 	VkResult *result, double *elapsed);
+static VkPipeline pipeline_build_cached(const struct xgpu_vulkan_pipeline_description *description,
+	VkPipelineCache cache, int probe_shared, VkResult *result, double *elapsed, int *used_cache);
 static struct
 {
 	pthread_t threads[PIPELINE_WORKERS_MOST];
+	VkPipelineCache worker_caches[PIPELINE_WORKERS_MOST];
+	int worker_dirty[PIPELINE_WORKERS_MOST];
 	pthread_mutex_t mutex;
 	pthread_cond_t changed;
-	int started, stop;
+	int started, stop, active;
 	uint64_t submitted, claimed, published;
 	/* the jobs the compilers have finished (written under the mutex, read
 	without it), and their count at the render owner's last publish from
@@ -7770,24 +7783,98 @@ static struct
 	void (*service)(void);
 } pipeline_compiler = { .mutex = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER };
 
-static void *pipeline_compile_worker(void *unused)
+static VkPipelineCache pipeline_worker_cache_make(void)
 {
-	(void)unused;
+	VkPipelineCacheCreateInfo info;
+	VkPipelineCache cache = VK_NULL_HANDLE;
+
+	if (!vk.device || !vkCreatePipelineCache)
+		return VK_NULL_HANDLE;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+	info.flags = vk.pipeline_cache_control ? VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT : 0;
+	if (vkCreatePipelineCache(vk.device, &info, NULL, &cache) != VK_SUCCESS)
+		return VK_NULL_HANDLE;
+	return cache;
+}
+
+/* Merge dirty per-worker pipeline caches into vk.pipeline_cache when every
+worker is idle (active == 0 && claimed == submitted). Render thread alone. */
+static void pipeline_worker_caches_merge(int reset_caches)
+{
+	VkPipelineCache sources[PIPELINE_WORKERS_MOST];
+	int indices[PIPELINE_WORKERS_MOST];
+	uint32_t count = 0;
+	int index;
+
+	pthread_mutex_lock(&pipeline_compiler.mutex);
+	if (pipeline_compiler.active != 0 || pipeline_compiler.claimed != pipeline_compiler.submitted)
+	{
+		pthread_mutex_unlock(&pipeline_compiler.mutex);
+		return;
+	}
+	for (index = 0; index < PIPELINE_WORKERS_MOST; index++)
+	{
+		if (pipeline_compiler.worker_dirty[index] && pipeline_compiler.worker_caches[index])
+		{
+			sources[count] = pipeline_compiler.worker_caches[index];
+			indices[count] = index;
+			count++;
+			pipeline_compiler.worker_dirty[index] = 0;
+		}
+	}
+	pthread_mutex_unlock(&pipeline_compiler.mutex);
+	if (!count || !vk.device || !vk.pipeline_cache || !vkMergePipelineCaches)
+		return;
+	if (vkMergePipelineCaches(vk.device, vk.pipeline_cache, count, sources) == VK_SUCCESS)
+	{
+		__atomic_store_n(&vk.pipeline_cache_has_data, 1, __ATOMIC_RELEASE);
+		if (reset_caches && vkDestroyPipelineCache && vkCreatePipelineCache)
+		{
+			uint32_t i;
+
+			for (i = 0; i < count; i++)
+			{
+				VkPipelineCache fresh;
+
+				vkDestroyPipelineCache(vk.device, sources[i], NULL);
+				fresh = pipeline_worker_cache_make();
+				pthread_mutex_lock(&pipeline_compiler.mutex);
+				pipeline_compiler.worker_caches[indices[i]] = fresh;
+				pthread_mutex_unlock(&pipeline_compiler.mutex);
+			}
+		}
+	}
+}
+
+static void *pipeline_compile_worker(void *argument)
+{
+	int worker = (int)(intptr_t)argument;
+
 	pipeline_compiler_thread_lower();
 	pthread_mutex_lock(&pipeline_compiler.mutex);
 	for (;;)
 	{
 		uint32_t index;
+		VkPipelineCache cache;
+		int used_cache = 0;
 
 		while (pipeline_compiler.claimed == pipeline_compiler.submitted && !pipeline_compiler.stop)
 			pthread_cond_wait(&pipeline_compiler.changed, &pipeline_compiler.mutex);
 		if (pipeline_compiler.stop)
 			break;
 		index = (uint32_t)(pipeline_compiler.claimed++ % PIPELINE_JOBS);
+		cache = pipeline_compiler.worker_caches[worker];
+		pipeline_compiler.active++;
 		pthread_mutex_unlock(&pipeline_compiler.mutex);
-		pipeline_compiler.jobs[index].pipeline = pipeline_build(&pipeline_compiler.jobs[index].description,
-			&pipeline_compiler.jobs[index].result, &pipeline_compiler.jobs[index].elapsed);
+		pipeline_compiler.jobs[index].pipeline = pipeline_build_cached(
+			&pipeline_compiler.jobs[index].description, cache, 1,
+			&pipeline_compiler.jobs[index].result, &pipeline_compiler.jobs[index].elapsed,
+			&used_cache);
 		pthread_mutex_lock(&pipeline_compiler.mutex);
+		if (used_cache)
+			pipeline_compiler.worker_dirty[worker] = 1;
+		pipeline_compiler.active--;
 		pipeline_compiler.jobs[index].done = 1;
 		__atomic_store_n(&pipeline_compiler.finished, pipeline_compiler.finished + 1, __ATOMIC_RELEASE);
 		pthread_cond_broadcast(&pipeline_compiler.changed);
@@ -7857,6 +7944,8 @@ static void pipeline_wait(struct pipeline_entry *entry, int room)
 		}
 	}
 	pthread_mutex_unlock(&pipeline_compiler.mutex);
+	if (!entry && !room)
+		pipeline_worker_caches_merge(1);
 }
 
 /* the preparation's service (the loading screen's frames) called now, where
@@ -7939,15 +8028,27 @@ static void pipeline_compilers_start(void)
 	if (!pipeline_compiler.started)
 	{
 		long processors = sysconf(_SC_NPROCESSORS_ONLN);
-		int workers = processors > 4 ? (int)processors - 4 : 1;
+		int workers = processors > 2 ? (int)processors - 2 : 1;
 
 		if (workers > PIPELINE_WORKERS_MOST)
 			workers = PIPELINE_WORKERS_MOST;
 		pipeline_compiler.stop = 0;
-		while (pipeline_compiler.started < workers &&
-			pthread_create(&pipeline_compiler.threads[pipeline_compiler.started], NULL, pipeline_compile_worker,
-				NULL) == 0)
+		while (pipeline_compiler.started < workers)
+		{
+			int slot = pipeline_compiler.started;
+
+			pipeline_compiler.worker_caches[slot] = pipeline_worker_cache_make();
+			pipeline_compiler.worker_dirty[slot] = 0;
+			if (pthread_create(&pipeline_compiler.threads[slot], NULL, pipeline_compile_worker,
+				(void *)(intptr_t)slot) != 0)
+			{
+				if (pipeline_compiler.worker_caches[slot] && vk.device && vkDestroyPipelineCache)
+					vkDestroyPipelineCache(vk.device, pipeline_compiler.worker_caches[slot], NULL);
+				pipeline_compiler.worker_caches[slot] = VK_NULL_HANDLE;
+				break;
+			}
 			pipeline_compiler.started++;
+		}
 		host_logf(HOST_LOG_INFO, "vulkan: %d pipeline compilers", pipeline_compiler.started);
 	}
 }
@@ -8008,6 +8109,8 @@ static int pipeline_request_apart(struct pipeline_entry *entry)
 
 static void pipeline_compiler_stop(void)
 {
+	int index;
+
 	if (!pipeline_compiler.started)
 		return;
 	pipeline_wait(NULL, 0);
@@ -8017,6 +8120,14 @@ static void pipeline_compiler_stop(void)
 	pthread_mutex_unlock(&pipeline_compiler.mutex);
 	while (pipeline_compiler.started)
 		pthread_join(pipeline_compiler.threads[--pipeline_compiler.started], NULL);
+	pipeline_worker_caches_merge(0);
+	for (index = 0; index < PIPELINE_WORKERS_MOST; index++)
+	{
+		if (pipeline_compiler.worker_caches[index] && vk.device && vkDestroyPipelineCache)
+			vkDestroyPipelineCache(vk.device, pipeline_compiler.worker_caches[index], NULL);
+		pipeline_compiler.worker_caches[index] = VK_NULL_HANDLE;
+		pipeline_compiler.worker_dirty[index] = 0;
+	}
 }
 
 /* The stream has 16 vertex sources plus constant attributes, but at most
@@ -8036,8 +8147,8 @@ static uint32_t vertex_binding(uint32_t used, uint32_t source)
 	return binding;
 }
 
-static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *description,
-	VkResult *result, double *elapsed)
+static VkPipeline pipeline_build_cached(const struct xgpu_vulkan_pipeline_description *description,
+	VkPipelineCache cache, int probe_shared, VkResult *result, double *elapsed, int *used_cache)
 {
 	VkPipelineShaderStageCreateInfo stages[2];
 	VkVertexInputBindingDescription bindings[XGPU_VULKAN_BINDINGS];
@@ -8232,16 +8343,49 @@ static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *
 	info.pColorBlendState = &blend;
 	info.pDynamicState = &dynamic;
 	info.layout = vk.pipeline_layout;
+	if (used_cache)
+		*used_cache = 0;
 	if (description->vertex_shader && description->pixel_shader)
 	{
+		VkPipelineCache compile_cache;
+		int capture_stats = pipeline_stats.on && xgpu_vulkan_lt_kernel_name(description->pixel_shader) != NULL;
+		int shared_has_data = __atomic_load_n(&vk.pipeline_cache_has_data, __ATOMIC_ACQUIRE);
+
 		host_load_trace("vulkan.pipeline.driver.begin", "hash=%08x", description_hash(description));
 		started = seconds_now();
-		if (pipeline_stats.on && xgpu_vulkan_lt_kernel_name(description->pixel_shader))
+		if (capture_stats)
 			info.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
-		*result = vkCreateGraphicsPipelines(vk.device, vk.pipeline_cache, 1, &info, NULL, &pipeline);
+		if (probe_shared && cache && vk.pipeline_cache && vk.pipeline_cache_control &&
+			shared_has_data && !capture_stats)
+		{
+			VkGraphicsPipelineCreateInfo probe = info;
+			VkResult probe_result;
+
+			probe.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+			probe_result = vkCreateGraphicsPipelines(vk.device, vk.pipeline_cache, 1, &probe, NULL, &pipeline);
+			if (probe_result == VK_SUCCESS && pipeline != VK_NULL_HANDLE)
+			{
+				*result = VK_SUCCESS;
+				*elapsed = seconds_now() - started;
+				host_load_trace("vulkan.pipeline.driver.end", "hash=%08x result=%d",
+					description_hash(description), *result);
+				return pipeline;
+			}
+			pipeline = VK_NULL_HANDLE;
+		}
+		/* Without pipelineCreationCacheControl, a warm shared cache must be
+		used directly so disk-cached pipelines are not recompiled. */
+		compile_cache = cache && (vk.pipeline_cache_control || !shared_has_data) ? cache : vk.pipeline_cache;
+		*result = vkCreateGraphicsPipelines(vk.device, compile_cache, 1, &info, NULL, &pipeline);
 		*elapsed = seconds_now() - started;
 		if (*result == VK_SUCCESS)
+		{
+			if (compile_cache == cache && cache && used_cache)
+				*used_cache = 1;
+			else if (compile_cache == vk.pipeline_cache && vk.pipeline_cache)
+				__atomic_store_n(&vk.pipeline_cache_has_data, 1, __ATOMIC_RELEASE);
 			pipeline_stats_log(pipeline, xgpu_vulkan_lt_kernel_name(description->pixel_shader));
+		}
 		host_load_trace("vulkan.pipeline.driver.end", "hash=%08x result=%d", description_hash(description), *result);
 	}
 	else
@@ -8250,6 +8394,12 @@ static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *
 		*elapsed = 0.0;
 	}
 	return pipeline;
+}
+
+static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *description,
+	VkResult *result, double *elapsed)
+{
+	return pipeline_build_cached(description, VK_NULL_HANDLE, 0, result, elapsed, NULL);
 }
 
 static struct pipeline_entry *pipeline_find_apart(const struct xgpu_vulkan_pipeline_description *description,
@@ -10112,9 +10262,10 @@ static int inspect_pass_make(void)
 	pipeline_info.stage.pName = "main";
 	pipeline_info.layout = inspect.layout;
 	/* (the module is kept: a pass made once) */
-	if (!check(vkCreateComputePipelines(vk.device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &inspect.pipeline),
+	if (!check(vkCreateComputePipelines(vk.device, vk.pipeline_cache, 1, &pipeline_info, NULL, &inspect.pipeline),
 		"vkCreateComputePipelines (inspect)"))
 		return 0;
+	xgpu_vulkan_pipeline_cache_grew(1);
 	sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	sizes[0].descriptorCount = INSPECT_SETS * 2;
 	sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -11846,6 +11997,11 @@ static int swapchain_make(void)
 	}
 	else if (!vk.paced && vk.present_mode == VK_PRESENT_MODE_FIFO_KHR)
 		info.minImageCount = capabilities.minImageCount > 2 ? capabilities.minImageCount : 2;
+	/* (MAILBOX / IMMEDIATE: request at least 4 swapchain images so
+	vkAcquireNextImageKHR never blocks waiting on an in-flight GPU frame) */
+	if ((vk.present_mode == VK_PRESENT_MODE_MAILBOX_KHR || vk.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR) &&
+		info.minImageCount < 4)
+		info.minImageCount = 4;
 	/* (display.frame_generation: one more, the drawn frame's, held for the
 	presenting thread while the next frame's generated one is acquired) */
 	vk.framegen_images = xgpu_vulkan_framegen_active();
@@ -13439,9 +13595,11 @@ void xgpu_vulkan_frame_end(struct xgpu_vulkan_image *image, int present_window)
 		vk.queries->serial = serial;
 		vk.queries = NULL;
 	}
-	/* (frame k - 2's counts, at frame k's end) */
+	/* (frame k - 2's counts, at frame k's end: non-blocking so slow frames
+	never stall RENDER; queries_current waits only if all QUERY_FRAMES slots
+	are occupied) */
 	if (vk.frame >= 2)
-		queries_publish(vk.frame - 2);
+		queries_publish(vk.frame - 2, 0);
 	vk.frame++;
 	vk.statistics.frames++;
 	completed_serial();
@@ -14993,6 +15151,8 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	VkPhysicalDeviceTimelineSemaphoreFeatures timeline;
 	VkPhysicalDeviceHostQueryResetFeatures query_reset;
 	VkPhysicalDeviceDynamicRenderingFeatures rendering;
+	VkPhysicalDeviceSynchronization2Features sync2;
+	VkPhysicalDevicePipelineCreationCacheControlFeatures cache_control;
 	VkPhysicalDeviceCustomBorderColorFeaturesEXT border;
 	VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR available_local_read, local_read;
 	VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT available_order, order;
@@ -15270,6 +15430,23 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	if (push_descriptors)
 		extensions[extension_count++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
 	chain = &rendering.pNext;
+	if (available13.synchronization2)
+	{
+		memset(&sync2, 0, sizeof(sync2));
+		sync2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+		sync2.synchronization2 = VK_TRUE;
+		*chain = &sync2;
+		chain = &sync2.pNext;
+	}
+	if (vk.properties.apiVersion >= VK_API_VERSION_1_3 && available13.pipelineCreationCacheControl)
+	{
+		memset(&cache_control, 0, sizeof(cache_control));
+		cache_control.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
+		cache_control.pipelineCreationCacheControl = VK_TRUE;
+		*chain = &cache_control;
+		chain = &cache_control.pNext;
+		vk.pipeline_cache_control = 1;
+	}
 	if (custom_border && available_border.customBorderColors && available_border.customBorderColorWithoutFormat)
 	{
 		extensions[extension_count++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME;
@@ -16269,6 +16446,53 @@ static int stand_ins_make(void)
 	return 1;
 }
 
+/* Key the default vulkan_pipelines.bin path by vendorID, deviceID,
+driverVersion, and pipelineCacheUUID so multi-GPU systems and driver updates
+never clobber or load incompatible cache blobs. Explicit overrides are kept. */
+static void pipeline_cache_keyed_path(const char *path, char *out, size_t out_size)
+{
+	const char *default_name = "vulkan_pipelines.bin";
+	size_t path_len = strlen(path), name_len = strlen(default_name);
+
+	if (path_len >= name_len && !strcmp(path + path_len - name_len, default_name) &&
+		(path_len == name_len || path[path_len - name_len - 1] == '/' || path[path_len - name_len - 1] == '\\'))
+	{
+		char uuid_hex[VK_UUID_SIZE * 2 + 1];
+		size_t prefix_len = path_len - name_len;
+		unsigned i;
+
+		for (i = 0; i < VK_UUID_SIZE; i++)
+			snprintf(uuid_hex + i * 2, 3, "%02x", (unsigned)vk.properties.pipelineCacheUUID[i]);
+		uuid_hex[VK_UUID_SIZE * 2] = 0;
+		snprintf(out, out_size, "%.*svulkan_pipelines_%04x_%04x_%08x_%s.bin",
+			(int)prefix_len, path,
+			(unsigned)vk.properties.vendorID,
+			(unsigned)vk.properties.deviceID,
+			(unsigned)vk.properties.driverVersion,
+			uuid_hex);
+		return;
+	}
+	snprintf(out, out_size, "%s", path);
+}
+
+static int pipeline_cache_header_valid(const void *data, size_t size)
+{
+	VkPipelineCacheHeaderVersionOne header;
+
+	if (!data || size < sizeof(header))
+		return 0;
+	memcpy(&header, data, sizeof(header));
+	if (header.headerSize < sizeof(header) || header.headerSize > size)
+		return 0;
+	if (header.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE)
+		return 0;
+	if (header.vendorID != vk.properties.vendorID || header.deviceID != vk.properties.deviceID)
+		return 0;
+	if (memcmp(header.pipelineCacheUUID, vk.properties.pipelineCacheUUID, VK_UUID_SIZE) != 0)
+		return 0;
+	return 1;
+}
+
 static void pipeline_cache_make(const char *path)
 {
 	VkPipelineCacheCreateInfo info;
@@ -16278,8 +16502,8 @@ static void pipeline_cache_make(const char *path)
 
 	if (path && *path)
 	{
-		snprintf(vk.cache_path, sizeof(vk.cache_path), "%s", path);
-		file = fopen(path, "rb");
+		pipeline_cache_keyed_path(path, vk.cache_path, sizeof(vk.cache_path));
+		file = fopen(vk.cache_path, "rb");
 		if (file)
 		{
 			if (!fseek(file, 0, SEEK_END))
@@ -16293,6 +16517,14 @@ static void pipeline_cache_make(const char *path)
 				}
 			}
 			fclose(file);
+		}
+		if (size && !pipeline_cache_header_valid(data, size))
+		{
+			host_logf(HOST_LOG_INFO, "vulkan: discarding stale or corrupt pipeline cache %s (%lu bytes)",
+				vk.cache_path, (unsigned long)size);
+			free(data);
+			data = NULL;
+			size = 0;
 		}
 	}
 	memset(&info, 0, sizeof(info));
@@ -16308,14 +16540,23 @@ static void pipeline_cache_make(const char *path)
 	}
 	else if (size)
 	{
-		host_logf(HOST_LOG_INFO, "vulkan: the pipeline cache's %lu bytes read from %s", (unsigned long)size, path);
+		__atomic_store_n(&vk.pipeline_cache_has_data, 1, __ATOMIC_RELEASE);
+		host_logf(HOST_LOG_INFO, "vulkan: the pipeline cache's %lu bytes read from %s",
+			(unsigned long)size, vk.cache_path);
 	}
 	free(data);
+}
+
+VkPipelineCache xgpu_vulkan_pipeline_cache(void)
+{
+	return vk.pipeline_cache;
 }
 
 void xgpu_vulkan_pipeline_cache_grew(unsigned made)
 {
 	vk.pipelines_other += made;
+	if (made && vk.pipeline_cache)
+		__atomic_store_n(&vk.pipeline_cache_has_data, 1, __ATOMIC_RELEASE);
 }
 
 static struct
@@ -16448,6 +16689,7 @@ void xgpu_vulkan_pipeline_cache_save_async(void)
 
 	if (!vk.pipeline_cache || !vk.cache_path[0])
 		return;
+	pipeline_worker_caches_merge(1);
 	pthread_mutex_lock(&cache_saver.lock);
 	if (cache_saver.saved_made > vk.pipelines_saved)
 		vk.pipelines_saved = cache_saver.saved_made;
@@ -16914,6 +17156,11 @@ void xgpu_vulkan_shutdown(void)
 	xgpu_vulkan_pacing_stop();
 	xgpu_vulkan_pipeline_cache_save();
 	pipeline_cache_save_stop();
+	if (vk.pipeline_cache && vkDestroyPipelineCache)
+	{
+		vkDestroyPipelineCache(vk.device, vk.pipeline_cache, NULL);
+		vk.pipeline_cache = VK_NULL_HANDLE;
+	}
 	if (vk.validation)
 		host_logf(HOST_LOG_INFO, "vulkan: %u validation messages", vk.validation_messages);
 }
@@ -16945,6 +17192,12 @@ void xgpu_vulkan_initialize_undo(void)
 		xgpu_vulkan_fsr_destroy();
 		xgpu_vulkan_galaxy_destroy();
 		xgpu_vulkan_dlss_destroy();
+		pipeline_compiler_stop();
+		if (vk.pipeline_cache && vkDestroyPipelineCache)
+		{
+			vkDestroyPipelineCache(vk.device, vk.pipeline_cache, NULL);
+			vk.pipeline_cache = VK_NULL_HANDLE;
+		}
 		if (vkDestroyDevice)
 			vkDestroyDevice(vk.device, NULL);
 	}

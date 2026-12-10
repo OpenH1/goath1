@@ -607,7 +607,13 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 		bounding sphere), or its effect's glowing particles (an explosion's
 		fireball, a bolt's impact flash: their spread about it)) */
 		if (out->kind != XGPU_LT_LIGHT_PANEL && out->emitter_radius > 0.0f && light->glowing)
+		{
 			out->flags |= XGPU_LT_LIGHT_GLOWING_EMITTER;
+			/* Cap expanding fireball softening radius so near-field 1/max(d2, r2)
+			irradiance is not crushed by 4-10x on large plasma/frag explosions. */
+			if (out->emitter_radius > 0.50f)
+				out->emitter_radius = 0.50f;
+		}
 		/* (the power: its flux from the game's light, once its kind is
 		known, above) */
 		out->power_scale = lt_power_scale(out, source, reach_energy);
@@ -617,14 +623,16 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 		/* (under RT lighting, the 2001 Xbox light tag radii were clamped tight
 		because unshadowed lights bled through walls. Keep power_scale and
 		power computed from light->radius so near-field brightness stays exact,
-		then expand range to the physical 1e-3 cutoff up to 64 world units for
-		physical 1/d^2 lights -- flashlights, headlights, and baked physical
-		glows -- without distorting hybrid-classic dynamic lights whose
+		then expand range to the physical 1e-3 cutoff for physical 1/d^2 lights
+		-- flashlights, headlights, baked physical glows, and glowing explosion
+		emitters -- without distorting hybrid-classic dynamic lights whose
 		lt2_light_classic reads range directly) */
 		if (out->kind != XGPU_LT_LIGHT_PANEL && source != XGPU_LT_LIGHT_SOURCE_FIXTURE &&
-			(out->flags & (XGPU_LT_LIGHT_FLASHLIGHT | XGPU_LT_LIGHT_HEADLIGHT | XGPU_LT_LIGHT_BAKED)))
+			(out->flags & (XGPU_LT_LIGHT_FLASHLIGHT | XGPU_LT_LIGHT_HEADLIGHT | XGPU_LT_LIGHT_BAKED |
+				XGPU_LT_LIGHT_GLOWING_EMITTER)))
 		{
 			float peak = out->power[0];
+			float max_reach = 64.0f;
 
 			if (out->power[1] > peak)
 				peak = out->power[1];
@@ -634,12 +642,19 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 				peak *= 4.0f;
 			else if (out->flags & XGPU_LT_LIGHT_HEADLIGHT)
 				peak *= 16.0f / (float)(light->lamp_count > 0 ? light->lamp_count : 1u);
+			else if ((out->flags & XGPU_LT_LIGHT_GLOWING_EMITTER) && !(out->flags & XGPU_LT_LIGHT_PROJECTILE))
+			{
+				peak *= 4.5f;
+				max_reach = 28.0f;
+			}
+			else if (out->flags & XGPU_LT_LIGHT_GLOWING_EMITTER)
+				max_reach = 18.0f;
 			if (peak > 0.0f)
 			{
 				float phys_reach = sqrtf(peak / 1.0e-3f);
 
-				if (phys_reach > 64.0f)
-					phys_reach = 64.0f;
+				if (phys_reach > max_reach)
+					phys_reach = max_reach;
 				if (phys_reach > out->range)
 					out->range = phys_reach;
 			}

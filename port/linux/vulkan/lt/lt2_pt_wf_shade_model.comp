@@ -166,5 +166,20 @@ void main()
     bool is_still_scenery = (table.words[inst_at + SCENE_INSTANCE_FLAGS] & SCENE_INSTANCE_STILL_BIT) != 0u &&
         table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
     bool sharc_eligible = is_still_scenery && (!specular_path || (!delta && cone.y >= 0.25));
-    wf_shade_secondary_vertex(v, m.emission, weight * through, ray_idx, h, delta, sharc_eligible);
+    if (is_still_scenery && !sharc_eligible && !delta && cone.y >= 0.09 && v.roughness >= 0.75 &&
+        (own.seed.w & WF_FLAG_SHARC) != 0u)
+    {
+        float cell_sz = sharc_cell_size(v.p, pass.camera[0].xyz);
+        if (hit_t > cell_sz && wide >= cell_sz)
+        {
+            vec3 qp = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));
+            vec3 cached_rad;
+            if (sharc_query_min(qp, v.face, pass.camera[0].xyz, 8u, cached_rad))
+            {
+                wf_result_add(ray_idx, weight * through * cached_rad);
+                return;
+            }
+        }
+    }
+    wf_shade_secondary_vertex(v, m.emission, weight * through, ray_idx, h, delta, sharc_eligible, hit_t);
 }

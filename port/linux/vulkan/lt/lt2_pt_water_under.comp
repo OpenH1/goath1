@@ -374,10 +374,18 @@ void main()
     if (eye.z < p_water.z - 0.02)
         return;
 
-    // Check first-person weapon at the primary tap first so the held weapon is never tinted underwater.
+    // Check first-person weapon and opaque-front rock/terrain surfaces at the primary tap first
+    // so held weapons and dry rock crests strictly in front of the water surface are never
+    // overridden by neighboring 2x2 submerged/open-ocean taps.
     uvec4 center_words = texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], at, 0);
-    if ((center_words.y & LT2_INPUT_PRESENT) != 0u && lt2_first_person(center_words.w))
-        return;
+    if ((center_words.y & LT2_INPUT_PRESENT) != 0u)
+    {
+        if (lt2_first_person(center_words.w))
+            return;
+        float center_t = uintBitsToFloat(center_words.z);
+        if (center_t < t_water - 0.025)
+            return;
+    }
 
     // Sample a 2x2 footprint of LT2_IMAGE_FULL_INPUTS around the jitter-aligned coordinate,
     // preferring submerged pixels (t_seabed >= t_water - 0.025) and treating missing inputs

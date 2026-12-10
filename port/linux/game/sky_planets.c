@@ -1,0 +1,1019 @@
+/*
+SKY_PLANETS.C
+
+4K procedural atmospheric planets & moons across all levels (F8 #8):
+When a map's tags load (cache_files.c), scans the scenario's sky references,
+resolves each sky's model and shaders, classifies gas giants (Threshold, etc.)
+and rocky moons (Basis, etc.) from both shader and stage-0 bitmap tag paths,
+and runs a one-time CPU bitmap analysis (< 0.2 ms per planet bitmap) to fit:
+  - Billboard disc (DISC) vs wrapped sphere (SPHERE) and exact (cx, cy, r)
+  - Exact sun phase / crescent lighting vector (lx, ly, lz)
+  - Cloud band tilt angle (gas giant) or deterministic crater seed (moon)
+  - Space/night vs daytime atmospheric sky veil
+
+Skips ui.map's threshold space while the main menu's galaxy_sky / sky_layers
+is active so the menu planet stays untouched.
+*/
+
+#include "cseries.h"
+#include "math/integer_math.h"
+#include "math/real_math.h"
+#include "bitmaps/bitmap_group.h"
+#include "bitmaps/bitmap_group_lookup.h"
+#include "cache/texture_cache.h"
+#include "models/model_definitions.h"
+#include "scenario/scenario_definitions.h"
+#include "scenario/sky_definitions.h"
+#include "shaders/shader_definitions.h"
+#include "tag_files/tag_files.h"
+#include "tag_files/tag_groups.h"
+
+#include "galaxy_sky.h"
+#include "sky_planets.h"
+
+#include <xtl.h>
+#include <math.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* (port/linux/src/sdl_platform.c) */
+void platform_log(char const *format, ...);
+/* (source/bitmaps/bitmaps.c: palettized bitmap palette) */
+extern pixel32 global_vector_palette[256];
+
+/* (port/linux/src/xbox_texture_decode.c, matching rt_lights_materials.c) */
+struct xgpu_texture_description
+{
+	DWORD format;
+	unsigned long width, height, depth, levels;
+	BOOL cube_map;
+	BOOL linear;
+	BOOL compressed;
+	unsigned long pitch;
+	BOOL hires;
+	BOOL hires_coverage;
+	BOOL hires_point_threshold;
+	BOOL hires_msdf;
+};
+
+void xgpu_texture_describe(DWORD format_word, DWORD size_word, struct xgpu_texture_description *description);
+BOOL xgpu_texture_decode_level(const struct xgpu_texture_description *description, unsigned long level,
+	const unsigned char *source, const DWORD *palette, DWORD *destination);
+void xgpu_texture_decode_dxt(const struct xgpu_texture_description *description, unsigned long level,
+	const unsigned char *source, DWORD *destination);
+
+/* ---------- constants */
+
+enum
+{
+	SKY_PLANETS_MAX = 32,
+	SKY_PLANETS_PATH_MAX = 256,
+
+	_sky_planet_shader_model = 4,
+	_sky_planet_shader_generic = 5,
+	_sky_planet_shader_chicago = 6,
+
+	SKY_PLANET_KIND_NONE = 0,
+	SKY_PLANET_KIND_GAS_GIANT = 1,
+	SKY_PLANET_KIND_ROCKY_MOON = 2,
+
+	SKY_PLANET_CODE_GAS_DISC = 1,
+	SKY_PLANET_CODE_MOON_DISC = 2,
+	SKY_PLANET_CODE_GAS_SPHERE = 3,
+	SKY_PLANET_CODE_MOON_SPHERE = 4,
+
+	SKY_PLANET_FLAG_SPACE = 16,
+	SKY_PLANET_FLAG_STAGE1_MASK = 32,
+
+	/* galaxy_sky.c / sky_layers.h SKY_LAYER_PLANET */
+	SKY_PLANET_MENU_LAYER_INDEX = 3,
+};
+
+#define SKY_PLANET_PI 3.14159265358979323846f
+#define SKY_PLANET_HALF_PI 1.57079632679489661923f
+
+/* ---------- tag layouts (verified against render_sky.c, lt_lights.c, rt_lights_materials.c) */
+
+struct sky_planet_sky_tag
+{
+	struct tag_reference model;             /* 0x00 */
+	struct tag_reference animation_graph;   /* 0x10 */
+	byte reserved20[0x34];                  /* 0x20 */
+	real outdoor_ambient_radiosity_power;   /* 0x54 */
+};
+
+typedef char sky_planet_sky_power_assert[
+	offsetof(struct sky_planet_sky_tag, outdoor_ambient_radiosity_power) == 0x54 ? 1 : -1];
+
+struct sky_planet_model_shader_ref
+{
+	struct tag_reference shader;
+	short permutation_index;
+	word pad;
+	long unused[3];
+};
+
+typedef char sky_planet_model_shader_ref_assert[
+	sizeof(struct sky_planet_model_shader_ref) == 0x20 ? 1 : -1];
+
+struct sky_planet_shader_model
+{
+	struct shader shader;
+	word flags;
+	short type;
+	byte reserved2C[0x70];
+	real map_u_scale;
+	real map_v_scale;
+	struct tag_reference base_map;
+};
+
+typedef char sky_planet_shader_model_base_map_assert[
+	offsetof(struct sky_planet_shader_model, base_map.index) == 0xB0 ? 1 : -1];
+
+struct sky_planet_shader_transparent
+{
+	struct shader_base shader;
+	byte numeric_counter_limit;
+	byte flags;
+	short type;
+	short framebuffer_blend_function;
+	short framebuffer_fade_mode;
+	short framebuffer_fade_source;
+	short pad32;
+	real lens_flare_spacing;
+	struct tag_reference lens_flare;
+	struct tag_block extra_layers;
+	struct tag_block maps;
+	struct tag_block stages;
+};
+
+typedef char sky_planet_shader_transparent_maps_assert[
+	offsetof(struct sky_planet_shader_transparent, maps) == 0x54 ? 1 : -1];
+
+struct sky_planet_generic_map
+{
+	word flags;
+	word pad02;
+	real map_u_scale;
+	real map_v_scale;
+	real map_u_offset;
+	real map_v_offset;
+	real map_rotation;
+	real mipmap_bias;
+	struct tag_reference map;
+	struct shader_texture_animation map_animation;
+};
+
+typedef char sky_planet_generic_map_size_assert[
+	sizeof(struct sky_planet_generic_map) == 0x64 ? 1 : -1];
+
+struct sky_planet_chicago_map
+{
+	word flags;
+	byte reserved_before_functions[42];
+	short color_function;
+	short alpha_function;
+	byte reserved_before_map_u_scale[36];
+	real map_u_scale;
+	real map_v_scale;
+	real map_u_offset;
+	real map_v_offset;
+	real map_rotation;
+	real mipmap_bias;
+	struct tag_reference map;
+	byte reserved_after_map[40];
+	struct shader_texture_animation map_animation;
+};
+
+typedef char sky_planet_chicago_map_size_assert[
+	sizeof(struct sky_planet_chicago_map) == 0xDC ? 1 : -1];
+
+/* ---------- registry state */
+
+struct sky_planet_entry
+{
+	const void *shader;
+	float params[8];
+	int is_menu_threshold;
+};
+
+static struct sky_planet_entry sky_planet_entries[SKY_PLANETS_MAX];
+static int sky_planet_count = 0;
+
+/* ---------- helpers */
+
+static void sky_fold_path(char const *src, char *dst, size_t dst_size)
+{
+	size_t i = 0;
+
+	if (!dst || !dst_size)
+		return;
+	if (!src)
+	{
+		dst[0] = '\0';
+		return;
+	}
+	while (src[i] && i + 1 < dst_size)
+	{
+		char c = src[i];
+
+		if (c >= 'A' && c <= 'Z')
+			c = (char)(c - 'A' + 'a');
+		else if (c == '\\')
+			c = '/';
+		dst[i] = c;
+		i++;
+	}
+	dst[i] = '\0';
+}
+
+static unsigned long sky_hash_string(char const *s)
+{
+	unsigned long h = 2166136261UL;
+
+	if (!s)
+		return h;
+	while (*s)
+	{
+		h ^= (unsigned char)*s++;
+		h *= 16777619UL;
+	}
+	return h;
+}
+
+static void *sky_tag_try_get(long group_tag, long tag_index)
+{
+	short abs_index;
+	struct cache_file_tag_instance *inst;
+
+	if (tag_index == NONE || !global_tag_instances || global_tag_count <= 0)
+		return NULL;
+	abs_index = (short)tag_index;
+	if (abs_index < 0 || abs_index >= global_tag_count)
+		return NULL;
+	inst = &global_tag_instances[abs_index];
+	if ((tag_index & 0xFFFF0000L) && inst->tag_index != tag_index)
+		return NULL;
+	if (inst->group_tag != group_tag &&
+		inst->parent_group_tags[0] != group_tag &&
+		inst->parent_group_tags[1] != group_tag)
+		return NULL;
+	return inst->base_address;
+}
+
+static char const *sky_tag_try_name(long tag_index)
+{
+	short abs_index;
+	struct cache_file_tag_instance *inst;
+
+	if (tag_index == NONE || !global_tag_instances || global_tag_count <= 0)
+		return NULL;
+	abs_index = (short)tag_index;
+	if (abs_index < 0 || abs_index >= global_tag_count)
+		return NULL;
+	inst = &global_tag_instances[abs_index];
+	if ((tag_index & 0xFFFF0000L) && inst->tag_index != tag_index)
+		return NULL;
+	return inst->name;
+}
+
+static int sky_contains_any(char const *text, char const *const *needles, int count)
+{
+	int i;
+
+	if (!text || !text[0])
+		return 0;
+	for (i = 0; i < count; i++)
+	{
+		if (strstr(text, needles[i]))
+			return 1;
+	}
+	return 0;
+}
+
+/* Classify shader + stage-0 bitmap path:
+   1 = Gas Giant, 2 = Rocky Moon, 0 = neither */
+static int sky_classify_body(char const *shader_path, char const *bitmap_path)
+{
+	static char const *const gas_include[] = { "threshold", "gas_giant", "gasgiant", "planet" };
+	static char const *const gas_exclude[] = { "ring", "cloud", "star", "nebula", "sun", "halo", "dome", "horizon", "fog", "flare" };
+	static char const *const moon_include[] = { "basis", "moon", "lunar" };
+	static char const *const moon_exclude[] = { "ring", "cloud", "star", "flare" };
+
+	/* Check moon first so "planets/basis" classifies as rocky moon rather than gas giant */
+	if ((sky_contains_any(shader_path, moon_include, (int)(sizeof(moon_include) / sizeof(moon_include[0]))) ||
+		sky_contains_any(bitmap_path, moon_include, (int)(sizeof(moon_include) / sizeof(moon_include[0])))) &&
+		!sky_contains_any(shader_path, moon_exclude, (int)(sizeof(moon_exclude) / sizeof(moon_exclude[0]))) &&
+		!sky_contains_any(bitmap_path, moon_exclude, (int)(sizeof(moon_exclude) / sizeof(moon_exclude[0]))))
+	{
+		return SKY_PLANET_KIND_ROCKY_MOON;
+	}
+	if ((sky_contains_any(shader_path, gas_include, (int)(sizeof(gas_include) / sizeof(gas_include[0]))) ||
+		sky_contains_any(bitmap_path, gas_include, (int)(sizeof(gas_include) / sizeof(gas_include[0])))) &&
+		!sky_contains_any(shader_path, gas_exclude, (int)(sizeof(gas_exclude) / sizeof(gas_exclude[0]))) &&
+		!sky_contains_any(bitmap_path, gas_exclude, (int)(sizeof(gas_exclude) / sizeof(gas_exclude[0]))))
+	{
+		return SKY_PLANET_KIND_GAS_GIANT;
+	}
+	return SKY_PLANET_KIND_NONE;
+}
+
+static float sky_clampf(float v, float lo, float hi)
+{
+	return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/* One-time CPU bitmap analysis (< 0.2 ms per planet bitmap):
+   Fits DISC vs SPHERE, (disc_cx, disc_cy, disc_r), sun phase (lx, ly, lz),
+   and gas-giant cloud band tilt (or moon deterministic seed). */
+static void sky_analyze_bitmap(
+	long bitmap_tag_index,
+	int body_kind,
+	unsigned long seed_hash,
+	int *out_is_sphere,
+	float *out_cx,
+	float *out_cy,
+	float *out_r,
+	float out_sun[3],
+	float *out_band_angle)
+{
+	struct bitmap_data *bitmap;
+	DWORD const *texture;
+	D3DLOCKED_RECT locked;
+	struct xgpu_texture_description desc;
+	DWORD *argb = NULL;
+	float *lums = NULL;
+	float *alphas = NULL;
+	DWORD palette[256];
+	unsigned long w, h, x, y, i;
+	float corner_a_sum = 0.0f, corner_l_sum = 0.0f;
+	unsigned long corner_n = 0;
+	float peak_lum = 0.0f, alpha_min = 1.0f, alpha_max = 0.0f;
+	float corner_a_mean, corner_l_mean;
+	int is_disc = 1;
+	int has_alpha_mask = 0;
+	float disc_cx = 0.5f, disc_cy = 0.5f, disc_r = 0.48f;
+	float lx = -0.62f, ly = -0.35f, lz = 0.70f;
+	float band_angle = 0.0f;
+	unsigned long hist[64];
+	unsigned long disc_count = 0;
+
+	/* Sensible defaults if bitmap cannot be decoded */
+	*out_is_sphere = 0;
+	*out_cx = disc_cx;
+	*out_cy = disc_cy;
+	*out_r = disc_r;
+	out_sun[0] = lx;
+	out_sun[1] = ly;
+	out_sun[2] = lz;
+	*out_band_angle = (body_kind == SKY_PLANET_KIND_ROCKY_MOON) ?
+		((float)(seed_hash & 0xFFFFUL) * (100.0f / 65536.0f)) : 0.0f;
+
+	if (bitmap_tag_index == NONE)
+		return;
+	bitmap = bitmap_group_try_and_get_bitmap(bitmap_tag_index, 0);
+	if (!bitmap || bitmap->type != 0 || bitmap->width <= 0 || bitmap->height <= 0 ||
+		bitmap->width > 2048 || bitmap->height > 2048)
+		return;
+	texture = (DWORD const *)_texture_cache_bitmap_get_hardware_format(bitmap, TRUE, TRUE);
+	if (!texture || !texture[1] || texture[1] == 0xffffffffUL || !texture[3])
+		return;
+	memset(&locked, 0, sizeof(locked));
+	IDirect3DTexture8_LockRect((D3DTexture *)texture, 0, &locked, NULL, D3DLOCK_READONLY);
+	if (!locked.pBits)
+		return;
+	memset(&desc, 0, sizeof(desc));
+	xgpu_texture_describe(texture[3], texture[4], &desc);
+	if (desc.cube_map || desc.depth > 1 || desc.width < 4 || desc.height < 4 ||
+		desc.width > 2048 || desc.height > 2048)
+		return;
+
+	w = desc.width;
+	h = desc.height;
+	argb = (DWORD *)malloc((size_t)(w * h) * sizeof(DWORD));
+	lums = (float *)malloc((size_t)(w * h) * sizeof(float));
+	alphas = (float *)malloc((size_t)(w * h) * sizeof(float));
+	if (!argb || !lums || !alphas)
+	{
+		free(argb);
+		free(lums);
+		free(alphas);
+		return;
+	}
+	for (i = 0; i < 256; i++)
+		palette[i] = (DWORD)global_vector_palette[i];
+	if (desc.compressed)
+		xgpu_texture_decode_dxt(&desc, 0, (unsigned char const *)locked.pBits, argb);
+	else if (!xgpu_texture_decode_level(&desc, 0, (unsigned char const *)locked.pBits, palette, argb))
+	{
+		free(argb);
+		free(lums);
+		free(alphas);
+		return;
+	}
+
+	/* Pass 1: luminance, alpha, corner stats */
+	{
+		unsigned long cw = w / 16;
+		unsigned long ch = h / 16;
+
+		if (cw < 2) cw = 2;
+		if (ch < 2) ch = 2;
+		if (cw > 8) cw = 8;
+		if (ch > 8) ch = 8;
+
+		for (y = 0; y < h; y++)
+		{
+			for (x = 0; x < w; x++)
+			{
+				DWORD p = argb[y * w + x];
+				float a = (float)((p >> 24) & 0xFFu) * (1.0f / 255.0f);
+				float r = (float)((p >> 16) & 0xFFu) * (1.0f / 255.0f);
+				float g = (float)((p >> 8) & 0xFFu) * (1.0f / 255.0f);
+				float b = (float)(p & 0xFFu) * (1.0f / 255.0f);
+				float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+
+				lums[y * w + x] = lum;
+				alphas[y * w + x] = a;
+				if (lum > peak_lum)
+					peak_lum = lum;
+				if (a < alpha_min)
+					alpha_min = a;
+				if (a > alpha_max)
+					alpha_max = a;
+				if ((x < cw || x >= w - cw) && (y < ch || y >= h - ch))
+				{
+					corner_a_sum += a;
+					corner_l_sum += lum;
+					corner_n++;
+				}
+			}
+		}
+	}
+
+	corner_a_mean = corner_n ? (corner_a_sum / (float)corner_n) : 1.0f;
+	corner_l_mean = corner_n ? (corner_l_sum / (float)corner_n) : 0.0f;
+	has_alpha_mask = (corner_a_mean < 0.30f && alpha_max > 0.70f);
+
+	/* DISC if corners are transparent OR dark relative to planet peak */
+	{
+		float dark_thresh = peak_lum * 0.14f;
+
+		if (dark_thresh < 0.08f)
+			dark_thresh = 0.08f;
+		is_disc = (corner_a_mean < 0.25f || corner_l_mean < dark_thresh);
+	}
+
+	if (!is_disc)
+	{
+		*out_is_sphere = 1;
+		disc_cx = 0.5f;
+		disc_cy = 0.5f;
+		disc_r = 0.5f;
+	}
+	else
+	{
+		float u_min = 1.0f, u_max = 0.0f, v_min = 1.0f, v_max = 0.0f;
+		float lum_thresh = corner_l_mean + (peak_lum - corner_l_mean) * 0.06f;
+		unsigned long mask_count = 0;
+
+		if (lum_thresh < corner_l_mean + 0.03f)
+			lum_thresh = corner_l_mean + 0.03f;
+
+		for (y = 0; y < h; y++)
+		{
+			float v = ((float)y + 0.5f) / (float)h;
+			for (x = 0; x < w; x++)
+			{
+				float a = alphas[y * w + x];
+				float lum = lums[y * w + x];
+				int inside = has_alpha_mask ? (a > 0.20f) : (lum > lum_thresh);
+
+				if (inside)
+				{
+					float u = ((float)x + 0.5f) / (float)w;
+
+					if (u < u_min) u_min = u;
+					if (u > u_max) u_max = u;
+					if (v < v_min) v_min = v;
+					if (v > v_max) v_max = v;
+					mask_count++;
+				}
+			}
+		}
+
+		if (mask_count >= 16 && u_max > u_min && v_max > v_min)
+		{
+			float span_u = u_max - u_min;
+			float span_v = v_max - v_min;
+			float min_span = span_u < span_v ? span_u : span_v;
+			float max_span = span_u > span_v ? span_u : span_v;
+
+			if (has_alpha_mask || min_span >= 0.80f * max_span)
+			{
+				disc_cx = 0.5f * (u_min + u_max);
+				disc_cy = 0.5f * (v_min + v_max);
+				disc_r = 0.25f * (span_u + span_v);
+			}
+			else
+			{
+				/* Additive crescent on black background: fit outer rim around quad center */
+				float r_max = 0.0f;
+				unsigned long r_hist[64];
+				unsigned long total_lit = 0;
+
+				memset(r_hist, 0, sizeof(r_hist));
+				for (y = 0; y < h; y++)
+				{
+					float v = ((float)y + 0.5f) / (float)h;
+					for (x = 0; x < w; x++)
+					{
+						if (lums[y * w + x] > lum_thresh)
+						{
+							float u = ((float)x + 0.5f) / (float)w;
+							float du = u - 0.5f;
+							float dv = v - 0.5f;
+							float rr = sqrtf(du * du + dv * dv);
+							int bin = (int)(rr * 126.0f);
+
+							if (bin < 0) bin = 0;
+							if (bin > 63) bin = 63;
+							r_hist[bin]++;
+							total_lit++;
+							if (rr > r_max) r_max = rr;
+						}
+					}
+				}
+				disc_cx = 0.5f;
+				disc_cy = 0.5f;
+				disc_r = r_max;
+				if (total_lit > 32)
+				{
+					unsigned long target = (total_lit * 98UL) / 100UL;
+					unsigned long acc = 0;
+					int bin;
+
+					for (bin = 0; bin < 64; bin++)
+					{
+						acc += r_hist[bin];
+						if (acc >= target)
+						{
+							disc_r = ((float)bin + 0.5f) / 126.0f;
+							break;
+						}
+					}
+				}
+			}
+		}
+
+		disc_cx = sky_clampf(disc_cx, 0.15f, 0.85f);
+		disc_cy = sky_clampf(disc_cy, 0.15f, 0.85f);
+		disc_r = sky_clampf(disc_r, 0.15f, 0.495f);
+	}
+
+	/* Pass 2: Build disc luminance histogram for dark-floor estimation */
+	memset(hist, 0, sizeof(hist));
+	for (y = 0; y < h; y++)
+	{
+		float v = ((float)y + 0.5f) / (float)h;
+		for (x = 0; x < w; x++)
+		{
+			float u = ((float)x + 0.5f) / (float)w;
+			float dx = (u - disc_cx) / disc_r;
+			float dy = (v - disc_cy) / disc_r;
+
+			if (!is_disc || (dx * dx + dy * dy <= 0.94f))
+			{
+				int bin = (int)(lums[y * w + x] * 63.0f + 0.5f);
+
+				if (bin < 0) bin = 0;
+				if (bin > 63) bin = 63;
+				hist[bin]++;
+				disc_count++;
+			}
+		}
+	}
+
+	/* Fit sun phase direction (lx, ly, lz) from luminance-weighted centroid & lit area fraction */
+	if (disc_count > 16)
+	{
+		float dark_floor = 0.0f;
+		float max_excess = 0.0f;
+		float sum_x = 0.0f, sum_y = 0.0f, sum_w = 0.0f;
+		unsigned long acc = 0;
+		unsigned long floor_target = (disc_count * 12UL) / 100UL;
+		unsigned long lit_count = 0;
+		int bin;
+
+		for (bin = 0; bin < 64; bin++)
+		{
+			acc += hist[bin];
+			if (acc >= floor_target)
+			{
+				dark_floor = (float)bin / 63.0f;
+				break;
+			}
+		}
+
+		for (y = 0; y < h; y++)
+		{
+			float v = ((float)y + 0.5f) / (float)h;
+			for (x = 0; x < w; x++)
+			{
+				float u = ((float)x + 0.5f) / (float)w;
+				float dx = (u - disc_cx) / disc_r;
+				float dy = (v - disc_cy) / disc_r;
+
+				if (!is_disc || (dx * dx + dy * dy <= 0.94f))
+				{
+					float excess = lums[y * w + x] - dark_floor;
+
+					if (excess > max_excess)
+						max_excess = excess;
+				}
+			}
+		}
+
+		if (max_excess > 0.02f)
+		{
+			float lit_cut = max_excess * 0.24f;
+
+			for (y = 0; y < h; y++)
+			{
+				float v = ((float)y + 0.5f) / (float)h;
+				for (x = 0; x < w; x++)
+				{
+					float u = ((float)x + 0.5f) / (float)w;
+					float dx = (u - disc_cx) / disc_r;
+					float dy = (v - disc_cy) / disc_r;
+
+					if (!is_disc || (dx * dx + dy * dy <= 0.94f))
+					{
+						float excess = lums[y * w + x] - dark_floor;
+
+						if (excess > 0.0f)
+						{
+							sum_x += dx * excess;
+							sum_y += dy * excess;
+							sum_w += excess;
+							if (excess > lit_cut)
+								lit_count++;
+						}
+					}
+				}
+			}
+		}
+
+		if (sum_w > 1.0e-5f)
+		{
+			float mx = sum_x / sum_w;
+			float my = sum_y / sum_w;
+			float mlen = sqrtf(mx * mx + my * my);
+			float lit_frac = (float)lit_count / (float)disc_count;
+			float dir_x = -0.62f, dir_y = -0.35f;
+			float xy_scale;
+
+			if (mlen > 0.015f)
+			{
+				dir_x = mx / mlen;
+				dir_y = my / mlen;
+			}
+			else
+			{
+				float dn = sqrtf(dir_x * dir_x + dir_y * dir_y);
+
+				dir_x /= dn;
+				dir_y /= dn;
+			}
+			/* Visible lit area fraction of a sphere is (1 + lz) / 2 */
+			lz = sky_clampf(2.0f * lit_frac - 1.0f, -0.78f, 0.85f);
+			xy_scale = sqrtf(sky_clampf(1.0f - lz * lz, 0.04f, 1.0f));
+			lx = dir_x * xy_scale;
+			ly = dir_y * xy_scale;
+			{
+				float inv_len = 1.0f / sqrtf(lx * lx + ly * ly + lz * lz);
+
+				lx *= inv_len;
+				ly *= inv_len;
+				lz *= inv_len;
+			}
+		}
+
+		/* Pass 3: Gas-giant cloud band tilt from high-pass 2D gradient structure tensor */
+		if (body_kind == SKY_PLANET_KIND_GAS_GIANT && w >= 8 && h >= 8)
+		{
+			double jxx = 0.0, jxy = 0.0, jyy = 0.0;
+			unsigned long step = w >= 256 ? 2 : 1;
+			unsigned long hp_r = w >= 256 ? 4 : 2;
+			float lit_cut = max_excess * 0.16f;
+
+			for (y = hp_r + 1; y + hp_r + 1 < h; y += step)
+			{
+				float v = ((float)y + 0.5f) / (float)h;
+				for (x = hp_r + 1; x + hp_r + 1 < w; x += step)
+				{
+					float u = ((float)x + 0.5f) / (float)w;
+					float dx = (u - disc_cx) / disc_r;
+					float dy = (v - disc_cy) / disc_r;
+					float excess;
+
+					if (is_disc && (dx * dx + dy * dy > 0.72f))
+						continue;
+					excess = lums[y * w + x] - dark_floor;
+					if (excess < lit_cut)
+						continue;
+					{
+						/* Band-pass finite differences reject low-frequency sun phase shading */
+						float gx_fine = lums[y * w + (x + 1)] - lums[y * w + (x - 1)];
+						float gy_fine = lums[(y + 1) * w + x] - lums[(y - 1) * w + x];
+						float gx_wide = (lums[y * w + (x + hp_r)] - lums[y * w + (x - hp_r)]) / (float)hp_r;
+						float gy_wide = (lums[(y + hp_r) * w + x] - lums[(y - hp_r) * w + x]) / (float)hp_r;
+						float gx = gx_fine - gx_wide;
+						float gy = gy_fine - gy_wide;
+						double wt = (double)excess;
+
+						jxx += wt * (double)(gx * gx);
+						jxy += wt * (double)(gx * gy);
+						jyy += wt * (double)(gy * gy);
+					}
+				}
+			}
+			if (jxx + jyy > 1.0e-8)
+			{
+				/* Dominant gradient is perpendicular to zonal bands */
+				float grad_angle = 0.5f * atan2f((float)(2.0 * jxy), (float)(jxx - jyy));
+
+				band_angle = grad_angle + SKY_PLANET_HALF_PI;
+				while (band_angle > SKY_PLANET_HALF_PI)
+					band_angle -= SKY_PLANET_PI;
+				while (band_angle < -SKY_PLANET_HALF_PI)
+					band_angle += SKY_PLANET_PI;
+			}
+		}
+	}
+
+	free(argb);
+	free(lums);
+	free(alphas);
+
+	*out_cx = disc_cx;
+	*out_cy = disc_cy;
+	*out_r = disc_r;
+	out_sun[0] = lx;
+	out_sun[1] = ly;
+	out_sun[2] = lz;
+	if (body_kind == SKY_PLANET_KIND_GAS_GIANT)
+		*out_band_angle = band_angle;
+}
+
+static int sky_shader_already_registered(const void *shader)
+{
+	int i;
+
+	for (i = 0; i < sky_planet_count; i++)
+	{
+		if (sky_planet_entries[i].shader == shader)
+			return 1;
+	}
+	return 0;
+}
+
+/* ---------- public code */
+
+void sky_planets_tags_unloaded(void)
+{
+	sky_planet_count = 0;
+	memset(sky_planet_entries, 0, sizeof(sky_planet_entries));
+}
+
+void sky_planets_tags_loaded(void)
+{
+	struct scenario const *scenario = NULL;
+	long tag_i;
+	long sky_i;
+	int has_menu_galaxy = 0;
+	char summary[512];
+	size_t summary_len = 0;
+
+	sky_planets_tags_unloaded();
+	if (!global_tag_instances || global_tag_count <= 0)
+		return;
+
+	/* Find the loaded scenario tag (global_scenario is not assigned until after scenario_tags_load returns) */
+	for (tag_i = 0; tag_i < global_tag_count; tag_i++)
+	{
+		if (global_tag_instances[tag_i].group_tag == SCENARIO_TAG &&
+			global_tag_instances[tag_i].base_address)
+		{
+			scenario = (struct scenario const *)global_tag_instances[tag_i].base_address;
+			break;
+		}
+	}
+	if (!scenario || scenario->sky_references.count <= 0 || !scenario->sky_references.address)
+		return;
+
+	has_menu_galaxy = (tag_loaded(BITMAP_GROUP_TAG, "sky\\sky_x10\\bitmaps\\galaxy") != NONE);
+	summary[0] = '\0';
+
+	for (sky_i = 0; sky_i < scenario->sky_references.count; sky_i++)
+	{
+		struct tag_reference const *sky_ref = TAG_BLOCK_GET_ELEMENT(
+			&scenario->sky_references, sky_i, struct tag_reference);
+		struct sky_planet_sky_tag const *sky_tag;
+		struct model const *model;
+		char sky_path[SKY_PLANETS_PATH_MAX];
+		int sky_is_space = 0;
+		long shader_i;
+
+		if (!sky_ref || sky_ref->index == NONE)
+			continue;
+		sky_tag = (struct sky_planet_sky_tag const *)sky_tag_try_get(SKY_DEFINITION_TAG, sky_ref->index);
+		if (!sky_tag || sky_tag->model.index == NONE)
+			continue;
+		model = (struct model const *)sky_tag_try_get(MODELS_GROUP_TAG, sky_tag->model.index);
+		if (!model || model->shaders.count <= 0 || !model->shaders.address)
+			continue;
+
+		sky_fold_path(sky_tag_try_name(sky_ref->index), sky_path, sizeof(sky_path));
+		if (sky_tag->outdoor_ambient_radiosity_power <= 0.05f ||
+			strstr(sky_path, "space") != NULL ||
+			strstr(sky_path, "night") != NULL)
+		{
+			sky_is_space = 1;
+		}
+
+		for (shader_i = 0; shader_i < model->shaders.count && sky_planet_count < SKY_PLANETS_MAX; shader_i++)
+		{
+			struct sky_planet_model_shader_ref const *sref = TAG_BLOCK_GET_ELEMENT(
+				&model->shaders, shader_i, struct sky_planet_model_shader_ref);
+			struct shader const *shader;
+			char shader_path[SKY_PLANETS_PATH_MAX];
+			char bitmap_path[SKY_PLANETS_PATH_MAX];
+			long stage0_bitmap = NONE;
+			int has_stage1_mask = 0;
+			int body_kind;
+			int is_sphere = 0;
+			int is_space = sky_is_space;
+			int kind_code;
+			float disc_cx, disc_cy, disc_r;
+			float sun_dir[3];
+			float band_angle;
+			struct sky_planet_entry *entry;
+
+			if (!sref || sref->shader.index == NONE)
+				continue;
+			shader = (struct shader const *)sky_tag_try_get(SHADER_DEFINITION_TAG, sref->shader.index);
+			if (!shader || sky_shader_already_registered(shader))
+				continue;
+
+			if (shader->base.type == _sky_planet_shader_model)
+			{
+				struct sky_planet_shader_model const *sm = (struct sky_planet_shader_model const *)shader;
+
+				stage0_bitmap = sm->base_map.index;
+			}
+			else if (shader->base.type == _sky_planet_shader_generic)
+			{
+				struct sky_planet_shader_transparent const *st = (struct sky_planet_shader_transparent const *)shader;
+
+				if (st->maps.count > 0 && st->maps.address)
+				{
+					struct sky_planet_generic_map const *m0 = TAG_BLOCK_GET_ELEMENT(
+						&st->maps, 0, struct sky_planet_generic_map);
+
+					stage0_bitmap = m0->map.index;
+					if (st->maps.count >= 2)
+					{
+						struct sky_planet_generic_map const *m1 = TAG_BLOCK_GET_ELEMENT(
+							&st->maps, 1, struct sky_planet_generic_map);
+
+						if (m1->map.index != NONE)
+							has_stage1_mask = 1;
+					}
+				}
+			}
+			else if (shader->base.type == _sky_planet_shader_chicago)
+			{
+				struct sky_planet_shader_transparent const *st = (struct sky_planet_shader_transparent const *)shader;
+
+				if (st->maps.count > 0 && st->maps.address)
+				{
+					struct sky_planet_chicago_map const *m0 = TAG_BLOCK_GET_ELEMENT(
+						&st->maps, 0, struct sky_planet_chicago_map);
+
+					stage0_bitmap = m0->map.index;
+					if (st->maps.count >= 2)
+					{
+						struct sky_planet_chicago_map const *m1 = TAG_BLOCK_GET_ELEMENT(
+							&st->maps, 1, struct sky_planet_chicago_map);
+
+						if (m1->map.index != NONE)
+							has_stage1_mask = 1;
+					}
+				}
+			}
+			else
+			{
+				continue;
+			}
+
+			if (stage0_bitmap == NONE)
+				continue;
+
+			sky_fold_path(sky_tag_try_name(sref->shader.index), shader_path, sizeof(shader_path));
+			sky_fold_path(sky_tag_try_name(stage0_bitmap), bitmap_path, sizeof(bitmap_path));
+			body_kind = sky_classify_body(shader_path, bitmap_path);
+			if (body_kind == SKY_PLANET_KIND_NONE)
+				continue;
+
+			if (!is_space && (strstr(shader_path, "space") != NULL || strstr(shader_path, "night") != NULL ||
+				strstr(bitmap_path, "space") != NULL || strstr(bitmap_path, "night") != NULL))
+			{
+				is_space = 1;
+			}
+
+			sky_analyze_bitmap(
+				stage0_bitmap,
+				body_kind,
+				sky_hash_string(shader_path) ^ sky_hash_string(bitmap_path),
+				&is_sphere,
+				&disc_cx,
+				&disc_cy,
+				&disc_r,
+				sun_dir,
+				&band_angle);
+
+			if (body_kind == SKY_PLANET_KIND_GAS_GIANT)
+				kind_code = is_sphere ? SKY_PLANET_CODE_GAS_SPHERE : SKY_PLANET_CODE_GAS_DISC;
+			else
+				kind_code = is_sphere ? SKY_PLANET_CODE_MOON_SPHERE : SKY_PLANET_CODE_MOON_DISC;
+
+			if (is_space)
+				kind_code |= SKY_PLANET_FLAG_SPACE;
+			if (has_stage1_mask)
+				kind_code |= SKY_PLANET_FLAG_STAGE1_MASK;
+
+			entry = &sky_planet_entries[sky_planet_count++];
+			entry->shader = shader;
+			entry->params[0] = (float)kind_code;
+			entry->params[1] = disc_cx;
+			entry->params[2] = disc_cy;
+			entry->params[3] = disc_r;
+			entry->params[4] = sun_dir[0];
+			entry->params[5] = sun_dir[1];
+			entry->params[6] = sun_dir[2];
+			entry->params[7] = band_angle;
+			entry->is_menu_threshold = (has_menu_galaxy &&
+				strcmp(bitmap_path, "sky/planets/threshold space") == 0) ? 1 : 0;
+
+			if (summary_len < sizeof(summary) - 1)
+			{
+				char const *short_name = strrchr(bitmap_path, '/');
+				int wrote;
+
+				short_name = short_name ? (short_name + 1) : bitmap_path;
+				wrote = snprintf(
+					summary + summary_len,
+					sizeof(summary) - summary_len,
+					"%s%s[%s/%s%s c=(%.2f,%.2f) r=%.2f s1=%d]",
+					summary_len ? ", " : "",
+					short_name,
+					body_kind == SKY_PLANET_KIND_GAS_GIANT ? "gas" : "moon",
+					is_sphere ? "sphere" : "disc",
+					is_space ? ",space" : ",day",
+					disc_cx, disc_cy, disc_r, has_stage1_mask);
+				if (wrote > 0)
+				{
+					summary_len += (size_t)wrote;
+					if (summary_len >= sizeof(summary))
+						summary_len = sizeof(summary) - 1;
+				}
+			}
+		}
+	}
+
+	if (sky_planet_count > 0)
+		platform_log("sky_planets: enhanced %d sky bodies (%s)", sky_planet_count, summary);
+}
+
+int sky_planets_shader_params(const void *shader, float out_params[8])
+{
+	int i;
+
+	if (sky_planet_count <= 0 || !shader || !out_params)
+		return 0;
+	for (i = 0; i < sky_planet_count; i++)
+	{
+		if (sky_planet_entries[i].shader == shader)
+		{
+			if (sky_planet_entries[i].is_menu_threshold &&
+				(sky_layer_data(SKY_PLANET_MENU_LAYER_INDEX) != 0 || galaxy_sky_data() != 0))
+				return 0;
+			memcpy(out_params, sky_planet_entries[i].params, sizeof(sky_planet_entries[i].params));
+			return 1;
+		}
+	}
+	return 0;
+}

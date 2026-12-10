@@ -120,6 +120,7 @@ and each bot's kills and deaths; debug.bot_trace logs each bot's state.
 #include "game/players.h"
 #include "objects/objects.h"
 #include "units/units.h"
+#include "units/unit_definitions.h"
 #include "units/bipeds.h"
 #include "items/items.h"
 #include "items/weapons.h"
@@ -584,6 +585,7 @@ struct bots_bot
 	long index;
 	boolean fighting;
 	long survey_tick;
+	long item_survey_tick;
 	/* looking about where it stays: the way it turns to, until when */
 	real watch_yaw;
 	long watch_tick;
@@ -1285,6 +1287,18 @@ static boolean bots_weapon_empty(long weapon_index)
 	return weapon->weapon.magazines[0].rounds_loaded + weapon->weapon.magazines[0].rounds_total <= 0;
 }
 
+/* whether a weapon's magazine has 0 rounds loaded right now (weapons without
+magazines, like plasma weapons, return FALSE) */
+static boolean bots_weapon_magazine_empty(long weapon_index)
+{
+	struct weapon_datum *weapon = weapon_get(weapon_index);
+	struct weapon_definition *definition = weapon_definition_get(weapon->definition_index);
+
+	if (definition->weapon.magazines.count <= 0)
+		return FALSE;
+	return weapon->weapon.magazines[0].rounds_loaded <= 0;
+}
+
 /* the unit has no rounds in any weapon it holds (one with none counts as
 empty; a flag or ball as none) */
 static boolean bots_unit_out_of_ammo(struct unit_datum *unit)
@@ -1347,8 +1361,8 @@ static short bots_weapon_value_compute(long definition_index)
 		short value;
 	} const values[] =
 	{
-		{ "rocket", 9 }, { "sniper", 8 }, { "shotgun", 8 }, { "fuel rod", 7 }, { "plasma_cannon", 7 },
-		{ "plasma pistol", 3 }, { "pistol", 7 }, { "assault rifle", 6 }, { "needler", 5 }, { "plasma rifle", 5 },
+		{ "rocket", 10 }, { "sniper", 9 }, { "shotgun", 8 }, { "fuel rod", 8 }, { "plasma_cannon", 8 },
+		{ "plasma pistol", 3 }, { "pistol", 8 }, { "plasma rifle", 6 }, { "assault rifle", 5 }, { "needler", 4 },
 		{ "flamethrower", 4 }, { "flag", -1 }, { "ball", -1 }, { "skull", -1 },
 	};
 	char const *name = tag_get_name(definition_index);
@@ -1402,6 +1416,8 @@ static real bots_weapon_range_compute(long definition_index)
 		return 7.0f;
 	if (strstr(name, "pistol"))
 		return 16.0f;
+	if (strstr(name, "assault rifle"))
+		return 6.0f;
 	return 9.0f;
 }
 
@@ -1480,17 +1496,24 @@ static struct bots_weapon_kind const *bots_weapon_kind(long definition_index)
 	kind->range = bots_weapon_range_compute(definition_index);
 	kind->projectile_speed = bots_projectile_speed_compute(definition_index);
 	/* (the map's profile, else the general one: wanted more for each fifth
-	of people's pickups it was, up to two more; kept at three quarters of
-	the distance people fired it from, a weapon not for close range, no
-	nearer than three quarters of its own and no further than 30 units) */
+	of people's pickups it was, up to two more — skipped for spawn weapons
+	so the assault rifle never inflates above power weapons or the pistol;
+	kept at three quarters of the distance people fired it from, a weapon
+	not for close range, no nearer than three quarters of its own and no
+	further than 30 units, with the assault rifle clamped to close range) */
 	{
 		char const *name = tag_get_name(definition_index);
 		real range;
 
-		if (name && kind->value >= 0)
+		if (name && kind->value >= 0 &&
+			kind->family != _bots_family_assault_rifle && kind->family != _bots_family_pistol)
+		{
 			kind->value += (short)(bots_profile_want(name) * 2.0f + 0.5f);
+		}
 		if (name && kind->range > 3.0f && bots_profile_range(name, &range))
 			kind->range = PIN(range * 0.75f, kind->range * 0.75f, 30.0f);
+		if (kind->family == _bots_family_assault_rifle && kind->range > 7.0f)
+			kind->range = 7.0f;
 	}
 	return kind;
 }
@@ -1513,6 +1536,134 @@ static short bots_weapon_tap_ticks(long weapon_index)
 static real bots_weapon_range(long weapon_index)
 {
 	return weapon_index != NONE ? bots_weapon_kind(weapon_get(weapon_index)->definition_index)->range : 6.0f;
+}
+
+/* how well a held weapon fits the fight at that distance (world units):
+each weapon family's Halo CE sandbox strength shaped by its effective range */
+static real bots_weapon_fight_score(struct bots_weapon_kind const *kind, real distance)
+{
+	real score = (real)kind->value;
+
+	switch (kind->family)
+	{
+	case _bots_family_pistol:
+		/* Halo CE Magnum: strong everywhere, dominates mid-to-long range */
+		if (distance < 3.5f)
+			score -= 0.5f;
+		else if (distance <= 28.0f)
+			score += 1.0f;
+		else
+			score += 0.2f;
+		break;
+	case _bots_family_sniper:
+		/* Sniper Rifle: best at long range, awkward up close */
+		if (distance < 6.0f)
+			score -= 3.5f;
+		else if (distance < 12.0f)
+			score -= 1.0f;
+		else if (distance > 18.0f)
+			score += 2.0f;
+		else
+			score += 0.5f;
+		break;
+	case _bots_family_explosive:
+		/* Rocket Launcher / Fuel Rod: strong at mid range, unsafe < 4.5 wu */
+		if (distance < 4.5f)
+			score -= 12.0f;
+		else if (distance < 7.0f)
+			score -= 2.0f;
+		else if (distance <= 22.0f)
+			score += 1.5f;
+		else
+			score -= 2.5f;
+		break;
+	case _bots_family_assault_rifle:
+		/* Assault Rifle: close-quarters sprayer, weak past ~8 wu */
+		if (distance < 5.0f)
+			score += 2.5f;
+		else if (distance < 8.0f)
+			score += 0.5f;
+		else if (distance > 12.0f)
+			score -= 3.0f;
+		else
+			score -= 1.5f;
+		break;
+	case _bots_family_plasma:
+		/* Plasma Rifle / Needler / Plasma Pistol: good close-to-mid */
+		if (distance < 6.0f)
+			score += 1.5f;
+		else if (distance <= 14.0f)
+			score += 0.5f;
+		else
+			score -= 2.5f;
+		break;
+	default:
+		/* Shotgun / Flamethrower (kind->range <= 3.0f) */
+		if (kind->range <= 3.0f)
+		{
+			if (distance < 4.5f)
+				score += 3.5f;
+			else if (distance < 7.5f)
+				score += 1.0f;
+			else if (distance < 11.0f)
+				score -= 2.5f;
+			else
+				score -= 6.0f;
+		}
+		break;
+	}
+	return score;
+}
+
+/* the unit's weakest carried weapon slot (to drop when swapping for a better
+ground weapon) and its effective value; when carrying fewer than two weapons
+there is a free slot so lowest_value is 0 and the returned slot is NONE */
+static short bots_lowest_weapon_slot(struct unit_datum *unit, char const *preferred, short *out_value, short *out_count)
+{
+	short slot;
+	short held_count = 0;
+	short lowest_slot = NONE;
+	short lowest_value = 32000;
+
+	for (slot = 0; slot < MAXIMUM_WEAPONS_PER_UNIT; slot++)
+	{
+		long held = unit->unit.weapon_object_indices[slot];
+		short value;
+		char const *name;
+
+		if (held == NONE)
+			continue;
+		held_count++;
+		value = bots_weapon_value(weapon_get(held)->definition_index);
+		if (value < 0)
+			continue;
+		if (bots_weapon_empty(held))
+			value = 0;
+		else
+		{
+			value += bots_royale_item_value(held);
+			name = tag_get_name(weapon_get(held)->definition_index);
+			if (preferred && *preferred && name && strstr(name, preferred))
+				value += 20;
+		}
+		if (lowest_slot == NONE || value < lowest_value ||
+			(value == lowest_value && slot == unit->unit.current_weapon_index))
+		{
+			lowest_slot = slot;
+			lowest_value = value;
+		}
+	}
+	if (out_count)
+		*out_count = held_count;
+	if (held_count < 2 || lowest_slot == NONE)
+	{
+		if (out_value)
+			*out_value = 0;
+		return NONE;
+	}
+	if (out_value)
+		*out_value = lowest_value;
+	return lowest_slot;
 }
 
 /* the weapon the bot keeps (part of its tag's name), "" for none:
@@ -1557,28 +1708,22 @@ static void bots_item_set_unreachable(struct bots_bot *bot, long item_index)
 	bot->unreachable_item_next = (slot + 1) % BOTS_UNREACHABLE_ITEMS;
 }
 
-/* a weapon lying near the bot worth fetching: one better than the one it
-holds; NONE for none */
+/* a weapon lying near the bot worth fetching: one better than the weakest
+weapon it carries (or any weapon if it has a free slot); NONE for none */
 static long bots_find_item(struct bots_bot *bot, struct unit_datum *unit, real_point3d const *position,
 	real maximum_distance)
 {
 	struct object_iterator iterator;
 	long best_index = NONE;
 	real best_score = REAL_MAX;
-	long current = bots_current_weapon(unit);
-	/* (an empty one is worth nothing: any other, or its own rounds) */
-	short current_value = current != NONE && !bots_weapon_empty(current) ?
-		bots_weapon_value(weapon_get(current)->definition_index) + bots_royale_item_value(current) : 0;
 	/* (debug.bot_player_weapon: the first player's bot goes for that weapon
 	wherever it lies, and keeps it; debug.bots_weapon every bot) */
 	char const *preferred = *bots_weapon_wanted(bot) || bot->smooth ? bots_weapon_wanted(bot) :
 		bots_command_weapon(bot->index);
-	char const *current_name = current != NONE ? tag_get_name(weapon_get(current)->definition_index) : NULL;
-
+	short current_value = 0;
 	short slot;
 
-	if (*preferred && current_name && strstr(current_name, preferred) && !bots_weapon_empty(current))
-		current_value += 20;
+	bots_lowest_weapon_slot(unit, preferred, &current_value, NULL);
 	/* (holding it, in either hand: no other; walking over ammunition
 	takes it) */
 	for (slot = 0; *preferred && slot < MAXIMUM_WEAPONS_PER_UNIT; slot++)
@@ -2998,7 +3143,7 @@ static boolean bots_target_seen(struct bots_bot *bot, struct player_datum *playe
 	return seen;
 }
 
-static long bots_find_target(struct bots_bot *bot, struct player_datum *player, real_point3d const *eye)
+static long bots_find_target(struct bots_bot *bot, struct player_datum *player, real_point3d const *eye, real seconds)
 {
 	struct bots_skill_definition const *skill = &bots_skills[bots_globals.skill];
 	struct data_iterator iterator;
@@ -3035,7 +3180,7 @@ static long bots_find_target(struct bots_bot *bot, struct player_datum *player, 
 		{
 			if (!bots_target_score(bot, player, other, iterator.datum_index, eye, skill, hurt, &candidate) ||
 				candidate.score >= best_score ||
-				!bots_target_seen(bot, player, eye, skill, &candidate, 3.0f / TICKS_PER_SECOND, TRUE))
+				!bots_target_seen(bot, player, eye, skill, &candidate, seconds, TRUE))
 			{
 				continue;
 			}
@@ -3054,8 +3199,8 @@ static long bots_find_target(struct bots_bot *bot, struct player_datum *player, 
 			if (candidates[index].score < candidates[least].score)
 				least = index;
 		}
-		/* (a look every third tick) */
-		if (bots_target_seen(bot, player, eye, skill, &candidates[least], 3.0f / TICKS_PER_SECOND, TRUE))
+		/* (a look every look_interval ticks) */
+		if (bots_target_seen(bot, player, eye, skill, &candidates[least], seconds, TRUE))
 			return candidates[least].player_index;
 		/* (out, the others kept in their order) */
 		candidate_count--;
@@ -4338,10 +4483,14 @@ static void bots_bot_reset(struct bots_bot *bot, long player_index, long bot_ind
 	bot->index = bot_index;
 	bot->power_item_index = NONE;
 	bot->cover_surface_index = NONE;
-	bot->survey_tick = bot_index % 10;
+	bot->survey_tick = bot_index % 15;
+	bot->item_survey_tick = (bot_index * 7) % 30;
+	bot->item_check_tick = bot_index % TICKS_PER_SECOND;
+	bot->vehicle_check_tick = (bot_index * 11) % TICKS_PER_SECOND;
 	/* (never hurt yet: not 0, which is "hurt at the game's start" for its
 	first two seconds) */
 	bot->hurt_tick = -TICKS_PER_SECOND * 10;
+	bot->range_swap_tick = -TICKS_PER_SECOND * 10;
 	bot->motion_change_tick = NONE;
 	bot->aimed_since_tick = NONE;
 	bot->opened_player_index = NONE;
@@ -4837,16 +4986,13 @@ static real_point3d const *bots_tick_eye(struct bots_tick *tick)
 	return &tick->eye;
 }
 
-/* what the bot sees, a look every third of a second (bots_knowledge.h):
+/* what the bot sees, an enemy survey every half second (bots_knowledge.h):
 every enemy in its sight's reach and view whom its sight test reaches (its
 view's cone always, even hurt: a hurt player sees no more behind them than
-the one who shot them, which its look finds), and the item spawns there
-whose place its sight test reaches, the item there or not */
+the one who shot them, which its look finds) */
 static void bots_bot_survey(struct bots_bot *bot, struct bots_tick *tick)
 {
 	real_point3d const *eye = bots_tick_eye(tick);
-	real half_view = 0.5f * tick->skill->field_of_view_degrees * BOTS_DEGREES;
-	short count = bots_knowledge_item_count(), index;
 	struct data_iterator iterator;
 	struct player_datum *other;
 
@@ -4855,14 +5001,24 @@ static void bots_bot_survey(struct bots_bot *bot, struct bots_tick *tick)
 	{
 		struct bots_target_candidate candidate;
 
-		/* (a survey every third of a second) */
+		/* (a survey every half second) */
 		if (iterator.datum_index != bot->target_player_index &&
 			bots_target_score(bot, tick->player, other, iterator.datum_index, eye, tick->skill, FALSE, &candidate) &&
-			bots_target_seen(bot, tick->player, eye, tick->skill, &candidate, 10.0f / TICKS_PER_SECOND, FALSE))
+			bots_target_seen(bot, tick->player, eye, tick->skill, &candidate, 15.0f / TICKS_PER_SECOND, FALSE))
 		{
 			bots_knowledge_saw(bot->index, iterator.datum_index, &object_get(other->unit_index)->object.position);
 		}
 	}
+}
+
+/* the static item spawns in its view whose place its sight test reaches,
+checked once a second (item spawns never move) */
+static void bots_bot_survey_items(struct bots_bot *bot, struct bots_tick *tick)
+{
+	real_point3d const *eye = bots_tick_eye(tick);
+	real half_view = 0.5f * tick->skill->field_of_view_degrees * BOTS_DEGREES;
+	short count = bots_knowledge_item_count(), index;
+
 	for (index = 0; index < count; index++)
 	{
 		struct bots_item item;
@@ -4908,9 +5064,13 @@ static void bots_bot_look(struct bots_bot *bot, struct bots_tick *tick)
 {
 	if (tick->now >= bot->next_look_tick)
 	{
-		long target = bots_find_target(bot, tick->player, bots_tick_eye(tick));
+		boolean alert = bot->fighting || bot->target_player_index != NONE ||
+			tick->now - bot->hurt_tick < TICKS_PER_SECOND * 2;
+		long look_interval = alert ? 3 : 6;
+		long target = bots_find_target(bot, tick->player, bots_tick_eye(tick),
+			(real)look_interval / TICKS_PER_SECOND);
 
-		bot->next_look_tick = tick->now + 3;
+		bot->next_look_tick = tick->now + (target != NONE ? 3 : look_interval);
 		if (target != NONE)
 		{
 			struct player_datum *target_player = player_get(target);
@@ -4953,10 +5113,18 @@ static void bots_bot_look(struct bots_bot *bot, struct bots_tick *tick)
 				bots_knowledge_saw(bot->index, target, &target_object->object.position);
 		}
 	}
-	if (bot != &bots_globals.player_bot && tick->now >= bot->survey_tick)
+	if (bot != &bots_globals.player_bot)
 	{
-		bot->survey_tick = tick->now + 10;
-		bots_bot_survey(bot, tick);
+		if (tick->now >= bot->survey_tick)
+		{
+			bot->survey_tick = tick->now + 15;
+			bots_bot_survey(bot, tick);
+		}
+		if (tick->now >= bot->item_survey_tick)
+		{
+			bot->item_survey_tick = tick->now + 30;
+			bots_bot_survey_items(bot, tick);
+		}
 	}
 	if (bot->target_player_index != NONE)
 	{
@@ -5003,6 +5171,127 @@ static boolean bots_known_threat(struct bots_bot *bot, struct bots_tick *tick, r
 	return TRUE;
 }
 
+/* whether firing an explosive along (yaw, pitch) from eye has at least
+min_distance world units of clearance before striking walls, scenery, vehicles
+or other bipeds (prevents rocket / fuel-rod / tank-cannon self-blasts) */
+static boolean bots_explosive_clear(long ignore_object_index, real_point3d const *eye, real yaw, real pitch,
+	real min_distance)
+{
+	struct collision_result collision;
+	real_vector3d ray;
+	real cos_pitch = (real)cos(pitch);
+
+	ray.i = (real)cos(yaw) * cos_pitch * min_distance;
+	ray.j = (real)sin(yaw) * cos_pitch * min_distance;
+	ray.k = (real)sin(pitch) * min_distance;
+	return !collision_test_vector(FLAG(_collision_test_structure_bit) | FLAG(_collision_test_front_facing_surfaces_bit) |
+		FLAG(_collision_test_objects_bit) | FLAG(_collision_test_objects_bipeds_bit) |
+		FLAG(_collision_test_objects_vehicles_bit) | FLAG(_collision_test_objects_scenery_bit) |
+		FLAG(_collision_test_objects_machines_bit), eye, &ray, ignore_object_index, &collision);
+}
+
+/* ballistic grenade throw aim (yaw, pitch) with target velocity lead and
+gravity loft beyond close range (> 5 wu): plasma grenades aim directly at the
+target, while frags aim slightly lower/shorter to bounce into their feet */
+static void bots_grenade_aim(struct bots_bot const *bot, struct bots_tick const *tick,
+	real_point3d const *target_point, boolean plasma, real *out_yaw, real *out_pitch)
+{
+	struct unit_definition *definition = unit_definition_get(tick->unit->definition_index);
+	real speed = definition && definition->unit.grenade_velocity > 0.1f ?
+		definition->unit.grenade_velocity / (real)TICKS_PER_SECOND : 7.0f / (real)TICKS_PER_SECOND;
+	real_point3d aim = *target_point;
+	real dx, dy, dz, horizontal, distance;
+
+	if (!plasma)
+		aim.z -= 0.35f;
+	distance = bots_distance3d(&tick->eye, &aim);
+	if (distance > 5.0f)
+	{
+		real lead_ticks = MIN(distance / speed, 55.0f);
+		real flight, loft_scale;
+
+		aim.x += bot->seen_velocity.i * lead_ticks * tick->skill->lead;
+		aim.y += bot->seen_velocity.j * lead_ticks * tick->skill->lead;
+		aim.z += bot->seen_velocity.k * lead_ticks * tick->skill->lead * 0.5f;
+		dx = aim.x - tick->eye.x;
+		dy = aim.y - tick->eye.y;
+		dz = aim.z - tick->eye.z;
+		horizontal = (real)sqrt(dx * dx + dy * dy);
+		flight = MIN(horizontal / speed, 55.0f);
+		loft_scale = plasma ? 1.0f : 0.75f;
+		/* Halo CE gravity = 0.0035651792 wu/tick^2 */
+		dz += 0.5f * 0.0035651792f * flight * flight * loft_scale;
+	}
+	else
+	{
+		dx = aim.x - tick->eye.x;
+		dy = aim.y - tick->eye.y;
+		dz = aim.z - tick->eye.z;
+		horizontal = (real)sqrt(dx * dx + dy * dy);
+	}
+	*out_yaw = (real)atan2(dy, dx);
+	*out_pitch = PIN((real)atan2(dz, MAX(horizontal, 0.1f)), -1.1f, 1.1f);
+}
+
+/* whether a grenade throw along (yaw, pitch) has > 2.5 wu of clearance ahead
+(prevents bouncing grenades off doorframes, walls, ceilings or teammates into
+the bot's own face) */
+static boolean bots_grenade_clear(long unit_index, long target_unit_index, real_point3d const *eye, real yaw, real pitch)
+{
+	struct collision_result collision;
+	real_vector3d ray;
+	real cos_pitch = (real)cos(pitch);
+
+	ray.i = (real)cos(yaw) * cos_pitch * 2.5f;
+	ray.j = (real)sin(yaw) * cos_pitch * 2.5f;
+	ray.k = (real)sin(pitch) * 2.5f;
+	if (!collision_test_vector(FLAG(_collision_test_structure_bit) | FLAG(_collision_test_front_facing_surfaces_bit) |
+		FLAG(_collision_test_objects_bit) | FLAG(_collision_test_objects_bipeds_bit) |
+		FLAG(_collision_test_objects_vehicles_bit) | FLAG(_collision_test_objects_scenery_bit) |
+		FLAG(_collision_test_objects_machines_bit), eye, &ray, unit_index, &collision))
+	{
+		return TRUE;
+	}
+	if (collision.type == _collision_result_object && target_unit_index != NONE &&
+		collision.object_index == target_unit_index)
+	{
+		return TRUE;
+	}
+	return FALSE;
+}
+
+/* whether stepping 1.2 wu along direction is clear of walls/obstacles and
+keeps floor under foot (prevents strafing into walls or off ledges) */
+static boolean bots_strafe_step_safe(long unit_index, real_point3d const *position, real direction)
+{
+	struct collision_result collision;
+	real_point3d waist = *position;
+	real_point3d probe = *position;
+	real_vector3d step;
+	real_vector3d down = { 0.0f, 0.0f, -2.0f };
+
+	step.i = (real)cos(direction) * 1.2f;
+	step.j = (real)sin(direction) * 1.2f;
+	step.k = 0.0f;
+	waist.z += 0.5f;
+	if (collision_test_vector(FLAG(_collision_test_structure_bit) | FLAG(_collision_test_front_facing_surfaces_bit) |
+		FLAG(_collision_test_objects_bit) | FLAG(_collision_test_objects_scenery_bit) |
+		FLAG(_collision_test_objects_machines_bit) | FLAG(_collision_test_objects_vehicles_bit),
+		&waist, &step, unit_index, &collision))
+	{
+		return FALSE;
+	}
+	probe.x += step.i;
+	probe.y += step.j;
+	probe.z += 0.4f;
+	if (!collision_test_vector(FLAG(_collision_test_structure_bit) | FLAG(_collision_test_front_facing_surfaces_bit),
+		&probe, &down, NONE, &collision))
+	{
+		return FALSE;
+	}
+	return TRUE;
+}
+
 /* close up, and the grenades: the plays a player makes, each started by
 the fight's situation and the bot's random numbers, and the blow at the
 reach the bot judges a blow's (bots_blow_ready: a person's judgement, now
@@ -5019,13 +5308,15 @@ static void bots_bot_fight_close(struct bots_bot *bot, struct bots_tick *tick, s
 	real close, long reaction_ticks)
 {
 	struct bots_skill_definition const *skill = tick->skill;
-	struct object_datum *target_object = object_get(player_get(bot->target_player_index)->unit_index);
+	long target_unit_index = player_get(bot->target_player_index)->unit_index;
+	struct object_datum *target_object = object_get(target_unit_index);
 	real shield = target_object->object.shield_vitality;
 	long now = tick->now;
 	boolean reacted = now - bot->target_first_seen_tick >= reaction_ticks;
 	boolean grenades = tick->unit->unit.grenade_counts[0] > 0 || tick->unit->unit.grenade_counts[1] > 0;
 	boolean on_foot = tick->object->object.parent_object_index == NONE;
 	boolean charging;
+	boolean opener = FALSE;
 	short combo = _bots_combo_none;
 
 	if (now >= bot->combo_until_tick)
@@ -5039,12 +5330,19 @@ static void bots_bot_fight_close(struct bots_bot *bot, struct bots_tick *tick, s
 		if (close > nearest && close < furthest && now >= bot->grenade_tick && grenades && reacted &&
 			bots_random_real(bot) < chance)
 		{
-			tick->flags |= FLAG(_unit_control_throw_grenade_bit);
-			if (sticking && tick->unit->unit.grenade_counts[1] > 0)
-				tick->action->desired_grenade_index = 1;
-			else if (tick->unit->unit.grenade_counts[(long)tick->unit->unit.current_grenade_index] <= 0)
-				tick->action->desired_grenade_index = tick->unit->unit.grenade_counts[0] > 0 ? 0 : 1;
-			bot->grenade_tick = now + (sticking ? TICKS_PER_SECOND * 5 / 2 : TICKS_PER_SECOND * 4);
+			short chosen = sticking && tick->unit->unit.grenade_counts[1] > 0 ? 1 :
+				tick->unit->unit.grenade_counts[(long)tick->unit->unit.current_grenade_index] > 0 ?
+					tick->unit->unit.current_grenade_index : (tick->unit->unit.grenade_counts[0] > 0 ? 0 : 1);
+			real throw_yaw, throw_pitch;
+
+			bots_grenade_aim(bot, tick, &target_object->object.bounding_sphere_center, chosen == 1,
+				&throw_yaw, &throw_pitch);
+			if (bots_grenade_clear(tick->player->unit_index, target_unit_index, &tick->eye, throw_yaw, throw_pitch))
+			{
+				tick->flags |= FLAG(_unit_control_throw_grenade_bit);
+				tick->action->desired_grenade_index = chosen;
+				bot->grenade_tick = now + (sticking ? TICKS_PER_SECOND * 5 / 2 : TICKS_PER_SECOND * 4);
+			}
 		}
 	}
 	else if (bot->combo == _bots_combo_none && reacted && on_foot)
@@ -5055,7 +5353,10 @@ static void bots_bot_fight_close(struct bots_bot *bot, struct bots_tick *tick, s
 		{
 			bot->opened_player_index = bot->target_player_index;
 			if (bots_random_real(bot) < skill->grenade_chance)
+			{
 				combo = _bots_combo_grenade_shoot;
+				opener = TRUE;
+			}
 		}
 		/* (in close, its shield up: a grenade and the blow) */
 		else if (close > 2.0f && close < 5.5f && shield > 0.5f && grenades && now >= bot->combo_next_tick &&
@@ -5078,19 +5379,38 @@ static void bots_bot_fight_close(struct bots_bot *bot, struct bots_tick *tick, s
 		{
 			combo = _bots_combo_grenade_shoot;
 		}
-		if (combo != _bots_combo_none)
+		if (combo != _bots_combo_none && combo != _bots_combo_shoot_blow)
+		{
+			/* (prefer plasma grenades for direct mid/close throws 3-10 wu and
+			close grenade-blow combos; prefer frags for openers and bounces) */
+			boolean want_plasma = combo == _bots_combo_grenade_blow || (!opener && close >= 3.0f && close <= 10.0f);
+			short chosen = want_plasma ?
+				(tick->unit->unit.grenade_counts[1] > 0 ? 1 : 0) :
+				(tick->unit->unit.grenade_counts[0] > 0 ? 0 : 1);
+			real throw_yaw, throw_pitch;
+
+			bots_grenade_aim(bot, tick, &target_object->object.bounding_sphere_center, chosen == 1,
+				&throw_yaw, &throw_pitch);
+			if (!bots_grenade_clear(tick->player->unit_index, target_unit_index, &tick->eye, throw_yaw, throw_pitch))
+				combo = _bots_combo_none;
+			else
+			{
+				bot->combo = combo;
+				bot->combo_until_tick = now + TICKS_PER_SECOND * 3 / 2;
+				bots_globals.combos[combo]++;
+				tick->flags |= FLAG(_unit_control_throw_grenade_bit);
+				tick->flags &= ~FLAG(_unit_control_weapon_primary_trigger_bit);
+				tick->action->desired_grenade_index = chosen;
+				bot->grenade_tick = now + TICKS_PER_SECOND * 4;
+				bots_turn(bot, bots_angle_difference(throw_yaw, bot->yaw), throw_pitch - bot->pitch,
+					skill->turn_degrees_per_tick * BOTS_DEGREES, 14.0f, 1.0f, 0.0f, 0.0f);
+			}
+		}
+		else if (combo == _bots_combo_shoot_blow)
 		{
 			bot->combo = combo;
 			bot->combo_until_tick = now + TICKS_PER_SECOND * 3 / 2;
 			bots_globals.combos[combo]++;
-			if (combo != _bots_combo_shoot_blow)
-			{
-				tick->flags |= FLAG(_unit_control_throw_grenade_bit);
-				tick->flags &= ~FLAG(_unit_control_weapon_primary_trigger_bit);
-				if (tick->unit->unit.grenade_counts[(long)tick->unit->unit.current_grenade_index] <= 0)
-					tick->action->desired_grenade_index = tick->unit->unit.grenade_counts[0] > 0 ? 0 : 1;
-				bot->grenade_tick = now + TICKS_PER_SECOND * 4;
-			}
 		}
 	}
 	/* the blow, at its reach as the bot judges it (further charging in) */
@@ -5180,6 +5500,8 @@ static void bots_bot_fight(struct bots_bot *bot, struct bots_tick *tick)
 		bots_weapon_kind(weapon_get(tick->weapon_index)->definition_index)->family : (short)_bots_family_other;
 	struct bots_camo_sight camo;
 	real blur = 1.0f;
+	boolean throwing_grenade = tick->unit->unit.grenade_throw_state == _unit_grenade_throw_wind_up ||
+		tick->unit->unit.grenade_throw_state == _unit_grenade_throw_in_hand;
 
 	tick->fighting = TRUE;
 	bots_tick_eye(tick);
@@ -5299,11 +5621,22 @@ static void bots_bot_fight(struct bots_bot *bot, struct bots_tick *tick)
 	turn = skill->turn_degrees_per_tick * BOTS_DEGREES;
 	yaw_off = bots_angle_difference(desired_yaw, bot->yaw);
 	pitch_off = desired_pitch - bot->pitch;
+	/* (while winding up a grenade throw, steer aim to the ballistic loft
+	arc so the grenade leaves along the leaded trajectory on release) */
+	if (throwing_grenade)
+	{
+		real throw_yaw, throw_pitch;
+
+		bots_grenade_aim(bot, tick, &target_object->object.bounding_sphere_center,
+			tick->unit->unit.current_grenade_index == 1, &throw_yaw, &throw_pitch);
+		bots_turn(bot, bots_angle_difference(throw_yaw + bot->aim_error_yaw * 0.5f, bot->yaw),
+			throw_pitch + bot->aim_error_pitch * 0.4f - bot->pitch, turn, 14.0f, 1.0f, 0.0f, 0.0f);
+	}
 	/* (a player's hand on a target, its skill's: a flick that ends off the
 	mark and corrections after it (bots_aim_plan), then quick, following
 	it as it moves; debug.bot_player's a steady one, about a quarter second
 	to settle) */
-	if (bot->steady)
+	else if (bot->steady)
 		bots_turn(bot, yaw_off, pitch_off, turn, 14.0f, 1.0f, cross_yaw, cross_pitch);
 	else
 	{
@@ -5314,11 +5647,53 @@ static void bots_bot_fight(struct bots_bot *bot, struct bots_tick *tick)
 			skill->aim_damping, cross_yaw, cross_pitch);
 	}
 
-	/* (debug.bot_player's sniper: through the scope, as a player snipes,
-	2x past 6 world units and 8x past 30) */
-	if (bot->smooth && family == _bots_family_sniper && tick->target_distance > 6.0f)
+	/* scoping (desired_zoom_level): sniper rifle (> 10 wu) and Magnum pistol
+	(> 14 wu) scaled with bot skill, only when reacted, roughly facing the
+	target, and not recently descoped or mid-combo */
+	if (tick->weapon_index != NONE && !throwing_grenade)
 	{
-		tick->action->desired_zoom_level = tick->target_distance > 30.0f ? 1 : 0;
+		short zoom_levels = weapon_definition_get(weapon_get(tick->weapon_index)->definition_index)->weapon.zoom_level_count;
+
+		if (zoom_levels > 0)
+		{
+			if (bot->smooth && family == _bots_family_sniper && tick->target_distance > 6.0f)
+			{
+				short zoom = tick->target_distance > 30.0f ? 1 : 0;
+
+				tick->action->desired_zoom_level = MIN(zoom, (short)(zoom_levels - 1));
+			}
+			else if (!bot->smooth && tick->vehicle_index == NONE && !unseen &&
+				now - bot->target_first_seen_tick >= reaction_ticks && now >= bot->combo_until_tick &&
+				now - bot->hurt_tick >= TICKS_PER_SECOND * 2 / 3 &&
+				(real)fabs(bots_angle_difference(seen_yaw, bot->yaw)) < 25.0f * BOTS_DEGREES)
+			{
+				short skill_level = (short)PIN((long)(skill - bots_skills), 0, NUMBER_OF_BOTS_SKILLS - 1);
+
+				if (family == _bots_family_sniper)
+				{
+					real min_dist = skill_level == _bots_skill_easy ? 16.0f :
+						skill_level == _bots_skill_normal ? 12.0f : 10.0f;
+					real far_dist = skill_level == _bots_skill_easy ? 36.0f :
+						skill_level == _bots_skill_normal ? 32.0f : 28.0f;
+
+					if (tick->target_distance > min_dist)
+					{
+						short zoom = tick->target_distance > far_dist && zoom_levels > 1 ? 1 : 0;
+
+						tick->action->desired_zoom_level = MIN(zoom, (short)(zoom_levels - 1));
+					}
+				}
+				else if (family == _bots_family_pistol)
+				{
+					real min_dist = skill_level == _bots_skill_easy ? 24.0f :
+						skill_level == _bots_skill_normal ? 18.0f :
+						skill_level == _bots_skill_heroic ? 15.0f : 14.0f;
+
+					if (tick->target_distance > min_dist)
+						tick->action->desired_zoom_level = 0;
+				}
+			}
+		}
 	}
 
 	/* fire: once it has reacted, while its aim is on the target as it sees
@@ -5334,7 +5709,7 @@ static void bots_bot_fight(struct bots_bot *bot, struct bots_tick *tick)
 	if (tick->weapon_index != NONE && bots_weapon_tap_ticks(tick->weapon_index) > 0)
 		cone *= 0.7f;
 	bot->tally_head = FALSE;
-	if (now - bot->target_first_seen_tick >= reaction_ticks && now - bot->target_seen_tick <= 3 &&
+	if (!throwing_grenade && now - bot->target_first_seen_tick >= reaction_ticks && now - bot->target_seen_tick <= 3 &&
 		tick->weapon_index != NONE &&
 		((yaw_off < cone && pitch_off < cone * 1.5f) ||
 			/* (the sniper rifle, now and then, as the flick crosses near
@@ -5342,44 +5717,80 @@ static void bots_bot_fight(struct bots_bot *bot, struct bots_tick *tick)
 			(family == _bots_family_sniper && !bot->steady && yaw_off < cone * 3.0f && pitch_off < cone * 4.5f &&
 				bots_random_real(bot) < skill->early_shot_chance / TICKS_PER_SECOND)))
 	{
-		short tap_ticks = bots_weapon_tap_ticks(tick->weapon_index);
+		boolean safe_to_fire = TRUE;
 
-		if (tap_ticks > 0)
+		/* (never blast explosive weapons within blast radius < 4.5 wu of the
+		target or a blocking obstacle along the shot ray; Scorpion tank cannon
+		safety is handled in bots_bot_drive so its coaxial MG still fires) */
+		if (family == _bots_family_explosive && tick->vehicle_kind != _bots_vehicle_tank)
 		{
-			/* (a press a shot, released between: as fast as the weapon fires,
-			a little slower for the less skilled) */
-			if (now >= bot->burst_until_tick)
+			long ignore_index = tick->vehicle_index != NONE ? tick->vehicle_index : tick->player->unit_index;
+
+			if (tick->target_distance < 4.5f ||
+				!bots_explosive_clear(ignore_index, &tick->eye, bot->yaw, bot->pitch, 4.5f))
 			{
-				tick->flags |= FLAG(_unit_control_weapon_primary_trigger_bit);
-				bot->burst_until_tick = now + tap_ticks + (long)(bots_random(bot) % (1 + skill->pause_ticks / 3));
-				bot->tap_release_tick = now + MIN(BOTS_PRESS_TICKS, tap_ticks - 1);
-				/* (the aim's tally: the sniper's round with its aim on the
-				head, a tenth of a unit across) */
-				if (family == _bots_family_sniper)
-				{
-					real_point3d head;
-					real head_yaw, head_pitch, reach;
-
-					unit_get_head_position(target_player->unit_index, &head);
-					head_yaw = (real)atan2(head.y - tick->eye.y, head.x - tick->eye.x);
-					head_pitch = (real)atan2(head.z - tick->eye.z, bots_distance2d(&head, &tick->eye));
-					reach = (real)atan(0.1f / MAX(bots_distance3d(&head, &tick->eye), 0.5f));
-					bot->tally_head = (real)fabs(bots_angle_difference(head_yaw, bot->yaw)) < reach &&
-						(real)fabs(head_pitch - bot->pitch) < reach;
-				}
+				safe_to_fire = FALSE;
 			}
-			/* (the click held a moment, released before the next) */
-			else if (now < bot->tap_release_tick)
-				tick->flags |= FLAG(_unit_control_weapon_primary_trigger_bit);
 		}
-		else if (now < bot->burst_until_tick)
-			tick->flags |= FLAG(_unit_control_weapon_primary_trigger_bit);
-		else if (now >= bot->pause_until_tick)
+		/* (a Warthog passenger can only fire within its seat's yaw arc: verify
+		the unit's actual clamped aiming_vector is near the target) */
+		if (safe_to_fire && tick->vehicle_part == _bots_seat_passenger)
 		{
-			/* (bursts, with pauses between) */
-			bot->burst_until_tick = now + skill->burst_ticks + (long)(bots_random(bot) % 4);
-			bot->pause_until_tick = bot->burst_until_tick + skill->pause_ticks + (long)(bots_random(bot) % 4);
-			tick->flags |= FLAG(_unit_control_weapon_primary_trigger_bit);
+			real actual_yaw = (real)atan2(tick->unit->unit.aiming_vector.j, tick->unit->unit.aiming_vector.i);
+
+			if ((real)fabs(bots_angle_difference(seen_yaw, actual_yaw)) > cone * 2.5f + 0.15f)
+				safe_to_fire = FALSE;
+		}
+		if (safe_to_fire)
+		{
+			short tap_ticks = bots_weapon_tap_ticks(tick->weapon_index);
+			boolean pistol_tap = FALSE;
+
+			/* Halo CE Magnum does not set _weapon_trigger_latched_bit and
+			blooms heavily if held full-auto: tap-fire (~7-8 ticks) beyond
+			close range so spread resets between shots, rapid fire up close */
+			if (family == _bots_family_pistol && tap_ticks == 0 && tick->target_distance > 7.0f)
+			{
+				tap_ticks = 8;
+				pistol_tap = TRUE;
+			}
+			if (tap_ticks > 0)
+			{
+				/* (a press a shot, released between: as fast as the weapon fires,
+				a little slower for the less skilled) */
+				if (now >= bot->burst_until_tick)
+				{
+					tick->flags |= FLAG(_unit_control_weapon_primary_trigger_bit);
+					bot->burst_until_tick = now + tap_ticks + (long)(bots_random(bot) % (1 + skill->pause_ticks / 3));
+					bot->tap_release_tick = now + (pistol_tap ? 2 : MIN(BOTS_PRESS_TICKS, tap_ticks - 1));
+					/* (the aim's tally: the sniper's round with its aim on the
+					head, a tenth of a unit across) */
+					if (family == _bots_family_sniper)
+					{
+						real_point3d head;
+						real head_yaw, head_pitch, reach;
+
+						unit_get_head_position(target_player->unit_index, &head);
+						head_yaw = (real)atan2(head.y - tick->eye.y, head.x - tick->eye.x);
+						head_pitch = (real)atan2(head.z - tick->eye.z, bots_distance2d(&head, &tick->eye));
+						reach = (real)atan(0.1f / MAX(bots_distance3d(&head, &tick->eye), 0.5f));
+						bot->tally_head = (real)fabs(bots_angle_difference(head_yaw, bot->yaw)) < reach &&
+							(real)fabs(head_pitch - bot->pitch) < reach;
+					}
+				}
+				/* (the click held a moment, released before the next) */
+				else if (now < bot->tap_release_tick)
+					tick->flags |= FLAG(_unit_control_weapon_primary_trigger_bit);
+			}
+			else if (now < bot->burst_until_tick)
+				tick->flags |= FLAG(_unit_control_weapon_primary_trigger_bit);
+			else if (now >= bot->pause_until_tick)
+			{
+				/* (bursts, with pauses between) */
+				bot->burst_until_tick = now + skill->burst_ticks + (long)(bots_random(bot) % 4);
+				bot->pause_until_tick = bot->burst_until_tick + skill->pause_ticks + (long)(bots_random(bot) % 4);
+				tick->flags |= FLAG(_unit_control_weapon_primary_trigger_bit);
+			}
 		}
 	}
 	/* the plays close up, and the blow */
@@ -5427,6 +5838,38 @@ static void bots_bot_fight(struct bots_bot *bot, struct bots_tick *tick)
 		}
 		tick->move_direction = (real)atan2((real)sin(to_target) * forward + (real)sin(to_target + BOTS_PI * 0.5f) * side,
 			(real)cos(to_target) * forward + (real)cos(to_target + BOTS_PI * 0.5f) * side);
+		/* (wall and ledge-aware strafing: check a short step along
+		move_direction and flip strafe_sign rather than grinding into walls
+		or stepping off base ledges) */
+		if (!bot->smooth && tick->vehicle_index == NONE && !tick->planted && (forward != 0.0f || side != 0.0f) &&
+			!bots_strafe_step_safe(tick->player->unit_index, &tick->position, tick->move_direction))
+		{
+			real alt_dir = (real)atan2((real)sin(to_target) * forward - (real)sin(to_target + BOTS_PI * 0.5f) * side,
+				(real)cos(to_target) * forward - (real)cos(to_target + BOTS_PI * 0.5f) * side);
+
+			if (side != 0.0f && bots_strafe_step_safe(tick->player->unit_index, &tick->position, alt_dir))
+			{
+				bot->strafe_sign = -bot->strafe_sign;
+				if (bot->strafe_until_tick < now + TICKS_PER_SECOND / 2)
+					bot->strafe_until_tick = now + TICKS_PER_SECOND / 2;
+				tick->move_direction = alt_dir;
+			}
+			else if (side != 0.0f && forward != 0.0f)
+			{
+				real pure_flip = to_target - BOTS_PI * 0.5f * (side > 0.0f ? 1.0f : -1.0f);
+				real pure_same = to_target + BOTS_PI * 0.5f * (side > 0.0f ? 1.0f : -1.0f);
+
+				if (bots_strafe_step_safe(tick->player->unit_index, &tick->position, pure_flip))
+				{
+					bot->strafe_sign = -bot->strafe_sign;
+					if (bot->strafe_until_tick < now + TICKS_PER_SECOND / 2)
+						bot->strafe_until_tick = now + TICKS_PER_SECOND / 2;
+					tick->move_direction = pure_flip;
+				}
+				else if (bots_strafe_step_safe(tick->player->unit_index, &tick->position, pure_same))
+					tick->move_direction = pure_same;
+			}
+		}
 		tick->moving = !tick->planted;
 		tick->throttle_scale = 1.0f;
 	}
@@ -5499,7 +5942,9 @@ static boolean bots_bot_fire_back(struct bots_bot *bot, struct bots_tick *tick)
 	yaw_off = (real)fabs(bots_angle_difference((real)atan2(dy, dx), bot->yaw));
 	pitch_off = (real)fabs((real)atan2(dz, horizontal) - bot->pitch);
 	cone = (real)atan(0.7f / MAX(distance, 0.5f)) * skill->fire_cone + 0.01f;
-	if (yaw_off < cone && pitch_off < cone * 1.5f)
+	if (yaw_off < cone && pitch_off < cone * 1.5f &&
+		(bots_weapon_kind(weapon_get(tick->weapon_index)->definition_index)->family != _bots_family_explosive ||
+			(distance >= 4.5f && bots_explosive_clear(tick->player->unit_index, eye, bot->yaw, bot->pitch, 4.5f))))
 	{
 		short tap_ticks = bots_weapon_tap_ticks(tick->weapon_index);
 
@@ -5719,15 +6164,19 @@ players_update_before_game's player_handle_weapon_swap), let go now and
 then, so that a second swap can follow a first */
 static void bots_bot_weapons(struct bots_bot *bot, struct bots_tick *tick)
 {
-	/* (in a vehicle's seat: its weapon as it is) */
-	if (!bot->smooth && tick->vehicle_index != NONE)
+	boolean on_foot = tick->vehicle_index == NONE;
+	boolean approaching_pickup = FALSE;
+
+	/* (in a vehicle's seat: its weapon as it is, except a passenger who
+	fires their own weapon and can switch between their carried slots) */
+	if (!bot->smooth && !on_foot && tick->vehicle_part != _bots_seat_passenger)
 		return;
 	/* (a flag or ball in hand: kept there, put away for no other) */
 	if (!bot->smooth && bots_objectives_carrying(bot->player_index))
 		return;
 	/* (at a flag or ball it goes to take or touch: the action button, half
 	of each second, the trigger let go, while the game offers it) */
-	if (bot->goal_kind == _bots_goal_objective && bot->objective_kind == _bots_objective_take)
+	if (on_foot && bot->goal_kind == _bots_goal_objective && bot->objective_kind == _bots_objective_take)
 	{
 		struct object_datum *item = object_try_and_get_and_verify_type(bot->objective_object_index,
 			_object_mask_weapon);
@@ -5753,7 +6202,6 @@ static void bots_bot_weapons(struct bots_bot *bot, struct bots_tick *tick)
 		{
 			long held = tick->unit->unit.weapon_object_indices[slot];
 			char const *name = held != NONE ? tag_get_name(weapon_get(held)->definition_index) : NULL;
-
 			struct weapon_datum *weapon = held != NONE ? weapon_get(held) : NULL;
 
 			/* (out of rounds only when its reserve is out too: an empty
@@ -5769,30 +6217,93 @@ static void bots_bot_weapons(struct bots_bot *bot, struct bots_tick *tick)
 			}
 		}
 	}
-	/* fighting: the weapon it holds better for the range (the pistol far
-	off, the shotgun close up), at most every second and a half */
-	if (!bot->smooth && tick->fighting && tick->weapon_index != NONE && !bots_weapon_empty(tick->weapon_index) &&
-		tick->now - bot->range_swap_tick > TICKS_PER_SECOND * 3 / 2 && tick->now >= bot->combo_until_tick)
+	/* (if approaching a ground weapon pickup on foot, let the pickup swap
+	select our lower-value slot rather than switching back to the better one) */
+	if (on_foot && bot->goal_kind == _bots_goal_item)
+	{
+		struct object_datum *item = object_try_and_get_and_verify_type(bot->item_index, _object_mask_weapon);
+
+		if (item && item->object.parent_object_index == NONE &&
+			bots_distance2d(&item->object.position, &tick->position) < 3.0f &&
+			fabs(item->object.position.z - tick->position.z) < 1.5f)
+		{
+			approaching_pickup = TRUE;
+		}
+	}
+	/* fighting: per-family distance scoring with 0.6 hysteresis, plus urgent
+	switches when the active magazine hits 0 (swap to loaded secondary instead
+	of reloading in front of an enemy) or when holding an explosive at close
+	range (< 4.5 wu) */
+	if (!bot->smooth && tick->fighting && tick->weapon_index != NONE && !bots_weapon_empty(tick->weapon_index))
 	{
 		struct bots_weapon_kind const *held = bots_weapon_kind(weapon_get(tick->weapon_index)->definition_index);
-		real best = (real)held->value - (real)fabs(tick->target_distance - held->range) * 0.4f + 1.5f;
+		boolean mag_empty = bots_weapon_magazine_empty(tick->weapon_index);
+		boolean explosive_close = held->family == _bots_family_explosive && tick->target_distance < 4.5f;
+
+		if (mag_empty || explosive_close ||
+			(tick->now - bot->range_swap_tick > TICKS_PER_SECOND * 3 / 2 && tick->now >= bot->combo_until_tick))
+		{
+			real best = (mag_empty || explosive_close) ? -100.0f :
+				bots_weapon_fight_score(held, tick->target_distance) + 0.6f;
+			short slot, best_slot = NONE;
+
+			for (slot = 0; slot < MAXIMUM_WEAPONS_PER_UNIT; slot++)
+			{
+				long other = tick->unit->unit.weapon_object_indices[slot];
+				struct bots_weapon_kind const *kind;
+				real fit;
+
+				if (slot == tick->unit->unit.current_weapon_index || other == NONE || bots_weapon_empty(other))
+					continue;
+				kind = bots_weapon_kind(weapon_get(other)->definition_index);
+				if (kind->value < 0)
+					continue;
+				if (kind->family == _bots_family_explosive && tick->target_distance < 4.5f)
+					continue;
+				if (bots_weapon_magazine_empty(other) && !explosive_close)
+					continue;
+				fit = bots_weapon_fight_score(kind, tick->target_distance);
+				if (fit > best)
+				{
+					best = fit;
+					best_slot = slot;
+				}
+			}
+			if (best_slot != NONE)
+			{
+				tick->action->desired_weapon_index = best_slot;
+				bot->range_swap_tick = tick->now;
+				if (mag_empty || explosive_close)
+				{
+					tick->flags &= ~(FLAG(_unit_control_weapon_primary_trigger_bit) |
+						FLAG(_unit_control_weapon_secondary_trigger_bit) |
+						FLAG(_unit_control_weapon_reload_bit));
+				}
+			}
+		}
+	}
+	/* out of combat: switch to the highest-value loaded weapon (e.g. Magnum
+	Pistol on spawn instead of holding the Assault Rifle while roaming) */
+	else if (!bot->smooth && !tick->fighting && !approaching_pickup && tick->weapon_index != NONE &&
+		tick->now - bot->range_swap_tick > TICKS_PER_SECOND)
+	{
+		struct bots_weapon_kind const *held = bots_weapon_kind(weapon_get(tick->weapon_index)->definition_index);
+		short best_value = bots_weapon_empty(tick->weapon_index) ? -1 : held->value;
 		short slot, best_slot = NONE;
 
 		for (slot = 0; slot < MAXIMUM_WEAPONS_PER_UNIT; slot++)
 		{
 			long other = tick->unit->unit.weapon_object_indices[slot];
 			struct bots_weapon_kind const *kind;
-			real fit;
 
 			if (slot == tick->unit->unit.current_weapon_index || other == NONE || bots_weapon_empty(other))
 				continue;
 			kind = bots_weapon_kind(weapon_get(other)->definition_index);
 			if (kind->value < 0)
 				continue;
-			fit = (real)kind->value - (real)fabs(tick->target_distance - kind->range) * 0.4f;
-			if (fit > best)
+			if (kind->value > best_value)
 			{
-				best = fit;
+				best_value = kind->value;
 				best_slot = slot;
 			}
 		}
@@ -5817,6 +6328,8 @@ static void bots_bot_weapons(struct bots_bot *bot, struct bots_tick *tick)
 			}
 		}
 	}
+	if (!on_foot)
+		return;
 	/* (debug.bot_player_vehicle's boarding: the action button while it
 	would enter the vehicle; the other bots', bots_bot_board) */
 	if (bot->smooth && bot->goal_kind == _bots_goal_vehicle && tick->object->object.parent_object_index == NONE &&
@@ -5830,20 +6343,43 @@ static void bots_bot_weapons(struct bots_bot *bot, struct bots_tick *tick)
 		struct object_datum *item = object_try_and_get_and_verify_type(bot->item_index, _object_mask_weapon);
 
 		if (item && item->object.parent_object_index == NONE &&
-			bots_distance2d(&item->object.position, &tick->position) < 0.8f &&
 			fabs(item->object.position.z - tick->position.z) < 1.2f)
 		{
-			if (tick->now - bot->item_press_tick > TICKS_PER_SECOND)
-				bot->item_press_tick = tick->now;
-			if (bot->item_first_press_tick < bot->goal_tick)
-				bot->item_first_press_tick = tick->now;
-			if (tick->now - bot->item_press_tick < TICKS_PER_SECOND / 2 &&
-				tick->player->action_object_index == bot->item_index &&
-				(tick->player->action_result == _player_action_result_pickup_weapon ||
-					tick->player->action_result == _player_action_result_swap_for_weapon ||
-					tick->player->action_result == _player_action_result_add_weapon_to_inventory))
+			real dist2d = bots_distance2d(&item->object.position, &tick->position);
+			char const *preferred = *bots_weapon_wanted(bot) || bot->smooth ? bots_weapon_wanted(bot) :
+				bots_command_weapon(bot->index);
+			short held_count = 0;
+			short drop_slot = bots_lowest_weapon_slot(tick->unit, preferred, NULL, &held_count);
+			boolean need_slot_switch = !bot->smooth && held_count >= 2 && drop_slot != NONE &&
+				drop_slot != tick->unit->unit.current_weapon_index;
+
+			/* (when carrying two weapons and picking up a better ground weapon,
+			switch to the weaker weapon slot first so we drop e.g. AR rather
+			than Pistol or Sniper) */
+			if (need_slot_switch && (dist2d < 2.5f && (!tick->fighting || dist2d < 0.8f)))
 			{
-				tick->flags |= FLAG(_unit_control_swap_weapons_bit);
+				tick->action->desired_weapon_index = drop_slot;
+				if (dist2d < 0.8f)
+				{
+					tick->flags &= ~(FLAG(_unit_control_weapon_primary_trigger_bit) |
+						FLAG(_unit_control_weapon_reload_bit));
+				}
+			}
+			if (dist2d < 0.8f)
+			{
+				if (tick->now - bot->item_press_tick > TICKS_PER_SECOND)
+					bot->item_press_tick = tick->now;
+				if (bot->item_first_press_tick < bot->goal_tick)
+					bot->item_first_press_tick = tick->now;
+				if ((!need_slot_switch || tick->player->action_result != _player_action_result_swap_for_weapon) &&
+					tick->now - bot->item_press_tick < TICKS_PER_SECOND / 2 &&
+					tick->player->action_object_index == bot->item_index &&
+					(tick->player->action_result == _player_action_result_pickup_weapon ||
+						tick->player->action_result == _player_action_result_swap_for_weapon ||
+						tick->player->action_result == _player_action_result_add_weapon_to_inventory))
+				{
+					tick->flags |= FLAG(_unit_control_swap_weapons_bit);
+				}
 			}
 		}
 	}
@@ -6522,12 +7058,52 @@ static void bots_bot_drive(struct bots_bot *bot, struct bots_tick *tick)
 
 			if (tick->vehicle_kind == _bots_vehicle_tank)
 			{
-				/* (the Scorpion keeps its range, its machine gun on one
-				close by as the cannon fires) */
-				forward = distance > 35.0f ? 1.0f : distance < 12.0f ? -0.7f : 0.0f;
-				side = 0.0f;
-				if (distance < 25.0f && TEST_FLAG(tick->flags, _unit_control_weapon_primary_trigger_bit))
+				boolean wants_fire = TEST_FLAG(tick->flags, _unit_control_weapon_primary_trigger_bit);
+
+				/* (never blast the Scorpion's main cannon point-blank < 5 wu or
+				into a nearby obstacle; keep its coaxial machine gun firing at
+				close/mid range) */
+				if (wants_fire && (distance < 5.0f ||
+					!bots_explosive_clear(vehicle_index, bots_tick_eye(tick), bot->yaw, bot->pitch, 5.0f)))
+				{
+					tick->flags &= ~FLAG(_unit_control_weapon_primary_trigger_bit);
+				}
+				if (distance < 25.0f && wants_fire)
 					tick->flags |= FLAG(_unit_control_weapon_secondary_trigger_bit);
+				/* (keep maneuvering/angling between 12-35 wu instead of sitting
+				dead still; flip maneuver side if blocked) */
+				if (now >= bot->drive_circle_until_tick)
+				{
+					bot->drive_circle_sign = bots_random_real(bot) < 0.5f ? -1.0f : 1.0f;
+					bot->drive_circle_until_tick = now + (long)(bots_random_seconds(bot, 4.0f, 0.35f, 2.5f, 7.0f) *
+						TICKS_PER_SECOND);
+				}
+				if (distance > 35.0f)
+				{
+					forward = 1.0f;
+					side = 0.0f;
+				}
+				else if (distance < 12.0f)
+				{
+					forward = -0.8f;
+					side = bot->drive_circle_sign * 0.4f;
+				}
+				else
+				{
+					real_point3d probe = *position;
+					real move_yaw;
+
+					forward = distance > 24.0f ? 0.45f : -0.35f;
+					side = bot->drive_circle_sign * 0.75f;
+					move_yaw = bot->yaw + (real)atan2(side, forward);
+					probe.x += (real)cos(move_yaw) * 4.5f;
+					probe.y += (real)sin(move_yaw) * 4.5f;
+					if (!bots_drive_room(vehicle_index, position, &probe))
+					{
+						bot->drive_circle_sign = -bot->drive_circle_sign;
+						side = bot->drive_circle_sign * 0.75f;
+					}
+				}
 			}
 			else if ((on_foot && distance < 18.0f) || distance > 25.0f)
 			{
@@ -6851,12 +7427,45 @@ static void bots_bot_vehicle(struct bots_bot *bot, struct bots_tick *tick)
 		tick->flags |= FLAG(_unit_control_action_bit);
 		return;
 	}
+	/* (a Warthog passenger not carrying a flag/ball: if the turret gun is
+	unmanned and the Warthog is slow, hop out and immediately re-board into
+	the empty gunner seat) */
+	if (tick->vehicle_part == _bots_seat_passenger && tick->vehicle_kind == _bots_vehicle_jeep &&
+		!bots_objectives_carrying(bot->player_index) && vehicle->unit.driver_object_index != NONE &&
+		bots_vehicle_occupant(tick->vehicle_index, _bots_seat_gunner) == NONE && speed < 4.0f &&
+		now - bot->vehicle_entered_tick > TICKS_PER_SECOND * 3 / 2 &&
+		(!tick->fighting || tick->target_distance > 8.0f))
+	{
+		real_point3d entrance;
+		short gunner_seat = bots_vehicle_free_seat(tick->player->unit_index, tick->vehicle_index,
+			_bots_seat_gunner, &entrance);
+
+		if (gunner_seat != NONE && !bots_vehicle_claimed(bot, tick->vehicle_index, gunner_seat))
+		{
+			bot->vehicle_exit_until_tick = now + TICKS_PER_SECOND;
+			bot->vehicle_rest_until_tick = 0;
+			bot->vehicle_check_tick = now + TICKS_PER_SECOND / 2;
+			tick->flags |= FLAG(_unit_control_action_bit);
+			return;
+		}
+	}
 	if (driver && tick->vehicle_kind == _bots_vehicle_flyer)
 		bots_bot_fly(bot, tick);
 	else if (driver)
 		bots_bot_drive(bot, tick);
 	else if (!tick->fighting)
+	{
+		/* (keep a passenger's watch biased forward within the seat's firing
+		arc so they spot and engage enemies in view) */
+		if (tick->vehicle_part == _bots_seat_passenger)
+		{
+			real heading = (real)atan2(vehicle->object.forward.j, vehicle->object.forward.i);
+
+			if ((real)fabs(bots_angle_difference(bot->watch_yaw, heading)) > 75.0f * BOTS_DEGREES)
+				bot->watch_yaw = heading + bots_random_signed(bot) * 45.0f * BOTS_DEGREES;
+		}
 		bots_bot_watch(bot, tick);
+	}
 }
 
 static void bots_bot_trace(struct bots_bot *bot, long bot_index, struct bots_tick *tick)
@@ -7120,10 +7729,15 @@ static void bots_bot_update(struct bots_bot *bot, long bot_index, struct player_
 		bot->stuck_count = 0;
 		bot->goal_kind = _bots_goal_none;
 		bot->next_look_tick = tick.now + (bot_index % 3);
+		bot->survey_tick = tick.now + (bot_index % 15);
+		bot->item_survey_tick = tick.now + ((bot_index * 7) % 30);
+		bot->item_check_tick = tick.now + (bot_index % TICKS_PER_SECOND);
+		bot->vehicle_check_tick = tick.now + ((bot_index * 11) % TICKS_PER_SECOND);
 		bot->climb_until_tick = 0;
 		bot->path_short = FALSE;
 		bot->via_teleporter = NONE;
 		bot->escape_until_tick = 0;
+		bot->range_swap_tick = tick.now - TICKS_PER_SECOND * 10;
 		bot->last_position = tick.position;
 		/* (three lives of four it would drive a vehicle it finds) */
 		bot->vehicle_wanted = bots_random_real(bot) < 0.75f;
@@ -7223,7 +7837,8 @@ static void bots_bot_update(struct bots_bot *bot, long bot_index, struct player_
 		/* (an empty weapon: not fired, so that it can be put away for the
 		other (the unit does not change weapons while it tries to fire);
 		with none, a blow) */
-		if (!bot->smooth && tick.fighting && tick.weapon_index != NONE && tick.vehicle_index == NONE &&
+		if (!bot->smooth && tick.fighting && tick.weapon_index != NONE &&
+			(tick.vehicle_index == NONE || tick.vehicle_part == _bots_seat_passenger) &&
 			bots_weapon_empty(tick.weapon_index))
 		{
 			tick.flags &= ~(FLAG(_unit_control_weapon_primary_trigger_bit) |

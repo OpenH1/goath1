@@ -56,6 +56,8 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
            ("lt_compose_spirv", "compose.frag", []),
            # (the sky map: xgpu_vulkan_lt_sky.c)
            ("lt_sky_spirv", "sky.frag", []),
+           # (4K procedural atmospheric sky planets & moons: xgpu_vulkan_stream.c)
+           ("lt_sky_planet_spirv", "sky_planet.frag", []),
            # (the alpha-tested triangles' opacity micromaps: xgpu_vulkan_rt.c's rt_omm_*)
            ("lt_omm_spirv", "omm.comp", []),
            # (its windows, found once for each map and alpha reference: lt/omm_windows.comp)

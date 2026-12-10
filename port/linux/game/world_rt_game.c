@@ -38,12 +38,14 @@ render-only.
 #include "physics/breakable_surfaces.h"
 #include "effects/particles.h"
 #include "effects/material_effect_definitions.h"
+#include "effects/weather_particle_systems.h"
 #include "tag_files/tag_groups.h"
 #include "cache/cache_files.h"
 #include "bitmaps/bitmap_group.h"
 #include "bitmaps/bitmap_group_lookup.h"
 #include "cache/texture_cache.h"
 #include "game/game_globals.h"
+#include "items/weapon_definitions.h"
 #include "rasterizer/common/rasterizer_common.h"
 #include "mods.h"
 #include "rasterizer/rasterizer.h"
@@ -364,11 +366,14 @@ static boolean shader_cutout(struct shader const *shader, struct world_rt_source
 	return TRUE;
 }
 
-/* whether a transparent shader is drawn adding to the frame (blend 3,
-rasterizer_xbox_transparent_geometry.c's add) with a first map; with
-material, that map as its base, at its scale, white self-illumination,
+/* whether a transparent shader is drawn adding to the frame (blend 3, add, or
+blend 7, alpha_multiply_add, as Halo's hologram shaders use) with a first map;
+with material, that map as its base, at its scale, white self-illumination,
 transparent: an object's glow (world_rt.c's GLOW instances) */
 #define WORLD_RT_FRAMEBUFFER_BLEND_ADD 3
+#define WORLD_RT_FRAMEBUFFER_BLEND_ALPHA_MULTIPLY_ADD 7
+/* unused bit in glow->map_flags (bits 0..11 are point/u-clamp/v-clamp for maps 0..3) */
+#define WORLD_RT_GLOW_FLAG_ALPHA_MULTIPLY_ADD (1u << 12)
 
 static boolean additive_map(struct shader const *shader, struct world_rt_source_material *material)
 {
@@ -378,7 +383,8 @@ static boolean additive_map(struct shader const *shader, struct world_rt_source_
 
 	if (!shader || (shader->base.type != _world_rt_shader_type_transparent_generic &&
 		shader->base.type != _world_rt_shader_type_transparent_chicago) ||
-		transparent->framebuffer_blend_function != WORLD_RT_FRAMEBUFFER_BLEND_ADD ||
+		(transparent->framebuffer_blend_function != WORLD_RT_FRAMEBUFFER_BLEND_ADD &&
+			transparent->framebuffer_blend_function != WORLD_RT_FRAMEBUFFER_BLEND_ALPHA_MULTIPLY_ADD) ||
 		transparent->maps.count <= 0 || !transparent->maps.address)
 	{
 		return FALSE;
@@ -1925,12 +1931,14 @@ short world_rt_source_detail(long definition, long object_index)
 	{
 		struct object_datum *object = object_try_and_get(object_index);
 
-		/* Lock dead bipeds (including sleeping ragdolls) to a single stable
-		ordinary LOD (1000 px: highest ordinary level, below close-up cutoffs)
-		so walking past a corpse does not swap its mesh id, destroy/reallocate
-		its skinned BLAS, and force full TLAS rebuilds. */
-		if (object && object->object.type == _object_type_biped &&
-			TEST_FLAG(object->object.damage_flags, _object_dead_bit))
+		/* Lock bipeds (living and dead), vehicles, and weapons to a single
+		stable ordinary LOD (1000 px: highest ordinary level, below close-up
+		cutoffs) so moving units, ragdolls, vehicles, and weapons do not
+		constantly swap mesh ids, destroy/reallocate skinned BLASes, and force
+		full TLAS rebuilds during combat. */
+		if (object && (object->object.type == _object_type_biped ||
+			object->object.type == _object_type_vehicle ||
+			object->object.type == _object_type_weapon))
 			pixels = 1000.0f;
 		else
 			pixels = render_objects_port_level_of_detail_pixels(object_index);
@@ -1955,6 +1963,15 @@ short world_rt_source_details(long definition, short *details, short maximum)
 
 	if (!model || !model->regions.address || !model->geometries.address)
 		return 0;
+	if (definition_is_model(definition))
+	{
+		if (maximum > 0)
+		{
+			details[0] = world_rt_source_detail(definition, NONE);
+			return 1;
+		}
+		return 0;
+	}
 	slot = world_rt_permutations_slot(definition, FALSE);
 	choices = slot >= 0 ? world_rt_permutations[slot].count : 1;
 	/* (each code world_rt_source_detail can give: each level and rules'
@@ -1974,8 +1991,47 @@ short world_rt_source_details(long definition, short *details, short maximum)
 long world_rt_source_definitions(long *definitions, long maximum)
 {
 	struct tag_iterator iterator;
-	long definition, count = 0;
+	struct game_globals *globals;
+	long definition, count = 0, existing;
+	short index;
 
+	/* Include first-person hands and weapon viewmodels first so weapon
+	switches never trigger mid-combat mesh or OMM builds. */
+	globals = scenario_get_game_globals();
+	for (index = 0; globals && index < (short)globals->first_person_interface.count; index++)
+	{
+		struct game_globals_first_person_interface const *fp = TAG_BLOCK_GET_ELEMENT(
+			&globals->first_person_interface, index, struct game_globals_first_person_interface);
+		long model_index = fp->hands.index;
+
+		if (!definition_is_model(model_index))
+			continue;
+		for (existing = 0; definitions && existing < count && existing < maximum; existing++)
+			if (definitions[existing] == model_index)
+				break;
+		if (definitions && existing < count && existing < maximum)
+			continue;
+		if (definitions && count < maximum)
+			definitions[count] = model_index;
+		count++;
+	}
+	tag_iterator_new(&iterator, WEAPON_DEFINITION_TAG);
+	while ((definition = tag_iterator_next(&iterator)) != NONE)
+	{
+		struct weapon_definition const *weapon = weapon_definition_get(definition);
+		long model_index = weapon ? weapon->weapon.interface_definition.first_person_model.index : NONE;
+
+		if (!definition_is_model(model_index))
+			continue;
+		for (existing = 0; definitions && existing < count && existing < maximum; existing++)
+			if (definitions[existing] == model_index)
+				break;
+		if (definitions && existing < count && existing < maximum)
+			continue;
+		if (definitions && count < maximum)
+			definitions[count] = model_index;
+		count++;
+	}
 	tag_iterator_new(&iterator, OBJECT_DEFINITION_TAG);
 	while ((definition = tag_iterator_next(&iterator)) != NONE)
 	{
@@ -2837,6 +2893,12 @@ static int source_glow(long shader_index, struct world_rt_source_shading const *
 {
 	struct shader *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
 		shader_definition_get(shader_index) : NULL;
+	struct shader *glow_shader = shader;
+	struct
+	{
+		struct world_rt_shader_transparent base;
+		struct tag_block stages;
+	} shader_copy;
 	struct pixel_shader_definition program;
 	struct render_animation animation;
 	real_rgb_color colours[4];
@@ -2844,10 +2906,24 @@ static int source_glow(long shader_index, struct world_rt_source_shading const *
 	long bitmaps[4];
 	unsigned long map_flags;
 	short map_count;
-	int index;
+	int index, alpha_multiply_add = FALSE;
 
 	if (!shader)
 		return FALSE;
+	if ((shader->base.type == _world_rt_shader_type_transparent_generic ||
+		shader->base.type == _world_rt_shader_type_transparent_chicago) &&
+		((struct world_rt_shader_transparent const *)shader)->framebuffer_blend_function ==
+			WORLD_RT_FRAMEBUFFER_BLEND_ALPHA_MULTIPLY_ADD)
+	{
+		size_t copy_size = shader->base.type == _world_rt_shader_type_transparent_generic ?
+			sizeof(shader_copy) : sizeof(shader_copy.base) + 4;
+
+		memset(&shader_copy, 0, sizeof(shader_copy));
+		memcpy(&shader_copy, shader, copy_size);
+		shader_copy.base.framebuffer_blend_function = WORLD_RT_FRAMEBUFFER_BLEND_ADD;
+		glow_shader = (struct shader *)&shader_copy;
+		alpha_multiply_add = TRUE;
+	}
 	/* (an object's: its functions and change colours as drawn; none's,
 	functions 0 and white) */
 	for (index = 0; index < 4; index++)
@@ -2864,10 +2940,12 @@ static int source_glow(long shader_index, struct world_rt_source_shading const *
 	colour and a faded draw its whole light, not an object's of functions 0
 	and change colours white, which took the light of a fade-sourced glow
 	and the colour of a change-coloured one) */
-	map_count = rasterizer_transparent_glow(shader, shading ? &animation : NULL, game_time, &program, bitmaps,
+	map_count = rasterizer_transparent_glow(glow_shader, shading ? &animation : NULL, game_time, &program, bitmaps,
 		&map_flags, transforms, &fade);
 	if (map_count <= 0 || map_count > 4)
 		return FALSE;
+	if (alpha_multiply_add)
+		map_flags |= WORLD_RT_GLOW_FLAG_ALPHA_MULTIPLY_ADD;
 	glow->combiner_count = (unsigned int)program.combiner_count;
 	glow->final_abcd = (unsigned int)program.final_combiner_inputs_abcd;
 	glow->final_efg = (unsigned int)program.final_combiner_inputs_efg;
@@ -3800,4 +3878,29 @@ unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsi
 	if (wakes && copy_count)
 		memcpy(wakes, water_wakes, copy_count * sizeof(wakes[0]));
 	return copy_count;
+}
+
+int world_rt_source_weather(struct world_rt_weather *weather)
+{
+	struct weather_particle_port_state state;
+
+	if (!weather)
+		return 0;
+	memset(weather, 0, sizeof(*weather));
+	if (!weather_particle_systems_port_state(&state) || state.kind == _weather_particle_port_none)
+		return 0;
+	weather->kind = state.kind;
+	weather->precip_intensity = state.precip_intensity;
+	weather->surface_intensity = state.surface_intensity;
+	weather->fall_speed = state.fall_speed;
+	weather->wind[0] = state.wind[0];
+	weather->wind[1] = state.wind[1];
+	weather->wind[2] = state.wind[2];
+	weather->flake_size = state.flake_size;
+	weather->tint[0] = state.tint[0];
+	weather->tint[1] = state.tint[1];
+	weather->tint[2] = state.tint[2];
+	weather->ripple_rate = state.ripple_rate;
+	weather->flags = (state.flags & _weather_particle_port_flag_visor) ? WORLD_RT_WEATHER_FLAG_VISOR : 0u;
+	return 1;
 }

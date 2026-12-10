@@ -2748,6 +2748,14 @@ void rasterizer_transparent_geometry_group_draw(
 								pixel_shader.constant_0[stage_index] =
 									real_argb_color_to_pixel32(&constant_color0);
 							}
+							/* port: F8 #8 4K procedural atmospheric sky planets & moons */
+							if (TEST_FLAG(group->geometry_flags, _rasterizer_geometry_sky_bit))
+							{
+								float planet_params[8];
+
+								if (sky_planets_shader_params(group->shader, planet_params))
+									halo_sky_planet_draw(planet_params);
+							}
 							break;
 						}
 
@@ -3202,6 +3210,14 @@ void rasterizer_transparent_geometry_group_draw(
 							/* port: keep MCC blend semantics out of the legacy shader path. */
 							mcc_chicago_blend(&shader_transparent_chicago->chicago,
 								&pixel_shader, rasterizer_debug_options.draw_environment_fog);
+							/* port: F8 #8 4K procedural atmospheric sky planets & moons */
+							if (TEST_FLAG(group->geometry_flags, _rasterizer_geometry_sky_bit))
+							{
+								float planet_params[8];
+
+								if (sky_planets_shader_params(group->shader, planet_params))
+									halo_sky_planet_draw(planet_params);
+							}
 							break;
 						}
 
@@ -3938,6 +3954,8 @@ void rasterizer_transparent_geometry_group_draw(
 
 					rasterizer_set_pixel_shader(&pixel_shader);
 					rasterizer_transparent_geometry_group_draw__internal(group, FALSE);
+					if (TEST_FLAG(group->geometry_flags, _rasterizer_geometry_sky_bit))
+						halo_sky_planet_draw(NULL); /* port: (drawn) */
 					{
 						/* port: (the effect's alone: halo_effect_soft) */
 						extern void halo_effect_soft(int soft);
@@ -4491,7 +4509,8 @@ short rasterizer_transparent_glow(
 			&((struct shader_transparent_generic_definition const *)shader)->generic;
 
 		if (generic->type != _shader_transparent_generic_type_2d_map ||
-			generic->framebuffer_blend_function != _framebuffer_blend_function_add ||
+			(generic->framebuffer_blend_function != _framebuffer_blend_function_add &&
+				generic->framebuffer_blend_function != _framebuffer_blend_function_alpha_multiply_add) ||
 			!shader_transparent_generic_create(shader, program))
 		{
 			return 0;
@@ -4549,7 +4568,8 @@ short rasterizer_transparent_glow(
 			&((struct shader_transparent_chicago_definition const *)shader)->chicago;
 
 		if (chicago->type != _shader_transparent_chicago_type_2d_map ||
-			chicago->framebuffer_blend_function != _framebuffer_blend_function_add ||
+			(chicago->framebuffer_blend_function != _framebuffer_blend_function_add &&
+				chicago->framebuffer_blend_function != _framebuffer_blend_function_alpha_multiply_add) ||
 			!shader_transparent_chicago_create(shader, program))
 		{
 			return 0;

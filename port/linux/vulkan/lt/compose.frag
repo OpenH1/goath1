@@ -285,6 +285,23 @@ vec3 halo_gamma(vec3 x)
     return sign(x) * pow(abs(x), vec3(1.0 / 2.2));
 }
 
+// Triangular-PDF Interleaved Gradient Noise dither (Jimenez 2014) at 1 LSB of 8-bit SDR
+// to eliminate color banding in smooth sky, fog and gradient transitions. Disabled when
+// writing the high-bit-depth invertible target feeding Ray Reconstruction (LT2_READ_PT_RR).
+float compose_dither(vec2 pixel)
+{
+    float n = fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
+    float tri = n * 2.0 - 1.0;
+    tri = sign(tri) * (1.0 - sqrt(max(1.0 - abs(tri), 0.0)));
+    return tri * (1.0 / 255.0);
+}
+
+vec3 compose_apply_dither(vec3 rgb, vec2 pixel)
+{
+    float d = compose_dither(pixel);
+    return max(rgb + d * min(rgb * 255.0, vec3(1.0)), vec3(0.0));
+}
+
 void main()
 {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
@@ -295,27 +312,33 @@ void main()
         // (no surface of the compose's: the clear's fog and the fog screen over it, blended, fog_undrawn; not again
         // at the decals' pixels; plus volumetric spotlight beams extending into the sky)
         vec4 over = pass.sizes.x == 1 ? vec4(0.0) : fog_undrawn(pixel);
+        bool rr_target = false;
         if (pass.sizes.x == 0 && pass.sizes.y == 1)
         {
             Lt2Read sky_read = lt2_read_parameters();
+            rr_target = (sky_read.flags & LT2_READ_PT_RR) != 0u;
             vec3 sky_air = lt2_read_sky_air(sky_read, pixel);
             if (any(greaterThan(sky_air, vec3(1.0e-5))))
             {
                 vec3 beam = sky_air * sky_read.exposure;
                 if ((sky_read.flags & LT2_READ_PT) != 0u)
-                    beam = pt_shoulder(beam, (sky_read.flags & LT2_READ_PT_RR) != 0u);
+                    beam = pt_shoulder(beam, rr_target);
                 vec3 over_lin = over.a > 0.0 ? pow(max(over.rgb, vec3(0.0)), vec3(2.2)) : vec3(0.0);
                 over.rgb = pow(max(over_lin + beam, vec3(0.0)), vec3(1.0 / 2.2));
+                if (!rr_target)
+                    over.rgb = compose_apply_dither(over.rgb, gl_FragCoord.xy);
                 result = over;
                 return;
             }
         }
         if (!(over.a > 0.0))
             discard;
+        if (!rr_target)
+            over.rgb = compose_apply_dither(over.rgb, gl_FragCoord.xy);
         result = over;
         return;
     }
-    vec4 decal = texelFetch(decals, pixel, 0);
+    vec4 decal = pass.sizes.x == 1 ? texelFetch(decals, pixel, 0) : vec4(0.0);
     if (pass.sizes.x == 1 && decal.a <= 0.0)
         discard;
     // (lt2, sizes.y 1: its light at the pixel from the lighting's resolution, both halves, lt/lt2_light_read.glsl; else
@@ -334,7 +357,10 @@ void main()
             vec3 em = texelFetch(emission, pixel, 0).rgb;
             vec3 base_lit = (sp.a < MODEL_STILL_BELOW ? pow(max(sp.rgb, vec3(0.0)), vec3(2.2)) : vec3(1.0)) * albedo.rgb;
             vec3 seen = fogged_linear(pixel, words, base_lit + max(em, vec3(0.0)), vec3(0.0));
-            result = vec4(pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
+            vec3 out_rgb = pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2));
+            if ((read.flags & LT2_READ_PT_RR) == 0u)
+                out_rgb = compose_apply_dither(out_rgb, gl_FragCoord.xy);
+            result = vec4(out_rgb, 1.0);
             return;
         }
         lt2_light_both(read, pixel, diffuse_light, reflected_light, air);
@@ -348,8 +374,12 @@ void main()
         // Both lobes, the surface's own light and the intervening medium are combined in scene-linear RGB.
         vec3 radiance = lit + max(reflected_light.rgb, vec3(0.0)) + max(emitted, vec3(0.0));
         vec3 seen = fogged_linear(pixel, words, radiance, air) * read.exposure;
-        seen = pt_shoulder(seen, (read.flags & LT2_READ_PT_RR) != 0u);
-        result = vec4(pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
+        bool rr_target = (read.flags & LT2_READ_PT_RR) != 0u;
+        seen = pt_shoulder(seen, rr_target);
+        vec3 out_rgb = pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2));
+        if (!rr_target)
+            out_rgb = compose_apply_dither(out_rgb, gl_FragCoord.xy);
+        result = vec4(out_rgb, 1.0);
         return;
     }
     vec3 linear = lit + emitted;
@@ -427,4 +457,6 @@ void main()
             result.rgb = mix(shown, rolled, clamp((1.0 - exposure) * 4.0, 0.0, 1.0));
         }
     }
+    if (!(pass.sizes.y == 1 && (read.flags & LT2_READ_PT_RR) != 0u))
+        result.rgb = compose_apply_dither(result.rgb, gl_FragCoord.xy);
 }

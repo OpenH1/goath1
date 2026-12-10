@@ -887,6 +887,9 @@ void xgpu_vulkan_lt2_effects_prepare(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_pt_bloom_down.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_pt_bloom_up.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_pt_sun_flare.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_weather_roof.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_weather_wet_albedo.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_weather_precip.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_effects_atlas.comp");
 	if (effects_debug() > 0)
 		xgpu_vulkan_lt2_kernel_prepare("lt2_effects_debug.comp");

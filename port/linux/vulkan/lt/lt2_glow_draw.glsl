@@ -3,6 +3,10 @@
 #ifndef LT2_GLOW_DRAW_GLSL
 #define LT2_GLOW_DRAW_GLSL
 
+// Bit 12 of glow->map_flags (bits 0..11 hold per-map unfiltered/u-clamp/v-clamp for maps 0..3):
+// set when the transparent shader uses _framebuffer_blend_function_alpha_multiply_add (rgb * alpha).
+#define LT2_GLOW_FLAG_ALPHA_MULTIPLY_ADD (1u << 12)
+
 vec3 glow_mapped(vec3 v, uint mapping)
 {
     if (mapping == 0u)
@@ -155,19 +159,31 @@ vec3 glow_run(uint at, vec2 st, vec2 dx, vec2 dy)
     }
     r[12].rgb = clamp(r[12].rgb * uintBitsToFloat(table.words[at + 7u]), -1.0, 1.0);
     uint abcd = table.words[at + 3u], efg = table.words[at + 4u];
+    vec3 out_rgb;
+    float out_a;
     if (abcd == 0u && efg == 0u)
-        return clamp(r[12].rgb, 0.0, 1.0);
-    vec3 product = glow_final_input(r, vec3(0.0), vec3(0.0), (efg >> 24) & 255u, false) *
-        glow_final_input(r, vec3(0.0), vec3(0.0), (efg >> 16) & 255u, false);
-    vec3 v1 = clamp(r[5].rgb, 0.0, 1.0), r0 = clamp(r[12].rgb, 0.0, 1.0);
-    vec3 sum = ((efg & 0x40u) != 0u ? 1.0 - v1 : v1) + ((efg & 0x20u) != 0u ? 1.0 - r0 : r0);
-    if ((efg & 0x80u) != 0u)
-        sum = clamp(sum, 0.0, 1.0);
-    vec3 fa = glow_final_input(r, sum, product, (abcd >> 24) & 255u, false);
-    vec3 fb = glow_final_input(r, sum, product, (abcd >> 16) & 255u, false);
-    vec3 fc = glow_final_input(r, sum, product, (abcd >> 8) & 255u, false);
-    vec3 fd = glow_final_input(r, sum, product, abcd & 255u, false);
-    return clamp(fa * fb + (1.0 - fa) * fc + fd, 0.0, 1.0);
+    {
+        out_rgb = clamp(r[12].rgb, 0.0, 1.0);
+        out_a = clamp(r[12].a, 0.0, 1.0);
+    }
+    else
+    {
+        vec3 product = glow_final_input(r, vec3(0.0), vec3(0.0), (efg >> 24) & 255u, false) *
+            glow_final_input(r, vec3(0.0), vec3(0.0), (efg >> 16) & 255u, false);
+        vec3 v1 = clamp(r[5].rgb, 0.0, 1.0), r0 = clamp(r[12].rgb, 0.0, 1.0);
+        vec3 sum = ((efg & 0x40u) != 0u ? 1.0 - v1 : v1) + ((efg & 0x20u) != 0u ? 1.0 - r0 : r0);
+        if ((efg & 0x80u) != 0u)
+            sum = clamp(sum, 0.0, 1.0);
+        vec3 fa = glow_final_input(r, sum, product, (abcd >> 24) & 255u, false);
+        vec3 fb = glow_final_input(r, sum, product, (abcd >> 16) & 255u, false);
+        vec3 fc = glow_final_input(r, sum, product, (abcd >> 8) & 255u, false);
+        vec3 fd = glow_final_input(r, sum, product, abcd & 255u, false);
+        out_rgb = clamp(fa * fb + (1.0 - fa) * fc + fd, 0.0, 1.0);
+        out_a = clamp(glow_final_input(r, sum, product, (efg >> 8) & 255u, true).x, 0.0, 1.0);
+    }
+    if ((table.words[at + 6u] & LT2_GLOW_FLAG_ALPHA_MULTIPLY_ADD) != 0u)
+        out_rgb *= out_a;
+    return out_rgb;
 }
 
 #endif

@@ -592,7 +592,7 @@ void _rasterizer_detail_objects_rebuild_vertices(
 						&detail_objects[cell->first_detail_object_index],
 						&((struct detail_object_vertex *)locked_vertices)[vertex_index]);
 					cell->first_vertex_index = vertex_index;
-					vertex_index += cell->detail_object_count * 4;
+					vertex_index += detail_object_count * 4;
 					if (cell->detail_object_count > detail_object_count)
 					{
 						cell->detail_object_count = detail_object_count;
@@ -739,8 +739,15 @@ void _rasterizer_detail_objects_draw(
 			{
 				long type_index = 0;
 				struct detail_object_bitmap_group_sequence *type_sequence;
-				/* port: scale grass/pebble fade distances on desktop enhanced/RT */
+				/* port: scale grass/pebble fade distances on desktop enhanced/RT,
+				and keep far fade inside the gathered cell grid's guaranteed inner
+				radius so whole 8x8 wu cells never pop abruptly at the boundary */
 				real fade_scale = halo_detail_object_fade_scale();
+#ifdef HALO_PORT_DETAIL_OBJECT_XY_RADIUS
+				real max_safe_far = (real)(HALO_PORT_DETAIL_OBJECT_XY_RADIUS * DETAIL_OBJECT_CELL_SIZE) - 0.5f;
+#else
+				real max_safe_far = (real)(1 * DETAIL_OBJECT_CELL_SIZE) - 0.5f;
+#endif
 
 				do
 				{
@@ -761,6 +768,8 @@ void _rasterizer_detail_objects_draw(
 						struct bitmap_data);
 					near_fade = type_definition->near_fade_distance * fade_scale;
 					far_fade = type_definition->far_fade_distance * fade_scale;
+					far_fade = MIN(far_fade, max_safe_far);
+					near_fade = MIN(near_fade, far_fade * 0.65f);
 					range = far_fade - near_fade;
 					/* port: size_min is per map texel, so a mod's bitmap of
 					another size is drawn at the map's */

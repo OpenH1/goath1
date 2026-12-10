@@ -27,7 +27,7 @@ the counts of a sparse pass's launch the GPU's own (an indirect dispatch).
 #include <unistd.h>
 
 _Static_assert(sizeof(struct xgpu_world_ao_pass) == 15 * 16, "the world AO pass as lt2_common.glsl's rows");
-_Static_assert(sizeof(struct xgpu_vulkan_lt2_common) == (15 + 6 + LT2_LANES) * 16, "the uniforms as lt2_common.glsl's");
+_Static_assert(sizeof(struct xgpu_vulkan_lt2_common) == (15 + 6 + LT2_LANES + 4) * 16, "the uniforms as lt2_common.glsl's");
 
 #define LT2_FUNCTIONS(F) \
 	F(vkCreateDescriptorSetLayout) F(vkCreatePipelineLayout) F(vkCreateComputePipelines) F(vkCreateDescriptorPool) \
@@ -39,10 +39,10 @@ _Static_assert(sizeof(struct xgpu_vulkan_lt2_common) == (15 + 6 + LT2_LANES) * 1
 once the GPU is done with the submission that last used it */
 #define LT2_POOLS 8
 #define LT2_POOL_SETS 256
-#define LT2_KERNELS_MOST 96
+#define LT2_KERNELS_MOST 128
 /* the sets kept by their slots (a frame's dispatches find the frame
 before's): each made once, freed once the GPU is done with it */
-#define LT2_CACHE 128
+#define LT2_CACHE 512
 
 static struct
 {
@@ -150,6 +150,11 @@ static struct
 	int held;
 	uint32_t whole_frames;
 	uint64_t drawn_frames;
+	/* unified RT weather state (xgpu_stream.h's XGPU_WORLD_AO_MESH_WEATHER) */
+	struct xgpu_world_rt_weather weather;
+	int weather_active;
+	int weather_visor_env;
+	struct xgpu_vulkan_image *weather_roof;
 } lt2 = { .whole_frames = LT2_WHOLE_NONE_HELD };
 
 static void lt2_cache_forget(void);
@@ -163,6 +168,8 @@ struct lt2_internal
 	struct xgpu_vulkan_range uniforms;
 	uint64_t uniforms_serial;
 	int uniforms_ok;
+	VkAccelerationStructureKHR cached_structure, cached_effects;
+	VkDeviceAddress cached_structure_address, cached_effects_address;
 };
 
 int xgpu_vulkan_lt2_settings_fresh(unsigned *seen)
@@ -396,6 +403,23 @@ int xgpu_vulkan_lt2_view(void)
 	if (lt2.cycle_hold)
 		return (int)((lt2.cycle_frames / lt2.cycle_hold) % (LT2_VIEW_VOLUME + 1));
 	return lt2.view;
+}
+
+void xgpu_vulkan_lt2_weather_set(const struct xgpu_world_rt_weather *weather)
+{
+	if (!weather || weather->kind == XGPU_WORLD_RT_WEATHER_NONE)
+	{
+		memset(&lt2.weather, 0, sizeof(lt2.weather));
+		lt2.weather_active = 0;
+		return;
+	}
+	lt2.weather = *weather;
+	lt2.weather_active = 1;
+}
+
+int xgpu_vulkan_lt2_weather_kind(void)
+{
+	return lt2.weather_active ? (int)lt2.weather.kind : 0;
 }
 
 /* ---------- the layout, made once */
@@ -1114,8 +1138,23 @@ static VkDescriptorSet lt2_set(struct xgpu_vulkan_lt2_frame *frame)
 	if (!structure || !internal->uniforms_ok)
 		return VK_NULL_HANDLE;
 	key = lt2_key(internal, structure, frame->effects);
-	addresses[0] = xgpu_vulkan_rt_structure_address(structure);
-	addresses[1] = frame->effects ? xgpu_vulkan_rt_structure_address(frame->effects) : addresses[0];
+	if (internal->cached_structure != structure)
+	{
+		internal->cached_structure = structure;
+		internal->cached_structure_address = xgpu_vulkan_rt_structure_address(structure);
+	}
+	addresses[0] = internal->cached_structure_address;
+	if (!frame->effects)
+		addresses[1] = addresses[0];
+	else
+	{
+		if (internal->cached_effects != frame->effects)
+		{
+			internal->cached_effects = frame->effects;
+			internal->cached_effects_address = xgpu_vulkan_rt_structure_address(frame->effects);
+		}
+		addresses[1] = internal->cached_effects_address;
+	}
 	for (k = 0; k < LT2_CACHE; k++)
 		if (lt2.kept[k].key == key && lt2.kept[k].set)
 		{
@@ -2536,6 +2575,43 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	if (!path_traced)
 		xgpu_vulkan_lt2_movers_begin(&frame);
 	xgpu_vulkan_lt2_reflect_begin(&frame);
+	/* Unified RT weather uniforms & 256x256 wind-aligned roof height map (active only on lattice maps) */
+	if (lt2.weather_active && xgpu_vulkan_lt2_bake_lattice())
+	{
+		const float extent = 80.0f;
+		const float texel_step = extent / 256.0f;
+		float ox = floorf((pass->camera[0][0] - 0.5f * extent) / texel_step) * texel_step;
+		float oy = floorf((pass->camera[0][1] - 0.5f * extent) / texel_step) * texel_step;
+
+		if (!lt2.weather_visor_env)
+		{
+			const char *env = getenv("HALO_RT_VISOR_DROPS");
+			lt2.weather_visor_env = (env && env[0] == '0') ? -1 : 1;
+		}
+		lt2.weather_roof = xgpu_vulkan_lt2_image(lt2.weather_roof, XGPU_VULKAN_FORMAT_RGBA32F, 256u, 256u);
+		if (lt2.weather_roof)
+		{
+			internal.images[LT2_IMAGE_WEATHER_ROOF] = lt2.weather_roof;
+			common.weather_params[0] = (float)lt2.weather.kind;
+			common.weather_params[1] = lt2.weather.precip_intensity;
+			common.weather_params[2] = lt2.weather.surface_intensity;
+			common.weather_params[3] = lt2.weather.fall_speed > 0.5f ? lt2.weather.fall_speed :
+				(lt2.weather.kind == XGPU_WORLD_RT_WEATHER_RAIN ? 16.0f : 2.5f);
+			common.weather_wind[0] = lt2.weather.wind[0];
+			common.weather_wind[1] = lt2.weather.wind[1];
+			common.weather_wind[2] = lt2.weather.wind[2];
+			common.weather_wind[3] = lt2.weather.flake_size;
+			common.weather_roof[0] = ox;
+			common.weather_roof[1] = oy;
+			common.weather_roof[2] = 1.0f / extent;
+			common.weather_roof[3] = lt2.weather.ripple_rate;
+			common.weather_tint[0] = lt2.weather.tint[0];
+			common.weather_tint[1] = lt2.weather.tint[1];
+			common.weather_tint[2] = lt2.weather.tint[2];
+			common.weather_tint[3] = (lt2.weather_visor_env > 0 &&
+				(lt2.weather.flags & XGPU_WORLD_RT_WEATHER_FLAG_VISOR) != 0u) ? 1.0f : 0.0f;
+		}
+	}
 	if (path_traced && pt.wavefront && pt.sharc_on && !pt.reference && pt.bounces == 1 && frame.scale == 1 &&
 		!pt.feedback_mode && !pt.native_width && pt.samples <= 3)
 	{
@@ -2598,6 +2674,31 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	replaces LT2_IMAGE_VIS with a 1-time 3D static-lamp grid, skipping the 8.3M
 	eye ray queries of lt2_vis.comp completely. */
 	xgpu_vulkan_lt2_effects_draw(&frame);
+	if (common.weather_params[0] > 0.5f && lt2.weather_roof)
+	{
+		uint32_t roof_groups[3] = { 32u, 32u, 1u };
+		int roof_written = LT2_IMAGE_WEATHER_ROOF;
+
+		(void)xgpu_vulkan_lt2_dispatch(&frame, "lt2_weather_roof.comp", roof_groups, NULL, 0, &roof_written, 1);
+		if (common.weather_params[0] < 1.5f && have_materials && internal.images[LT2_IMAGE_FULL_DIFFUSE_ALBEDO])
+		{
+			struct
+			{
+				int32_t rect[4];
+				int32_t corners[4];
+			} wet_own;
+			uint32_t wet_groups[3];
+			int wet_written = LT2_IMAGE_FULL_DIFFUSE_ALBEDO;
+
+			memcpy(wet_own.rect, frame.full_rectangle, sizeof(wet_own.rect));
+			memcpy(wet_own.corners, pass->corners, sizeof(wet_own.corners));
+			wet_groups[0] = (uint32_t)(frame.full_rectangle[2] - frame.full_rectangle[0] + 7) / 8u;
+			wet_groups[1] = (uint32_t)(frame.full_rectangle[3] - frame.full_rectangle[1] + 7) / 8u;
+			wet_groups[2] = 1u;
+			(void)xgpu_vulkan_lt2_dispatch(&frame, "lt2_weather_wet_albedo.comp", wet_groups, &wet_own,
+				sizeof(wet_own), &wet_written, 1);
+		}
+	}
 	if (!(path_traced && pt.wavefront && !pt.reference && pt.bounces == 1 && frame.scale == 1 &&
 		!pt.feedback_mode && !pt.native_width && pt.samples <= 3))
 		xgpu_vulkan_lt2_vis_draw(&frame);

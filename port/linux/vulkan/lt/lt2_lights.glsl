@@ -73,6 +73,14 @@ struct Lt2LightMore
 #define LT2_LIGHT_FLAG_BLOCK_ONLY 64u
 #define LT2_LIGHT_FLAG_SKY 128u
 #define LT2_LIGHT_FLAG_LIGHTMAP 256u
+// (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_GLOWING: its emitter glows whole, e.g. explosions,
+// fireballs, plasma bolts/grenades: XGPU_LT_LIGHT_GLOWING_EMITTER)
+#ifndef LT2_LIGHT_FLAG_GLOWING
+#define LT2_LIGHT_FLAG_GLOWING 512u
+#endif
+#ifndef LT2_GLOWING_GAIN
+#define LT2_GLOWING_GAIN 4.5
+#endif
 // (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_INSTANCES: an object's glow named by its emitter, texel 5's w its
 // glowing instance's id plus one (0 none: its emitter one no ray meets), not its owner: its holder, a held weapon's
 // owner, is lit by it and shadows it, a vehicle's legs about its glowing ring shadow it. Its rays end at its middle)
@@ -471,14 +479,22 @@ vec3 lt2_light_unshadowed(Lt2Light l, Lt2LightMore m, vec3 q, vec3 p, vec3 n, ve
         profile = e * r2 / (r2 + d2);
     }
     else
-        profile = 1.0 / max(d2, r2);
+    {
+        // Cap softening radius on expanding explosion/fireball emitters so large fireballs
+        // don't crush near-field irradiance by 4-10x.
+        float r2_soft = (m.flags & LT2_LIGHT_FLAG_GLOWING) != 0u ? min(r2, 0.25) : r2;
+        profile = 1.0 / max(d2, r2_soft);
+    }
     float lit = profile * max(dot(shaded, dir), 0.0) * window;
     if (lit <= 0.0)
         return vec3(0.0);
     // (the flashlight LT2_FLASHLIGHT_GAIN times its derived power: the game's light reads dim beside a torch
-    // ray-traced, and the view's eye adaptation (lt2_final.comp's exposure) takes the hot spot close up)
+    // ray-traced, and the view's eye adaptation (lt2_final.comp's exposure) takes the hot spot close up;
+    // effect/explosion glowing emitters get LT2_GLOWING_GAIN so plasma detonations light walls & valleys)
     float gain = (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? LT2_FLASHLIGHT_GAIN :
-        (m.flags & LT2_LIGHT_FLAG_HEADLIGHT) != 0u ? LT2_HEADLIGHT_GAIN : 1.0;
+        (m.flags & LT2_LIGHT_FLAG_HEADLIGHT) != 0u ? LT2_HEADLIGHT_GAIN :
+        ((m.flags & LT2_LIGHT_FLAG_GLOWING) != 0u && (m.flags & LT2_LIGHT_FLAG_PROJECTILE) == 0u) ? LT2_GLOWING_GAIN :
+        1.0;
     return l.colour.rgb * (lit * gain) * lt2_light_gel(l, m, p);
 }
 

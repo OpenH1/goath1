@@ -258,7 +258,7 @@ static struct
 /* the lists' uploads a frame (more: the rest in the last) */
 #define LT2_LIST_RUNS_MOST 256
 #define LT2_GPU_GRID_KERNEL "lt2_lights_grid.comp"
-#define LT2_GPU_GRID_MAX_LIGHTS 512
+#define LT2_GPU_GRID_MAX_LIGHTS 1024
 #define LT2_GPU_GRID_LISTS_WORDS (4u * 1024u * 1024u)
 
 /* compact 64-byte changing-light descriptor for lt/lt2_lights_grid.comp */

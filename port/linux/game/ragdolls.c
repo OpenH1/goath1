@@ -2696,18 +2696,23 @@ static void ragdoll_push(
 	particle->previous.z -= direction->k * per_step;
 }
 
-/* a blow's pushes on a ragdoll's parts, less their mean by mass (previous:
-each part's before them): a blow bends the body, its limbs flung apart, but
-moves the whole of it only as the game moves the body (ragdoll_follow) */
+/* a blow's pushes on a ragdoll's parts, less remove_fraction of their mean by
+mass (previous: each part's before them): at 1.0 a blow bends the body without
+shifting its centre of mass (for fresh deaths and explosions moved by
+ragdoll_follow); at < 1.0 on an already-dead corpse it keeps a share of the
+translational kick so bullets visibly twitch and roll a resting body */
 static void ragdoll_pushes_relative(
 	struct ragdoll *ragdoll,
-	real_point3d const *previous)
+	real_point3d const *previous,
+	real remove_fraction)
 {
 	struct ragdoll_rig const *rig = &ragdoll_rigs[ragdoll - ragdolls];
 	real_vector3d mean = { 0.f, 0.f, 0.f };
 	real mass = 0.f;
 	short index;
 
+	if (!(remove_fraction > 0.f))
+		return;
 	for (index = 0; index < ragdoll->particle_count; index++)
 	{
 		struct ragdoll_particle const *particle = &ragdoll->particles[index];
@@ -2724,9 +2729,9 @@ static void ragdoll_pushes_relative(
 	{
 		struct ragdoll_particle *particle = &ragdoll->particles[index];
 
-		particle->previous.x += mean.i / mass;
-		particle->previous.y += mean.j / mass;
-		particle->previous.z += mean.k / mass;
+		particle->previous.x += (mean.i / mass) * remove_fraction;
+		particle->previous.y += (mean.j / mass) * remove_fraction;
+		particle->previous.z += (mean.k / mass) * remove_fraction;
 	}
 }
 
@@ -2916,6 +2921,8 @@ static void ragdoll_apply_note(
 
 		if (nearest == NONE)
 			return;
+		if (ragdoll->jolt != NONE && !note->melee && note->hit_count > 1)
+			speed /= (real)note->hit_count;
 		if (note->melee)
 		{
 			direction.k += 0.3f;
@@ -2924,6 +2931,13 @@ static void ragdoll_apply_note(
 		else if (note->headshot)
 		{
 			direction.k += 0.12f;
+			ragdoll_normalize(&direction);
+		}
+		/* (shooting downward into a resting corpse: lift slightly so floor
+		friction does not swallow the bullet impulse) */
+		if (ragdoll->jolt != NONE && direction.k < 0.25f)
+		{
+			direction.k = 0.25f;
 			ragdoll_normalize(&direction);
 		}
 		ragdoll_push(&ragdoll->particles[nearest], &direction, speed);
@@ -2952,7 +2966,7 @@ static void ragdoll_apply_note(
 			ragdoll_push(&ragdoll->particles[0], &down, 0.015f);
 		}
 	}
-	ragdoll_pushes_relative(ragdoll, previous);
+	ragdoll_pushes_relative(ragdoll, previous, ragdoll->jolt != NONE && !note->explosion ? 0.45f : 1.f);
 }
 
 /* ---------- Jolt's ragdoll */
@@ -3062,9 +3076,8 @@ static void ragdoll_jolt_kick(
 		physics_jolt_rig_add_velocities(ragdoll->jolt, velocities, ragdoll->particle_count, FALSE);
 }
 
-/* localized rotational snap/twist on a struck limb or head of an already-dead
-ragdoll (child bodies only, where physics_jolt_rig_drive modulates angular
-velocity cleanly without overriding linear flight) */
+/* localized rotational snap/twist on a struck body of an already-dead ragdoll
+(pelvis/torso hits use a lighter drive weight so root linear kick is kept) */
 static void ragdoll_jolt_kick_torque(
 	struct ragdoll *ragdoll,
 	short hit_body,
@@ -3076,7 +3089,7 @@ static void ragdoll_jolt_kick_torque(
 	real angle, s, c, dq[4], len;
 
 	if (ragdoll->jolt == NONE || ragdoll->jolt_generation != physics_jolt_generation() ||
-		hit_body <= 0 || hit_body >= ragdoll->particle_count)
+		hit_body < 0 || hit_body >= ragdoll->particle_count)
 	{
 		return;
 	}
@@ -3113,7 +3126,8 @@ static void ragdoll_jolt_kick_torque(
 		goal[1] /= len;
 		goal[2] /= len;
 		goal[3] /= len;
-		physics_jolt_rig_drive(ragdoll->jolt, hit_body, pos, goal, 1.f / TICKS_PER_SECOND, 0.85f);
+		physics_jolt_rig_drive(ragdoll->jolt, hit_body, pos, goal, 1.f / TICKS_PER_SECOND,
+			hit_body == 0 ? 0.55f : 0.85f);
 	}
 }
 
@@ -4600,7 +4614,9 @@ void ragdolls_note_damage_hit(
 	/* (a ragdoll struck: its body bent by the blow, awake; localized torque
 	snaps/twists the exact struck bone on already-dead corpses) */
 	ragdoll = ragdoll_of_object(object_index);
-	if (ragdoll && ragdoll->jolt != NONE && (hit_note.explosion || hit_note.melee || hit_note.speed > 0.f))
+	if (ragdoll && ragdoll->jolt != NONE &&
+		(hit_note.explosion || hit_note.melee || hit_note.speed > 0.f ||
+		effect->damage.damage_upper_bound > 0.f || effect->damage.damage_lower_bound > 0.f))
 	{
 		real_point3d before[RAGDOLL_MAXIMUM_PARTICLES];
 		short hit_body;
@@ -4622,6 +4638,12 @@ void ragdolls_note_damage_hit(
 				platform_log("ragdolls: %08lx (%s) woken by a blow", (unsigned long)object_index,
 					ragdoll_object_name(object_index));
 		}
+		else
+		{
+			ragdoll->still_ticks = 0;
+			ragdoll->rest_ticks = 0;
+		}
+		hit_note.hit_count = note->hit_count;
 		ragdoll_apply_note(ragdoll, object, &hit_note);
 		ragdoll_jolt_kick(ragdoll, before);
 		if (!hit_note.explosion)

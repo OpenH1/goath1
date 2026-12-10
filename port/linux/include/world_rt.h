@@ -642,6 +642,26 @@ struct world_rt_water_wake
 void halo_world_rt_water_wakes(const void *wakes, unsigned int count);
 unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsigned int maximum);
 void world_rt_source_water_wakes_reset(void);
+/* unified RT weather state (xgpu_stream.h's XGPU_WORLD_AO_MESH_WEATHER,
+struct xgpu_world_rt_weather): 0=none, 1=rain, 2=snow; flags bit 0 = 1P visor */
+#define WORLD_RT_WEATHER_NONE 0u
+#define WORLD_RT_WEATHER_RAIN 1u
+#define WORLD_RT_WEATHER_SNOW 2u
+#define WORLD_RT_WEATHER_FLAG_VISOR 1u
+struct world_rt_weather
+{
+	unsigned int kind;
+	float precip_intensity;
+	float surface_intensity;
+	float fall_speed;
+	float wind[3];
+	float flake_size;
+	float tint[3];
+	float ripple_rate;
+	unsigned int flags;
+};
+void halo_world_rt_weather(struct world_rt_weather const *weather);
+int world_rt_source_weather(struct world_rt_weather *weather);
 /* a definition's nodes (at most WORLD_RT_NODES), its bounding sphere in
 its model's space (centre, radius) and whether it is an item (a weapon,
 equipment or garbage); 0 if it has none */

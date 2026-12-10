@@ -2330,6 +2330,26 @@ struct xgpu_world_rt_water_wake
 	float wave_speed;
 	float foam_bias;
 };
+/* (_WEATHER, id 0): unified RT weather state (struct xgpu_world_rt_weather,
+count 0 or 1): active precipitation kind (0=none, 1=rain, 2=snow), intensity,
+wind velocity, flake size, linear tint, ripple rate, and visor gate flags */
+#define XGPU_WORLD_AO_MESH_WEATHER 14u
+#define XGPU_WORLD_RT_WEATHER_NONE 0u
+#define XGPU_WORLD_RT_WEATHER_RAIN 1u
+#define XGPU_WORLD_RT_WEATHER_SNOW 2u
+#define XGPU_WORLD_RT_WEATHER_FLAG_VISOR 1u
+struct xgpu_world_rt_weather
+{
+	uint32_t kind;
+	float precip_intensity;
+	float surface_intensity;
+	float fall_speed;
+	float wind[3];
+	float flake_size;
+	float tint[3];
+	float ripple_rate;
+	uint32_t flags;
+};
 /* (an instance's: its nodes can never move, from its tags: the structure,
 or scenery, sound scenery or a light fixture attached to nothing, with no
 animation graph, in no device group, not named by the scripts
@@ -2630,6 +2650,7 @@ which stops a ray and occludes nothing: the lightmaps and the field hold
 its occlusion) and its kind (XGPU_WORLD_AO_INSTANCE_*, the instance's mask:
 the structure's facing either way, an object's front faces alone) */
 #define XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM 4096u
+#define XGPU_WORLD_AO_INSTANCE_INACTIVE 0u
 #define XGPU_WORLD_AO_INSTANCE_STRUCTURE 1u
 #define XGPU_WORLD_AO_INSTANCE_OBJECT 2u
 /* (with debug.rt_render_geometry) the first-person weapon and hands, drawn

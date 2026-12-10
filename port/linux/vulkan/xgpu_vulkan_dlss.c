@@ -42,6 +42,9 @@ Render thread alone, as the core.
 #include "host_load_trace.h"
 #include "dlss_addon_folder.h"
 
+/* (xgpu_vulkan.c's shared pipeline cache) */
+VkPipelineCache xgpu_vulkan_pipeline_cache(void);
+
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,7 +57,7 @@ Render thread alone, as the core.
 #endif
 
 #define GARBAGE 16
-#define RR_POOLS 4
+#define RR_POOLS 6
 
 struct dlss_output
 {
@@ -672,8 +675,11 @@ static int rr_prepare(void)
 	pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 	pipeline.stage.module = xgpu_vulkan_lt2_kernel_built_in("lt2_pt_rr_transfer.comp");
 	pipeline.stage.pName = "main";
-	return pipeline.stage.module && dlss.vkCreateComputePipelines(dlss.device, VK_NULL_HANDLE, 1, &pipeline,
-		NULL, &dlss.rr.transfer) == VK_SUCCESS;
+	if (!pipeline.stage.module || dlss.vkCreateComputePipelines(dlss.device, xgpu_vulkan_pipeline_cache(), 1, &pipeline,
+		NULL, &dlss.rr.transfer) != VK_SUCCESS)
+		return 0;
+	xgpu_vulkan_pipeline_cache_grew(1);
+	return 1;
 }
 
 static void rr_disable(const char *why)

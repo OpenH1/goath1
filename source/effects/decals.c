@@ -2387,11 +2387,21 @@ static void decal_update(
 		{
 			if (decal->lifetime > 0.0f && decal->decay_time > 0.0f)
 			{
-				real f = decal->lifetime - elapsed;
+				/* port: decals_update runs per render frame (_rasterizer_frame_begin);
+				use the frame's continuous drawn clock so decal decay fades smoothly at
+				high refresh rates instead of stepping at 30 Hz (deletion stays on tick
+				elapsed above) */
+				real fade_elapsed = ((real)(game_time_get() - decal->creation_time) -
+					render_interpolation_ticks_behind()) * SECONDS_PER_TICK;
+				real f;
+
+				if (fade_elapsed < 0.0f)
+					fade_elapsed = 0.0f;
+				f = decal->lifetime - fade_elapsed;
 
 				if (f < decal->decay_time)
 				{
-					f /= decal->decay_time;
+					f = PIN(f / decal->decay_time, 0.0f, 1.0f);
 
 					match_assert("c:\\halo\\SOURCE\\effects\\decals.c", 322, f>=0.0f && f<=1.0f);
 

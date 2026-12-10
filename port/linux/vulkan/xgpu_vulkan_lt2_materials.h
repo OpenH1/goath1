@@ -36,7 +36,11 @@ objects'): its entry's glow_light, else XGPU_VULKAN_LT2_OBJECT_GLOW_LIGHT
 place) */
 float xgpu_vulkan_lt2_material_glow_light(uint32_t material);
 /* a model material's host-side relief parameters (parallax depth, Sobel bump
-strength, cavity AO strength); returns 1 if any is > 0, else 0 (writing zeros) */
+strength, cavity AO strength); returns 1 if any is > 0, else 0 (writing zeros).
+When the material sets rubber_metal = true, XGPU_VULKAN_LT2_RELIEF_RUBBER_METAL_BIAS
+is added to *ao so lt/material_draw.frag can trigger the matte-rubber / satin-metal
+split even when parallax = 0.0 (real 3D wheel geometry). */
+#define XGPU_VULKAN_LT2_RELIEF_RUBBER_METAL_BIAS 2.0f
 int xgpu_vulkan_lt2_material_relief(uint32_t material, float *parallax, float *bump, float *ao);
 
 #endif

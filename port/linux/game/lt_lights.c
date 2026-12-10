@@ -380,6 +380,15 @@ struct lt_system_draw
 	real_point3d const *position;
 };
 
+/* Whether an effect's game light datum is still bright enough to carry the
+effect's illumination on its own. Once an explosion's light datum fades low,
+let its glowing fireball/spark particle lamps and effect glow emit RT light
+smoothly instead of staying suppressed. */
+static boolean lt_light_suppresses_particles(struct lt_input_light const *light)
+{
+	return light->radius > 0.5f && lt_light_luminance(light->color) > 0.20f;
+}
+
 /* whether a frame's light (of lights, count) is an effect's light part's */
 static boolean lt_effect_lit(long effect, struct lt_input_light const *lights, long count)
 {
@@ -387,7 +396,8 @@ static boolean lt_effect_lit(long effect, struct lt_input_light const *lights, l
 
 	for (index = 0; effect != NONE && index < count; index++)
 	{
-		if (lt_light_effect(((unsigned long long)lights[index].key[1] << 32) | lights[index].key[0]) == effect)
+		if (lt_light_effect(((unsigned long long)lights[index].key[1] << 32) | lights[index].key[0]) == effect &&
+			lt_light_suppresses_particles(&lights[index]))
 			return TRUE;
 	}
 	return FALSE;
@@ -1669,7 +1679,7 @@ static void lt_gather_particle_lamps(struct lt_inputs *in, struct lt_input_lamp 
 	{
 		long effect = lt_light_effect(((unsigned long long)lights[index].key[1] << 32) | lights[index].key[0]);
 
-		if (effect != NONE)
+		if (effect != NONE && lt_light_suppresses_particles(&lights[index]))
 			lit[lit_count++] = effect;
 	}
 	cross_product3d(&render.camera.up, &render.camera.forward, &left);
@@ -2655,7 +2665,7 @@ static int lt_glows_append(int count, struct lt_input_light const *lights, long 
 		{
 			long effect = lt_light_effect(((unsigned long long)lights[index].key[1] << 32) | lights[index].key[0]);
 
-			if (effect != NONE)
+			if (effect != NONE && lt_light_suppresses_particles(&lights[index]))
 				lt_glows.lit[lt_glows.lit_count++] = effect;
 		}
 		qsort(lt_glows.lit, (size_t)lt_glows.lit_count, sizeof(lt_glows.lit[0]), lt_long_order);

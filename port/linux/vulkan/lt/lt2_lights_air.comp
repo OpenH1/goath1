@@ -62,7 +62,8 @@ layout(local_size_x = 64) in;
 #define AIR_HIST_NOW (LT2_IMAGE_OWN_LIGHTS + 5)
 #define AIR_HIST_BEFORE (LT2_IMAGE_OWN_LIGHTS + 6)
 #define AIR_TEMPORAL ((own.air.y & 4u) != 0u)
-#define AIR_FRESH 0.125
+#define AIR_FRESH_STILL 0.28
+#define AIR_FRESH_PAN 0.40
 // (the marking kernel's list, lane D's buffer)
 #define AIR_WORDS lt2_buffers[LT2_BUFFER_OWN_LIGHTS].words
 #define AIR_LIST (4u + 2u * uint(AIR_WIDTH * AIR_HEIGHT))
@@ -89,21 +90,27 @@ vec3 air_jitter_point(vec3 j, vec3 eye, vec3 axis, vec2 screen, float slice, flo
 }
 
 // unified temporal froxel history fetch at unjittered world point p_center: reprojects through the previous unjittered
-// camera into AIR_SUN_BEFORE (and AIR_HIST_BEFORE when full_hist), validating each trilinear tap's stamp; false on cut,
-// out-of-bounds, or disocclusion (total <= 0.5), smoothly raising alpha near partial disocclusion edges
+// camera into AIR_SUN_BEFORE (and AIR_HIST_BEFORE when full_hist), validating each trilinear tap's stamp, applying a
+// 3x3 same-slice neighborhood clamp to prevent trilinear overshoot/drag, and adapting alpha smoothly to camera rotation.
 bool air_history_fetch(vec3 p_center, bool full_hist,
-    out vec3 prev_sun0, out vec3 prev_e0, out vec3 prev_e1, out float prev_lamps, out float alpha)
+    out vec3 prev_sun0, out vec3 prev_e0, out vec3 prev_e1, out float prev_lamps, out float alpha,
+    out vec3 nbr_sun_min, out vec3 nbr_sun_max, out float pan_factor)
 {
     prev_sun0 = vec3(1.0);
     prev_e0 = vec3(0.0);
     prev_e1 = vec3(0.0);
     prev_lamps = 0.0;
     alpha = 1.0;
+    nbr_sun_min = vec3(0.0);
+    nbr_sun_max = vec3(1.0);
+    pan_factor = 0.0;
     if (pass.size.w != 0 || pass.history.x == 0.0 || own.air.x == 0u)
         return false;
     float along;
+    vec3 cur_axis = normalize(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz));
+    vec3 prev_axis_raw = camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz);
     // (the previous camera's cells were found along its rays without the view's jitter, as this frame's: its axis)
-    vec2 was = camera_screen(camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz),
+    vec2 was = camera_screen(prev_axis_raw,
         pass.previous[2].xyz, pass.previous[3].xyz, p_center - pass.previous[0].xyz, 1.0, along);
     float pnear = max(pass.previous[0].w, 1.0e-4), pfar = max(pass.previous[1].w, 2.0 * pnear);
     if (!(along > pnear))
@@ -112,6 +119,9 @@ bool air_history_fetch(vec3 p_center, bool full_hist,
         log(along / pnear) / log(pfar / pnear) * float(AIR_DEPTH)) - 0.5;
     if (any(lessThan(cell, vec3(-0.5))) || any(greaterThan(cell, vec3(AIR_WIDTH, AIR_HEIGHT, AIR_DEPTH) - 0.5)))
         return false;
+    float rot_sin = length(cross(cur_axis, normalize(prev_axis_raw)));
+    float move_dist = length(pass.camera[0].xyz - pass.previous[0].xyz);
+    pan_factor = clamp(rot_sin * 25.0 + move_dist * 0.5, 0.0, 1.0);
     ivec3 base = ivec3(floor(cell));
     vec3 f = cell - vec3(base);
     float prev_stamp = float((own.air.x + 1023u) % 1024u + 1u);
@@ -163,7 +173,52 @@ bool air_history_fetch(vec3 p_center, bool full_hist,
         prev_e1 = sum_e1 * inv_total;
         prev_lamps = max(sum_lamps * inv_total, 0.0);
     }
-    alpha = mix(0.35, AIR_FRESH, clamp((total - 0.5) * 2.0, 0.0, 1.0));
+    // 3x3 same-slice neighborhood clamp on reprojected history to prevent ringing/overshoot
+    // and collect tight bounds for shadow-edge pan rejection.
+    ivec3 nc = clamp(ivec3(round(cell)), ivec3(0), ivec3(AIR_WIDTH - 1, AIR_HEIGHT - 1, AIR_DEPTH - 1));
+    int nrow_base = nc.z * AIR_HEIGHT;
+    vec3 smin = vec3(1.0), smax = vec3(0.0);
+    vec3 emin = vec3(1.0e9), emax = vec3(0.0);
+    bool any_s = false, any_e = false;
+    for (int dy = -1; dy <= 1; dy++)
+    {
+        int ny = clamp(nc.y + dy, 0, AIR_HEIGHT - 1);
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            ivec2 ncoord = ivec2(clamp(nc.x + dx, 0, AIR_WIDTH - 1), nrow_base + ny);
+            if (!full_hist || have_sun0)
+            {
+                vec4 nts = texelFetch(lt2_float[AIR_SUN_BEFORE], ncoord, 0);
+                if (nts.a == prev_stamp)
+                {
+                    smin = min(smin, nts.rgb);
+                    smax = max(smax, nts.rgb);
+                    any_s = true;
+                }
+            }
+            if (full_hist)
+            {
+                vec4 nh0 = texelFetch(lt2_float[AIR_HIST_BEFORE], ncoord, 0);
+                if (nh0.a == prev_stamp)
+                {
+                    vec3 val = max(nh0.rgb, vec3(0.0));
+                    emin = min(emin, val);
+                    emax = max(emax, val);
+                    any_e = true;
+                }
+            }
+        }
+    }
+    if (any_s)
+    {
+        nbr_sun_min = clamp(smin, vec3(0.0), vec3(1.0));
+        nbr_sun_max = clamp(smax, vec3(0.0), vec3(1.0));
+        prev_sun0 = clamp(prev_sun0, nbr_sun_min, nbr_sun_max);
+    }
+    if (any_e)
+        prev_e0 = clamp(prev_e0, emin, emax);
+    float fresh = mix(AIR_FRESH_STILL, AIR_FRESH_PAN, pan_factor);
+    alpha = mix(0.55, fresh, clamp((total - 0.5) * 2.0, 0.0, 1.0));
     return true;
 }
 
@@ -325,10 +380,12 @@ void main()
     float lamps_still = 0.0;
     float stamp = own.air.x != 0u ? float(own.air.x % 1024u + 1u) : 0.0;
     vec3 prev_sun0 = vec3(1.0), prev_e0 = vec3(0.0), prev_e1 = vec3(0.0);
-    float prev_lamps = 0.0, alpha = 1.0;
+    vec3 nbr_sun_min = vec3(0.0), nbr_sun_max = vec3(1.0);
+    float prev_lamps = 0.0, alpha = 1.0, pan_factor = 0.0;
     bool have_sun0 = lt2_sun_count() > 0 && lt2_luminance(lt2_sun(0).colour.rgb) > 0.0;
     bool have_hist = (AIR_TEMPORAL || have_sun0) &&
-        air_history_fetch(p, AIR_TEMPORAL, prev_sun0, prev_e0, prev_e1, prev_lamps, alpha);
+        air_history_fetch(p, AIR_TEMPORAL, prev_sun0, prev_e0, prev_e1, prev_lamps, alpha,
+            nbr_sun_min, nbr_sun_max, pan_factor);
     // (the suns: always deterministic unjittered AIR_SUN_POINTS (8) rays so shadow-edge froxels never snap to 0/1
     // on a 2-ray early-out or toggle VOLUME_EDGES when walking, while keeping smooth AIR_SUN_BEFORE / AIR_HIST_BEFORE
     // temporal reprojection. CRITICAL algebraic cancellation for lt2_volume_sun.comp: AIR_SUN_NOW stores
@@ -368,6 +425,18 @@ void main()
         vec3 through_add = through_raw;
         if (s == 0)
         {
+            if (have_hist)
+            {
+                // Raise EMA responsiveness when a fresh shadow edge arrives outside the previous
+                // 3x3 neighborhood or moves during camera pan (keeps AIR_SUN_NOW and AIR_HIST_NOW
+                // synchronized at the same alpha for exact lt2_volume_sun.comp cancellation).
+                vec3 out_lo = max(nbr_sun_min - through_raw, vec3(0.0));
+                vec3 out_hi = max(through_raw - nbr_sun_max, vec3(0.0));
+                float sun_out = length(out_lo + out_hi);
+                vec3 sdiff = abs(through_raw - prev_sun0);
+                float sun_delta = max(sdiff.r, max(sdiff.g, sdiff.b));
+                alpha = max(alpha, mix(0.35, 0.72, clamp(sun_out * 2.5 + sun_delta * pan_factor, 0.0, 1.0)));
+            }
             vec3 through_filt = have_hist ? mix(prev_sun0, through_raw, alpha) : through_raw;
             if (own.air.x != 0u)
                 imageStore(lt2_float_out[AIR_SUN_NOW], texel, vec4(through_filt, stamp));
@@ -399,13 +468,18 @@ void main()
         else if ((own.air.y & 1u) != 0u)
         {
             // Pure-PT air lighting (probes disabled):
-            // 1. Sky canopy occlusion: deterministic 5-ray symmetric canopy from unjittered p
-            //    (zenith 0.24 + 4 cardinal 50 deg rays 0.19 each).
-            vec3 sky_vis = lt2_through(p, vec3(0.0, 0.0, 1.0), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.24;
-            sky_vis += lt2_through(p, vec3(0.766, 0.0, 0.643), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
-            sky_vis += lt2_through(p, vec3(-0.766, 0.0, 0.643), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
-            sky_vis += lt2_through(p, vec3(0.0, 0.766, 0.643), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
-            sky_vis += lt2_through(p, vec3(0.0, -0.766, 0.643), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
+            // 1. Sky canopy occlusion: deterministic 9-ray stratified 2-ring upper hemisphere
+            //    (zenith 0.16 + 4 inner-ring 30 deg cardinal rays 0.12 each + 4 outer-ring 55 deg
+            //    diagonal rays 0.09 each) so cliffs transition smoothly without 20% cell-to-cell jumps.
+            vec3 sky_vis = lt2_through(p, vec3(0.0, 0.0, 1.0), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.16;
+            sky_vis += lt2_through(p, vec3(0.5, 0.0, 0.8660254), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.12;
+            sky_vis += lt2_through(p, vec3(-0.5, 0.0, 0.8660254), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.12;
+            sky_vis += lt2_through(p, vec3(0.0, 0.5, 0.8660254), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.12;
+            sky_vis += lt2_through(p, vec3(0.0, -0.5, 0.8660254), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.12;
+            sky_vis += lt2_through(p, vec3(0.5792280, 0.5792280, 0.5735764), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.09;
+            sky_vis += lt2_through(p, vec3(-0.5792280, 0.5792280, 0.5735764), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.09;
+            sky_vis += lt2_through(p, vec3(0.5792280, -0.5792280, 0.5735764), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.09;
+            sky_vis += lt2_through(p, vec3(-0.5792280, -0.5792280, 0.5735764), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.09;
             still *= mix(vec3(0.15), vec3(1.0), clamp(sky_vis, vec3(0.0), vec3(1.0)));
 
             // 2. Static emissive lamps & fixtures from the 2-level cascaded PT lamp grid

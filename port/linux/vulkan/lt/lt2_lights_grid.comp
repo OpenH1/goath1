@@ -27,7 +27,7 @@
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
 #define LT2_GRID_META_BUFFER (LT2_BUFFER_OWN_LIGHTS + 0)
-#define MAX_ACTIVE_LIGHTS 512u
+#define MAX_ACTIVE_LIGHTS 1024u
 #define MAX_CELL_LIGHTS 32u
 #define LT2_CELL_MARGIN 0.06
 #define CELL_RADIUS (0.8660254037844386 * (LT2_CELL + 2.0 * LT2_CELL_MARGIN))

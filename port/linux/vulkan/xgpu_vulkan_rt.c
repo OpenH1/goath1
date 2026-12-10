@@ -102,6 +102,8 @@ Render thread alone, as the core.
 /* (xgpu_vulkan_lt.h's, whose xgpu.h this file leaves out: the light
 transport's mode, 0 off; the objects' opacity follows it, rt_instance_of) */
 int xgpu_vulkan_lt_mode(void);
+/* (xgpu_vulkan.c's shared pipeline cache, populated after device_make) */
+VkPipelineCache xgpu_vulkan_pipeline_cache(void);
 
 /* ---------- constants */
 
@@ -119,7 +121,9 @@ enum
 	GPU still have: the render thread held a frame tighter than the game's
 	own bound, every frame of a GPU-bound play. A display that bounds the
 	frames tighter (vsync's FIFO: frames_ahead_update) leaves one spare */
-	RT_SCENES = XGPU_STREAM_FRAMES_IN_FLIGHT + 2u,
+	/* (six scenes: enough headroom for in-flight frames plus mailbox/immediate
+	swapchain slack so the render thread never stalls waiting for a scene slot) */
+	RT_SCENES = XGPU_STREAM_FRAMES_IN_FLIGHT + 4u,
 	/* the meshes' storage's buffers, each at least so large */
 	RT_CHUNKS = 64,
 };
@@ -199,7 +203,7 @@ xgpu_vulkan_stream.c checks against these) */
 objects kept at most (one the instances no longer name let go of),
 the rest vertices' and the skinned positions' words, a frame's jobs and
 matrices' words, and the frames its GPU time is logged over */
-#define RT_SKIN_FRAMES 3u
+#define RT_SKIN_FRAMES 6u
 #define RT_SKINNED 1024u
 #define RT_SKIN_RESTS (8u << 20)
 #define RT_SKIN_OUTS (8u << 20)
@@ -424,6 +428,7 @@ static struct
 	PFN_vkBindBufferMemory bind;
 	PFN_vkMapMemory map;
 	PFN_vkCmdPipelineBarrier barrier;
+	PFN_vkCmdPipelineBarrier2 barrier2;
 	PFN_vkCmdFillBuffer fill;
 	PFN_vkCreateQueryPool create_queries;
 	PFN_vkDestroyQueryPool destroy_queries;
@@ -643,7 +648,7 @@ static struct
 	uint32_t instances_room, instances_last_count;
 	int refit_scene;
 	float (*built_spheres)[4];
-	uint32_t scene_builds, scene_refits;
+	uint32_t scene_builds, scene_refits, refit_streak;
 	/* the instances written on the GPU (rt_instances_*, lt/instances.comp),
 	where its pipelines can be made (else on the CPU): its pipelines (the
 	build's, MOVE's), their set's layout, pool and sets (a scene's each),
@@ -1185,6 +1190,7 @@ static void rt_meshes_release(void)
 		rt_memory_log("at the map's end, let go of");
 	/* (the next scene a new tree: its meshes are new) */
 	rt.refit_scene = 0;
+	rt.refit_streak = 0;
 
 	for (id = 0; id < XGPU_STREAM_WORLD_AO_MESHES; id++)
 	{
@@ -1321,6 +1327,7 @@ void xgpu_vulkan_rt_mesh_release(uint32_t id)
 		rt_store_forget();
 	/* (its slot may name another mesh next: the next scene a new tree) */
 	rt.refit_scene = 0;
+	rt.refit_streak = 0;
 }
 
 /* a mesh's bounding sphere, of its points: its box's centre, and the
@@ -3776,11 +3783,12 @@ static int rt_emitters_pipeline_make(void)
 	pipeline.stage.module = module;
 	pipeline.stage.pName = "main";
 	pipeline.layout = rt.emitters_pipeline_layout;
-	if (rt.create_compute(rt.device, VK_NULL_HANDLE, 1, &pipeline, NULL, &rt.emitters_pipeline) != VK_SUCCESS)
+	if (rt.create_compute(rt.device, xgpu_vulkan_pipeline_cache(), 1, &pipeline, NULL, &rt.emitters_pipeline) != VK_SUCCESS)
 	{
 		rt.emitters_pipeline = VK_NULL_HANDLE;
 		goto failed;
 	}
+	xgpu_vulkan_pipeline_cache_grew(1);
 	memset(rt.emitters_set_used, 0, sizeof(rt.emitters_set_used));
 	rt.emitters_gpu_failed = 0;
 	return 1;
@@ -5734,11 +5742,12 @@ static int rt_skin_pipeline_make(void)
 	pipeline.stage.module = shader_module;
 	pipeline.stage.pName = "main";
 	pipeline.layout = rt.skin_pipeline_layout;
-	if (rt.create_compute(rt.device, VK_NULL_HANDLE, 1, &pipeline, NULL, &rt.skin_pipeline) != VK_SUCCESS)
+	if (rt.create_compute(rt.device, xgpu_vulkan_pipeline_cache(), 1, &pipeline, NULL, &rt.skin_pipeline) != VK_SUCCESS)
 	{
 		rt.skin_pipeline = VK_NULL_HANDLE;
 		goto done;
 	}
+	xgpu_vulkan_pipeline_cache_grew(1);
 	size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	size.descriptorCount = RT_SKIN_FRAMES * 3u;
 	memset(&pool, 0, sizeof(pool));
@@ -6869,18 +6878,20 @@ static int rt_omm_pipeline_make(void)
 	pipeline.stage.module = module;
 	pipeline.stage.pName = "main";
 	pipeline.layout = rt.omm_pipeline_layout;
-	if (rt.create_compute(rt.device, VK_NULL_HANDLE, 1, &pipeline, NULL, &rt.omm_pipeline) != VK_SUCCESS)
+	if (rt.create_compute(rt.device, xgpu_vulkan_pipeline_cache(), 1, &pipeline, NULL, &rt.omm_pipeline) != VK_SUCCESS)
 	{
 		rt.omm_pipeline = VK_NULL_HANDLE;
 		goto failed;
 	}
+	xgpu_vulkan_pipeline_cache_grew(1);
 	/* (the windows' kernel: the same layout and sets, lt/omm_windows.comp) */
 	pipeline.stage.module = windows_module;
-	if (rt.create_compute(rt.device, VK_NULL_HANDLE, 1, &pipeline, NULL, &rt.omm_windows_pipeline) != VK_SUCCESS)
+	if (rt.create_compute(rt.device, xgpu_vulkan_pipeline_cache(), 1, &pipeline, NULL, &rt.omm_windows_pipeline) != VK_SUCCESS)
 	{
 		rt.omm_windows_pipeline = VK_NULL_HANDLE;
 		goto failed;
 	}
+	xgpu_vulkan_pipeline_cache_grew(1);
 	size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	size.descriptorCount = RT_OMM_SETS * 3u;
 	memset(&pool, 0, sizeof(pool));
@@ -7017,14 +7028,31 @@ static void rt_omm_make(VkCommandBuffer commands)
 	if (!mesh_of || !infos || !material_set || !set_material || !set_words)
 		goto done;
 	memset(material_set, 0xFF, XGPU_WORLD_RT_MATERIALS * sizeof(*material_set));
-	/* Pass 0: prioritize unbuilt meshes (e.g. newly arrived BSP) so their OMM is
-	built BEFORE rt_meshes_build() constructs their first BLAS; Pass 1: already-
-	built and skinned meshes awaiting deferred OMM upgrade. */
+	/* Pass 0: prioritize unbuilt structure/BSP meshes so their OMM is built
+	BEFORE rt_meshes_build() constructs their first BLAS; Pass 1: other unbuilt
+	non-skinned meshes; Pass 2: already-built and skinned meshes awaiting
+	deferred OMM upgrade. On live frames (!rt_settling), strictly cap non-BSP
+	OMM builds to at most 1 mesh with actual OMM GPU work per frame so combat
+	never stalls. */
 	{
+		unsigned char structure_mesh[XGPU_STREAM_WORLD_AO_MESHES];
 		int pass;
 
-		for (pass = 0; pass < 2; pass++)
+		memset(structure_mesh, 0, sizeof(structure_mesh));
+		if (!rt_settling)
 		{
+			for (index = 0; index < rt.given_count; index++)
+			{
+				uint32_t mid = rt.given[index].mesh;
+
+				if (rt.given[index].kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE && mid < XGPU_STREAM_WORLD_AO_MESHES)
+					structure_mesh[mid] = 1;
+			}
+		}
+		for (pass = 0; pass < 3; pass++)
+		{
+			if (!rt_settling && pass > 0 && (job_count >= 4096u || mesh_count >= 16u))
+				break;
 			for (id = 1; id < XGPU_STREAM_WORLD_AO_MESHES; id++)
 			{
 				struct rt_mesh *mesh = rt.meshes[id];
@@ -7032,18 +7060,14 @@ static void rt_omm_make(VkCommandBuffer commands)
 
 				if (!mesh || !rt_omm_ready(mesh))
 					continue;
-				if ((pass == 0) != (!mesh->skinned && !mesh->built))
+				if (pass == 0 && (mesh->skinned || mesh->built || !structure_mesh[id]))
 					continue;
-				/* (budget live gameplay frames so a mid-level BSP switch or spawned
-				batch never stalls a single frame; always allow at least 1 mesh and
-				unbuilt large/BSP meshes so they are never double-built without OMM) */
-				if (!rt_settling && mesh_count > 0 && !(pass == 0 && mesh->count >= RT_OWN_TRIANGLES))
-				{
-					if (mesh_count >= 3u || job_count >= 1536u)
-						break;
-					if ((uint64_t)job_count + (uint64_t)(mesh->count - mesh->opaque_count) > 1536u)
-						continue;
-				}
+				if (pass == 1 && (mesh->skinned || mesh->built || structure_mesh[id]))
+					continue;
+				if (pass == 2 && !mesh->skinned && !mesh->built)
+					continue;
+				if (!rt_settling && pass > 0 && (job_count >= 4096u || mesh_count >= 16u))
+					break;
 				for (triangle = mesh->opaque_count; triangle < mesh->count; triangle++)
 				{
 					uint32_t material = mesh->omm_materials[triangle - mesh->opaque_count];
@@ -7249,13 +7273,34 @@ static void rt_omm_make(VkCommandBuffer commands)
 			NULL, 0, NULL);
 		rt.bind_pipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.omm_pipeline);
 		rt.dispatch(commands, row, (job_count + row - 1u) / row, 1);
-		/* (the states written before the micromaps' builds read them) */
-		memset(&barrier, 0, sizeof(barrier));
-		barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-		barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-		barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
-		rt.barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0,
-			NULL, 0, NULL);
+		/* (the states written before the micromaps' builds read them: narrowed
+		to compute -> micromap build via synchronization2 when available) */
+		if (rt.barrier2)
+		{
+			VkMemoryBarrier2 barrier2;
+			VkDependencyInfo dep;
+
+			memset(&barrier2, 0, sizeof(barrier2));
+			barrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+			barrier2.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+			barrier2.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+			barrier2.dstStageMask = VK_PIPELINE_STAGE_2_MICROMAP_BUILD_BIT_EXT;
+			barrier2.dstAccessMask = VK_ACCESS_2_MICROMAP_READ_BIT_EXT | VK_ACCESS_2_SHADER_READ_BIT;
+			memset(&dep, 0, sizeof(dep));
+			dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+			dep.memoryBarrierCount = 1;
+			dep.pMemoryBarriers = &barrier2;
+			rt.barrier2(commands, &dep);
+		}
+		else
+		{
+			memset(&barrier, 0, sizeof(barrier));
+			barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+			barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+			barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+			rt.barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0,
+				NULL, 0, NULL);
+		}
 	}
 	/* (the micromaps built, each its scratch, before the structures that
 	name them are built) */
@@ -7275,12 +7320,33 @@ static void rt_omm_make(VkCommandBuffer commands)
 		if (built_count)
 		{
 			rt.build_micromaps(commands, built_count, built);
-			memset(&barrier, 0, sizeof(barrier));
-			barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-			barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-			barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-			rt.barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0,
-				NULL, 0, NULL);
+			if (rt.barrier2)
+			{
+				VkMemoryBarrier2 barrier2;
+				VkDependencyInfo dep;
+
+				memset(&barrier2, 0, sizeof(barrier2));
+				barrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+				barrier2.srcStageMask = VK_PIPELINE_STAGE_2_MICROMAP_BUILD_BIT_EXT;
+				barrier2.srcAccessMask = VK_ACCESS_2_MICROMAP_WRITE_BIT_EXT;
+				barrier2.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+				barrier2.dstAccessMask = VK_ACCESS_2_MICROMAP_READ_BIT_EXT |
+					VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+				memset(&dep, 0, sizeof(dep));
+				dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+				dep.memoryBarrierCount = 1;
+				dep.pMemoryBarriers = &barrier2;
+				rt.barrier2(commands, &dep);
+			}
+			else
+			{
+				memset(&barrier, 0, sizeof(barrier));
+				barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+				barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+				barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+				rt.barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0,
+					NULL, 0, NULL);
+			}
 		}
 		free(built);
 	}
@@ -8137,6 +8203,31 @@ static int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelera
 	VkDeviceAddress address;
 	int row, column;
 
+	/* (inactive tombstone slot: mask 0 with a permanent rigid non-zero BLAS so
+	TLAS MODE_UPDATE_KHR never sees 0 <-> non-0 BLAS transitions or freed skinned BLASes) */
+	if (given->kind == XGPU_WORLD_AO_INSTANCE_INACTIVE)
+	{
+		if (!mesh || mesh->skinned || !mesh->structure || !mesh->address)
+			return 0;
+		memset(instance, 0, sizeof(*instance));
+		for (row = 0; row < 3; row++)
+		{
+			for (column = 0; column < 4; column++)
+			{
+				float value = given->transform[row][column];
+
+				if (!isfinite(value) || fabsf(value) > 1.0e6f)
+					return 0;
+				instance->transform.matrix[row][column] = value;
+			}
+		}
+		instance->instanceCustomIndex = 0;
+		instance->mask = 0;
+		instance->instanceShaderBindingTableRecordOffset = given->mesh;
+		instance->flags = 0;
+		instance->accelerationStructureReference = mesh->address;
+		return 1;
+	}
 	if (!mesh || given->owner >= XGPU_WORLD_AO_INSTANCE_OWNERS ||
 		(given->kind != XGPU_WORLD_AO_INSTANCE_STRUCTURE && given->kind != XGPU_WORLD_AO_INSTANCE_OBJECT &&
 			given->kind != XGPU_WORLD_AO_INSTANCE_FIRST_PERSON && given->kind != XGPU_WORLD_AO_INSTANCE_PLAYER &&
@@ -8283,9 +8374,9 @@ static int rt_scene_refits(uint32_t count)
 	/* (an instance's transform first, then the rest) */
 	const size_t past = sizeof(VkTransformMatrixKHR);
 	const struct rt_scene *from;
-	uint32_t index;
+	uint32_t index, activated = 0;
 
-	if (!rt.refit_scene || !count || count != rt.instances_last_count)
+	if (!rt.refit_scene || !count || count != rt.instances_last_count || rt.refit_streak >= 24u)
 		return 0;
 	from = &rt.scenes[rt.refit_scene - 1];
 	if (!from->built || !from->structure || from->count != count)
@@ -8295,6 +8386,21 @@ static int rt_scene_refits(uint32_t count)
 		const VkAccelerationStructureInstanceKHR *now = &rt.instances_now[index], *last = &rt.instances_last[index];
 		float sphere[4], x, y, z, reach;
 
+		/* Vulkan MODE_UPDATE_KHR forbids 0 <-> non-0 accelerationStructureReference transitions */
+		if (!now->accelerationStructureReference || !last->accelerationStructureReference)
+			return 0;
+		/* valid tombstone: zero-scale collapsed point cannot bloat BVH */
+		if (now->mask == 0u)
+			continue;
+		/* newly activated tombstone slot: allow up to 8 per frame (refit_streak >= 24u rebuilds cleanly);
+		seed built_spheres[index] to its spawn sphere so subsequent small moves refit too */
+		if (last->mask == 0u)
+		{
+			if (++activated > 8u)
+				return 0;
+			rt_instance_sphere(now, rt.built_spheres[index]);
+			continue;
+		}
 		if (memcmp((const char *)now + past, (const char *)last + past, sizeof(*now) - past))
 			return 0;
 		if (!memcmp(&now->transform, &last->transform, sizeof(now->transform)))
@@ -8304,6 +8410,8 @@ static int rt_scene_refits(uint32_t count)
 		y = sphere[1] - rt.built_spheres[index][1];
 		z = sphere[2] - rt.built_spheres[index][2];
 		reach = sphere[3] + rt.built_spheres[index][3];
+		if (reach < 4.0f)
+			reach = 4.0f;
 		if (x * x + y * y + z * z > reach * reach)
 			return 0;
 	}
@@ -8323,7 +8431,7 @@ static int rt_scene_refits_moved(uint32_t count)
 {
 	const struct rt_scene *from = rt.refit_scene ? &rt.scenes[rt.refit_scene - 1] : NULL;
 	int refits = from && count && count == rt.instances_last_count && from->built && from->structure &&
-		from->count == count;
+		from->count == count && rt.refit_streak < 24u;
 	uint32_t index;
 
 	for (index = 0; index < rt.moved_count; index++)
@@ -8340,13 +8448,15 @@ static int rt_scene_refits_moved(uint32_t count)
 		if (!memcmp(&last->transform, rt.given[rt.moved[index]].transform, sizeof(last->transform)))
 			continue;
 		memcpy(&last->transform, rt.given[rt.moved[index]].transform, sizeof(last->transform));
-		if (!refits)
+		if (!refits || last->mask == 0u)
 			continue;
 		rt_instance_sphere(last, sphere);
 		x = sphere[0] - rt.built_spheres[built][0];
 		y = sphere[1] - rt.built_spheres[built][1];
 		z = sphere[2] - rt.built_spheres[built][2];
 		reach = sphere[3] + rt.built_spheres[built][3];
+		if (reach < 4.0f)
+			reach = 4.0f;
 		if (x * x + y * y + z * z > reach * reach)
 			refits = 0;
 	}
@@ -8435,11 +8545,12 @@ static int rt_instances_pipeline_make(void)
 		pipeline.stage.pName = "main";
 		pipeline.stage.pSpecializationInfo = &specialization;
 		pipeline.layout = rt.instances_pipeline_layout;
-		if (rt.create_compute(rt.device, VK_NULL_HANDLE, 1, &pipeline, NULL, &rt.instances_pipelines[mode]) != VK_SUCCESS)
+		if (rt.create_compute(rt.device, xgpu_vulkan_pipeline_cache(), 1, &pipeline, NULL, &rt.instances_pipelines[mode]) != VK_SUCCESS)
 		{
 			rt.instances_pipelines[mode] = VK_NULL_HANDLE;
 			goto failed;
 		}
+		xgpu_vulkan_pipeline_cache_grew(1);
 	}
 	size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	size.descriptorCount = RT_SCENES * RT_INSTANCES_BUFFERS;
@@ -8785,6 +8896,7 @@ static int rt_scene_make(VkCommandBuffer commands, uint64_t serial, uint32_t cou
 		rt.scenes[from - rt.scenes].used = serial;
 	rt.scene_builds += !from;
 	rt.scene_refits += from != NULL;
+	rt.refit_streak = from ? rt.refit_streak + 1u : 0u;
 	rt.current = (int)(scene - rt.scenes);
 	/* (the next build may refit it, with these instances: instances_last,
 	which a build of moves alone has made so already) */
@@ -9136,6 +9248,7 @@ int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device)
 	LOAD(vkBindBufferMemory, bind)
 	LOAD(vkMapMemory, map)
 	LOAD(vkCmdPipelineBarrier, barrier)
+	LOAD(vkCmdPipelineBarrier2, barrier2)
 	LOAD(vkCmdFillBuffer, fill)
 	LOAD(vkCreateQueryPool, create_queries)
 	LOAD(vkDestroyQueryPool, destroy_queries)

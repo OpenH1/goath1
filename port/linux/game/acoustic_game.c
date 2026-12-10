@@ -1831,7 +1831,7 @@ static int acoustic_game_gpu_bake_clusters(int count, struct acoustic_room *raw,
 			acoustic_room_furnish(&baked[cluster], acoustic_game.furnish[cluster]);
 			__atomic_store_n(&acoustic_game.baked_done, cluster + 1, __ATOMIC_RELEASE);
 		}
-		platform_log("halo-linux: acoustic: baked %d cluster rooms (%d points) on GPU in %.1f ms",
+		platform_log("acoustic: baked %d cluster rooms (%d points) on GPU in %.1f ms",
 			count, total, (double)(SDL_GetTicksNS() - started) / 1e6);
 	}
 	free(gpu_spots);
@@ -1870,7 +1870,7 @@ static int acoustic_game_probes_build(float metres, struct acoustic_probes *set,
 	gpu_ok = acoustic_game_gpu_trace_spots(spots, count, ACOUSTIC_PROBE_MOST, &kept[0], &gpu_taken, &gpu_ns);
 	if (gpu_ok)
 	{
-		platform_log("halo-linux: acoustic: baked %d probes on GPU in %.1f ms (%d kept, %d open sky, %d solid)",
+		platform_log("acoustic: baked %d probes on GPU in %.1f ms (%d kept, %d open sky, %d solid)",
 			count, (double)gpu_ns / 1e6, kept[0].count, kept[0].open_count, kept[0].solid);
 		result = gpu_taken >= count ? places : gpu_taken > 0 ? spots[gpu_taken - 1].index + 1 : 0;
 		many = 1;
@@ -1986,7 +1986,7 @@ static int acoustic_game_probes_refine(float metres, struct acoustic_probes *set
 	gpu_ok = acoustic_game_gpu_trace_spots(spots, count, count, &kept[0], NULL, &gpu_ns);
 	if (gpu_ok)
 	{
-		platform_log("halo-linux: acoustic: baked %d refinement probes on GPU in %.1f ms (%d kept)",
+		platform_log("acoustic: baked %d refinement probes on GPU in %.1f ms (%d kept)",
 			count, (double)gpu_ns / 1e6, kept[0].count);
 		many = 1;
 	}
@@ -3424,6 +3424,7 @@ static void acoustic_game_apply_channel(
 {
 	struct acoustic_game_channel *state = &acoustic_game.channels[channel_index];
 	float source[3], heard_from[3], place[3];
+	float dx, dy, dz;
 	long direct, direct_hf, room;
 	real_point3d place_point, relative;
 	float reflections[ACOUSTIC_REFLECTIONS * 6], coupled[17];
@@ -3453,6 +3454,18 @@ static void acoustic_game_apply_channel(
 		state->voice.started ? (float)((double)(now - state->smoothed_at) / 1e9) : 0.0f);
 	state->smoothed_at = now;
 	acoustic_levels(&state->voice, source, heard_from, 0, place, &direct, &direct_hf, &room);
+	/* (unobstructed sounds right next to the listener - gunshots, hands,
+	footsteps - follow the live source position instead of lagging behind the
+	smoothed world-space arrival vector when turning quickly) */
+	dx = source[0] - heard_from[0];
+	dy = source[1] - heard_from[1];
+	dz = source[2] - heard_from[2];
+	if (state->path.open >= 0.99f && dx * dx + dy * dy + dz * dz < 0.6f * 0.6f)
+	{
+		place[0] = source[0];
+		place[1] = source[1];
+		place[2] = source[2];
+	}
 	/* (heard from in the listener's space, as the voice's position is
 	given: sound_dsound_xbox.c, DSOUND_POINT3D's axes) */
 	place_point.x = place[0];

@@ -1160,6 +1160,21 @@ void halo_world_rt_water_wakes(const void *wakes, unsigned int count)
 		xgpu_backend_world_rt_water_wakes(wakes, count);
 }
 
+_Static_assert(sizeof(struct world_rt_weather) == sizeof(struct xgpu_world_rt_weather) &&
+	offsetof(struct world_rt_weather, flags) == offsetof(struct xgpu_world_rt_weather, flags) &&
+	WORLD_RT_WEATHER_RAIN == XGPU_WORLD_RT_WEATHER_RAIN &&
+	WORLD_RT_WEATHER_SNOW == XGPU_WORLD_RT_WEATHER_SNOW &&
+	WORLD_RT_WEATHER_FLAG_VISOR == XGPU_WORLD_RT_WEATHER_FLAG_VISOR,
+	"the renderer's weather");
+
+extern void xgpu_backend_world_rt_weather(const void *weather);
+
+void halo_world_rt_weather(struct world_rt_weather const *weather)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_weather(weather);
+}
+
 void halo_world_ao_mesh_release(unsigned long id)
 {
 	if (xgpu_backend_capabilities.ray_queries)
@@ -1556,6 +1571,8 @@ static float model_detail_screen_scale(int level)
 	/* (display.temporal_aa "fsr": the display's, not the 3D view's) */
 	if (!eyes && temporal.rendering)
 		display_scale /= temporal.factor;
+	if (detail == _model_detail_highest && !level)
+		return display_scale > 4.0f ? display_scale : 4.0f;
 	return display_scale > 1.0f ? display_scale : 1.0f;
 }
 
@@ -1592,7 +1609,11 @@ float halo_detail_object_fade_scale(void)
 		classic = graphics && !strcmp(graphics, "classic");
 	}
 	if (lt_lights_pass_on() || (!classic && !halo_model_detail_stock()))
+#if HALO_PORT_DETAIL_OBJECT_XY_RADIUS >= 4
+		return 3.0f;
+#else
 		return 2.5f;
+#endif
 #endif
 	return 1.0f;
 }
@@ -5546,6 +5567,7 @@ structure's pass, how the draw is drawn and the view's axis, their
 uniforms' material[0] to [2] and [4] to [6]: the first three taken from the
 draw inputs (draw_material_take), the axis as the game last gave it */
 static float draw_material[8];
+static BOOL sky_planet_active;
 
 /* (draw_inputs' material_kind: an environment shader drawn on a model,
 world_rt_material_of_model's material) */
@@ -5580,6 +5602,7 @@ void halo_world_rt_pass(int pass)
 
 void halo_world_rt_material_draw(void const *shader, short permutation, int as_model, float const *view_axis, int twin)
 {
+	sky_planet_active = FALSE;
 	inputs.material_shader = (int32_t)(world_rt_material_shader(shader) + 1);
 	inputs.material_permutation = inputs.material_shader ? permutation : 0;
 	inputs.material_kind = twin | (as_model ? MATERIAL_AS_MODEL : 0);
@@ -5589,6 +5612,26 @@ void halo_world_rt_material_draw(void const *shader, short permutation, int as_m
 }
 static struct xgpu_draw_uniforms draw_uniforms;
 static unsigned long draw_uniforms_serial;
+
+void halo_sky_planet_draw(const float params[8])
+{
+	if (params)
+	{
+		if (!sky_planet_active || memcmp(draw_material, params, sizeof(draw_material)) != 0)
+		{
+			memcpy(draw_material, params, sizeof(draw_material));
+			sky_planet_active = TRUE;
+			draw_uniforms_serial = 0;
+		}
+	}
+	else if (sky_planet_active)
+	{
+		sky_planet_active = FALSE;
+		memset(draw_material, 0, sizeof(draw_material));
+		draw_material_take();
+		draw_uniforms_serial = 0;
+	}
+}
 /* state_hash.uniform_moved as the states' inputs were last read */
 static unsigned long draw_uniform_states_read;
 /* debug.retained_draws_verify: the states read anyway, and the times they
@@ -7410,8 +7453,8 @@ static BOOL compose_left_out(void)
 	int pass = (int)(draw_material[1] + 0.5f), tagged = draw_material[0] >= 0.5f;
 	BOOL out;
 
-	if (pass < (int)XGPU_WORLD_RT_PASS_LIGHTMAP || pass > (int)XGPU_WORLD_RT_PASS_REFLECTION || !device.gl_ready ||
-		preparation.active || journal_recording || journal_playing || xgpu_manifest_recording() ||
+	if (sky_planet_active || pass < (int)XGPU_WORLD_RT_PASS_LIGHTMAP || pass > (int)XGPU_WORLD_RT_PASS_REFLECTION ||
+		!device.gl_ready || preparation.active || journal_recording || journal_playing || xgpu_manifest_recording() ||
 		device.immediate_active)
 		return FALSE;
 	if (send < 0)
@@ -12396,7 +12439,7 @@ static void journal_settings_blind(unsigned long words[3])
 	if (journal_recording || xgpu_manifest_recording() || preparation.active)
 	{
 		journal_settings_blind_of(words, &inputs);
-		if (draw_material[0] >= 0.5f)
+		if (!sky_planet_active && draw_material[0] >= 0.5f)
 			words[2] |= 1UL << 31;
 	}
 }

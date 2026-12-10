@@ -42,8 +42,16 @@ uvec2 lt2_volume_edges(ivec2 column)
         vec4 b = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(right.x, row + column.y), 0);
         vec4 c = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(column.x, row + right.y), 0);
         vec4 d = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(right.x, row + right.y), 0);
-        if (a.a != stamp || b.a != stamp || c.a != stamp || d.a != stamp)
+        int valid = int(a.a == stamp) + int(b.a == stamp) + int(c.a == stamp) + int(d.a == stamp);
+        if (valid == 0)
             continue;
+        // Mixed stamped/unstamped 2x2 neighbors mark a cliff/base depth silhouette so
+        // lt2_volume_sun.comp traces sharp sun edges right up to rock and wall crests.
+        if (valid < 4)
+        {
+            edges[s >> 5] |= 1u << uint(s & 31);
+            continue;
+        }
         vec3 low = min(min(a.rgb, b.rgb), min(c.rgb, d.rgb)), high = max(max(a.rgb, b.rgb), max(c.rgb, d.rgb));
         if (any(greaterThan(high - low, vec3(VOLUME_EDGE))))
             edges[s >> 5] |= 1u << uint(s & 31);
@@ -122,7 +130,6 @@ void main()
     vec3 eye = pass.camera[0].xyz;
     vec3 axis = camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz);
     vec3 ray = axis + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y, v = normalize(ray);
-    float share = fog_eye_share(fog, eye, own.mode.y);
     vec3 atmospheric = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w), screen_colour = fog_colour(own.screen.w);
     bool fogged = fog_present(fog), screened = fog_screen_present(own.screen);
     float open_luminance = dot(open, vec3(0.2126, 0.7152, 0.0722));
@@ -130,7 +137,7 @@ void main()
     vec3 planar_albedo = fog_lamp_albedo(planar, open_luminance);
     vec3 screen_albedo = fog_lamp_albedo(screen_colour, open_luminance);
     vec2 before = vec2(0.0);
-    vec3 scattered = vec3(0.0);
+    vec3 scattered = vec3(0.0), open_scattered = vec3(0.0);
     vec4 light_before = vec4(1.0, 1.0, 1.0, 0.0), carried = light_before;
     // R(0) is a screen-space overlay in the original draw. There is no path length at the eye
     // over which a lamp can scatter light. Start with the authored tint at R(0), then integrate
@@ -154,18 +161,16 @@ void main()
         vec4 fogged_cell = vec4(1.0);
         if (fogged)
         {
-            vec2 after = fog_coverage(fog, eye, eye + ray * z, z), shares = fog_shares(after, share);
-            vec2 change = shares - fog_shares(before, share);
-            scattered += (atmospheric * change.x + planar * change.y) * step_light.rgb
-                + (atmospheric_albedo * change.x + planar_albedo * change.y) * step_light.a;
+            vec2 after = fog_coverage(fog, eye, eye + ray * z, z);
+            // Exact non-negative extinction-preserving incremental weights: da + dp == T_before - T_after >= 0.
+            // Avoids negative atmospheric change across horizontal planar-fog planes (eliminates pink waterline).
+            float da = max(after.x - before.x, 0.0) * (1.0 - before.y);
+            float dp = max(after.y - before.y, 0.0) * (1.0 - after.x);
+            vec3 step_open = atmospheric * da + planar * dp;
+            scattered += step_open * step_light.rgb
+                + (atmospheric_albedo * da + planar_albedo * dp) * step_light.a;
+            open_scattered += step_open;
             before = after;
-            // (the light in the fog from the eye to here over the open air's: the in-scattered light over what the
-            // same steps scatter in the open air's light, each fog's colour by its share, which they add up to. Its
-            // readers take each fog's colour by its share at their own point, exactly, and this light by it: the
-            // in-scattered light itself, read between a slice before a surface and one past it (the column's points
-            // under the ground, the planar fog's share deeper there), took the far one's colour by how far into the
-            // slice the surface was, and the fog's colour swung at every slice, bands across c10's swamp)
-            vec3 open_scattered = atmospheric * shares.x + planar * shares.y;
             fogged_cell = vec4((scattered + vec3(1.0e-6)) / (open_scattered + vec3(1.0e-6)),
                 (1.0 - after.x) * (1.0 - after.y));
         }

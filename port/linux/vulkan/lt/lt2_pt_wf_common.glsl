@@ -7,6 +7,8 @@
 #ifndef LT2_PT_WF_COMMON_GLSL
 #define LT2_PT_WF_COMMON_GLSL
 
+#include "lt2_weather_surface.glsl"
+
 // ---------- flags (own.seed.w)
 #define WF_FLAG_PLAYABLE         1u
 #define WF_FLAG_AUTO_SPP         2u
@@ -486,6 +488,12 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
             float add_a2 = clamp(n_var * 0.25, 0.0, 0.16);
             v.roughness = sqrt(clamp(alpha2 + add_a2, 0.0, 1.0));
         }
+    }
+    if (pass.weather_params.x > 0.5 && pass.weather_params.x < 1.5 && pass.weather_params.z > 0.0)
+    {
+        lt2_weather_apply_surface(v.p, v.face, v.owner, v.n, v.roughness, v.f0, v.f90);
+        if (dot(v.n, v.v) <= 0.0)
+            v.n = v.face;
     }
     v.diffuse = vec3(1.0);
     v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
@@ -1211,7 +1219,39 @@ bool wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weig
         return false;
 #endif
     vec3 q = lt2_light_point(l, m, l.position.xyz, v.p, wf_random_pair(h));
+    bool glowing = (m.flags & LT2_LIGHT_FLAG_GLOWING) != 0u;
+    if (glowing)
+    {
+        // Bias/clip the sampled sphere/disk point above the receiver's geometric horizon so
+        // ground-level plasma detonations brightly illuminate the floor directly underneath
+        // instead of losing ~50% of samples underground (guarded so walls never bleed).
+        float h_above = dot(v.face, q - v.p);
+        float min_h = min(max(l.extent.x * 0.35, 0.06), 0.35);
+        if (h_above < min_h)
+        {
+            float c_above = dot(v.face, l.position.xyz - v.p);
+            if (c_above + max(l.extent.x, 0.15) > 0.0)
+                q += v.face * (min_h - h_above);
+        }
+    }
     vec3 e = lt2_light_unshadowed(l, m, q, v.p, v.face, v.n);
+    if (glowing && !(wf_luminance(e) > 0.0))
+    {
+        // Gentle horizon wrap when the bump normal tilts slightly away from q while the
+        // geometric surface still sees the glowing explosion above its horizon.
+        vec3 to_q = q - v.p;
+        float dq2 = dot(to_q, to_q);
+        if (dq2 > 1.0e-8 && dot(v.face, to_q) > 0.0)
+        {
+            vec3 dq = to_q * inversesqrt(dq2);
+            float wrap_nd = clamp((dot(v.n, dq) + 0.35) / 1.35, 0.0, 1.0);
+            if (wrap_nd > 0.0)
+            {
+                vec3 n_wrap = normalize(mix(v.n, dq, 0.35));
+                e = lt2_light_unshadowed(l, m, q, v.p, v.face, n_wrap) * wrap_nd;
+            }
+        }
+    }
     vec3 to = q - origin;
     float d = length(to);
     if (!(wf_luminance(e) > 0.0) || !(d > 0.0))
@@ -1400,10 +1440,13 @@ void wf_direct_suns_and_changing_det(PtVertex v, vec3 origin, inout uint h,
         wf_eval_changing_light(v, origin, flashlight, 1.0, true, false, h, diffuse, specular, weapon_light);
 
     // Crowded primary combat cells (>4 changing lights): scan up to 32 strongest lights + 4 stratified
-    // tail draws, evaluate dominant lights deterministically via relative dominance budgeting, and
+    // tail draws, evaluate dominant lights deterministically via relative dominance budgeting (prioritizing
+    // LT2_LIGHT_FLAG_GLOWING transient explosion lights into dyn_det ahead of dim static lamps), and
     // return the tail reservoir for unbiased same-frame 8x8 spatial reuse.
     uint top0_row = 0xffffffffu, top1_row = 0xffffffffu, top2_row = 0xffffffffu, res_row = 0xffffffffu;
     float top0_t = 0.0, top1_t = 0.0, top2_t = 0.0, res_t = 0.0, res_wsum = 0.0;
+    float top0_p = 0.0, top1_p = 0.0, top2_p = 0.0;
+    bool top0_glow = false, top1_glow = false, top2_glow = false;
     bool glossy_est = v.roughness < 0.50 && any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
     PtVertex vs = v;
     vs.roughness = max(v.roughness, 0.20);
@@ -1416,25 +1459,27 @@ void wf_direct_suns_and_changing_det(PtVertex v, vec3 origin, inout uint h,
         float t_est = wf_changing_light_est(v, vs, glossy_est, row);
         if (!(t_est > 0.0))
             continue;
+        bool is_glow = (lt2_light_flags(row) & LT2_LIGHT_FLAG_GLOWING) != 0u && t_est >= 0.004;
+        float p_est = is_glow ? (t_est * 4.0) : t_est;
         uint drop_row = 0xffffffffu;
         float drop_t = 0.0;
-        if (t_est > top0_t)
+        if (p_est > top0_p)
         {
             drop_row = top2_row; drop_t = top2_t;
-            top2_row = top1_row; top2_t = top1_t;
-            top1_row = top0_row; top1_t = top0_t;
-            top0_row = row;      top0_t = t_est;
+            top2_row = top1_row; top2_t = top1_t; top2_p = top1_p; top2_glow = top1_glow;
+            top1_row = top0_row; top1_t = top0_t; top1_p = top0_p; top1_glow = top0_glow;
+            top0_row = row;      top0_t = t_est;  top0_p = p_est;  top0_glow = is_glow;
         }
-        else if (t_est > top1_t)
+        else if (p_est > top1_p)
         {
             drop_row = top2_row; drop_t = top2_t;
-            top2_row = top1_row; top2_t = top1_t;
-            top1_row = row;      top1_t = t_est;
+            top2_row = top1_row; top2_t = top1_t; top2_p = top1_p; top2_glow = top1_glow;
+            top1_row = row;      top1_t = t_est;  top1_p = p_est;  top1_glow = is_glow;
         }
-        else if (t_est > top2_t)
+        else if (p_est > top2_p)
         {
             drop_row = top2_row; drop_t = top2_t;
-            top2_row = row;      top2_t = t_est;
+            top2_row = row;      top2_t = t_est;  top2_p = p_est;  top2_glow = is_glow;
         }
         else
         {
@@ -1520,7 +1565,7 @@ void wf_direct_suns_and_changing_det(PtVertex v, vec3 origin, inout uint h,
     }
     if (top1_row != 0xffffffffu)
     {
-        if (top1_t >= max(0.03, min(0.18 * top0_t, 0.25)))
+        if (top1_glow || top1_t >= max(0.03, min(0.18 * top0_t, 0.25)))
         {
             dyn_det.y = top1_row;
             wf_eval_changing_light(v, origin, top1_row, 1.0, true, false, h, diffuse, specular, weapon_light);
@@ -1537,7 +1582,7 @@ void wf_direct_suns_and_changing_det(PtVertex v, vec3 origin, inout uint h,
     }
     if (top2_row != 0xffffffffu)
     {
-        if (top2_t >= max(0.08, min(0.30 * top0_t, 0.45)))
+        if (top2_glow || top2_t >= max(0.08, min(0.30 * top0_t, 0.45)))
         {
             dyn_det.z = top2_row;
             wf_eval_changing_light(v, origin, top2_row, 1.0, true, false, h, diffuse, specular, weapon_light);
@@ -1742,7 +1787,7 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
 }
 
 void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_weight,
-    uint ray_idx, inout uint h, bool delta, bool sharc_eligible)
+    uint ray_idx, inout uint h, bool delta, bool sharc_eligible, float hit_t)
 {
     vec3 origin = v.p + v.face * wf_lift(v.p);
     vec3 diffuse, specular;
@@ -2018,10 +2063,14 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
         sharc_accumulate(v.p, v.face, pass.camera[0].xyz, s_clamped);
         // On 1/32 refresh rays, return the smooth jittered SHaRC radiance if the cell is already
         // warm so refresh pixels don't pop as single-pixel sparkles against 31/32 cached neighbors.
-        vec3 query_p = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));
-        vec3 cached_rad;
-        if (sharc_query(query_p, v.face, pass.camera[0].xyz, cached_rad))
-            rad = cached_rad;
+        // Keep close-crevice hits (hit_t < 0.06) live so contact lighting isn't washed out by SHaRC.
+        if (hit_t >= 0.06)
+        {
+            vec3 query_p = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));
+            vec3 cached_rad;
+            if (sharc_query(query_p, v.face, pass.camera[0].xyz, cached_rad))
+                rad = cached_rad;
+        }
     }
 #endif
     wf_result_add(ray_idx, total_weight * rad);

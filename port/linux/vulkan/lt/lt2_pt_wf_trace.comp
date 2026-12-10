@@ -277,7 +277,10 @@ void main()
                             vec2 jxi = mix(vec2(0.5), wf_random_pair(jseed), jscale);
                             vec3 query_p = sharc_jitter_pos(hit_p, hit_face, pass.camera[0].xyz, jxi);
                             vec3 cached_rad;
-                            if (sharc_query(query_p, hit_face, pass.camera[0].xyz, cached_rad))
+                            bool sharc_hit = sharc_query(query_p, hit_face, pass.camera[0].xyz, cached_rad);
+                            if (!sharc_hit && !specular_path && hit_t >= 2.0 * cell_sz)
+                                sharc_hit = sharc_query_lod_min(query_p, hit_face, pass.camera[0].xyz, 1, 8u, cached_rad);
+                            if (sharc_hit)
                             {
                                 rgb += weight * h_through * cached_rad;
                                 cached_hit = true;

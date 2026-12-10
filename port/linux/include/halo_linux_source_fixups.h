@@ -433,6 +433,11 @@ the light pass's sky map alone: sent as HALO_TIMING_SKY_LIGHT, which the
 backend draws into the sky's capture and never to the screen
 (render_sky.c, where the view sees no sky; port/linux/src/d3d8_device.c) */
 void halo_sky_light_only(int on);
+/* 4K procedural atmospheric sky planets & moons (port/linux/game/sky_planets.c,
+port/linux/src/d3d8_device.c): query fitted params for a sky shader and bind
+them into draw_material[0..7] around its draw (NULL to clear) */
+int sky_planets_shader_params(const void *shader, float out_params[8]);
+void halo_sky_planet_draw(const float params[8]);
 /* (display.ray_traced_lighting) the sky render_sky draws for the light
 pass's sky light where the view sees none (lt_lights.c: the level's sky,
 the one its light list's suns are of), NONE where none is (the pass off,

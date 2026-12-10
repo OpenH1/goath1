@@ -134,8 +134,8 @@ void sharc_add_sample(uint at, vec3 rad)
 }
 
 // Pure read-only cache lookup (zero atomics). Returns true with resolved linear radiance when the
-// matching cell has accumulated at least SHARC_MIN_SAMPLES samples in prior resolved frames.
-bool sharc_query_lod(vec3 p, vec3 face, vec3 cam_pos, int lod_bias, out vec3 radiance)
+// matching cell has accumulated at least min_samples samples in prior resolved frames.
+bool sharc_query_lod_min(vec3 p, vec3 face, vec3 cam_pos, int lod_bias, uint min_samples, out vec3 radiance)
 {
     radiance = vec3(0.0);
     if (any(isnan(p)) || any(isinf(p)) || any(isnan(cam_pos)) || any(isinf(cam_pos)))
@@ -152,7 +152,7 @@ bool sharc_query_lod(vec3 p, vec3 face, vec3 cam_pos, int lod_bias, out vec3 rad
             continue;
         uint resolved_bn = lt2_buffers[SHARC_BUF].words[at + 7u];
         uint history_n = (resolved_bn >> 24u) & 0xFFu;
-        if (history_n < SHARC_MIN_SAMPLES)
+        if (history_n < min_samples)
             return false;
         uint resolved_rg = lt2_buffers[SHARC_BUF].words[at + 6u];
         radiance = max(sharc_unpack_radiance(resolved_rg, resolved_bn), vec3(0.0));
@@ -161,9 +161,19 @@ bool sharc_query_lod(vec3 p, vec3 face, vec3 cam_pos, int lod_bias, out vec3 rad
     return false;
 }
 
+bool sharc_query_min(vec3 p, vec3 face, vec3 cam_pos, uint min_samples, out vec3 radiance)
+{
+    return sharc_query_lod_min(p, face, cam_pos, 0, min_samples, radiance);
+}
+
+bool sharc_query_lod(vec3 p, vec3 face, vec3 cam_pos, int lod_bias, out vec3 radiance)
+{
+    return sharc_query_lod_min(p, face, cam_pos, lod_bias, SHARC_MIN_SAMPLES, radiance);
+}
+
 bool sharc_query(vec3 p, vec3 face, vec3 cam_pos, out vec3 radiance)
 {
-    return sharc_query_lod(p, face, cam_pos, 0, radiance);
+    return sharc_query_lod_min(p, face, cam_pos, 0, SHARC_MIN_SAMPLES, radiance);
 }
 
 // Lock-free atomic accumulation of a shaded secondary-hit radiance sample into the spatial hash.

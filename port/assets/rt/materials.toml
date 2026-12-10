@@ -647,6 +647,26 @@ reason = "b40/c40 Control Room glowing Forerunner hologram symbols: light source
 glow_light = 48
 reason = "b40/c40 Control Room interactive hologram side panels: light sources at the campaign lamps' x48"
 
+["levels/b30/shaders/map room holo*"]
+glow_light = 44
+reason = "b30 Silent Cartographer Map Room hologram shaders: glowing cyan holographic projections that cast a cyan pool onto the chamber pedestal and walls"
+
+["levels/b30/shaders/holo*"]
+glow_light = 40
+reason = "b30 Silent Cartographer hologram shaders: luminous cyan Forerunner holograms"
+
+["levels/b30/devices/*holo*"]
+glow_light = 40
+reason = "b30 Silent Cartographer hologram device projections (exact holo control stays x96): glowing cyan displays and map holo elements"
+
+["levels/b30/scenery/*holo*"]
+glow_light = 40
+reason = "b30 Silent Cartographer hologram scenery projections: glowing cyan map room holograms"
+
+["scenery/*holo*"]
+glow_light = 36
+reason = "shared Forerunner hologram scenery projections: soft cyan holographic glow onto surrounding surfaces"
+
 ["levels/b40/shaders/b40_metal panels generator"]
 glow_light = 36
 reason = "b40/c40 animated cyan wall light strips draw at ~0.016 average radiance (x1 was invisible): x36 casts a clean cyan glow onto the corridor walls beside them"
@@ -866,10 +886,11 @@ reason = "the Forerunner narrow trim strips: as metal strips wide"
 # on all other models).
 
 ["vehicles/warthog/shaders/warthog tires"]
-parallax = 0.022
-relief_bump = 1.15
-relief_ao = 0.72
-reason = "Warthog wheels (rubber treads + recessed metallic spokes): POM depth, Sobel relief normals, cavity AO and rubber/metal roughness split give tactile 3D tread and rim depth on low-poly wheel cylinders"
+parallax = 0.0
+relief_bump = 0.55
+relief_ao = 0.35
+rubber_metal = true
+reason = "Warthog wheels (real 3D displaced tread/rim geometry + rubber/metal dual roughness): flat POM disabled so it does not double-shift over 3D wheel geometry while keeping Sobel relief, cavity AO and matte-rubber vs satin-metal rim roughness split"
 
 ["vehicles/scorpion/shaders/scorpion treads"]
 parallax = 0.016
@@ -1234,142 +1255,244 @@ relief_bump = 0.90
 relief_ao = 0.48
 reason = "Library elevator platform narrow trim bands (c20): subtle trim relief"
 
-# -- Weapons (conservative FP & 3P receiver, grip, tube & shroud relief)
+# -- Weapons (FP & 3P receiver, grip, tube & shroud relief + curated PBR contrast)
 
 ["weapons/assault rifle/fp/shaders/gun"]
+roughness = 0.30
+reflectance = 0.50
+body = 1
 parallax = 0.006
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "MA5B Assault Rifle receiver and barrel shroud: subtle engraved vents, rivets and seam depth without distorting FP silhouette"
+reason = "MA5B Assault Rifle brushed/machined UNSC alloy receiver and barrel shroud: crisp metallic sheen with engraved vents, rivets and seam depth without distorting FP silhouette"
 
 ["weapons/assault rifle/fp/shaders/grip"]
+roughness = 0.78
 parallax = 0.006
 relief_bump = 0.68
 relief_ao = 0.38
-reason = "MA5B Assault Rifle textured polymer foregrip and stock: tactile grip relief"
+reason = "MA5B Assault Rifle matte polymer foregrip and stock: dielectric grip contrast with tactile relief"
 
 ["weapons/assault rifle/shaders/ar lod"]
+roughness = 0.30
+reflectance = 0.50
+body = 1
 parallax = 0.006
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "MA5B Assault Rifle 3P model: matches FP receiver relief on carried and dropped rifles"
+reason = "MA5B Assault Rifle 3P model: matches FP brushed UNSC alloy PBR and receiver relief on carried and dropped rifles"
 
 ["weapons/pistol/fp/shaders/silver"]
+roughness = 0.22
+reflectance = 0.65
+body = 1
 parallax = 0.005
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "M6D Pistol brushed alloy slide and upper receiver: crisp slide serrations and port seams"
+reason = "M6D Pistol polished alloy slide and upper receiver: bright specular metal with crisp slide serrations and port seams"
 
 ["weapons/pistol/fp/shaders/black"]
+roughness = 0.78
 parallax = 0.005
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "M6D Pistol matte polymer frame and grip: subtle grip stippling and seam relief"
+reason = "M6D Pistol matte polymer frame and grip: dielectric contrast against the polished alloy slide with subtle grip stippling"
 
 ["weapons/pistol/shaders/p lod"]
+roughness = 0.22
+reflectance = 0.65
+body = 1
 parallax = 0.005
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "M6D Pistol 3P model: matches FP receiver relief on carried and dropped pistols"
+reason = "M6D Pistol 3P model: matches FP polished alloy slide PBR and relief on carried and dropped pistols"
 
 ["weapons/shotgun/shaders/shotgun gun"]
+roughness = 0.32
+reflectance = 0.48
+body = 1
 parallax = 0.006
 relief_bump = 0.68
 relief_ao = 0.38
-reason = "M90 Shotgun receiver, ribbed pump forend and heatshield vents: crisp machined and ribbed relief"
+reason = "M90 Shotgun brushed UNSC receiver, ribbed pump forend and heatshield vents: machined metallic sheen with ribbed relief"
 
 ["weapons/sniper rifle/shaders/sniper rifle metal"]
+roughness = 0.28
+reflectance = 0.52
+body = 1
 parallax = 0.006
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "S2 AM Sniper Rifle alloy receiver, fluted barrel and scope mount: crisp engraved seams and fasteners"
+reason = "S2 AM Sniper Rifle machined alloy receiver, fluted barrel and scope mount: brushed UNSC metal with crisp engraved seams"
 
 ["weapons/sniper rifle/shaders/sniper rifle grip"]
+roughness = 0.76
 parallax = 0.005
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "S2 AM Sniper Rifle stock, cheek rest and grip: subtle tactile surface relief"
+reason = "S2 AM Sniper Rifle matte polymer stock, cheek rest and grip: dielectric grip contrast with subtle surface relief"
 
 ["weapons/rocket launcher/shaders/rocket launcher body"]
+roughness = 0.34
+reflectance = 0.45
+body = 1
 parallax = 0.007
 relief_bump = 0.68
 relief_ao = 0.38
-reason = "M19 SSM Rocket Launcher receiver chassis and carry handle: subtle machined bolt and seam relief"
+reason = "M19 SSM Rocket Launcher brushed UNSC receiver chassis and carry handle: satin military metal with bolt and seam relief"
 
 ["weapons/rocket launcher/shaders/rocket launcher tubes"]
+roughness = 0.32
+reflectance = 0.48
+body = 1
 parallax = 0.007
 relief_bump = 0.68
 relief_ao = 0.38
-reason = "M19 SSM Rocket Launcher twin launch tubes: subtle clamp, rib and weld-seam relief"
+reason = "M19 SSM Rocket Launcher twin launch tubes: brushed UNSC metal with clamp, rib and weld-seam relief"
 
 ["weapons/rocket launcher/shaders/rocket launcher grip"]
+roughness = 0.80
 parallax = 0.006
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "M19 SSM Rocket Launcher rubberized grips and shoulder pad: subtle textured grip relief"
+reason = "M19 SSM Rocket Launcher matte rubberized grips and shoulder pad: dielectric rubber contrast with textured grip relief"
 
 ["weapons/rocket launcher/shaders/rocket launcher ends"]
+roughness = 0.30
+reflectance = 0.52
+body = 1
 parallax = 0.006
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "M19 SSM Rocket Launcher muzzle rings and tube endcaps: subtle machined rim relief"
+reason = "M19 SSM Rocket Launcher machined muzzle rings and tube endcaps: brushed UNSC metal with rim relief"
 
 ["weapons/plasma rifle/fp/shaders/gun"]
+roughness = 0.20
+reflectance = 0.50
+body = 1
 parallax = 0.005
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "Plasma Rifle metallic cowling: subtle Covenant panel-seam relief on FP/3P shells"
+reason = "Plasma Rifle glossy Covenant carapace cowling: high-gloss metallic alloy with subtle panel-seam relief on FP/3P shells"
 
 ["weapons/plasma rifle/fp/shaders/dull"]
+roughness = 0.74
 parallax = 0.005
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "Plasma Rifle dark inner chassis and cooling vents: subtle vent and grip relief"
+reason = "Plasma Rifle matte inner chassis and cooling vents: dielectric dark-grip contrast with vent relief"
 
 ["weapons/plasma pistol/shaders/pp shiney"]
+roughness = 0.18
+reflectance = 0.52
+body = 1
 parallax = 0.005
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "Plasma Pistol glossy alloy cowling: subtle Covenant panel-seam relief"
+reason = "Plasma Pistol glossy Covenant carapace cowling: glossy alloy sheen with subtle panel-seam relief"
 
 ["weapons/plasma pistol/shaders/pp dull"]
+roughness = 0.76
 parallax = 0.005
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "Plasma Pistol matte inner grip and housing: subtle grip and vent relief"
+reason = "Plasma Pistol matte inner grip and housing: dielectric grip contrast with vent relief"
 
 ["weapons/needler/shaders/needler gun"]
+roughness = 0.22
+reflectance = 0.48
+body = 1
 parallax = 0.005
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "Needler metallic carapace and needle-bay vents: subtle Covenant panel-seam relief"
+reason = "Needler glossy Covenant carapace and needle-bay vents: lustrous metallic shell with subtle panel-seam relief"
 
 ["weapons/needler/shaders/needler dull"]
+roughness = 0.74
 parallax = 0.005
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "Needler grip and lower receiver: subtle surface relief"
+reason = "Needler matte grip and lower receiver: dielectric contrast against the glossy carapace with subtle surface relief"
 
 ["weapons/flamethrower/shaders/ft gun"]
+roughness = 0.32
+reflectance = 0.48
+body = 1
 parallax = 0.006
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "Flamethrower chassis and perforated barrel shroud: subtle vent and panel relief"
+reason = "Flamethrower brushed UNSC chassis and perforated barrel shroud: machined metallic sheen with vent and panel relief"
 
 ["weapons/flamethrower/shaders/ft ammo"]
+roughness = 0.30
+reflectance = 0.50
+body = 1
 parallax = 0.006
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "Flamethrower fuel canister: subtle band and fitting relief"
+reason = "Flamethrower metal fuel canister: brushed UNSC alloy with band and fitting relief"
 
 ["weapons/fuel rod gun/shaders/fuel rod metal"]
+roughness = 0.22
+reflectance = 0.45
+body = 1
 parallax = 0.006
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "Fuel Rod Gun metallic barrel housing: subtle Covenant vent and seam relief"
+reason = "Fuel Rod Gun glossy Covenant metallic barrel housing: specular carapace sheen with subtle vent and seam relief"
 
 ["weapons/fuel rod gun/shaders/fuel rod case"]
+roughness = 0.24
+reflectance = 0.42
+body = 1
 parallax = 0.006
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "Fuel Rod Gun outer alloy casing: subtle panel-seam relief"
+reason = "Fuel Rod Gun outer Covenant alloy casing: glossy carapace sheen with subtle panel-seam relief"
+
+# -- Cyborg FP hands/armor & Grenades (curated PBR + relief)
+
+["characters/cyborg/fp/shaders/cyborg hands"]
+roughness = 0.34
+reflectance = 0.45
+body = 1
+parallax = 0.005
+relief_bump = 0.72
+relief_ao = 0.42
+reason = "MJOLNIR Mark V first-person armored gauntlets and forearms: satin brushed combat armor plating with crisp plate-seam relief"
+
+["characters/cyborg/shaders/cyborg armor"]
+roughness = 0.34
+reflectance = 0.45
+body = 1
+parallax = 0.005
+relief_bump = 0.72
+relief_ao = 0.42
+reason = "MJOLNIR Mark V Spartan armor plating: satin metallic armor sheen with tactile panel relief"
+
+["characters/cyborg/shaders/cyborg metal"]
+roughness = 0.34
+reflectance = 0.45
+body = 1
+parallax = 0.005
+relief_bump = 0.72
+relief_ao = 0.42
+reason = "MJOLNIR Mark V metallic undersuit fittings and armor hardware: satin brushed metal with subtle relief"
+
+["weapons/frag grenade/shaders/frag grenade"]
+roughness = 0.35
+reflectance = 0.45
+body = 1
+parallax = 0.005
+relief_bump = 0.75
+relief_ao = 0.45
+reason = "M9 HE-DP fragmentation grenade cast-metal casing: satin military metal with crisp body-groove relief"
+
+["weapons/plasma grenade/shaders/plasma grenade"]
+roughness = 0.20
+reflectance = 0.50
+body = 1
+parallax = 0.005
+relief_bump = 0.70
+relief_ao = 0.40
+reason = "Type-1 Covenant plasma grenade glossy alloy shell: lustrous Covenant metal with engraved seam relief"

@@ -128,6 +128,9 @@ vec4 lt2_reflect_debug(vec3 colour, vec3 specular)
 // body too: a mirror shows the player); from the weapon's pixels, which start inside that body, not the body
 #define LT2_MASK_REFLECTIONS 0x1Bu
 #define LT2_MASK_AO 0x13u
+#ifndef LT2_PATH_MASK_GLOW
+#define LT2_PATH_MASK_GLOW 0x20u
+#endif
 // (the suns' shadow rays: the structure, the objects, the viewer's body; not a shadowless object: RT_MASK_SUN)
 #define LT2_MASK_SUN 0x0Bu
 // how far a reflection's ray and a sun's shadow ray go (world units): past any BSP, so one ray decides a hit or the
@@ -203,6 +206,7 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 #include "lt2_reflect_scale.glsl"
 // (lane I's material table: a shader's curated roughness and reflection scale over the derived ones)
 #include "lt2_material.glsl"
+#include "lt2_glow_draw.glsl"
 
 // ---------- the changing lights' highlight's albedo (the frame lane's: lt2_final.comp, LT2_IMAGE_SHINE)
 //
@@ -831,19 +835,87 @@ vec3 lt2_suns_at(vec3 p, vec3 n, vec3 shaded, float wide)
     return e;
 }
 
+// Find the active xgpu_world_rt_glow draw record for a GLOW-masked instance and material.
+uint lt2_reflect_glow_draw(uint instance, uint material)
+{
+    uint at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+        instance * SCENE_INSTANCE_WORDS;
+    uint submitted = (table.words[at + SCENE_INSTANCE_FLAGS] >> SCENE_INSTANCE_GLOW_INDEX_SHIFT) &
+        SCENE_INSTANCE_GLOW_INDEX_MASK;
+    uint lo = 0u, hi = pass.scene_at.w;
+    while (lo < hi)
+    {
+        uint mid = (lo + hi) >> 1;
+        if (table.words[pass.scene_at.z + mid * 96u] < submitted)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    for (uint i = lo; i < pass.scene_at.w; i++)
+    {
+        uint draw = pass.scene_at.z + i * 96u;
+        if (table.words[draw] != submitted)
+            break;
+        if (table.words[draw + 1u] == material)
+            return draw;
+    }
+    return 0u;
+}
+
+// Accumulate additive/alpha-multiply-add glow geometry (holograms, energy bridges, additive scenery)
+// along a reflection ray up to t_hit using LT2_RAY_WALK for RADV safety.
+vec3 lt2_reflect_glow(vec3 origin, vec3 d, float t_hit, vec2 cone)
+{
+    vec3 sum = vec3(0.0);
+    if (pass.scene_at.w == 0u || !(t_hit > 0.0))
+        return sum;
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoOpaqueEXT, LT2_PATH_MASK_GLOW, origin, 0.0, d, t_hit))
+    {
+        Committed c;
+        c.t = rayQueryGetIntersectionTEXT(q, false);
+        c.geometry = rayQueryGetIntersectionGeometryIndexEXT(q, false);
+        c.sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false));
+        c.custom = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
+        c.instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, false));
+        c.primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false));
+        c.barycentrics = rayQueryGetIntersectionBarycentricsEXT(q, false);
+        c.to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
+        uint material;
+        vec2 st, uv[3];
+        vec3 p[3];
+        mat3 tbn;
+        if (!hit_surface(c, material, st, uv, p, tbn))
+            continue;
+        vec3 e1 = p[1] - p[0], e2 = p[2] - p[0];
+        if (dot(cross(e1, e2), d) >= 0.0)
+            continue;
+        uint draw = lt2_reflect_glow_draw(c.instance, material);
+        if (draw == 0u)
+            continue;
+        vec2 dx, dy;
+        cone_footprint(d, cone.x + cone.y * c.t, e1, e2, uv, dx, dy);
+        vec3 emission = pow(glow_run(draw, st, dx, dy), vec3(2.2)) * lt2_material_emission_scale(material) * 1.35;
+        if (any(greaterThan(emission, vec3(0.0))))
+            sum += emission;
+    }
+    return sum;
+}
+
 // the radiance a ray from origin along d (unit) brings back (linear, the pass's units), mask the instances it meets,
 // cone its width at origin (x) and apex angle (y); met: 1 where it met the scene or a sky that is not black, else 0
 vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flags, out float met, out float t_hit);
 
-// ... with the frame's effects along it in front of what it brings back (lane I's lt2_effects_along, to the hit, or
+// ... with the frame's additive glow meshes and effects along it in front of what it brings back (to the hit, or
 // the reach where it meets nothing)
 vec3 lt2_reflect_ray(vec3 origin, vec3 d, uint mask, vec2 cone, uint flags, out float met)
 {
     float t_hit;
     vec3 behind = lt2_reflect_ray_behind(origin, d, mask, cone, flags, met, t_hit);
+    vec3 glow = lt2_reflect_glow(origin, d, t_hit, cone);
     vec4 effects = lt2_effects_along(origin, d, t_hit);
-    vec3 seen = effects.rgb + effects.a * behind;
-    if (lt2_luminance(effects.rgb) > 0.0)
+    vec3 seen = effects.rgb + effects.a * (behind + glow);
+    if (lt2_luminance(effects.rgb) > 0.0 || lt2_luminance(glow) > 0.0)
         met = 1.0;
     return any(isnan(seen)) || any(isinf(seen)) ? behind : seen;
 }

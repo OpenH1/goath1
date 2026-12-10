@@ -69,18 +69,40 @@ void main()
         return;
     uint at = AIR_MASKS + 2u * uint(column.y * AIR_WIDTH + column.x);
     uvec2 before = own.mode.y > 0.5 ? uvec2(0xffffffffu) : uvec2(AIR_WORDS[at], AIR_WORDS[at + 1u]);
-    // (the surfaces over the column and its neighbours: the farthest, the sky as far as the far clip)
+    // (the surfaces over the column and its neighbours: conservative 2x2-bracketed max depth along the
+    // unjittered camera axis so Halton subpixel jitter never flips 1px rock silhouettes on/off per frame)
     vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
+    vec3 axis = camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz);
+    vec3 prev_axis = camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz);
+    float rot_sin = length(cross(normalize(axis), normalize(prev_axis)));
+    ivec2 in_size = textureSize(lt2_uint[LT2_IMAGE_INPUTS], 0);
+    bool use_prev = pass.size.w == 0 && own.mode.y <= 0.5 && pass.history.x > 0.0 &&
+        rot_sin < 0.01 && textureSize(lt2_uint[LT2_IMAGE_PREVIOUS_INPUTS], 0) == in_size;
     float farthest = 0.0;
     for (int j = 0; j < AIR_SAMPLES; j++)
         for (int i = 0; i < AIR_SAMPLES; i++)
         {
             vec2 cell = vec2(column) - 1.0 + 3.0 * (vec2(i, j) + 0.5) / float(AIR_SAMPLES);
             vec2 at_screen = cell / vec2(AIR_WIDTH, AIR_HEIGHT) * 2.0 - 1.0;
-            ivec2 pixel = clamp(ivec2(low + (at_screen + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
-            uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
-            vec3 r = pass.camera[1].xyz + pass.camera[2].xyz * at_screen.x + pass.camera[3].xyz * at_screen.y;
-            float z = (words.y & LT2_INPUT_PRESENT) != 0u ? uintBitsToFloat(words.z) / length(r) : far;
+            vec2 px_f = low + (at_screen + 1.0) * 0.5 * size;
+            ivec2 p0 = clamp(ivec2(floor(px_f - 0.5)), pass.corners.xy, pass.corners.zw - 1);
+            ivec2 p1 = min(p0 + 1, pass.corners.zw - 1);
+            vec3 r = axis + pass.camera[2].xyz * at_screen.x + pass.camera[3].xyz * at_screen.y;
+            float inv_r = inversesqrt(max(dot(r, r), 1.0e-8));
+            uvec4 w00 = lt2_fetch_uint(LT2_IMAGE_INPUTS, p0);
+            uvec4 w10 = lt2_fetch_uint(LT2_IMAGE_INPUTS, ivec2(p1.x, p0.y));
+            uvec4 w01 = lt2_fetch_uint(LT2_IMAGE_INPUTS, ivec2(p0.x, p1.y));
+            uvec4 w11 = lt2_fetch_uint(LT2_IMAGE_INPUTS, p1);
+            float z = (w00.y & LT2_INPUT_PRESENT) != 0u ? uintBitsToFloat(w00.z) * inv_r : far;
+            z = max(z, (w10.y & LT2_INPUT_PRESENT) != 0u ? uintBitsToFloat(w10.z) * inv_r : far);
+            z = max(z, (w01.y & LT2_INPUT_PRESENT) != 0u ? uintBitsToFloat(w01.z) * inv_r : far);
+            z = max(z, (w11.y & LT2_INPUT_PRESENT) != 0u ? uintBitsToFloat(w11.z) * inv_r : far);
+            if (use_prev)
+            {
+                ivec2 pc = clamp(ivec2(px_f), pass.corners.xy, pass.corners.zw - 1);
+                uvec4 wp = lt2_fetch_uint(LT2_IMAGE_PREVIOUS_INPUTS, pc);
+                z = max(z, (wp.y & LT2_INPUT_PRESENT) != 0u ? uintBitsToFloat(wp.z) * inv_r : far);
+            }
             farthest = max(farthest, z);
         }
     // (seen: not behind every surface about it by more than its slice, as the old grid's hidden cells)

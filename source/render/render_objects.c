@@ -105,7 +105,9 @@ symbols in this file:
 #include "models/models.h"
 #include "shaders/shader_definitions.h"
 #include "shaders/shaders.h"
+#include "game/game.h"
 #include "game/players.h"
+#include "main/main.h"
 #include "interface/first_person_weapons.h"
 #include "camera/director.h"
 #include "cutscene/cinematics.h"
@@ -1286,6 +1288,10 @@ static void object_render_state_refresh(
 		scene_age = 1;
 		refresh_age = 1;
 	}
+	if (render_age < 0)
+	{
+		render_age = 1;
+	}
 
 	if (TEST_FLAG(object_get(object_index)->object.flags, _object_static_lighting_recompute_bit))
 	{
@@ -1330,9 +1336,91 @@ static void object_render_state_refresh(
 		lights_prepare_for_object_dynamic(object_index, &state->desired_lighting);
 	}
 
-	if (!rebuild && !refresh)
+	if (rebuild || (refresh && !object_light_interpolate))
 	{
-		if (scene_age > 0)
+		state->lighting = state->desired_lighting;
+	}
+	else
+	{
+		/* port: keep static lighting queries gated on tick-rate refresh above,
+		but advance the smooth blend toward desired_lighting every render frame
+		scaled by frame elapsed time so transitions are silky at 120-240 Hz
+		while matching Xbox's 30 Hz rate per second. */
+		if (object_light_interpolate && (render_age > 0 || refresh))
+		{
+			real color_delta = 0.0f;
+			real shadow_delta = 0.0f;
+
+			if (!game_time_get_paused())
+			{
+				real frame_ticks = main_get_seconds_elapsed() * (real)TICKS_PER_SECOND;
+
+				if (frame_ticks > 0.0f)
+				{
+					color_delta = MIN(1.0f, OBJECT_LIGHTING_MAXIMUM_COLOR_DELTA * frame_ticks);
+					shadow_delta = MIN(1.0f, OBJECT_LIGHTING_MAXIMUM_SHADOW_VECTOR_DELTA * frame_ticks);
+				}
+				else if (refresh)
+				{
+					color_delta = OBJECT_LIGHTING_MAXIMUM_COLOR_DELTA;
+					shadow_delta = OBJECT_LIGHTING_MAXIMUM_SHADOW_VECTOR_DELTA;
+				}
+			}
+
+			if (color_delta > 0.0f)
+			{
+				real_vector3d velocity;
+				struct render_lighting *lighting = &state->lighting;
+				struct render_lighting *desired_lighting = &state->desired_lighting;
+
+				match_assert(
+					"c:\\halo\\SOURCE\\render\\render_objects.c",
+					635,
+					state->desired_lighting.distant_light_count==2);
+
+				object_get_velocities(object_index, &velocity, NULL);
+				if (velocity.i != 0.f ||
+					velocity.j != 0.f ||
+					velocity.k != 0.f ||
+					object_try_and_get_and_verify_type(object_index, _object_mask_machine))
+				{
+					interpolate_real_rgb_color(
+						&lighting->ambient_color,
+						&desired_lighting->ambient_color,
+						color_delta);
+					interpolate_real_argb_color(
+						&lighting->reflection_tint_color,
+						&desired_lighting->reflection_tint_color,
+						color_delta);
+					interpolate_real_rgb_color(
+						&lighting->distant_lights[0].color,
+						&desired_lighting->distant_lights[0].color,
+						color_delta);
+					interpolate_normal(
+						&lighting->distant_lights[0].direction,
+						&desired_lighting->distant_lights[0].direction,
+						color_delta);
+					interpolate_real_rgb_color(
+						&lighting->distant_lights[1].color,
+						&desired_lighting->distant_lights[1].color,
+						color_delta);
+					interpolate_normal(
+						&lighting->distant_lights[1].direction,
+						&desired_lighting->distant_lights[1].direction,
+						color_delta);
+					interpolate_normal(
+						&lighting->shadow_vector,
+						&desired_lighting->shadow_vector,
+						shadow_delta);
+					interpolate_real_rgb_color(
+						&lighting->shadow_color,
+						&desired_lighting->shadow_color,
+						color_delta);
+				}
+			}
+		}
+
+		if (refresh || scene_age > 0)
 		{
 			state->lighting.point_light_count = state->desired_lighting.point_light_count;
 			state->lighting.point_light_indices[0] =
@@ -1343,70 +1431,6 @@ static void object_render_state_refresh(
 			state->lighting.own_lights_low = state->desired_lighting.own_lights_low;
 			state->lighting.own_lights_high = state->desired_lighting.own_lights_high;
 		}
-	}
-	else if (!rebuild && object_light_interpolate)
-	{
-		real_vector3d velocity;
-		struct render_lighting *lighting = &state->lighting;
-		struct render_lighting *desired_lighting = &state->desired_lighting;
-
-		match_assert(
-			"c:\\halo\\SOURCE\\render\\render_objects.c",
-			635,
-			state->desired_lighting.distant_light_count==2);
-
-		object_get_velocities(object_index, &velocity, NULL);
-		if (velocity.i != 0.f ||
-			velocity.j != 0.f ||
-			velocity.k != 0.f ||
-			object_try_and_get_and_verify_type(object_index, _object_mask_machine))
-		{
-			interpolate_real_rgb_color(
-				&lighting->ambient_color,
-				&desired_lighting->ambient_color,
-				OBJECT_LIGHTING_MAXIMUM_COLOR_DELTA);
-			interpolate_real_argb_color(
-				&lighting->reflection_tint_color,
-				&desired_lighting->reflection_tint_color,
-				OBJECT_LIGHTING_MAXIMUM_COLOR_DELTA);
-			interpolate_real_rgb_color(
-				&lighting->distant_lights[0].color,
-				&desired_lighting->distant_lights[0].color,
-				OBJECT_LIGHTING_MAXIMUM_COLOR_DELTA);
-			interpolate_normal(
-				&lighting->distant_lights[0].direction,
-				&desired_lighting->distant_lights[0].direction,
-				OBJECT_LIGHTING_MAXIMUM_COLOR_DELTA);
-			interpolate_real_rgb_color(
-				&lighting->distant_lights[1].color,
-				&desired_lighting->distant_lights[1].color,
-				OBJECT_LIGHTING_MAXIMUM_COLOR_DELTA);
-			interpolate_normal(
-				&lighting->distant_lights[1].direction,
-				&desired_lighting->distant_lights[1].direction,
-				OBJECT_LIGHTING_MAXIMUM_COLOR_DELTA);
-			interpolate_normal(
-				&lighting->shadow_vector,
-				&desired_lighting->shadow_vector,
-				OBJECT_LIGHTING_MAXIMUM_SHADOW_VECTOR_DELTA);
-			interpolate_real_rgb_color(
-				&lighting->shadow_color,
-				&desired_lighting->shadow_color,
-				OBJECT_LIGHTING_MAXIMUM_COLOR_DELTA);
-		}
-
-		state->lighting.point_light_count = state->desired_lighting.point_light_count;
-		state->lighting.point_light_indices[0] =
-			state->desired_lighting.point_light_indices[0];
-		state->lighting.point_light_indices[1] =
-			state->desired_lighting.point_light_indices[1];
-		/* port: (and its own lights: render.h, RENDER_LIGHTING_OWN_LIGHT) */
-		state->lighting.own_lights_low = state->desired_lighting.own_lights_low;
-		state->lighting.own_lights_high = state->desired_lighting.own_lights_high;
-	}
-	else
-	{
-		state->lighting = state->desired_lighting;
 	}
 
 	{

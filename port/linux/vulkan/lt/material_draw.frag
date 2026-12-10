@@ -178,6 +178,8 @@ vec4 klass;
 #define MATERIAL_FLAG_INPUTS 16u
 #define MATERIAL_FLAG_OCCLUDER 32u
 #define MATERIAL_ALPHA_SHIFT 8u
+// (xgpu_vulkan_lt2_materials.h's XGPU_VULKAN_LT2_RELIEF_RUBBER_METAL_BIAS)
+#define MATERIAL_RELIEF_RUBBER_METAL_BIAS 2.0
 // (xgpu.h's XGPU_WORLD_AO_INPUT_*, xgpu_spirv.h's XGPU_SPIRV_GUIDES_*)
 #define INPUT_LIGHTMAP 0x100u
 #define INPUT_ALL_SHAPES 0x200u
@@ -418,9 +420,11 @@ void main()
     bool has_normal = (flags & MATERIAL_FLAG_NORMAL_MAP) != 0u;
     float pom_depth = draw.material_view.x;
     float relief_bump = draw.material_view.y;
-    float relief_ao = draw.material_view.z;
+    float raw_relief_ao = draw.material_view.z;
+    bool rubber_metal = raw_relief_ao >= 1.5;
+    float relief_ao = rubber_metal ? (raw_relief_ao - MATERIAL_RELIEF_RUBBER_METAL_BIAS) : raw_relief_ao;
     // Uniform draw-level branch: zero overhead on all non-relief models
-    bool has_relief = (pom_depth > 0.0 || relief_bump > 0.0) && index != 0u && !environment_on_model &&
+    bool has_relief = (pom_depth > 0.0 || relief_bump > 0.0 || rubber_metal) && index != 0u && !environment_on_model &&
         (table.words[HIT_EVALS + (index - 1u) * 32u + 1u] & 15u) == EVAL_CLASS_MODEL;
 
     vec4 orm_tex = vec4(1.0, 0.0, 0.0, 0.0);
@@ -589,7 +593,7 @@ void main()
             // CRITICAL PT SAFETY: inputs (geometric normal, depth) and motion_word are untouched
             inputs = input_words(false);
             float roughness;
-            bool tire_split = pom_depth >= 0.015;
+            bool tire_split = rubber_metal || pom_depth >= 0.015;
             if (has_orm)
             {
                 roughness = orm_tex.g;
@@ -759,7 +763,8 @@ void main()
     emission = vec4(m.emission, 1.0);
     pt_material_guide(index, m.specular, m.environment_mask);
     check = vec4(m.texture_result, m.mask);
-    // (the specular pass's albedo, in the fog's place: above)
+    // (the specular pass's albedo, in the fog's place: unused in PT mode, fog already vec4(0.0))
+    if (!MATERIAL_PT)
     {
         uint bits = table.words[at + 1u];
         float brightness = uintBitsToFloat(table.words[at + 24u]);

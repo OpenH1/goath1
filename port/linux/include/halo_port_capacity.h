@@ -325,9 +325,9 @@ boundary. Mobile and non-macOS ARM64 guests keep modest limits. */
 #define HALO_PORT_DETAIL_OBJECT_Z_RADIUS 1 /* (1) */
 #define HALO_PORT_MAXIMUM_DETAIL_OBJECTS_PER_FRAME 8192 /* (4096) */
 #else
-#define HALO_PORT_DETAIL_OBJECT_XY_RADIUS 3 /* (1) */
+#define HALO_PORT_DETAIL_OBJECT_XY_RADIUS 4 /* (1) */
 #define HALO_PORT_DETAIL_OBJECT_Z_RADIUS 2 /* (1) */
-#define HALO_PORT_MAXIMUM_DETAIL_OBJECTS_PER_FRAME 32768 /* (4096) */
+#define HALO_PORT_MAXIMUM_DETAIL_OBJECTS_PER_FRAME 65536 /* (4096) */
 #endif
 
 /* ---------- weather particles

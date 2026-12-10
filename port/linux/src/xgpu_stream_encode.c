@@ -1420,6 +1420,26 @@ void xgpu_backend_world_rt_water_wakes(const void *wakes, unsigned int count)
 	record_body->pad[0] = record_body->pad[1] = 0;
 }
 
+void xgpu_backend_world_rt_weather(const void *weather);
+
+void xgpu_backend_world_rt_weather(const void *weather)
+{
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open)
+		return;
+	size = weather ? (uint32_t)sizeof(struct xgpu_world_rt_weather) : 0u;
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), size ? carried_one(size) : 0, &place);
+	record_body->id = 0;
+	record_body->count = weather ? 1u : 0u;
+	record_body->size = size;
+	record_body->data = size ? carry_one(&place, weather, size) : 0;
+	record_body->kind = XGPU_WORLD_AO_MESH_WEATHER;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
 static void world_rt_mesh_kind(unsigned long id, const void *data, unsigned long size, uint32_t kind);
 
 void xgpu_backend_world_ao_mesh_indexed(unsigned long id, const void *data, unsigned long size)

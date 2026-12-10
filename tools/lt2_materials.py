@@ -36,7 +36,7 @@ def problems(text: str) -> list:
         if "\\" in path:
             found.append(f"{path!r}: write its path with forward slashes")
         for key, value in fields.items():
-            if key == "pt_use_tag_power":
+            if key in ("pt_use_tag_power", "rubber_metal"):
                 if not isinstance(value, bool):
                     found.append(f"{path!r}: {key}: expected true or false")
                 continue

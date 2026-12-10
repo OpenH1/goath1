@@ -289,6 +289,7 @@ enum
 	LT2_IMAGE_VOLUME,
 	LT2_IMAGE_OWN_EFFECTS = 72,  /* lane I's own: 8 from here */
 	LT2_IMAGE_OWN_VOLUME = 80,   /* lane V's own: 8 from here */
+	LT2_IMAGE_WEATHER_ROOF = LT2_IMAGE_OWN_VOLUME + 3, /* 256x256 RGBA32F wind-aligned roof height map (slot 83) */
 	LT2_IMAGE_SKY_MIP = 88,      /* 1024x1024 RGBA16F octahedral sky radiance with hardware mip chain (11 levels) */
 	LT2_IMAGES = 89
 };
@@ -347,6 +348,15 @@ struct xgpu_vulkan_lt2_common
 	/* x 1 where the sky map is whole this frame, y, z, w 0 */
 	uint32_t sky[4];
 	uint32_t lane[LT2_LANES][4];
+	/* unified RT weather (lt/lt2_weather_*.glsl):
+	   weather_params: x kind (0=none, 1=rain, 2=snow), y precip_intensity, z surface_intensity, w fall_speed
+	   weather_wind:   xyz wind velocity (wu/s), w flake_size
+	   weather_roof:   xy snapped roof map origin (wu), z inv_extent (1/80.0), w ripple_rate
+	   weather_tint:   xyz linear tint RGB, w visor_enabled (1.0 in 1P gameplay, 0.0 otherwise) */
+	float weather_params[4];
+	float weather_wind[4];
+	float weather_roof[4];
+	float weather_tint[4];
 };
 
 /* a kernel's module by its source's name (lt/lt2_*.comp: its SPIR-V built in
@@ -660,6 +670,10 @@ grid's cells are too coarse for it (lt/lt2_volume_sun.comp: RGBA16F, rgb what
 the compose adds to the grid's fog, upsampled with the light), this frame's;
 NULL none */
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_volume_sun(void);
+/* update the bound volume grid's view-corners metadata texel (0, XGPU_LT_GRID_ROWS - 1)
+in stream order after DLSS Ray Reconstruction switches from render-res to display-res
+(corners: left, top, right, bottom), so post-RR transparents sample exact display coords */
+void xgpu_vulkan_lt2_volume_set_corners(const int32_t corners[4]);
 /* the effects' structure the dispatches bind at set 0 binding 8 from now
 (VK_NULL_HANDLE: the scene's in its place) */
 void xgpu_vulkan_lt2_set_effects_structure(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure);
@@ -714,6 +728,9 @@ XGPU_WORLD_AO_MESH_WATER_WAKES): uploaded to a 1040-byte buffer bound at
 LT2_BUFFER_OWN_REFLECT during water reflection and underwater passes */
 void xgpu_vulkan_lt2_reflect_water_wakes(const void *data, uint32_t count);
 void xgpu_vulkan_lt2_reflect_water_wakes_shutdown(void);
+/* unified RT weather state (xgpu_stream.h's XGPU_WORLD_AO_MESH_WEATHER): NULL resets to none */
+void xgpu_vulkan_lt2_weather_set(const struct xgpu_world_rt_weather *weather);
+int xgpu_vulkan_lt2_weather_kind(void);
 /* the traced glass (lt/lt2_glass.comp): the structure's breakable panes and
 their fragments (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_GLASS), drawn into
 screen (a copy of the window's colour, its format, a storage image) over

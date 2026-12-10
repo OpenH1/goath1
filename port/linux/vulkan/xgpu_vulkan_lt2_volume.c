@@ -361,3 +361,17 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_volume_sun(void)
 {
 	return volume.sun_now ? volume.sun : NULL;
 }
+
+void xgpu_vulkan_lt2_volume_set_corners(const int32_t corners[4])
+{
+	float data[4];
+
+	if (!corners || !volume.grid || !xgpu_vulkan_lt_grid_bound(volume.grid))
+		return;
+	data[0] = (float)corners[0];
+	data[1] = (float)corners[1];
+	data[2] = (float)corners[2];
+	data[3] = (float)corners[3];
+	xgpu_vulkan_image_upload(volume.grid, 0, 0, 0, XGPU_LT_GRID_ROWS - 1, 0, 1, 1, 1, data, sizeof(data),
+		sizeof(data));
+}

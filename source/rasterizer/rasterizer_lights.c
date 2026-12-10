@@ -348,6 +348,8 @@ static struct rasterizer_lens_flare_submit_parameters *lens_flare_parameters_get
 	short lens_flare_index);
 static byte *lens_flare_occlusion_test_results_get(
 	struct rasterizer_lens_flare_submit_parameters *lens_flare_parameters);
+static real *lens_flare_occlusion_smooth_get(
+	struct rasterizer_lens_flare_submit_parameters *lens_flare_parameters);
 static real lens_flare_evaluate_corona_rotation_function(
 	short corona_rotation_function,
 	struct rasterizer_lens_flare_submit_parameters const *lens_flare_parameters);
@@ -358,6 +360,9 @@ static void lens_flare_data_error(
 
 static struct lens_flare_occlusion_test_results local_lens_flare_occlusion_test_results[MAXIMUM_LIGHTS_PER_MAP] = {0};
 static byte local_lens_flare_occlusion_test_results2[MAXIMUM_LENS_FLARE_MARKERS_PER_STRUCTURE+MAXIMUM_QUEUED_LENS_FLARES][MAXIMUM_WINDOWS];
+/* port: floating-point smoothed [0, 1] visibility parallel to the byte arrays above */
+static real local_lens_flare_occlusion_smooth[MAXIMUM_LIGHTS_PER_MAP][MAXIMUM_LENS_FLARES_PER_LIGHT][MAXIMUM_WINDOWS];
+static real local_lens_flare_occlusion_smooth2[MAXIMUM_LENS_FLARE_MARKERS_PER_STRUCTURE+MAXIMUM_QUEUED_LENS_FLARES][MAXIMUM_WINDOWS];
 static struct rasterizer_lens_flare_submit_parameters local_lens_flare_parameters[MAXIMUM_LENS_FLARES_PER_FRAME] = {0};
 static long local_lens_flare_count = 0;
 
@@ -640,6 +645,32 @@ static byte *lens_flare_occlusion_test_results_get(
 		[lens_flare_parameters->compressed_window_index & _lens_flare_window_index_mask];
 }
 
+static real *lens_flare_occlusion_smooth_get(
+	struct rasterizer_lens_flare_submit_parameters *lens_flare_parameters)
+{
+	word light_index;
+
+	match_assert(
+		"c:\\halo\\SOURCE\\rasterizer\\rasterizer_lights.c",
+		76,
+		lens_flare_parameters);
+
+	light_index = lens_flare_parameters->light_index;
+
+	if (light_index & _lens_flare_dynamic_light_flag)
+	{
+		long window_index = lens_flare_parameters->compressed_window_index & _lens_flare_window_index_mask;
+		long structure_lens_flare_index = ((light_index & _lens_flare_dynamic_light_index_mask)<<16) |
+			lens_flare_parameters->lens_flare_index;
+
+		return &local_lens_flare_occlusion_smooth2[structure_lens_flare_index][window_index];
+	}
+
+	return &local_lens_flare_occlusion_smooth[lens_flare_parameters->light_index]
+		[lens_flare_parameters->lens_flare_index]
+		[lens_flare_parameters->compressed_window_index & _lens_flare_window_index_mask];
+}
+
 static real lens_flare_evaluate_corona_rotation_function(
 	short corona_rotation_function,
 	struct rasterizer_lens_flare_submit_parameters const *lens_flare_parameters)
@@ -730,6 +761,8 @@ void rasterizer_lights_reset_for_new_map(
 		0,
 		sizeof(local_lens_flare_occlusion_test_results));
 	memset(local_lens_flare_occlusion_test_results2, 0, sizeof(local_lens_flare_occlusion_test_results2));
+	memset(local_lens_flare_occlusion_smooth, 0, sizeof(local_lens_flare_occlusion_smooth));
+	memset(local_lens_flare_occlusion_smooth2, 0, sizeof(local_lens_flare_occlusion_smooth2));
 	local_lens_flare_count = 0;
 	/* port: (the slots: a new map's flares are other flares) */
 	memset(lens_flare_test_slots, 0, sizeof(lens_flare_test_slots));
@@ -837,8 +870,8 @@ real rasterizer_lens_flare_port_visibility(
 	struct rasterizer_lens_flare_submit_parameters const *flare)
 {
 	long lens_flare_index = (long)(flare - local_lens_flare_parameters);
-	real visibility = *lens_flare_occlusion_test_results_get(
-		(struct rasterizer_lens_flare_submit_parameters *)flare)*(1.0f/255.0f);
+	real visibility = *lens_flare_occlusion_smooth_get(
+		(struct rasterizer_lens_flare_submit_parameters *)flare);
 	real on_screen;
 
 	if (lens_flare_index < 0 || lens_flare_index >= local_lens_flare_count)
@@ -945,6 +978,10 @@ void rasterizer_lens_flare_submit(
 					if (parameters->light_identifier!=occlusion_test_results->light_identifier)
 					{
 						memset(occlusion_test_results->data, 0, sizeof(occlusion_test_results->data));
+						memset(
+							local_lens_flare_occlusion_smooth[lens_flare_parameters->light_index],
+							0,
+							sizeof(local_lens_flare_occlusion_smooth[lens_flare_parameters->light_index]));
 						occlusion_test_results->light_identifier= lens_flare_parameters->light_identifier;
 					}
 				}
@@ -1029,39 +1066,34 @@ void rasterizer_lights_begin_for_new_frame(
 			{
 				/* port: (left as it was) */
 			}
-			else if (!latest_visibility)
-			{
-				*occlusion_test_result= 0;
-			}
 			else
 			{
-				byte previous_visibility= *occlusion_test_result;
+				/* port: frame-rate-independent exponential smoothing for all
+				transitions (including fade-out to 0) so flares never snap off
+				abruptly behind thin geometry */
+				real *smooth = lens_flare_occlusion_smooth_get(lens_flare_parameters);
+				real target = (real)latest_visibility * (1.0f / 255.0f);
+				real dt = main_get_seconds_elapsed();
+				real tau = target > *smooth ? 0.065f : 0.055f;
+				real alpha;
+				real next_visibility;
 
-				/* The native builds draw several frames per tick
-				(port/linux/game/render_interpolation.c): move a quarter of the
-				way up and half of the way down per 30 Hz tick, not per frame,
-				at least a step a frame for as long as a tick's step would still
-				move it. */
-				real frame_ticks= main_get_seconds_elapsed()*TICKS_PER_SECOND;
-
-				if (latest_visibility>previous_visibility)
+				if (dt < 0.0f)
 				{
-					long difference= latest_visibility - previous_visibility;
-
-					if (difference>=4)
-					{
-						long step= (long)(difference*(1.f - (real)pow(0.75f, frame_ticks)) + 0.5f);
-
-						*occlusion_test_result= (byte)(previous_visibility + PIN(step, 1, difference));
-					}
+					dt = 0.0f;
 				}
-				else if (latest_visibility<previous_visibility)
+				alpha = 1.0f - (real)exp((double)(-dt / tau));
+				next_visibility = *smooth + (target - *smooth) * alpha;
+				if (target == 0.0f && next_visibility < 1.0e-3f)
 				{
-					long difference= previous_visibility - latest_visibility;
-					long step= (long)(difference*(1.f - (real)pow(0.5f, frame_ticks)) + 0.5f);
-
-					*occlusion_test_result= (byte)(previous_visibility - PIN(step, 1, difference));
+					next_visibility = 0.0f;
 				}
+				else if (target == 1.0f && next_visibility > 1.0f - 1.0e-3f)
+				{
+					next_visibility = 1.0f;
+				}
+				*smooth = PIN(next_visibility, 0.0f, 1.0f);
+				*occlusion_test_result = (byte)PIN((long)(*smooth * 255.0f + 0.5f), 0, 255);
 			}
 		}
 
@@ -1438,7 +1470,7 @@ void rasterizer_lens_flares_draw(
 		{
 			struct rasterizer_lens_flare_submit_parameters *lens_flare_parameters =
 				lens_flare_parameters_get(lens_flare_index);
-			byte *occlusion_test_result = lens_flare_occlusion_test_results_get(lens_flare_parameters);
+			real *occlusion_smooth = lens_flare_occlusion_smooth_get(lens_flare_parameters);
 			real_vector3d direction = uncompress_int32_to_real_vector3d(lens_flare_parameters->compressed_direction);
 
 			if ((lens_flare_parameters->compressed_window_index & _lens_flare_window_index_mask) ==
@@ -1482,7 +1514,7 @@ void rasterizer_lens_flares_draw(
 					subtract_vectors3d(&corona_axis, &eye_to_corona_vector, &corona_axis);
 					scale_vector3d(&corona_axis, 2.0f, &corona_axis);
 
-					occlusion_fraction = *occlusion_test_result*(1.0f/255.0f);
+					occlusion_fraction = *occlusion_smooth;
 
 					if (definition->far_fade_distance > 0.0f)
 					{
@@ -1843,6 +1875,7 @@ void rasterizer_lens_flares_port_enumerate(
 			if (parameters->internal__occlusion_pixels <= 0)
 				parameters->internal__occlusion_pixels = 1;
 			*lens_flare_occlusion_test_results_get(parameters) = 0xff;
+			*lens_flare_occlusion_smooth_get(parameters) = 1.0f;
 		}
 	}
 

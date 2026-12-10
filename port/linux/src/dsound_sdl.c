@@ -8405,6 +8405,7 @@ TRUE_PEAK_BOUND is the most a phase can give of the largest sample around
 it (its taps' absolute sum): while that is under the ceiling the phases are
 not worked out, which is nearly always. */
 #define MASTER_CEILING 0.891250938f /* -1 dBTP */
+#define MASTER_SOFT_KNEE_START 0.668344f /* -3.5 dBTP (2.5 dB C1 tanh soft knee to MASTER_CEILING) */
 #define TRUE_PEAK_TAPS 32
 #define TRUE_PEAK_DELAY 16
 #define TRUE_PEAK_BOUND 2.3108f
@@ -8960,7 +8961,23 @@ static void limit(float *output, unsigned long frames)
 		}
 		limiter.tap = (limiter.tap + 1) % TRUE_PEAK_TAPS;
 		limiter.limiting -= limiter.needed[position] < 1.0f;
-		limiter.needed[position] = peak > ceiling ? ceiling / peak : 1.0f;
+		if (master_improved)
+		{
+			if (peak > MASTER_SOFT_KNEE_START)
+			{
+				float knee_span = ceiling - MASTER_SOFT_KNEE_START;
+				float x = (peak - MASTER_SOFT_KNEE_START) / knee_span;
+				float e = expf(-2.0f * x);
+				float target_level = MASTER_SOFT_KNEE_START + knee_span * ((1.0f - e) / (1.0f + e));
+				float needed = target_level / peak;
+
+				limiter.needed[position] = needed < 1.0f ? needed : 1.0f;
+			}
+			else
+				limiter.needed[position] = 1.0f;
+		}
+		else
+			limiter.needed[position] = peak > ceiling ? ceiling / peak : 1.0f;
 		limiter.limiting += limiter.needed[position] < 1.0f;
 		/* (master_improved) a peak between the frames TRUE_PEAK_DELAY and
 		TRUE_PEAK_DELAY - 1 old: both of them held under it */

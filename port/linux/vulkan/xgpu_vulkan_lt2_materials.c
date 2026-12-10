@@ -63,6 +63,7 @@ decorations each lit as a lamp */
 #define MATERIALS_WORDS 8u
 #define MATERIALS_FIELDS 7
 #define MATERIALS_PT_TAG_POWER (1u << MATERIALS_FIELDS)
+#define MATERIALS_RUBBER_METAL (1u << (MATERIALS_FIELDS + 1))
 #define MATERIALS_MOST XGPU_WORLD_RT_MATERIALS
 
 static const char *const materials_fields[MATERIALS_FIELDS] = {
@@ -197,6 +198,21 @@ static int materials_parse(const char *text, const char *source)
 					host_logf(HOST_LOG_WARN, "vulkan: lt2 materials: %s:%d: pt_use_tag_power expects true or false", source, number);
 				continue;
 			}
+			if (!strcmp(key, "rubber_metal"))
+			{
+				char *comment = strchr(value, '#');
+
+				if (comment)
+					*comment = 0;
+				value = materials_trim(value);
+				if (!strcmp(value, "true"))
+					entry->set |= MATERIALS_RUBBER_METAL;
+				else if (!strcmp(value, "false"))
+					entry->set &= ~MATERIALS_RUBBER_METAL;
+				else
+					host_logf(HOST_LOG_WARN, "vulkan: lt2 materials: %s:%d: rubber_metal expects true or false", source, number);
+				continue;
+			}
 			/* (an object's glow's light over what it draws: host side) */
 			if (!strcmp(key, "glow_light"))
 			{
@@ -286,13 +302,45 @@ static void materials_read(void)
 	materials_parse(lt2_materials_table, "port/assets/rt/materials.toml");
 }
 
+/* simple '*' wildcard matcher (every '*' matches zero or more characters,
+including '/') */
+static int materials_glob_match(const char *pattern, const char *text)
+{
+	const char *star = NULL, *retry = NULL;
+
+	while (*text)
+	{
+		if (*pattern == '*')
+		{
+			star = ++pattern;
+			retry = text;
+		}
+		else if (*pattern == *text)
+		{
+			pattern++;
+			text++;
+		}
+		else if (star)
+		{
+			pattern = star;
+			text = ++retry;
+		}
+		else
+			return 0;
+	}
+	while (*pattern == '*')
+		pattern++;
+	return *pattern == 0;
+}
+
 /* the material's words from its name's entry (none: zeros); whether it has
-one */
+one. Exact path matches take precedence over '*' wildcard entries; among
+wildcards, the entry with the most literal characters wins. */
 static int materials_match(uint32_t material)
 {
 	uint32_t *words = &materials.words[material * MATERIALS_WORDS];
 	char *folded;
-	int k, field;
+	int k, field, best = -1, best_score = -1;
 
 	memset(words, 0, MATERIALS_WORDS * sizeof(words[0]));
 	materials.glow_light[material] = materials.glow_light_default;
@@ -303,18 +351,45 @@ static int materials_match(uint32_t material)
 		return 0;
 	materials_fold(folded);
 	for (k = 0; k < materials.entry_count; k++)
-		if (materials.entries[k].path && !strcmp(materials.entries[k].path, folded))
+	{
+		const char *path = materials.entries[k].path;
+
+		if (!path)
+			continue;
+		if (!strchr(path, '*'))
 		{
-			words[0] = materials.entries[k].set;
-			for (field = 0; field < MATERIALS_FIELDS; field++)
-				memcpy(&words[1 + field], &materials.entries[k].values[field], sizeof(float));
-			if (materials.entries[k].glow_light >= 0.0f)
-				materials.glow_light[material] = materials.entries[k].glow_light;
-			materials.relief[material][0] = materials.entries[k].parallax;
-			materials.relief[material][1] = materials.entries[k].relief_bump;
-			materials.relief[material][2] = materials.entries[k].relief_ao;
-			break;
+			if (!strcmp(path, folded))
+			{
+				best = k;
+				break;
+			}
 		}
+		else if (materials_glob_match(path, folded))
+		{
+			int score = 0;
+			const char *p;
+
+			for (p = path; *p; p++)
+				if (*p != '*')
+					score++;
+			if (score > best_score)
+			{
+				best = k;
+				best_score = score;
+			}
+		}
+	}
+	if (best >= 0)
+	{
+		words[0] = materials.entries[best].set;
+		for (field = 0; field < MATERIALS_FIELDS; field++)
+			memcpy(&words[1 + field], &materials.entries[best].values[field], sizeof(float));
+		if (materials.entries[best].glow_light >= 0.0f)
+			materials.glow_light[material] = materials.entries[best].glow_light;
+		materials.relief[material][0] = materials.entries[best].parallax;
+		materials.relief[material][1] = materials.entries[best].relief_bump;
+		materials.relief[material][2] = materials.entries[best].relief_ao;
+	}
 	free(folded);
 	return words[0] != 0 || materials.glow_light[material] != materials.glow_light_default ||
 		materials.relief[material][0] > 0.0f || materials.relief[material][1] > 0.0f ||
@@ -384,6 +459,8 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 				at += snprintf(said + at, sizeof(said) - (size_t)at, " relief_bump %g", (double)materials.relief[material][1]);
 			if (materials.relief[material][2] > 0.0f && at < (int)sizeof(said))
 				at += snprintf(said + at, sizeof(said) - (size_t)at, " relief_ao %g", (double)materials.relief[material][2]);
+			if ((words[0] & MATERIALS_RUBBER_METAL) != 0u && at < (int)sizeof(said))
+				at += snprintf(said + at, sizeof(said) - (size_t)at, " rubber_metal");
 			host_logf(HOST_LOG_INFO, "vulkan: lt2 materials: material %u (%s):%s", material, name, said);
 		}
 		else if (materials.logging)
@@ -448,6 +525,7 @@ float xgpu_vulkan_lt2_material_glow_light(uint32_t material)
 int xgpu_vulkan_lt2_material_relief(uint32_t material, float *parallax, float *bump, float *ao)
 {
 	float p = 0.0f, b = 0.0f, a = 0.0f;
+	int rubber_metal = 0;
 
 	materials_read();
 	if (material < MATERIALS_MOST && materials.names[material])
@@ -455,7 +533,10 @@ int xgpu_vulkan_lt2_material_relief(uint32_t material, float *parallax, float *b
 		p = materials.relief[material][0];
 		b = materials.relief[material][1];
 		a = materials.relief[material][2];
+		rubber_metal = (materials.words[material * MATERIALS_WORDS] & MATERIALS_RUBBER_METAL) != 0u;
 	}
+	if (rubber_metal)
+		a += XGPU_VULKAN_LT2_RELIEF_RUBBER_METAL_BIAS;
 	if (parallax)
 		*parallax = p;
 	if (bump)
