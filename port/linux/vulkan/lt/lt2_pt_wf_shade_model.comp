@@ -59,9 +59,9 @@ void main()
     vec2 cone;
     uint packed_flags, h;
     wf_ray_read(ray_idx, ray_origin, packed_flags, dir, h, weight, cone);
-    bool specular_path = (packed_flags & (1u << 28u)) != 0u;
-    bool delta = (packed_flags & (1u << 29u)) != 0u;
-    wf_ray_mask = wf_path_mask_fp((packed_flags & (1u << 31u)) != 0u);
+    bool specular_path = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u;
+    bool delta = specular_path && (packed_flags & WF_RAY_FLAG_DELTA) != 0u;
+    wf_ray_mask = wf_path_mask_fp((packed_flags & WF_RAY_FLAG_FIRST_PERSON) != 0u);
 
     uint material;
     vec2 st, uv[3];
@@ -159,5 +159,5 @@ void main()
             }
         }
     }
-    wf_shade_secondary_vertex(v, m.emission, weight * through, ray_idx, h, delta, sharc_eligible, hit_t);
+    wf_shade_secondary_vertex(v, m.emission, weight, through, ray_idx, packed_flags, h, delta, sharc_eligible, hit_t);
 }

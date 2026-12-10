@@ -45,6 +45,8 @@ void main()
     uint samples = 0u;
     uint ray_bucket = WF_RAY_BUCKETS - 1u;
     bool is_fp_pixel = false;
+    bool restir_gi = (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
+    bool gi_eligible = false;
     vec3 origin = vec3(0.0);
     uvec4 r0 = uvec4(0u), r1 = uvec4(0u), r2 = uvec4(0u);
     uint r0_w1 = 0u, r1_w1 = 0u, r2_w1 = 0u;
@@ -88,6 +90,8 @@ void main()
 
     if (in_stripe)
     {
+        if (restir_gi)
+            imageStore(lt2_float_out[WF_IMG_GI_INIT_POS], pixel, vec4(0.0));
         if (!wf_primary_vertex_ex(pixel, false, v, words, guide))
         {
             imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
@@ -497,11 +501,13 @@ void main()
         {
             uint primary_paths = (own.seed.w & WF_FLAG_AUTO_SPP) != 0u ? samples : 1u;
             float f = max(fresnel.r, max(fresnel.g, fresnel.b));
-            float base_chance = !glossy_surface ? 0.0 :
-                all(equal(min(v.f0, v.f90), vec3(1.0))) ? 1.0 : clamp(f, 0.15, 0.85);
+            bool pure_mirror = glossy_surface && all(equal(min(v.f0, v.f90), vec3(1.0)));
+            float base_chance = !glossy_surface ? 0.0 : pure_mirror ? 1.0 : clamp(f, 0.15, 0.85);
+            gi_eligible = restir_gi && !pure_mirror && !v.foliage;
             uint pixel_bits = (uint(pixel.x) & 0x3FFFu) | ((uint(pixel.y) & 0x3FFFu) << 14u) |
-                (first_person ? (1u << 31u) : 0u);
+                (first_person ? WF_RAY_FLAG_FIRST_PERSON : 0u);
             bool had_glossy = false;
+            bool had_diffuse = false;
 
             for (uint i = 0u; i < samples; ++i)
             {
@@ -514,6 +520,8 @@ void main()
                     chance = float(specular_paths) / float(primary_paths);
                     glossy = i < specular_paths;
                 }
+                if (!glossy && gi_eligible && had_diffuse)
+                    continue;
                 bool delta = glossy && pt_mirror(v);
                 vec3 ray;
                 vec3 weight = vec3(1.0);
@@ -569,15 +577,19 @@ void main()
                 bool first_glossy = glossy && !had_glossy;
                 if (glossy)
                     had_glossy = true;
+                bool first_diffuse = !glossy && gi_eligible && !had_diffuse;
+                if (first_diffuse)
+                    had_diffuse = true;
 
                 vec3 w_clamped = clamp(weight, vec3(0.0), vec3(65504.0));
                 float glossy_cy = max(v.roughness * v.roughness, 2.0 / max(float(pass.size.y), 1.0));
                 float cy_clamped = clamp(glossy ? glossy_cy : wf_cone_spread(1.0 / LT2_BAKE_PI),
                     0.0, 65504.0);
                 uint p_flags = pixel_bits |
-                    (glossy ? (1u << 28u) : 0u) |
-                    (delta ? (1u << 29u) : 0u) |
-                    (first_glossy ? (1u << 30u) : 0u);
+                    (glossy ? WF_RAY_FLAG_SPECULAR : 0u) |
+                    (delta ? WF_RAY_FLAG_DELTA : 0u) |
+                    (first_glossy ? WF_RAY_FLAG_FIRST_GLOSSY : 0u) |
+                    (first_diffuse ? WF_RAY_FLAG_FIRST_DIFFUSE : 0u);
                 uvec4 packed_r = uvec4(p_flags, packSnorm2x16(wf_oct_encode(ray)), rh, packHalf2x16(w_clamped.rg));
                 uint packed_w1 = packHalf2x16(vec2(w_clamped.b, cy_clamped));
                 if (ray_count == 0u)
@@ -643,7 +655,7 @@ void main()
         uint(pixel.x - pass.rectangle.x);
     lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx] =
         (first_ray & 0x00FFFFFFu) | ((ray_count & 0x3u) << 24u) | ((samples & 0x3u) << 26u) |
-        (is_fp_pixel ? (1u << 28u) : 0u);
+        (is_fp_pixel ? (1u << 28u) : 0u) | (gi_eligible ? WF_PMAP_FLAG_GI_ELIGIBLE : 0u);
 
     if (ray_count > 0u)
     {

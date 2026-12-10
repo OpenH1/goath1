@@ -42,9 +42,9 @@ void main()
     vec2 cone;
     uint packed_flags, h;
     wf_ray_read(ray_idx, ray_origin, packed_flags, dir, h, weight, cone);
-    bool specular_path = (packed_flags & (1u << 28u)) != 0u;
-    bool delta = (packed_flags & (1u << 29u)) != 0u;
-    wf_ray_mask = wf_path_mask_fp((packed_flags & (1u << 31u)) != 0u);
+    bool specular_path = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u;
+    bool delta = specular_path && (packed_flags & WF_RAY_FLAG_DELTA) != 0u;
+    wf_ray_mask = wf_path_mask_fp((packed_flags & WF_RAY_FLAG_FIRST_PERSON) != 0u);
 
     // Static BSP surface reconstruction (identity to_world, custom == 0, no skinning).
     uint mesh = table.words[LT2_BAKE_HEADER + 1u] & (HIT_MESHES - 1u);
@@ -136,5 +136,5 @@ void main()
     }
     if ((own.seed.w & WF_FLAG_SECONDARY_GUIDED) != 0u)
         pt_vote_random = pcg4d(uvec4(ray_idx, own.seed.x, task, 0x564f5445u)).yz;
-    wf_shade_secondary_vertex(v, m.emission, weight * through, ray_idx, h, delta, sharc_eligible, hit_t);
+    wf_shade_secondary_vertex(v, m.emission, weight, through, ray_idx, packed_flags, h, delta, sharc_eligible, hit_t);
 }

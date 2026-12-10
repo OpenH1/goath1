@@ -18,12 +18,28 @@
 #define WF_FLAG_SHARC            32u
 #define WF_FLAG_RR_GUIDES        64u
 #define WF_FLAG_LAMP_GRID        128u
+#define WF_FLAG_RESTIR_GI        256u
+#define WF_FLAG_GI_HISTORY       512u
 
 // ---------- image slots (unused in PT)
-#define WF_IMG_DI_RES_PREV   (LT2_IMAGE_OWN_DIRECT + 0)
-#define WF_IMG_DI_RES_CURR   (LT2_IMAGE_OWN_DIRECT + 1)
-#define WF_IMG_DI_SURF_PREV  (LT2_IMAGE_OWN_DIRECT + 2)
-#define WF_IMG_DI_SURF_CURR  (LT2_IMAGE_OWN_DIRECT + 3)
+#define WF_IMG_DI_RES_PREV     (LT2_IMAGE_OWN_DIRECT + 0)
+#define WF_IMG_DI_RES_CURR     (LT2_IMAGE_OWN_DIRECT + 1)
+#define WF_IMG_DI_SURF_PREV    (LT2_IMAGE_OWN_DIRECT + 2)
+#define WF_IMG_DI_SURF_CURR    (LT2_IMAGE_OWN_DIRECT + 3)
+#define WF_IMG_GI_INIT_POS     (LT2_IMAGE_OWN_MOVERS + 0)
+#define WF_IMG_GI_INIT_RAD     (LT2_IMAGE_OWN_MOVERS + 1)
+#define WF_IMG_GI_RES_POS_PREV (LT2_IMAGE_OWN_MOVERS + 2)
+#define WF_IMG_GI_RES_RAD_PREV (LT2_IMAGE_OWN_MOVERS + 3)
+#define WF_IMG_GI_RES_POS_CURR (LT2_IMAGE_OWN_MOVERS + 4)
+#define WF_IMG_GI_RES_RAD_CURR (LT2_IMAGE_OWN_MOVERS + 5)
+
+// ---------- ray packed_flags & pixel-map bits
+#define WF_RAY_FLAG_SPECULAR      (1u << 28u)
+#define WF_RAY_FLAG_DELTA         (1u << 29u) // when WF_RAY_FLAG_SPECULAR is set
+#define WF_RAY_FLAG_FIRST_GLOSSY  (1u << 30u) // when WF_RAY_FLAG_SPECULAR is set
+#define WF_RAY_FLAG_FIRST_DIFFUSE (1u << 30u) // when WF_RAY_FLAG_SPECULAR is clear
+#define WF_RAY_FLAG_FIRST_PERSON  (1u << 31u)
+#define WF_PMAP_FLAG_GI_ELIGIBLE  (1u << 29u)
 
 // ---------- buffer slots (unused in PT)
 #define WF_BUF_COUNTS        (LT2_BUFFER_OWN_DIRECT + 0)
@@ -518,6 +534,127 @@ vec2 wf_oct_encode(vec3 n)
 uint wf_pack_bump16(vec3 n)
 {
     return packSnorm4x8(vec4(wf_oct_encode(n), 0.0, 0.0)) & 0xFFFFu;
+}
+
+// ---------- ReSTIR GI sample & reservoir packing + Ouyang et al. 2021 target/Jacobian helpers
+// POS (RGBA32F):
+//   w > 0.0: valid surface hit, xyz = x_s (world pos), w = hit_t
+//   w < 0.0: valid distant sky hit, xyz = wi (unit direction toward sky), w = -1.0
+//   w == 0.0: empty / invalid sample
+// RAD (RGBA32_UINT):
+//   x: packHalf2x16(L_o.rg)
+//   y: bits 0..15 = half(L_o.b), bits 16..30 = M (0..32767), bit 31 = gi_eligible flag
+//   z: floatBitsToUint(W)
+//   w: packSnorm2x16(oct_encode(n_s))
+#define WF_GI_RAD_ELIGIBLE_BIT 0x80000000u
+
+uvec4 wf_gi_pack_rad(vec3 L_o, vec3 n_s, float W, uint M, bool eligible)
+{
+    vec3 c = (any(isnan(L_o)) || any(isinf(L_o))) ? vec3(0.0) : clamp(L_o, vec3(0.0), vec3(65000.0));
+    float w_clean = (isnan(W) || isinf(W) || !(W > 0.0)) ? 0.0 : W;
+    uint b_lo = packHalf2x16(vec2(c.b, 0.0)) & 0xFFFFu;
+    uint m_hi = (min(M, 32767u) << 16u) | (eligible ? WF_GI_RAD_ELIGIBLE_BIT : 0u);
+    return uvec4(
+        packHalf2x16(c.rg),
+        b_lo | m_hi,
+        floatBitsToUint(w_clean),
+        packSnorm2x16(wf_oct_encode(n_s)));
+}
+
+void wf_gi_unpack_rad(uvec4 raw, out vec3 L_o, out vec3 n_s, out float W, out uint M, out bool eligible)
+{
+    vec2 rg = unpackHalf2x16(raw.x);
+    float b = unpackHalf2x16(raw.y & 0xFFFFu).x;
+    L_o = max(vec3(rg, b), vec3(0.0));
+    M = (raw.y >> 16u) & 0x7FFFu;
+    eligible = (raw.y & WF_GI_RAD_ELIGIBLE_BIT) != 0u;
+    W = uintBitsToFloat(raw.z);
+    if (isnan(W) || isinf(W) || !(W > 0.0))
+        W = 0.0;
+    n_s = lt2_unfold(unpackSnorm2x16(raw.w));
+}
+
+vec3 wf_gi_clamp_radiance(vec3 L_o, float max_lum)
+{
+    if (any(isnan(L_o)) || any(isinf(L_o)))
+        return vec3(0.0);
+    L_o = max(L_o, vec3(0.0));
+    float lum = wf_luminance(L_o);
+    if (lum > max_lum)
+        L_o *= max_lum / lum;
+    return L_o;
+}
+
+void wf_gi_store_init(ivec2 pixel, vec3 x_s_or_dir, float signed_t, vec3 L_o, vec3 n_s)
+{
+    vec3 c = wf_gi_clamp_radiance(L_o, 24.0);
+    imageStore(lt2_float_out[WF_IMG_GI_INIT_POS], pixel, vec4(x_s_or_dir, signed_t));
+    imageStore(lt2_uint_out[WF_IMG_GI_INIT_RAD], pixel, wf_gi_pack_rad(c, n_s, 0.0, 1u, true));
+}
+
+vec3 wf_prev_pixel_ray(ivec2 prev, uint owner)
+{
+    vec2 low = vec2(pass.previous_corners.xy), sz = vec2(pass.previous_corners.zw) - low;
+    vec2 screen = (vec2(prev) + 0.5 - low) * 2.0 / sz - 1.0;
+    float t = lt2_first_person(owner) && pass.previous[2].w > 0.0 ? pass.previous[2].w : 1.0;
+    return normalize(camera_ray(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz, screen, t));
+}
+
+// Target function p_hat(x_v, n_v, r) = luminance(L_o) * max(dot(n_v, wi), 0), rejecting backfaces.
+float wf_gi_target(vec3 x_v, vec3 n_v, vec3 face_v, vec4 pos, vec3 n_s, vec3 L_o, out vec3 wi)
+{
+    wi = vec3(0.0);
+    if (pos.w == 0.0)
+        return 0.0;
+    if (pos.w < 0.0)
+    {
+        float l2 = dot(pos.xyz, pos.xyz);
+        if (!(l2 > 1.0e-8))
+            return 0.0;
+        wi = pos.xyz * inversesqrt(l2);
+    }
+    else
+    {
+        vec3 to = pos.xyz - x_v;
+        float d2 = dot(to, to);
+        if (!(d2 > 1.0e-6))
+            return 0.0;
+        wi = to * inversesqrt(d2);
+        if (!(dot(n_s, -wi) > 1.0e-3))
+            return 0.0;
+    }
+    if (dot(face_v, wi) <= 0.0)
+        return 0.0;
+    float cos_v = dot(n_v, wi);
+    if (!(cos_v > 0.0))
+        return 0.0;
+    return wf_luminance(L_o) * cos_v;
+}
+
+// Ouyang et al. 2021 Eq. 11 shift Jacobian |d omega_dst / d omega_src| for shifting
+// sample (pos, n_s) from shading point x_src to x_dst:
+//   J_{src -> dst} = (cos_phi_dst / cos_phi_src) * (d_src^2 / d_dst^2)
+// Returns 0.0 if geometrically invalid/extreme; clamped to [0.1, 4.0] (1.0 for sky).
+float wf_gi_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s)
+{
+    if (pos.w == 0.0)
+        return 0.0;
+    if (pos.w < 0.0)
+        return 1.0;
+    vec3 to_src = pos.xyz - x_src;
+    vec3 to_dst = pos.xyz - x_dst;
+    float d_src2 = dot(to_src, to_src);
+    float d_dst2 = dot(to_dst, to_dst);
+    if (!(d_src2 > 1.0e-6) || !(d_dst2 > 1.0e-6))
+        return 0.0;
+    float cos_src = dot(n_s, -to_src * inversesqrt(d_src2));
+    float cos_dst = dot(n_s, -to_dst * inversesqrt(d_dst2));
+    if (!(cos_src > 1.0e-3) || !(cos_dst > 1.0e-3))
+        return 0.0;
+    float J = (cos_dst / cos_src) * (d_src2 / d_dst2);
+    if (isnan(J) || isinf(J) || J < 0.05 || J > 10.0)
+        return 0.0;
+    return clamp(J, 0.1, 4.0);
 }
 
 // ---------- WF_IMG_DI_SURF validation
@@ -1916,8 +2053,8 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
     }
 }
 
-void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_weight,
-    uint ray_idx, inout uint h, bool delta, bool sharc_eligible, float hit_t)
+void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_weight, vec3 ray_through,
+    uint ray_idx, uint packed_flags, inout uint h, bool delta, bool sharc_eligible, float hit_t)
 {
     vec3 origin = v.p + v.face * wf_lift(v.p);
     vec3 diffuse, specular;
@@ -2203,7 +2340,17 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
         }
     }
 #endif
-    wf_result_add(ray_idx, total_weight * rad);
+    bool first_diffuse = (packed_flags & WF_RAY_FLAG_SPECULAR) == 0u &&
+        (packed_flags & WF_RAY_FLAG_FIRST_DIFFUSE) != 0u;
+    if (first_diffuse && (own.seed.w & WF_FLAG_RESTIR_GI) != 0u)
+    {
+        ivec2 ray_pixel = ivec2(int(packed_flags & 0x3FFFu), int((packed_flags >> 14u) & 0x3FFFu));
+        wf_gi_store_init(ray_pixel, v.p, max(hit_t, 1.0e-4), ray_through * rad, v.face);
+    }
+    else
+    {
+        wf_result_add(ray_idx, primary_weight * ray_through * rad);
+    }
 }
 #endif
 

@@ -160,10 +160,13 @@ void main()
         uint packed_flags, seed_h;
         wf_ray_read(task, origin, packed_flags, dir, seed_h, weight, cone);
 
-        bool specular_path = (packed_flags & (1u << 28u)) != 0u;
-        bool delta = (packed_flags & (1u << 29u)) != 0u;
-        bool first_glossy = (packed_flags & (1u << 30u)) != 0u;
-        wf_ray_mask = wf_path_mask_fp((packed_flags & (1u << 31u)) != 0u);
+        bool specular_path = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u;
+        bool delta = specular_path && (packed_flags & WF_RAY_FLAG_DELTA) != 0u;
+        bool first_glossy = specular_path && (packed_flags & WF_RAY_FLAG_FIRST_GLOSSY) != 0u;
+        bool first_diffuse = !specular_path && (packed_flags & WF_RAY_FLAG_FIRST_DIFFUSE) != 0u;
+        bool gi_capture = first_diffuse && (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
+        ivec2 ray_pixel = ivec2(int(packed_flags & 0x3FFFu), int((packed_flags >> 14u) & 0x3FFFu));
+        wf_ray_mask = wf_path_mask_fp((packed_flags & WF_RAY_FLAG_FIRST_PERSON) != 0u);
 
         rayQueryEXT q;
         LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, wf_ray_mask, origin, 0.0, dir, LT2_BAKE_REACH))
@@ -209,8 +212,16 @@ void main()
             // lt2_sky_tag(dir) for undrawn lower-hemisphere rays.
             if (first_glossy)
                 sky_col = wf_sample_captured_sky(dir, delta, cone.y, sky_col);
-            rgb += weight * h_through * sky_col;
-            wf_result_write(task, rgb, specular_path, dist_clamped);
+            if (gi_capture)
+            {
+                wf_gi_store_init(ray_pixel, dir, -1.0, h_through * sky_col, -dir);
+                wf_result_write(task, vec3(0.0), false, 0.0);
+            }
+            else
+            {
+                rgb += weight * h_through * sky_col;
+                wf_result_write(task, rgb, specular_path, dist_clamped);
+            }
         }
         else
         {
@@ -293,7 +304,10 @@ void main()
                             sharc_hit = sharc_query_lod_min(query_p, hit_face, pass.camera[0].xyz, 1, 8u, cached_rad);
                         if (sharc_hit)
                         {
-                            rgb += weight * h_through * cached_rad;
+                            if (gi_capture)
+                                wf_gi_store_init(ray_pixel, hit_p, max(hit_t, 1.0e-4), h_through * cached_rad, hit_face);
+                            else
+                                rgb += weight * h_through * cached_rad;
                             cached_hit = true;
                         }
                     }
