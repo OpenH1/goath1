@@ -87,15 +87,33 @@ void main()
         float bd_lum = wf_luminance(bd);
         if (bd_lum > 4.0)
             bd *= 4.0 / bd_lum;
-        float bs_cap = first_person ? 2.2 : (primary_s.a < 0.08 ? 16.0 : 6.0);
+        float bs_cap = first_person ? 0.8 : (primary_s.a < 0.08 ? 16.0 : 5.0);
         float bs_lum = wf_luminance(bs);
         if (bs_lum > bs_cap)
             bs *= bs_cap / bs_lum;
     }
     vec3 diffuse = primary_d.rgb + (gi_eligible ? vec3(0.0) : bd);
-    // When spec_eligible, WF_BUF_RESULTS holds only direct wf_path_glow residual (roughness < 0.30);
-    // the glossy reflection itself is added by lt2_pt_wf_spec_reuse.comp.
-    vec3 specular = primary_s.rgb + ((spec_eligible && primary_s.a >= 0.30) ? vec3(0.0) : bs);
+    // When spec_eligible, WF_BUF_RESULTS holds only raw 1-spp direct wf_path_glow residual:
+    // skip it completely on FP viewmodels and smoothly fade/clamp it out over roughness [0.06, 0.22]
+    // so unfiltered glow sparkles never layer on top of ReSTIR Glossy.
+    vec3 spec_add = bs;
+    if (spec_eligible)
+    {
+        if (first_person)
+            spec_add = vec3(0.0);
+        else
+        {
+            float glow_w = 1.0 - smoothstep(0.06, 0.22, primary_s.a);
+            spec_add = bs * glow_w;
+            if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+            {
+                float sa_lum = wf_luminance(spec_add);
+                if (sa_lum > 0.8)
+                    spec_add *= 0.8 / sa_lum;
+            }
+        }
+    }
+    vec3 specular = primary_s.rgb + spec_add;
     if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
     if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);
     if (first_person && !gi_eligible && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
@@ -176,16 +194,19 @@ void main()
                     {
                         uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, prev);
                         float prev_depth = uintBitsToFloat(prev_surf.y);
-                        float expected = lt2_first_person(owner) ? depth : length(x_p - pass.previous[0].xyz);
+                        bool is_fp_gi = lt2_first_person(owner);
+                        float expected = is_fp_gi ? depth : length(x_p - pass.previous[0].xyz);
+                        float gi_depth_tol = is_fp_gi ? 0.14 : 0.05;
                         if (prev_depth > 0.0 && !isnan(prev_depth) && !isinf(prev_depth) &&
                             prev_surf.z == owner &&
-                            abs(prev_depth - expected) <= 0.05 * max(expected, 0.001))
+                            abs(prev_depth - expected) <= gi_depth_tol * max(expected, 0.001))
                         {
                             vec3 pn = lt2_unfold(unpackSnorm4x8(prev_surf.w >> 16u).xy);
                             vec3 pf = lt2_unfold(unpackSnorm2x16(prev_surf.x));
                             if (dot(pf, pn) < 0.0)
                                 pf = -pf;
-                            if (dot(n_p, pn) >= 0.85 && dot(face_p, pf) >= 0.85)
+                            float gi_n_thresh = is_fp_gi ? 0.82 : 0.85;
+                            if (dot(n_p, pn) >= gi_n_thresh && dot(face_p, pf) >= gi_n_thresh)
                             {
                                 bool prev_elig;
                                 wf_gi_unpack_rad(lt2_fetch_uint(WF_IMG_GI_RES_RAD_PREV, prev), prev_L, prev_ns, prev_W, prev_M, prev_elig);
@@ -373,24 +394,27 @@ void main()
         {
             uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, s_prev);
             float prev_depth = uintBitsToFloat(prev_surf.y);
-            float expected = lt2_first_person(sv.owner) ? s_depth : length(sv.p - pass.previous[0].xyz);
+            bool is_fp = lt2_first_person(sv.owner);
+            float expected = is_fp ? s_depth : length(sv.p - pass.previous[0].xyz);
+            float depth_tol = is_fp ? 0.14 : 0.05;
             if (prev_depth > 0.0 && !isnan(prev_depth) && !isinf(prev_depth) &&
                 prev_surf.z == sv.owner &&
-                abs(prev_depth - expected) <= 0.05 * max(expected, 0.001))
+                abs(prev_depth - expected) <= depth_tol * max(expected, 0.001))
             {
                 vec3 pn = lt2_unfold(unpackSnorm4x8(prev_surf.w >> 16u).xy);
                 vec3 pf = lt2_unfold(unpackSnorm2x16(prev_surf.x));
                 if (dot(pf, pn) < 0.0)
                     pf = -pf;
-                float n_thresh = mix(0.96, 0.88, sv.roughness);
-                if (dot(sv.n, pn) >= n_thresh && dot(sv.face, pf) >= 0.90)
+                float n_thresh = is_fp ? 0.82 : mix(0.96, 0.88, sv.roughness);
+                float f_thresh = is_fp ? 0.82 : 0.90;
+                if (dot(sv.n, pn) >= n_thresh && dot(sv.face, pf) >= f_thresh)
                 {
                     float prev_rough;
                     bool prev_elig;
                     wf_spec_unpack_rad(lt2_fetch_uint(WF_IMG_SPEC_RES_RAD_PREV, s_prev),
                         s_prev_L, s_prev_ns, s_prev_W, s_prev_M, prev_rough, prev_elig);
                     s_prev_M = min(s_prev_M, 12u);
-                    if (prev_elig && s_prev_M > 0u && abs(prev_rough - sv.roughness) <= 0.10)
+                    if (prev_elig && s_prev_M > 0u && abs(prev_rough - sv.roughness) <= (is_fp ? 0.14 : 0.10))
                     {
                         s_prev_pos = lt2_fetch(WF_IMG_SPEC_RES_POS_PREV, s_prev);
                         svp.p = pass.previous[0].xyz + wf_prev_pixel_ray(s_prev, prev_surf.z) * prev_depth;

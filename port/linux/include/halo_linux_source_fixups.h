@@ -723,5 +723,13 @@ blasts ring buffer for AOE detonations on land, air, and water
 (port/linux/game/world_rt_game.c); render-only */
 void halo_world_rt_blast(float x, float y, float z, float cutoff_radius, float damage_upper,
 	char const *effect_name, char const *damage_name);
+/* render-only ray/segment and area-of-effect impulses against settled or awake
+ragdoll limbs (port/linux/game/ragdolls.c): wakes and kicks visible ragdolls
+whose simulated pose has drifted from Halo's frozen death-animation hitboxes
+without touching game state or network determinism */
+void ragdolls_note_ray_hit(union real_point3d const *origin, union real_vector3d const *delta,
+	float impulse, long source_object_index);
+void ragdolls_note_area_blast(union real_point3d const *origin, float radius, float falloff_radius,
+	float acceleration, long source_object_index);
 
 #endif

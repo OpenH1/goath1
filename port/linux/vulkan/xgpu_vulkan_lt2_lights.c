@@ -240,6 +240,10 @@ static struct
 	frame had */
 	struct lt2_glow_kept *kept;
 	int kept_capacity;
+	int *kept_hash;
+	int kept_hash_cap, kept_free_cursor;
+	int *pos_head, *pos_next;
+	int pos_head_cap, pos_next_cap;
 	uint32_t glow_frame;
 	uint32_t (*jobs)[XGPU_VULKAN_RT_GLOW_JOB_WORDS];
 	int job_count, job_capacity, peak_jobs;
@@ -310,6 +314,76 @@ static void lt2d_glow_key(const uint32_t *job, uint32_t key[3])
 	key[2] = job[15];
 }
 
+static uint32_t lt2d_glow_hash(const uint32_t key[3])
+{
+	uint32_t h = key[0] * 0x9e3779b1u ^ key[1] * 0x85ebca6bu ^ key[2] * 0xc2b2ae35u;
+
+	h ^= h >> 16;
+	h *= 0x7feb352du;
+	h ^= h >> 15;
+	return h;
+}
+
+static void lt2d_glow_hash_insert(const uint32_t key[3], int index)
+{
+	uint32_t mask = (uint32_t)(lt2d.kept_hash_cap - 1);
+	uint32_t slot = lt2d_glow_hash(key) & mask;
+
+	while (lt2d.kept_hash[slot])
+		slot = (slot + 1u) & mask;
+	lt2d.kept_hash[slot] = index + 1;
+}
+
+static void lt2d_glow_hash_remove(const uint32_t key[3])
+{
+	uint32_t mask = (uint32_t)(lt2d.kept_hash_cap - 1);
+	uint32_t slot = lt2d_glow_hash(key) & mask, cur, home;
+
+	while (lt2d.kept_hash[slot])
+	{
+		if (!memcmp(lt2d.kept[lt2d.kept_hash[slot] - 1].key, key, sizeof(lt2d.kept[0].key)))
+			break;
+		slot = (slot + 1u) & mask;
+	}
+	if (!lt2d.kept_hash[slot])
+		return;
+	cur = slot;
+	for (;;)
+	{
+		cur = (cur + 1u) & mask;
+		if (!lt2d.kept_hash[cur])
+			break;
+		home = lt2d_glow_hash(lt2d.kept[lt2d.kept_hash[cur] - 1].key) & mask;
+		if (((cur - home) & mask) >= ((cur - slot) & mask))
+		{
+			lt2d.kept_hash[slot] = lt2d.kept_hash[cur];
+			slot = cur;
+		}
+	}
+	lt2d.kept_hash[slot] = 0;
+}
+
+static int lt2d_glow_hash_ensure(void)
+{
+	int need = lt2d.kept_capacity * 2, cap = 1024, k;
+	int *table;
+
+	if (lt2d.kept_hash && lt2d.kept_hash_cap >= need)
+		return 1;
+	while (cap < need)
+		cap *= 2;
+	table = calloc((size_t)cap, sizeof(*table));
+	if (!table)
+		return 0;
+	free(lt2d.kept_hash);
+	lt2d.kept_hash = table;
+	lt2d.kept_hash_cap = cap;
+	for (k = 0; k < lt2d.kept_capacity; k++)
+		if (lt2d.kept[k].seen)
+			lt2d_glow_hash_insert(lt2d.kept[k].key, k);
+	return 1;
+}
+
 /* the kept entry of a key: its own, else a free one or the one listed
 longest ago, taken for it (every one listed this frame: the room grown; -1
 none, no memory) */
@@ -320,22 +394,73 @@ static int lt2d_glow_kept_of(const uint32_t key[3])
 	if (!lt2d.kept && !lt2d_grow((void **)&lt2d.kept, &lt2d.kept_capacity, LT2_GLOW_KEPT, sizeof(lt2d.kept[0]),
 		LT2_GLOW_KEPT))
 		return -1;
-	for (k = 0; k < lt2d.kept_capacity; k++)
+	if (!lt2d_glow_hash_ensure())
 	{
-		const struct lt2_glow_kept *kept = &lt2d.kept[k];
+		for (k = 0; k < lt2d.kept_capacity; k++)
+		{
+			const struct lt2_glow_kept *kept = &lt2d.kept[k];
 
-		if (kept->seen && !memcmp(kept->key, key, sizeof(kept->key)))
-			return k;
-		if (kept->seen != lt2d.glow_frame && (free_one < 0 || kept->seen < lt2d.kept[free_one].seen))
-			free_one = k;
+			if (kept->seen && !memcmp(kept->key, key, sizeof(kept->key)))
+				return k;
+			if (kept->seen != lt2d.glow_frame && (free_one < 0 || kept->seen < lt2d.kept[free_one].seen))
+				free_one = k;
+		}
+		if (free_one < 0 && lt2d_grow((void **)&lt2d.kept, &lt2d.kept_capacity, had + 1, sizeof(lt2d.kept[0]),
+			LT2_GLOW_KEPT))
+			free_one = had;
+		if (free_one >= 0)
+		{
+			memset(&lt2d.kept[free_one], 0, sizeof(lt2d.kept[free_one]));
+			memcpy(lt2d.kept[free_one].key, key, sizeof(lt2d.kept[free_one].key));
+		}
+		return free_one;
 	}
-	if (free_one < 0 && lt2d_grow((void **)&lt2d.kept, &lt2d.kept_capacity, had + 1, sizeof(lt2d.kept[0]),
-		LT2_GLOW_KEPT))
-		free_one = had;
+	{
+		uint32_t mask = (uint32_t)(lt2d.kept_hash_cap - 1);
+		uint32_t slot = lt2d_glow_hash(key) & mask;
+
+		while (lt2d.kept_hash[slot])
+		{
+			k = lt2d.kept_hash[slot] - 1;
+			if (lt2d.kept[k].seen && !memcmp(lt2d.kept[k].key, key, sizeof(lt2d.kept[k].key)))
+				return k;
+			slot = (slot + 1u) & mask;
+		}
+	}
+	if (lt2d.kept_free_cursor < lt2d.kept_capacity && !lt2d.kept[lt2d.kept_free_cursor].seen)
+		free_one = lt2d.kept_free_cursor++;
+	else
+	{
+		for (k = 0; k < lt2d.kept_capacity; k++)
+		{
+			const struct lt2_glow_kept *kept = &lt2d.kept[k];
+
+			if (kept->seen != lt2d.glow_frame && (free_one < 0 || kept->seen < lt2d.kept[free_one].seen))
+				free_one = k;
+		}
+	}
+	if (free_one < 0)
+	{
+		had = lt2d.kept_capacity;
+		if (lt2d_grow((void **)&lt2d.kept, &lt2d.kept_capacity, had + 1, sizeof(lt2d.kept[0]), LT2_GLOW_KEPT))
+		{
+			free_one = had;
+			lt2d.kept_free_cursor = had + 1;
+		}
+	}
 	if (free_one >= 0)
 	{
+		if (lt2d.kept[free_one].seen)
+			lt2d_glow_hash_remove(lt2d.kept[free_one].key);
 		memset(&lt2d.kept[free_one], 0, sizeof(lt2d.kept[free_one]));
 		memcpy(lt2d.kept[free_one].key, key, sizeof(lt2d.kept[free_one].key));
+		if (lt2d_glow_hash_ensure())
+		{
+			lt2d.kept[free_one].seen = lt2d.glow_frame;
+			lt2d_glow_hash_insert(lt2d.kept[free_one].key, free_one);
+		}
+		else
+			lt2d.kept[free_one].seen = lt2d.glow_frame;
 	}
 	return free_one;
 }
@@ -820,44 +945,133 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 		back to lt2_from_block(). */
 		if (input.rows > 0 && input.list && orig_list && input.listed > 0)
 		{
-			int row;
+			int row, k, eligible = 0, ht_cap = 256, ht_ok = 0;
+			uint32_t ht_mask = 0;
 
 			memcpy(positions, block->position, (size_t)input.rows * sizeof(positions[0]));
-			for (row = 0; row < input.rows; row++)
+			for (k = 0; k < input.listed; k++)
 			{
-				float w = positions[row][3];
-				float reach = w != 0.0f ? 1.0f / fabsf(w) : 0.0f;
-				int exact = -1, fallback = -1, k;
+				const struct xgpu_stream_lt_light *r = &orig_list[k];
 
-				if (!(reach > 0.0f))
-					continue;
-				for (k = 0; k < input.listed; k++)
+				if (r->kind == XGPU_LT_LIGHT_POINT || r->kind == XGPU_LT_LIGHT_SPOT ||
+					r->kind == XGPU_LT_LIGHT_PANEL)
+					eligible++;
+			}
+			if (eligible > 0)
+			{
+				while (ht_cap < eligible * 2)
+					ht_cap *= 2;
+				if (lt2d_grow((void **)&lt2d.pos_head, &lt2d.pos_head_cap, ht_cap, sizeof(int), 256) &&
+					lt2d_grow((void **)&lt2d.pos_next, &lt2d.pos_next_cap, input.listed, sizeof(int), 256))
 				{
-					const struct xgpu_stream_lt_light *r = &orig_list[k];
-					float dx = r->position[0] - positions[row][0];
-					float dy = r->position[1] - positions[row][1];
-					float dz = r->position[2] - positions[row][2];
-
-					if (r->kind != XGPU_LT_LIGHT_POINT && r->kind != XGPU_LT_LIGHT_SPOT &&
-						r->kind != XGPU_LT_LIGHT_PANEL)
-						continue;
-					if (dx * dx + dy * dy + dz * dz >= 1.0e-6f)
-						continue;
-					if (fabsf(r->range - reach) <= 1.0e-3f * (reach > 1.0f ? reach : 1.0f))
+					ht_mask = (uint32_t)(ht_cap - 1);
+					memset(lt2d.pos_head, 0xFF, (size_t)ht_cap * sizeof(int));
+					/* Insert in reverse k order so each bucket chain is in strictly ascending k order. */
+					for (k = input.listed - 1; k >= 0; k--)
 					{
-						exact = k;
-						break;
+						const struct xgpu_stream_lt_light *r = &orig_list[k];
+
+						if (r->kind != XGPU_LT_LIGHT_POINT && r->kind != XGPU_LT_LIGHT_SPOT &&
+							r->kind != XGPU_LT_LIGHT_PANEL)
+							continue;
+						if (!isfinite(r->position[0]) || !isfinite(r->position[1]) || !isfinite(r->position[2]))
+							continue;
+						{
+							int ix = (int)floorf(r->position[0] * 100.0f);
+							int iy = (int)floorf(r->position[1] * 100.0f);
+							int iz = (int)floorf(r->position[2] * 100.0f);
+							uint32_t h = ((uint32_t)ix * 73856093u) ^ ((uint32_t)iy * 19349663u) ^
+								((uint32_t)iz * 83492791u);
+							uint32_t bucket = (h ^ (h >> 16)) & ht_mask;
+
+							lt2d.pos_next[k] = lt2d.pos_head[bucket];
+							lt2d.pos_head[bucket] = k;
+						}
 					}
-					if (fallback < 0 && input.list[k].range > reach)
-						fallback = k;
+					ht_ok = 1;
 				}
+				for (row = 0; row < input.rows; row++)
 				{
-					int matched = exact >= 0 ? exact : fallback;
+					float w = positions[row][3];
+					float reach = w != 0.0f ? 1.0f / fabsf(w) : 0.0f;
+					int exact = -1, fallback = -1;
 
-					if (matched >= 0 && input.list[matched].range > 0.0f &&
-						fabsf(input.list[matched].range - reach) > 1.0e-3f * (reach > 1.0f ? reach : 1.0f))
+					if (!(reach > 0.0f))
+						continue;
+					if (ht_ok && isfinite(positions[row][0]) && isfinite(positions[row][1]) &&
+						isfinite(positions[row][2]))
 					{
-						positions[row][3] = (w < 0.0f ? -1.0f : 1.0f) / input.list[matched].range;
+						float fx = positions[row][0] * 100.0f;
+						float fy = positions[row][1] * 100.0f;
+						float fz = positions[row][2] * 100.0f;
+						int ix = (int)floorf(fx), iy = (int)floorf(fy), iz = (int)floorf(fz);
+						float rx = fx - (float)ix, ry = fy - (float)iy, rz = fz - (float)iz;
+						int x0 = rx < 0.11f ? ix - 1 : ix, x1 = rx > 0.89f ? ix + 1 : ix;
+						int y0 = ry < 0.11f ? iy - 1 : iy, y1 = ry > 0.89f ? iy + 1 : iy;
+						int z0 = rz < 0.11f ? iz - 1 : iz, z1 = rz > 0.89f ? iz + 1 : iz;
+						int cx, cy, cz;
+
+						for (cz = z0; cz <= z1; cz++)
+							for (cy = y0; cy <= y1; cy++)
+								for (cx = x0; cx <= x1; cx++)
+								{
+									uint32_t h = ((uint32_t)cx * 73856093u) ^ ((uint32_t)cy * 19349663u) ^
+										((uint32_t)cz * 83492791u);
+									uint32_t bucket = (h ^ (h >> 16)) & ht_mask;
+
+									for (k = lt2d.pos_head[bucket]; k >= 0; k = lt2d.pos_next[k])
+									{
+										const struct xgpu_stream_lt_light *r = &orig_list[k];
+										float dx, dy, dz;
+
+										if (exact >= 0 && k >= exact)
+											break;
+										dx = r->position[0] - positions[row][0];
+										dy = r->position[1] - positions[row][1];
+										dz = r->position[2] - positions[row][2];
+										if (dx * dx + dy * dy + dz * dz >= 1.0e-6f)
+											continue;
+										if (fabsf(r->range - reach) <= 1.0e-3f * (reach > 1.0f ? reach : 1.0f))
+										{
+											exact = k;
+											break;
+										}
+										if ((fallback < 0 || k < fallback) && input.list[k].range > reach)
+											fallback = k;
+									}
+								}
+					}
+					else
+					{
+						for (k = 0; k < input.listed; k++)
+						{
+							const struct xgpu_stream_lt_light *r = &orig_list[k];
+							float dx = r->position[0] - positions[row][0];
+							float dy = r->position[1] - positions[row][1];
+							float dz = r->position[2] - positions[row][2];
+
+							if (r->kind != XGPU_LT_LIGHT_POINT && r->kind != XGPU_LT_LIGHT_SPOT &&
+								r->kind != XGPU_LT_LIGHT_PANEL)
+								continue;
+							if (dx * dx + dy * dy + dz * dz >= 1.0e-6f)
+								continue;
+							if (fabsf(r->range - reach) <= 1.0e-3f * (reach > 1.0f ? reach : 1.0f))
+							{
+								exact = k;
+								break;
+							}
+							if (fallback < 0 && input.list[k].range > reach)
+								fallback = k;
+						}
+					}
+					{
+						int matched = exact >= 0 ? exact : fallback;
+
+						if (matched >= 0 && input.list[matched].range > 0.0f &&
+							fabsf(input.list[matched].range - reach) > 1.0e-3f * (reach > 1.0f ? reach : 1.0f))
+						{
+							positions[row][3] = (w < 0.0f ? -1.0f : 1.0f) / input.list[matched].range;
+						}
 					}
 				}
 			}

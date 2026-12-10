@@ -76,6 +76,7 @@ static boolean test_enhanced_game = TRUE;
 #define object_try_and_get(index) ((struct object_datum *)NULL)
 #define dynamic_lights_first_person(index, position) FALSE
 /* (lt_lights.c's: no glowing particle here, the ray-traced lighting off) */
+#define lt_lights_pass_on() FALSE
 #define lt_lights_effect_glows(index) FALSE
 #define lt_lights_object_glows(index) FALSE
 #define render_interpolation_object_point(index, position) ((void)0)
@@ -102,6 +103,11 @@ static long effects_port_next(long effect_index, long *definition_index, long *o
 		return (test_effects[index] << 16) | index;
 	}
 	return NONE;
+}
+
+static void light_sources_teleporters(real time)
+{
+	(void)time;
 }
 
 #include "under_test.inc"

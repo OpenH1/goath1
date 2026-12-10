@@ -225,20 +225,27 @@ float wf_lift(vec3 p)
 
 vec3 wf_primary_origin(vec3 p, vec3 face, uint owner)
 {
-    float lift = owner == 0u
-        ? max(0.0006, 4.0e-6 * max(max(abs(p.x), abs(p.y)),
-            max(abs(p.z), max(abs(pass.camera[0].x), max(abs(pass.camera[0].y), abs(pass.camera[0].z))))))
+    float coord_max = max(max(abs(p.x), abs(p.y)),
+        max(abs(p.z), max(abs(pass.camera[0].x), max(abs(pass.camera[0].y), abs(pass.camera[0].z)))));
+    float face_bias = owner == 0u
+        ? clamp(max(0.0004, 3.0e-6 * coord_max), 0.0004, 0.0008)
         : wf_lift(p);
     vec3 to_cam = pass.camera[0].xyz - p;
     float d2 = dot(to_cam, to_cam);
     if (d2 > 1.0e-12)
     {
-        vec3 view = to_cam * inversesqrt(d2);
+        float dist = sqrt(d2);
+        vec3 view = to_cam / dist;
         float grazing = smoothstep(0.08, 0.02, dot(face, view));
         if (grazing > 0.0)
-            return p + face * lift + view * (lift * grazing);
+        {
+            // Keep grazing view-direction lift tiny so 90-degree wall/corner seams never
+            // punch through the perpendicular wall into bright backfaces or sky.
+            float view_lift = min(face_bias * grazing, 0.00025 * max(1.0, dist * 0.02));
+            return p + face * face_bias + view * view_lift;
+        }
     }
-    return p + face * lift;
+    return p + face * face_bias;
 }
 
 float wf_cone_spread(float omega)
@@ -601,7 +608,8 @@ vec3 wf_gi_clamp_radiance(vec3 L_o, float max_lum)
 
 void wf_gi_store_init(ivec2 pixel, vec3 x_s_or_dir, float signed_t, vec3 L_o, vec3 n_s)
 {
-    vec3 c = wf_gi_clamp_radiance(L_o, 24.0);
+    float cap = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 6.0 : 24.0;
+    vec3 c = wf_gi_clamp_radiance(L_o, cap);
     imageStore(lt2_float_out[WF_IMG_GI_INIT_POS], pixel, vec4(x_s_or_dir, signed_t));
     imageStore(lt2_uint_out[WF_IMG_GI_INIT_RAD], pixel, wf_gi_pack_rad(c, n_s, 0.0, 1u, true));
 }
@@ -710,15 +718,17 @@ void wf_spec_unpack_rad(uvec4 raw, out vec3 L_o, out vec3 n_s, out float W, out 
 
 void wf_spec_store_init(ivec2 pixel, vec3 x_s_or_dir, float signed_t, vec3 L_o, vec3 n_s)
 {
-    vec3 c = wf_gi_clamp_radiance(L_o, 32.0);
+    float cap = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 8.0 : 32.0;
+    vec3 c = wf_gi_clamp_radiance(L_o, cap);
     imageStore(lt2_float_out[WF_IMG_SPEC_INIT_POS], pixel, vec4(x_s_or_dir, signed_t));
     imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], pixel, wf_spec_pack_rad(c, n_s, 0.0, 1u, 0.0, true));
 }
 
 // Pi-scaled GGX VNDF source PDF matching pt_specular()'s E/pi convention:
 //   p_vndf_pi(v, wi) = pi * D(h) * G1(v) / (4 * nv) = alpha^2 / (2 * den^2 * (nv + sv))
-// Exact identity: pt_specular(v, wi) * max(dot(v.n, wi), 0) / p_vndf_pi(v, wi) == F(v.h) * ratio
-// (matches di_shade.comp's GGX VNDF weight bit-for-bit with zero energy bias).
+// Uses the same max(v.roughness, 0.10) floor as di_shade.comp's spec_eligible VNDF draw,
+// wf_spec_target(), and lt2_pt_wf_spec_reuse.comp's final shading so low-roughness GGX peaks
+// never mismatch or explode.
 float wf_spec_vndf_pdf_pi(PtVertex v, vec3 wi)
 {
     float nv = max(dot(v.n, v.v), 0.0);
@@ -731,7 +741,8 @@ float wf_spec_vndf_pdf_pi(PtVertex v, vec3 wi)
         return 0.0;
     vec3 h = h_sum * inversesqrt(hl2);
     float nh = max(dot(v.n, h), 0.0);
-    float alpha = max(v.roughness * v.roughness, 0.001);
+    float r_eff = max(v.roughness, 0.10);
+    float alpha = max(r_eff * r_eff, 0.001);
     float alpha2 = alpha * alpha;
     float den = (1.0 - nh * nh) + nh * nh * alpha2;
     float sv = pt_smith(nv, alpha2);
@@ -739,7 +750,7 @@ float wf_spec_vndf_pdf_pi(PtVertex v, vec3 wi)
 }
 
 // ReSTIR Glossy target function p_hat(v, r) = lum(L_o * pt_specular(vs, wi)) * max(dot(v.n, wi), 0)
-// using vs.roughness = max(v.roughness, 0.10) for stable pairwise MIS overlap; final shading uses exact v.roughness.
+// using vs.roughness = max(v.roughness, 0.10), matching wf_spec_vndf_pdf_pi() and final shading.
 float wf_spec_target(PtVertex v, vec4 pos, vec3 n_s, vec3 L_o, out vec3 wi)
 {
     wi = vec3(0.0);
@@ -772,7 +783,7 @@ float wf_spec_target(PtVertex v, vec4 pos, vec3 n_s, vec3 L_o, out vec3 wi)
     return wf_luminance(L_o * pt_specular(vs, wi)) * cos_v;
 }
 
-// Clamped shift Jacobian for glossy reflections ([0.15, 3.0], 1.0 for distant sky hits).
+// Clamped shift Jacobian for glossy reflections ([0.20, 2.5], 1.0 for distant sky hits).
 float wf_spec_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s)
 {
     if (pos.w == 0.0)
@@ -792,7 +803,7 @@ float wf_spec_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s)
     float J = (cos_dst / cos_src) * (d_src2 / d_dst2);
     if (isnan(J) || isinf(J) || J < 0.05 || J > 10.0)
         return 0.0;
-    return clamp(J, 0.15, 3.0);
+    return clamp(J, 0.20, 2.5);
 }
 
 // ---------- WF_IMG_DI_SURF validation
@@ -897,7 +908,8 @@ void wf_result_add(uint ray_idx, vec3 rgb)
                 ivec2 ray_pixel = ivec2(int(pf & 0x3FFFu), int((pf >> 14u) & 0x3FFFu));
                 uvec4 pre_rad = lt2_fetch_uint(WF_IMG_SPEC_INIT_RAD, ray_pixel);
                 vec3 n_s = lt2_unfold(unpackSnorm2x16(pre_rad.w));
-                vec3 c = wf_gi_clamp_radiance(lo, 32.0);
+                float cap = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 8.0 : 32.0;
+                vec3 c = wf_gi_clamp_radiance(lo, cap);
                 imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], ray_pixel,
                     wf_spec_pack_rad(c, n_s, 0.0, 1u, 0.0, true));
                 return;
@@ -1857,15 +1869,28 @@ float wf_changing_light_est(PtVertex v, PtVertex vs, bool glossy_est, uint row)
 
 void wf_direct_suns(PtVertex v, vec3 origin, inout uint h, inout vec3 diffuse, inout vec3 specular)
 {
+    float cam_dist = length(pass.camera[0].xyz - v.p);
+    // Clean face-aligned shadow-ray bias on world/terrain surfaces so grazing cliffs & hills
+    // don't alternate between self-shadowing and full sunlight frame-to-frame (keep tight origin
+    // on close-up 1P viewmodels).
+    vec3 sun_origin = lt2_first_person(v.owner)
+        ? origin
+        : (v.p + v.face * max(v.owner == 0u ? 0.0015 : wf_lift(v.p), min(0.0008 * cam_dist, 0.12)));
     for (int s = 0; s < lt2_sun_count(); ++s)
     {
         Lt2Light sun = lt2_sun(s);
-        vec3 l = lt2_sun_direction(s, wf_random_pair(h));
+        vec3 sun_axis = normalize(sun.axis.xyz);
+        vec3 l_raw = lt2_sun_direction(s, wf_random_pair(h));
+        float face_sun = dot(v.face, sun_axis);
+        // Reduce stochastic sun angular-disk jitter at extreme grazing angles so static terrain
+        // and cliff edges stay temporally rock-solid instead of dipping below the horizon plane.
+        float disk_w = smoothstep(0.02, 0.18, face_sun);
+        vec3 l = (face_sun > 0.0 && disk_w < 1.0) ? normalize(mix(sun_axis, l_raw, disk_w)) : l_raw;
         float nl = dot(v.n, l);
         float fl = dot(v.face, l);
         if (nl > 0.0 && fl > 0.0)
         {
-            vec3 e = sun.colour.rgb * nl * wf_visible(origin, l, lt2_sun_reach(sun), v.cone);
+            vec3 e = sun.colour.rgb * nl * wf_visible(sun_origin, l, lt2_sun_reach(sun), v.cone);
             diffuse += e * pt_diffuse_share(v, l);
             specular += e * pt_specular(v, l);
         }

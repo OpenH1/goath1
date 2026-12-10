@@ -42,14 +42,59 @@ void main()
         imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], pixel, uvec4(0u));
     vec3 p = uintBitsToFloat(words.xyz), l = lt2_unfold(unpackSnorm2x16(words.w));
     float width = float(own.rectangle.z - own.rectangle.x);
-    float wide = lt2_pixel_angle(width) * length(p - pass.camera[0].xyz);
+    vec3 to_p = p - pass.camera[0].xyz;
+    float glass_dist = length(to_p);
+    float wide = lt2_pixel_angle(width) * glass_dist;
     // Recover the glass normal from the mirror vector (l = v - 2(v.n)n => n along l - v) so the ray
     // lifts cleanly off the glass plane even at grazing floor/panel angles instead of skimming into frames.
-    vec3 v = normalize(p - pass.camera[0].xyz), m = l - v;
+    vec3 v = glass_dist > 1.0e-6 ? (to_p / glass_dist) : vec3(0.0, 0.0, -1.0);
+    vec3 m = l - v;
     vec3 n = dot(m, m) > 1.0e-8 ? normalize(m) : -v;
     float met;
-    vec3 radiance = lt2_reflect_ray(p + n * lt2_ray_lift(wide), l, LT2_MASK_REFLECTIONS,
+    // Exclude LT2_PATH_MASK_PLAYER so the viewer's own 3P skinned body behind the camera never
+    // flickers in and out on frosted glass reflections.
+    vec3 radiance = lt2_reflect_ray(p + n * lt2_ray_lift(wide), l, LT2_MASK_REFLECTIONS_GLASS,
         vec2(wide, lt2_pixel_angle(width)), pass.lane[LT2_LANE_REFLECT].z, met);
+    radiance = max(radiance, vec3(0.0));
+    // Clamp unfiltered glass reflection radiance to prevent single-pixel emissive edge fireflies.
+    float rad_lum = lt2_luminance(radiance);
+    if (rad_lum > 6.0)
+        radiance *= 6.0 / rad_lum;
+    // Fade grazing edge reflections cleanly and attenuate 1px frame-border depth discontinuities
+    // where glass panes meet opaque window frames.
+    float edge_fade = smoothstep(0.02, 0.08, abs(dot(n, v)));
+    float border_fade = 1.0;
+    if (glass_dist > 0.01 && all(lessThan(pass.corners.xy, pass.corners.zw)))
+    {
+        vec2 uv = (vec2(pixel - own.rectangle.xy) + 0.5) / max(vec2(own.rectangle.zw - own.rectangle.xy), vec2(1.0));
+        ivec2 g_px = clamp(ivec2(floor(vec2(pass.corners.xy) + uv * vec2(pass.corners.zw - pass.corners.xy))),
+            pass.corners.xy, pass.corners.zw - 1);
+        uvec4 cw = lt2_fetch_uint(LT2_IMAGE_INPUTS, g_px);
+        float c_d = ((cw.y & LT2_INPUT_PRESENT) != 0u) ? uintBitsToFloat(cw.z) : 1.0e6;
+        if (abs(c_d - glass_dist) < 0.02 * glass_dist)
+        {
+            border_fade = 0.25;
+        }
+        else if (c_d > glass_dist * 1.08)
+        {
+            const ivec2 offs[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+            for (int k = 0; k < 4; ++k)
+            {
+                ivec2 np = clamp(g_px + offs[k], pass.corners.xy, pass.corners.zw - 1);
+                uvec4 nw = lt2_fetch_uint(LT2_IMAGE_INPUTS, np);
+                if ((nw.y & LT2_INPUT_PRESENT) != 0u && !lt2_first_person(nw.w))
+                {
+                    float n_d = uintBitsToFloat(nw.z);
+                    if (n_d > 0.0 && n_d <= glass_dist * 1.02)
+                    {
+                        border_fade = 0.25;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    float fade = edge_fade * border_fade;
     // (block w nonzero, glass's own reflection (shader_transparent_glass): the light glass reflects, its Fresnel at the
     // view times the ray's radiance as traced (no level's scale: that scale matches a cube map's art, not light), rgb,
     // and that Fresnel in a, which lt2_reflect_glass_add.comp adds to the window in its place before the draw, the draw's own reflection then none: lt2_glass.comp's Fresnel, a pane's two faces
@@ -58,10 +103,11 @@ void main()
     if (own.block.w != 0)
     {
         float schlick = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * pow(1.0 - clamp(-dot(v, n), 0.0, 1.0), 5.0);
-        float strength = 2.0 * schlick / (1.0 + schlick);
-        imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], pixel, vec4(max(radiance, vec3(0.0)) * strength, strength));
+        float strength = (2.0 * schlick / (1.0 + schlick)) * fade;
+        imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], pixel, vec4(radiance * strength, strength));
         return;
     }
+    radiance *= fade;
     // (else the light the draw's reflection stage takes in its cube map's texel's place: the level's scale, lifting no
     // higher than a glass's cube map's white (lt2_reflect_scale_ceiling's 1), as the cube map's art is scaled; in pure
     // PT LT2_LANE_STILL is off and LT2_BUFFER_OWN_REFLECT+1 holds cube_roughness instead of the scale table)

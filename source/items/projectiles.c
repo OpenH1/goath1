@@ -1175,6 +1175,11 @@ static boolean projectile_step(
 		whether its speed is set under its final velocity at a strike */
 		real now_ticks;
 		boolean speed_set_at_strike = FALSE;
+#ifdef HALO_PORT_RAGDOLLS
+		real_point3d previous_position = projectile->object.position;
+		long hit_object_index = NONE;
+		boolean segment_traveled = FALSE;
+#endif
 
 		/* port: the time this pass covers, in ticks (time_remaining is the
 		update's) */
@@ -1446,6 +1451,11 @@ static boolean projectile_step(
 
 			if (TEST_FLAG(projectile->projectile.flags, _projectile_attached_bit))
 				moved = FALSE;
+#ifdef HALO_PORT_RAGDOLLS
+			segment_traveled = TRUE;
+			if (collision.type == _collision_result_object)
+				hit_object_index = collision.object_index;
+#endif
 		}
 		else
 		{
@@ -1578,7 +1588,39 @@ static boolean projectile_step(
 					FALSE,
 					(1.0f - time_remaining) * projectile_update_seconds);
 			}
+#ifdef HALO_PORT_RAGDOLLS
+			segment_traveled = TRUE;
+#endif
 		}
+
+#ifdef HALO_PORT_RAGDOLLS
+		/* port: render-only ray test against visible ragdoll limb capsules so
+		bullets hitting a settled/slumped corpse whose pose drifted from Halo's
+		frozen death hitboxes still wake and kick the exact limb struck without
+		altering projectile collision or network determinism (ragdolls.c) */
+		if (segment_traveled && definition->projectile.impact_damage.index != NONE)
+		{
+			real_vector3d ragdoll_delta;
+			struct damage_effect_definition const *impact =
+				damage_effect_definition_get(definition->projectile.impact_damage.index);
+			real impulse_ms = 3.6f;
+			long skip_object_index = hit_object_index != NONE ?
+				hit_object_index : projectile->object.owner_object_index;
+
+			vector_from_points3d(&previous_position, &new_position, &ragdoll_delta);
+			if (impact)
+			{
+				real accel_ms = MAX(0.f, impact->damage.instantaneous_acceleration) * 3.048f;
+				real dmg_ms = 3.2f + impact->damage.damage_upper_bound * 0.06f;
+
+				impulse_ms = MAX(accel_ms, dmg_ms);
+				if (impact->damage.category == 12 /* _damage_category_shotgun */)
+					impulse_ms *= 0.65f;
+			}
+			impulse_ms = PIN(impulse_ms, 3.2f, 10.5f);
+			ragdolls_note_ray_hit(&previous_position, &ragdoll_delta, impulse_ms, skip_object_index);
+		}
+#endif
 
 		match_assert_valid_real_vector3d(
 			"c:\\halo\\SOURCE\\items\\projectiles.c",

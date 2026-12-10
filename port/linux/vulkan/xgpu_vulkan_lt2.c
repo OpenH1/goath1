@@ -41,8 +41,9 @@ once the GPU is done with the submission that last used it */
 #define LT2_POOL_SETS 256
 #define LT2_KERNELS_MOST 128
 /* the sets kept by their slots (a frame's dispatches find the frame
-before's): each made once, freed once the GPU is done with it */
-#define LT2_CACHE 512
+before's): each made once, reused in place once the GPU is done with it */
+#define LT2_CACHE 2048
+#define LT2_CACHE_HASH 4096
 
 static struct
 {
@@ -105,14 +106,20 @@ static struct
 	/* the kept sets (lt2_set): each its key, its last submission, and the
 	scene's and the effects' structures' addresses it was written with */
 	VkDescriptorPool cache_pool;
+	int cache_cap, kept_count;
 	struct
 	{
 		uint64_t key, used;
 		VkDescriptorSet set;
 		VkDeviceAddress addresses[2];
 	} kept[LT2_CACHE];
+	uint16_t kept_hash[LT2_CACHE_HASH];
 	/* (kept sets found naming a structure let go of: #1765) */
 	unsigned stale_sets;
+	/* (BSP transition detection: hold exposure adaptation across seamless BSP switches) */
+	uint32_t last_bsp_mesh;
+	uint64_t last_lamp_gen;
+	int bsp_exposure_hold;
 	/* the frame's dispatches in one piece of outside work (lt2_section): its
 	commands, the images it named, its submission */
 	VkCommandBuffer section;
@@ -202,7 +209,8 @@ static struct
 	int enabled, reference, bounces, samples, no_materials, replay_views;
 	int wavefront, wavefront_logged, sharc_on, sharc_valid, restir_gi_on, gi_valid, restir_spec_on, spec_valid,
 		light_cdf_on, lamp_grid_valid, lamp_grid_slice;
-	int lamp_grid_c0_valid, lamp_grid_c0_building, lamp_grid_c0_slice;
+	int lamp_grid_c0_valid, lamp_grid_c0_building, lamp_grid_c0_slice, lamp_grid_fast;
+	int sharc_bsp_adapt_frames;
 	float lamp_grid_c0_center[3];
 	uint64_t sharc_generation, lamp_grid_generation;
 	uint32_t sharc_mesh;
@@ -325,6 +333,7 @@ int xgpu_vulkan_pt_on(void)
 		{
 			pt.lamp_grid_valid = pt.lamp_grid_slice = 0;
 			pt.lamp_grid_c0_valid = pt.lamp_grid_c0_building = pt.lamp_grid_c0_slice = 0;
+			pt.lamp_grid_fast = 0;
 			pt.lamp_grid_generation = 0;
 		}
 		pt.light_cdf_on = new_light_cdf;
@@ -382,6 +391,7 @@ int xgpu_vulkan_pt_on(void)
 			pt.wf_stripe_pixels = pt.wf_stripe_rays = pt.wf_model_hits = 0;
 			pt.di_valid = pt.sharc_valid = pt.lamp_grid_valid = pt.lamp_grid_slice = 0;
 			pt.lamp_grid_c0_valid = pt.lamp_grid_c0_building = pt.lamp_grid_c0_slice = 0;
+			pt.lamp_grid_fast = pt.sharc_bsp_adapt_frames = 0;
 			pt.lamp_grid_c0_center[0] = pt.lamp_grid_c0_center[1] = pt.lamp_grid_c0_center[2] = 0.0f;
 			pt.lamp_grid_generation = 0;
 		}
@@ -578,30 +588,38 @@ static int lt2_make(void)
 				return 0;
 		}
 	}
-	/* (the kept sets' pool: each set freed alone) */
+	/* (the kept sets' pool: sized to LT2_CACHE, falling back to 512 on small devices) */
 	{
-		VkDescriptorPoolSize sizes[6];
-		VkDescriptorPoolCreateInfo pool_info;
+		int cap;
 
-		sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-		sizes[0].descriptorCount = LT2_CACHE;
-		sizes[1].type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-		sizes[1].descriptorCount = LT2_CACHE * 2;
-		sizes[2].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-		sizes[2].descriptorCount = LT2_CACHE * LT2_IMAGES * 2;
-		sizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-		sizes[3].descriptorCount = LT2_CACHE * LT2_IMAGES * 2;
-		sizes[4].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-		sizes[4].descriptorCount = LT2_CACHE * LT2_BUFFERS;
-		sizes[5].type = VK_DESCRIPTOR_TYPE_SAMPLER;
-		sizes[5].descriptorCount = LT2_CACHE;
-		memset(&pool_info, 0, sizeof(pool_info));
-		pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-		pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-		pool_info.maxSets = LT2_CACHE;
-		pool_info.poolSizeCount = 6;
-		pool_info.pPoolSizes = sizes;
-		if (lt2.vkCreateDescriptorPool(lt2.device, &pool_info, NULL, &lt2.cache_pool) != VK_SUCCESS)
+		lt2.cache_cap = 0;
+		for (cap = LT2_CACHE; cap >= 512 && !lt2.cache_cap; cap = (cap == 512) ? 0 : 512)
+		{
+			VkDescriptorPoolSize sizes[6];
+			VkDescriptorPoolCreateInfo pool_info;
+
+			sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+			sizes[0].descriptorCount = (uint32_t)cap;
+			sizes[1].type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+			sizes[1].descriptorCount = (uint32_t)cap * 2u;
+			sizes[2].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+			sizes[2].descriptorCount = (uint32_t)cap * LT2_IMAGES * 2u;
+			sizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+			sizes[3].descriptorCount = (uint32_t)cap * LT2_IMAGES * 2u;
+			sizes[4].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+			sizes[4].descriptorCount = (uint32_t)cap * LT2_BUFFERS;
+			sizes[5].type = VK_DESCRIPTOR_TYPE_SAMPLER;
+			sizes[5].descriptorCount = (uint32_t)cap;
+			memset(&pool_info, 0, sizeof(pool_info));
+			pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+			pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+			pool_info.maxSets = (uint32_t)cap;
+			pool_info.poolSizeCount = 6;
+			pool_info.pPoolSizes = sizes;
+			if (lt2.vkCreateDescriptorPool(lt2.device, &pool_info, NULL, &lt2.cache_pool) == VK_SUCCESS)
+				lt2.cache_cap = cap;
+		}
+		if (!lt2.cache_cap)
 			return 0;
 	}
 	/* (the stand-ins: 1x1, zeros, sampled and storage) */
@@ -1123,16 +1141,12 @@ void xgpu_vulkan_lt2_buffer_free(struct xgpu_vulkan_buffer *buffer)
 }
 
 /* the slots' key: every image's view, size and kinds, every buffer, the
-uniforms' buffer and the scene (FNV-1a) */
+uniforms' buffer and the scene (fast 64-bit word mixing) */
 static uint64_t lt2_key_add(uint64_t key, uint64_t value)
 {
-	int k;
-
-	for (k = 0; k < 8; k++)
-	{
-		key ^= (value >> (8 * k)) & 0xffu;
-		key *= 0x100000001b3ull;
-	}
+	key ^= value + 0x9e3779b97f4a7c15ull + (key << 6) + (key >> 2);
+	key *= 0xbf58476d1ce4e5b9ull;
+	key ^= key >> 31;
 	return key;
 }
 
@@ -1160,28 +1174,76 @@ static uint64_t lt2_key(const struct lt2_internal *internal, VkAccelerationStruc
 	return key ? key : 1;
 }
 
+static uint32_t lt2_kept_hash_slot(uint64_t key)
+{
+	uint64_t h = key ^ (key >> 32);
+
+	return (uint32_t)h & (LT2_CACHE_HASH - 1u);
+}
+
+static void lt2_kept_hash_insert(uint64_t key, int index)
+{
+	uint32_t mask = LT2_CACHE_HASH - 1u;
+	uint32_t slot = lt2_kept_hash_slot(key);
+
+	while (lt2.kept_hash[slot])
+		slot = (slot + 1u) & mask;
+	lt2.kept_hash[slot] = (uint16_t)(index + 1);
+}
+
+static void lt2_kept_hash_remove(uint64_t key, int index)
+{
+	uint32_t mask = LT2_CACHE_HASH - 1u;
+	uint32_t slot = lt2_kept_hash_slot(key), cur, home;
+
+	while (lt2.kept_hash[slot])
+	{
+		if (lt2.kept_hash[slot] == (uint16_t)(index + 1))
+			break;
+		slot = (slot + 1u) & mask;
+	}
+	if (!lt2.kept_hash[slot])
+		return;
+	cur = slot;
+	for (;;)
+	{
+		cur = (cur + 1u) & mask;
+		if (!lt2.kept_hash[cur])
+			break;
+		home = lt2_kept_hash_slot(lt2.kept[lt2.kept_hash[cur] - 1].key);
+		if (((cur - home) & mask) >= ((cur - slot) & mask))
+		{
+			lt2.kept_hash[slot] = lt2.kept_hash[cur];
+			slot = cur;
+		}
+	}
+	lt2.kept_hash[slot] = 0u;
+}
+
 /* every kept set forgotten (an image of lt2's let go: its view may be
-another's later); each freed once the GPU is done with it, in lt2_set */
+another's later); each reused once the GPU is done with it, in lt2_set */
 static void lt2_cache_forget(void)
 {
-	int k;
+	int k, cap = lt2.cache_cap ? lt2.cache_cap : LT2_CACHE;
 
-	for (k = 0; k < LT2_CACHE; k++)
+	for (k = 0; k < cap; k++)
 		lt2.kept[k].key = 0;
+	memset(lt2.kept_hash, 0, sizeof(lt2.kept_hash));
 }
 
 static void lt2_set_write(struct xgpu_vulkan_lt2_frame *frame, VkDescriptorSet set, VkAccelerationStructureKHR structure);
 static VkDescriptorSet lt2_set_once(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure);
 
 /* the dispatch's set 0 for the frame's slots: the one kept for them, else
-made (kept where there is room) */
+made or reused in place (kept where there is room) */
 static VkDescriptorSet lt2_set(struct xgpu_vulkan_lt2_frame *frame)
 {
 	struct lt2_internal *internal = frame->internal;
 	VkAccelerationStructureKHR structure = xgpu_vulkan_rt_scene();
 	uint64_t key, completed = xgpu_vulkan_completed();
 	VkDeviceAddress addresses[2];
-	int k, victim = -1;
+	uint32_t mask = LT2_CACHE_HASH - 1u, slot;
+	int k, victim = -1, cap = lt2.cache_cap;
 
 	if (!structure || !internal->uniforms_ok)
 		return VK_NULL_HANDLE;
@@ -1203,57 +1265,80 @@ static VkDescriptorSet lt2_set(struct xgpu_vulkan_lt2_frame *frame)
 		}
 		addresses[1] = internal->cached_effects_address;
 	}
-	for (k = 0; k < LT2_CACHE; k++)
+	slot = lt2_kept_hash_slot(key);
+	while (lt2.kept_hash[slot])
+	{
+		k = (int)lt2.kept_hash[slot] - 1;
 		if (lt2.kept[k].key == key && lt2.kept[k].set)
 		{
 			/* (a set written for a structure let go of since, whose handle
 			another has now: the key holds handles, and a scene's top level
 			made again (rt_scene_room) may come back with one let go of. Its
 			descriptor holds the old structure's address, which its walk read
-			freed: #1765's page fault. Forgotten, freed once the GPU is done
+			freed: #1765's page fault. Forgotten, reused once the GPU is done
 			with it, and one written for the structure now) */
 			if (memcmp(lt2.kept[k].addresses, addresses, sizeof(addresses)))
 			{
 				if (lt2.stale_sets++ < 8)
 					host_logf(HOST_LOG_INFO, "vulkan: lt2: a kept set named a structure let go of, its handle "
 						"another's now: written again (%u so far)", lt2.stale_sets);
+				lt2_kept_hash_remove(key, k);
 				lt2.kept[k].key = 0;
 				break;
 			}
 			lt2.kept[k].used = xgpu_vulkan_serial();
 			return lt2.kept[k].set;
 		}
-	/* (room: an empty entry, else the least recently used the GPU is done
-	with, its set freed) */
-	for (k = 0; k < LT2_CACHE && victim < 0; k++)
-		if (!lt2.kept[k].set)
-			victim = k;
-	for (k = 0; k < LT2_CACHE && victim < 0; k++)
-		if (lt2.kept[k].used <= completed && (victim < 0 || lt2.kept[k].used < lt2.kept[victim].used ||
-			!lt2.kept[k].key))
-			victim = k;
+		slot = (slot + 1u) & mask;
+	}
+	/* (room: an empty entry, else an invalidated entry or the true least
+	recently used entry the GPU is done with, reused in place) */
+	if (lt2.kept_count < cap && !lt2.kept[lt2.kept_count].set)
+		victim = lt2.kept_count++;
+	else
+	{
+		for (k = 0; k < cap; k++)
+		{
+			if (!lt2.kept[k].set)
+			{
+				victim = k;
+				break;
+			}
+			if (lt2.kept[k].used > completed)
+				continue;
+			if (victim < 0 || (!lt2.kept[k].key && lt2.kept[victim].key) ||
+				((!lt2.kept[k].key) == (!lt2.kept[victim].key) && lt2.kept[k].used < lt2.kept[victim].used))
+				victim = k;
+		}
+	}
 	if (victim >= 0)
 	{
-		VkDescriptorSetAllocateInfo allocate;
+		if (lt2.kept[victim].key)
+		{
+			lt2_kept_hash_remove(lt2.kept[victim].key, victim);
+			lt2.kept[victim].key = 0;
+		}
+		if (!lt2.kept[victim].set)
+		{
+			VkDescriptorSetAllocateInfo allocate;
 
+			memset(&allocate, 0, sizeof(allocate));
+			allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+			allocate.descriptorPool = lt2.cache_pool;
+			allocate.descriptorSetCount = 1;
+			allocate.pSetLayouts = &lt2.layout;
+			if (lt2.vkAllocateDescriptorSets(lt2.device, &allocate, &lt2.kept[victim].set) != VK_SUCCESS)
+				lt2.kept[victim].set = VK_NULL_HANDLE;
+		}
 		if (lt2.kept[victim].set)
-			lt2.vkFreeDescriptorSets(lt2.device, lt2.cache_pool, 1, &lt2.kept[victim].set);
-		lt2.kept[victim].set = VK_NULL_HANDLE;
-		lt2.kept[victim].key = 0;
-		memset(&allocate, 0, sizeof(allocate));
-		allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-		allocate.descriptorPool = lt2.cache_pool;
-		allocate.descriptorSetCount = 1;
-		allocate.pSetLayouts = &lt2.layout;
-		if (lt2.vkAllocateDescriptorSets(lt2.device, &allocate, &lt2.kept[victim].set) == VK_SUCCESS)
 		{
 			lt2_set_write(frame, lt2.kept[victim].set, structure);
 			lt2.kept[victim].key = key;
 			lt2.kept[victim].used = xgpu_vulkan_serial();
 			memcpy(lt2.kept[victim].addresses, addresses, sizeof(addresses));
+			lt2_kept_hash_insert(key, victim);
 			return lt2.kept[victim].set;
 		}
-		lt2.kept[victim].set = VK_NULL_HANDLE;
 	}
 	return lt2_set_once(frame, structure);
 }
@@ -1971,14 +2056,18 @@ static int pt_secondary_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	return 1;
 }
 
-static int pt_di_continues(const struct xgpu_vulkan_lt2_frame *frame, uint64_t number, uint64_t generation)
+static int pt_frame_continues(const struct xgpu_vulkan_lt2_frame *frame, uint64_t number)
 {
-	return pt.di_valid && generation && generation == pt.di_generation && !frame->cut &&
-		number == pt.di_frame + 1 && pt.di_width == frame->full_width &&
+	return pt.di_valid && !frame->cut && number == pt.di_frame + 1 && pt.di_width == frame->full_width &&
 		pt.di_height == frame->full_height && pt.di_scale == frame->scale &&
 		!memcmp(pt.di_corners, frame->pass->corners, sizeof(pt.di_corners)) &&
 		!memcmp(pt.di_corners, frame->pass->previous_corners, sizeof(pt.di_corners)) &&
 		!memcmp(pt.di_camera, frame->pass->previous, sizeof(pt.di_camera));
+}
+
+static int pt_di_continues(const struct xgpu_vulkan_lt2_frame *frame, uint64_t number, uint64_t generation)
+{
+	return pt_frame_continues(frame, number) && generation && generation == pt.di_generation;
 }
 
 static void pt_di_remember(const struct xgpu_vulkan_lt2_frame *frame, uint64_t number, uint64_t generation)
@@ -2026,6 +2115,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	uint32_t rect_h = (uint32_t)(frame->rectangle[3] - frame->rectangle[1]);
 	uint32_t stripe_h, stripe_pixels, max_rays, max_models, y0;
 	uint64_t number = xgpu_vulkan_frame_number(), generation = xgpu_vulkan_lt2_bake_lamps_generation();
+	int frame_history = pt_frame_continues(frame, number);
 	int di_history = pt_di_continues(frame, number, generation);
 	int prev_idx = pt.di_parity, curr_idx = pt.di_parity ^ 1;
 	int use_secondary = 0, sec_budget = 0, sec_history = 0, use_sharc = 0, use_lamp_grid = 0, fuse_rr_guides = 0,
@@ -2208,7 +2298,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			xgpu_vulkan_lt2_set_image(frame, img_gi_res_pos_curr, pt.gi_res_pos[1]);
 			xgpu_vulkan_lt2_set_image(frame, img_gi_res_rad_curr, pt.gi_res_rad[1]);
 			use_restir_gi = 1;
-			gi_history = pt.gi_valid && di_history;
+			gi_history = pt.gi_valid && frame_history;
 		}
 		else
 			pt.gi_valid = 0;
@@ -2239,7 +2329,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			xgpu_vulkan_lt2_set_image(frame, img_spec_res_pos_curr, pt.spec_res_pos[1]);
 			xgpu_vulkan_lt2_set_image(frame, img_spec_res_rad_curr, pt.spec_res_rad[1]);
 			use_restir_spec = 1;
-			spec_history = pt.spec_valid && di_history;
+			spec_history = pt.spec_valid && frame_history;
 		}
 		else
 			pt.spec_valid = 0;
@@ -2306,15 +2396,12 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 
 	if (use_lamp_grid)
 	{
-		const uint32_t c0_slices = 4u;
-		const uint32_t c0_slice_cells = (32u * 32u * 16u) / c0_slices;
-		const uint32_t c1_slices = 8u;
-		const uint32_t c1_slice_cells = (64u * 64u * 32u) / c1_slices;
+		int bsp_switch_grid = !frame->cut && pt.lamp_grid_generation != 0 && generation != pt.lamp_grid_generation;
+		uint32_t c0_slices, c0_slice_cells, c1_slices, c1_slice_cells;
 		const float c0_cell = 2.5f;
 		const float *eye = frame->pass->camera[0];
 		uint32_t g0[3] = { 1u, 1u, 1u };
-		uint32_t g_c0[3] = { c0_slice_cells / 64u, 1u, 1u };
-		uint32_t g_c1[3] = { c1_slice_cells / 64u, 1u, 1u };
+		uint32_t g_c0[3], g_c1[3];
 		int writes_grid[1] = { LT2_WRITES_BUFFER(slot_lamp_grid) };
 		struct pt_wf_args wf_grid = wf;
 		float dx = eye[0] - pt.lamp_grid_c0_center[0];
@@ -2322,6 +2409,31 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		float dz = eye[2] - pt.lamp_grid_c0_center[2];
 		float d2 = dx * dx + dy * dy + dz * dz;
 		int need_c0_start;
+
+		/* On a continuous walk-through BSP switch, rebuild Cascade 0 in 1 frame
+		(so nearby static lights are 100% present immediately on frame 0) and
+		Cascade 1 in 2 frames instead of trickling over 4 + 8 frames. */
+		if (bsp_switch_grid)
+			pt.lamp_grid_fast = 1;
+		else if (frame->cut && pt.lamp_grid_fast)
+		{
+			pt.lamp_grid_fast = 0;
+			if (!pt.lamp_grid_valid)
+				pt.lamp_grid_slice = 0;
+			if (pt.lamp_grid_c0_building)
+			{
+				pt.lamp_grid_c0_building = 0;
+				pt.lamp_grid_c0_slice = 0;
+			}
+		}
+		c0_slices = pt.lamp_grid_fast ? 1u : 4u;
+		c0_slice_cells = (32u * 32u * 16u) / c0_slices;
+		c1_slices = pt.lamp_grid_fast ? 2u : 8u;
+		c1_slice_cells = (64u * 64u * 32u) / c1_slices;
+		g_c0[0] = c0_slice_cells / 64u;
+		g_c0[1] = g_c0[2] = 1u;
+		g_c1[0] = c1_slice_cells / 64u;
+		g_c1[1] = g_c1[2] = 1u;
 
 		if (generation != pt.lamp_grid_generation ||
 			(!pt.lamp_grid_valid && pt.lamp_grid_slice == 0 && !pt.lamp_grid_c0_valid && !pt.lamp_grid_c0_building))
@@ -2391,18 +2503,46 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_lamp_grid.comp", g0, &wf_grid, sizeof(wf_grid), writes_grid, 1))
 					return 0;
 				pt.lamp_grid_valid = 1;
+				pt.lamp_grid_fast = 0;
 			}
 		}
 	}
-	if (use_sharc && (!pt.sharc_valid || frame->cut || frame->common->lane[LT2_LANE_STILL][2] != pt.sharc_mesh))
+	if (use_sharc)
 	{
-		sharc_params[0] = 1u;
-		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_sharc_resolve.comp", sharc_groups, sharc_params,
-			sizeof(sharc_params), writes_sharc, 1))
-			return 0;
-		pt.sharc_valid = 1;
-		pt.sharc_generation = generation;
-		pt.sharc_mesh = frame->common->lane[LT2_LANE_STILL][2];
+		uint32_t bsp_mesh = frame->common->lane[LT2_LANE_STILL][2];
+		int bsp_changed = bsp_mesh != pt.sharc_mesh;
+		int hard_clear = !pt.sharc_valid || frame->cut;
+
+		if (!hard_clear && bsp_changed)
+		{
+			/* SHaRC is keyed purely by world-space (x, y, z, normal, lod): on a
+			continuous walk-through BSP switch, preserve the overlap corridor's
+			bounce radiance and fast-adapt over 8 frames instead of hard-blacking
+			the entire cache; only hard-clear if the camera actually jumped. */
+			float jx = frame->pass->camera[0][0] - frame->pass->previous[0][0];
+			float jy = frame->pass->camera[0][1] - frame->pass->previous[0][1];
+			float jz = frame->pass->camera[0][2] - frame->pass->previous[0][2];
+
+			if (jx * jx + jy * jy + jz * jz > 25.0f)
+				hard_clear = 1;
+			else
+			{
+				pt.sharc_generation = generation;
+				pt.sharc_mesh = bsp_mesh;
+				pt.sharc_bsp_adapt_frames = 8;
+			}
+		}
+		if (hard_clear)
+		{
+			sharc_params[0] = 1u;
+			if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_sharc_resolve.comp", sharc_groups, sharc_params,
+				sizeof(sharc_params), writes_sharc, 1))
+				return 0;
+			pt.sharc_valid = 1;
+			pt.sharc_generation = generation;
+			pt.sharc_mesh = bsp_mesh;
+			pt.sharc_bsp_adapt_frames = 0;
+		}
 	}
 	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_di.comp", groups, &wf, sizeof(wf),
 		writes_di, fuse_rr_guides ? 5 : 2))
@@ -2523,6 +2663,17 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	if (use_sharc)
 	{
 		sharc_params[0] = 0u;
+		if (pt.sharc_bsp_adapt_frames > 0)
+		{
+			sharc_params[1] = 8u;
+			sharc_params[2] = 16u;
+			pt.sharc_bsp_adapt_frames--;
+		}
+		else
+		{
+			sharc_params[1] = 64u;
+			sharc_params[2] = 180u;
+		}
 		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_sharc_resolve.comp", sharc_groups, sharc_params,
 			sizeof(sharc_params), writes_sharc, 1))
 			return 0;
@@ -2785,6 +2936,28 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	/* Static lamp proposals index the current frame's fixture rows. */
 	xgpu_vulkan_lt2_lights_begin(&frame);
 	xgpu_vulkan_lt2_bake_begin(&frame);
+	/* On a continuous walk-through BSP switch (not a camera cut), hold exposure
+	adaptation for 8 frames so exposure never chases a transient lighting/SHaRC
+	dip and then flashes bright as the new BSP settles. */
+	{
+		uint32_t bsp_mesh = common.lane[LT2_LANE_STILL][2];
+		uint64_t lamp_gen = xgpu_vulkan_lt2_bake_lamps_generation();
+
+		if (cut)
+			lt2.bsp_exposure_hold = 0;
+		else if ((lt2.last_bsp_mesh && bsp_mesh && bsp_mesh != lt2.last_bsp_mesh) ||
+			(lt2.last_lamp_gen && lamp_gen && lamp_gen != lt2.last_lamp_gen))
+			lt2.bsp_exposure_hold = 8;
+		if (bsp_mesh)
+			lt2.last_bsp_mesh = bsp_mesh;
+		if (lamp_gen)
+			lt2.last_lamp_gen = lamp_gen;
+		if (lt2.bsp_exposure_hold > 0)
+		{
+			common.time[1] = 0.0f;
+			lt2.bsp_exposure_hold--;
+		}
+	}
 	xgpu_vulkan_lt2_direct_begin(&frame);
 	/* The PT air grid uses sky and live lights. Only hybrid fills the
 	probes, so PT must not read a previous hybrid view's atlas. */

@@ -374,30 +374,35 @@ void main()
     if (eye.z < p_water.z - 0.02)
         return;
 
-    // Check first-person weapon and opaque-front rock/terrain surfaces at the primary tap first
-    // so held weapons and dry rock crests strictly in front of the water surface are never
-    // overridden by neighboring 2x2 submerged/open-ocean taps.
+    // Check first-person weapon and strictly-foreground opaque surfaces at the primary tap.
+    // Use a soft transition band across [-0.06, +0.05] instead of a hard binary cutoff at -0.025
+    // so TAA/render-res jitter along cliff-meets-sea edges never strobes.
     uvec4 center_words = texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], at, 0);
-    if ((center_words.y & LT2_INPUT_PRESENT) != 0u)
+    bool center_present = (center_words.y & LT2_INPUT_PRESENT) != 0u;
+    float center_front_w = 1.0;
+    if (center_present)
     {
         if (lt2_first_person(center_words.w))
             return;
         float center_t = uintBitsToFloat(center_words.z);
-        if (center_t < t_water - 0.025)
+        if (center_t < t_water - 0.14)
             return;
+        center_front_w = smoothstep(-0.06, 0.05, center_t - t_water);
     }
 
-    // Sample a 2x2 footprint of LT2_IMAGE_FULL_INPUTS around the jitter-aligned coordinate,
-    // preferring submerged pixels (t_seabed >= t_water - 0.025) and treating missing inputs
-    // (sky/far-plane open ocean) as deep open water. This prevents a 1-pixel render-res jitter
-    // hop across a distant rock-water silhouette from snapping between deep teal and bright rock.
+    // Sample a 2x2 bilinear footprint of LT2_IMAGE_FULL_INPUTS around the jitter-aligned coordinate,
+    // smoothly blending submerged seabed depth with missing (open-ocean) and foreground taps so
+    // grazing cliff-meets-sea silhouettes fade continuously instead of snapping between shallow
+    // rock and 10 wu deep ocean.
     ivec2 base = clamp(ivec2(floor(inputs_f - 0.5)), ivec2(0), max(inputs_size - 2, ivec2(0)));
     uvec4 in_words = center_words;
     ivec2 best_at = at;
-    bool found_submerged = false;
-    bool found_deep_open = false;
+    float open_weight = 0.0;
+    float sub_weight = 0.0;
+    float front_weight = 0.0;
+    float sub_t_sum = 0.0;
     float best_sub_dist2 = 1.0e9;
-    float best_front_t = -1.0e9;
+    bool found_submerged = false;
     for (int dy = 0; dy < 2; ++dy)
     {
         for (int dx = 0; dx < 2; ++dx)
@@ -406,62 +411,66 @@ void main()
             uvec4 w = texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], tap, 0);
             vec2 dpx = (vec2(tap) + 0.5) - inputs_f;
             float dist2 = dot(dpx, dpx);
+            vec2 b2 = clamp(vec2(1.0) - abs(dpx), vec2(0.0), vec2(1.0));
+            float bw = max(b2.x * b2.y, 1.0e-3);
 
             if ((w.y & LT2_INPUT_PRESENT) == 0u)
             {
-                if (!found_submerged && (!found_deep_open || dist2 < best_sub_dist2))
-                {
-                    found_deep_open = true;
-                    best_sub_dist2 = dist2;
-                    in_words = w;
-                    best_at = tap;
-                }
+                open_weight += bw;
                 continue;
             }
             if (lt2_first_person(w.w))
+            {
+                front_weight += bw;
                 continue;
+            }
 
             float t_tap = uintBitsToFloat(w.z);
-            if (t_tap >= t_water - 0.025)
+            if (t_tap >= t_water - 0.06)
             {
+                sub_weight += bw;
+                sub_t_sum += t_tap * bw;
                 if (!found_submerged || dist2 < best_sub_dist2)
                 {
                     found_submerged = true;
-                    found_deep_open = false;
                     best_sub_dist2 = dist2;
                     in_words = w;
                     best_at = tap;
                 }
             }
-            else if (!found_submerged && !found_deep_open && t_tap > best_front_t)
+            else
             {
-                best_front_t = t_tap;
-                in_words = w;
-                best_at = tap;
+                front_weight += bw;
             }
         }
     }
-    if (!found_submerged && !found_deep_open && best_front_t < -1.0e8)
+    if (sub_weight <= 1.0e-4 && open_weight <= 1.0e-4)
         return;
     at = best_at;
 
-    bool deep_open = found_deep_open && !found_submerged;
-    float t_seabed = deep_open ? (t_water + 10.0) : uintBitsToFloat(in_words.z);
-    // Smoothly blend underwater absorption/caustics/scattering across the rock/shoreline depth
-    // transition instead of a hard binary return cutoff, while keeping ultra-shallow beach sand
-    // darkening continuous across water_words == 0 <-> != 0.
-    float depth_delta = deep_open ? 10.0 : (t_seabed - t_water);
-    float submerge_w = deep_open ? 1.0 : smoothstep(-0.025, 0.05, depth_delta);
-    float wet_w = deep_open ? 0.0 : smoothstep(-0.025, 0.0, depth_delta);
-    if (submerge_w <= 1.0e-4 && wet_w <= 1.0e-4)
-        return;
+    float total_w = max(open_weight + sub_weight + front_weight, 1.0e-4);
+    float front_frac = front_weight / total_w;
+    bool deep_open = (sub_weight <= 1.0e-4 && open_weight > 1.0e-4);
+    float open_frac = open_weight / max(open_weight + sub_weight, 1.0e-4);
+    float mean_sub_t = sub_weight > 1.0e-4 ? (sub_t_sum / sub_weight) : (t_water + 10.0);
+    float t_seabed = deep_open ? (t_water + 10.0) : mix(mean_sub_t, t_water + 10.0, smoothstep(0.15, 0.85, open_frac));
 
     vec3 p_seabed = eye + view_dir * max(t_seabed, t_water);
     float raw_vert_depth = deep_open ? 10.0 : (p_water.z - p_seabed.z);
-    if (!deep_open && raw_vert_depth < -0.025)
+    if (!deep_open && raw_vert_depth < -0.06)
         return;
     float vert_depth = max(raw_vert_depth, 0.0);
     float travel_dist = max(t_seabed - t_water, 0.0);
+    float water_depth = deep_open ? 10.0 : max(vert_depth, travel_dist * 0.35);
+
+    // Smooth depth fade (0..0.14 wu) across cliff/rock/shoreline intersections eliminates
+    // hard binary seams while preserving seamless wet-sand continuity at the beach waterline.
+    float depth_fade = deep_open ? 1.0 : smoothstep(0.0, 0.14, water_depth);
+    float submerge_w = depth_fade * center_front_w * (1.0 - front_frac * 0.75);
+    float wet_w = (deep_open ? 0.0 : smoothstep(-0.05, 0.03, travel_dist)) * center_front_w;
+    if (submerge_w <= 1.0e-4 && wet_w <= 1.0e-4)
+        return;
+
     // True underwater ray path length blended gently with vertical depth at grazing shoreline
     // angles so beaches stay crystal clear while deeper water transitions smoothly to rich teal.
     float optical_depth = deep_open ? 10.0 : min(mix(vert_depth, travel_dist, 0.72), 10.0);
@@ -484,6 +493,13 @@ void main()
     // Match wet-sand pore darkening seamlessly across dz -> 0 / vert_depth -> 0 so crossing into
     // shallow water never snaps bright, keeping submerged sand physically darkened as depth grows.
     vec3 n_geom_w = deep_open ? vec3(0.0, 0.0, 1.0) : lt2_unfold(unpackSnorm2x16(in_words.x));
+    vec3 n_seabed = n_geom_w;
+    if (!deep_open)
+    {
+        vec3 n_sh_w = lt2_unfold(unpackSnorm2x16(texelFetch(lt2_uint[LT2_IMAGE_FULL_GUIDES], at, 0).x));
+        if (dot(n_sh_w, n_sh_w) >= 0.5 && dot(n_sh_w, n_geom_w) >= 0.0)
+            n_seabed = n_sh_w;
+    }
     float shore_slope = deep_open ? 0.0 : smoothstep(0.35, 0.72, n_geom_w.z);
     float shore_dist = smoothstep(48.0, 20.0, t_water);
     float wet_submerged = shore_slope * shore_dist * mix(0.72, 0.40, smoothstep(0.06, 0.80, vert_depth)) * wet_w;
@@ -494,7 +510,7 @@ void main()
     const vec3 sigma_a = vec3(0.68, 0.19, 0.11);
     vec3 transmittance = exp(-sigma_a * optical_depth);
 
-    // Find brightest narrow directional sun/moon for volume illumination and caustics.
+    // Find brightest narrow directional sun/moon for volume illumination, refracted shadows, and caustics.
     int best_sun = -1;
     float best_lum = 0.0;
     int suns = min(lt2_sun_count(), 8);
@@ -509,50 +525,29 @@ void main()
         }
     }
 
-    // 2. Physically grounded water column in-scattering: driven by sky irradiance, sunlit scatter
-    // (modulated in shallow shadowed zones so shadowed shore water never glows turquoise), and
-    // live SHaRC multi-bounce GI at the seabed (bringing indoor pool glow & warm sand bounce).
     vec3 sky_irr = water_sky_zenith();
-    vec3 water_illum = sky_irr;
     vec3 sun_dir = vec3(0.0, 0.0, 1.0);
     vec3 sun_col = vec3(0.0);
     float sun_reach = LT2_SUN_TOOL_REACH;
-    float shallow_sun_vis = mix(clamp(seabed_lum * 4.0, 0.15, 1.0), 1.0, smoothstep(0.30, 1.35, vert_depth));
     if (best_sun >= 0)
     {
         Lt2Light sun = lt2_sun(best_sun);
         sun_dir = normalize(sun.axis.xyz);
         sun_col = max(sun.colour.rgb, vec3(0.0));
         sun_reach = lt2_sun_reach(sun);
-        water_illum += sun_col * (max(sun_dir.z, 0.0) * 0.28 * shallow_sun_vis);
     }
-    if (!deep_open && (pass.lane[LT2_LANE_REFLECT].z & LT2_REFLECT_PT_SHARC) != 0u)
-    {
-        vec3 sharc_rad;
-        if (sharc_query(p_seabed, n_geom_w, eye, sharc_rad) ||
-            sharc_query_lod(p_seabed, n_geom_w, eye, 1, sharc_rad))
-            water_illum += min(sharc_rad, vec3(4.0)) * 0.45;
-    }
-    const vec3 scatter_albedo = vec3(0.024, 0.105, 0.145);
-    vec3 volume_scatter = (vec3(1.0) - transmittance) * scatter_albedo * min(water_illum, vec3(3.5));
 
-    // Interactive water ripples & wakes: when live game-side wake impulses are present,
-    // evaluate all active biped/vehicle/projectile wake packets to warp caustics, boost
-    // caustic contrast, and blend crisp whitewater foam crests; otherwise preserve the
-    // existing camera-only wading ripple fallback (for old .replay compatibility).
+    // Evaluate interactive water ripples & wakes before refraction so wake slopes bend both
+    // Snell-refracted underwater shadows and caustics consistently.
+    vec2 wake_grad_xy = vec2(0.0);
+    float wake_foam = 0.0;
     vec2 wake_warp = vec2(0.0);
-    vec3 wake_add = vec3(0.0);
     float wake_caustic_boost = 1.0;
     if (lt2_water_wakes_count() > 0u)
     {
-        vec2 grad_xy;
-        float wake_foam;
-        lt2_water_wakes_eval(p_water, grad_xy, wake_foam);
-        wake_warp = grad_xy * 0.24;
+        lt2_water_wakes_eval(p_water, wake_grad_xy, wake_foam);
+        wake_warp = wake_grad_xy * 0.24;
         wake_caustic_boost = 1.0 + clamp(wake_foam * 0.55, 0.0, 0.65);
-        if (wake_foam > 1.0e-3)
-            wake_add = vec3(0.76, 0.93, 1.0) * (min(wake_foam, 1.4) * 0.24) *
-                min(water_illum + vec3(0.20), vec3(2.8));
     }
     else
     {
@@ -569,27 +564,155 @@ void main()
                 float env_r = smoothstep(0.06, 0.22, pr) * exp(-pr * 1.15) * smoothstep(1.35, 0.50, player_dz);
                 float w1 = sin(pr * 18.0 - pass.time.x * 10.5);
                 float w2 = sin(pr * 29.0 - pass.time.x * 15.0 + 1.3) * 0.45;
-                wake_warp = (from_player / pr) * ((w1 + w2) * env_r * activity * 0.12);
-                float crest = pow(max(0.5 * (w1 + 1.0), 0.0), 4.0) * env_r * activity;
-                wake_add = vec3(0.68, 0.92, 1.0) * (crest * 0.15) * min(water_illum + vec3(0.20), vec3(2.4));
+                wake_grad_xy = (from_player / pr) * ((w1 + w2) * env_r * activity * 0.55);
+                wake_warp = wake_grad_xy * 0.22;
+                wake_foam = pow(max(0.5 * (w1 + 1.0), 0.0), 5.0) * env_r * activity * 0.65;
             }
         }
     }
 
+    // Construct rippled + wake-perturbed water surface normal for Snell refraction of sunlight.
+    vec3 n_water = vec3(0.0, 0.0, 1.0);
+    vec3 refl_dir_w = lt2_unfold(unpackSnorm2x16(water_words.w));
+    vec3 n_water_raw = refl_dir_w - view_dir;
+    if (dot(n_water_raw, n_water_raw) > 1.0e-4)
+    {
+        vec3 n_cand = normalize(n_water_raw);
+        if (n_cand.z > 0.15)
+            n_water = n_cand;
+    }
+    float swell_t = pass.time.x * 2.1;
+    vec2 swell_grad = vec2(
+        cos(p_water.x * 3.4 + p_water.y * 1.7 + swell_t) * 0.055 +
+        cos(p_water.x * 6.2 - p_water.y * 4.1 - swell_t * 1.35) * 0.035,
+        sin(p_water.y * 3.1 - p_water.x * 1.9 + swell_t * 0.9) * 0.055 +
+        sin(p_water.y * 5.8 + p_water.x * 3.7 - swell_t * 1.25) * 0.035);
+    n_water = normalize(vec3(
+        n_water.xy - wake_grad_xy * 0.42 - swell_grad,
+        max(n_water.z, 0.45)));
+
+    // Snell refraction of incoming sunlight (air -> water, n_air / n_water = 1 / 1.333 = 0.75)
+    // and projection from p_seabed up along -refr_in to the water surface entry point p_entry.
+    vec3 refr_in = vec3(0.0, 0.0, -1.0);
+    vec3 p_entry = p_water;
+    vec3 sun_vis_refr = vec3(1.0);
+    bool sun_vis_traced = false;
+    bool has_valid_sun = (best_sun >= 0 && sun_dir.z > 0.08 && best_lum > 0.02);
+    if (has_valid_sun)
+    {
+        vec3 n_refr = n_water;
+        if (dot(sun_dir, n_refr) < 0.08)
+            n_refr = normalize(mix(n_refr, vec3(0.0, 0.0, 1.0), 0.75));
+        refr_in = refract(-sun_dir, n_refr, 0.75);
+        if (dot(refr_in, refr_in) < 1.0e-5 || refr_in.z >= -0.05)
+            refr_in = refract(-sun_dir, vec3(0.0, 0.0, 1.0), 0.75);
+        refr_in = normalize(refr_in);
+
+        if (!deep_open)
+        {
+            float t_up = vert_depth / max(-refr_in.z, 0.25);
+            vec2 horiz_shift = (-refr_in.xy) * t_up;
+            float max_shift = min(vert_depth * 2.0 + 0.08, 3.0);
+            float shift_len = length(horiz_shift);
+            if (shift_len > max_shift)
+                horiz_shift *= max_shift / shift_len;
+            p_entry = vec3(p_seabed.xy + horiz_shift, p_water.z);
+        }
+
+        // Physically-based Snell-refracted underwater shadows: trace sunlight visibility from the
+        // refracted surface entry point p_entry and compare against the un-bent seabed shadow so
+        // Chief's / vehicles' / cliffs' shadows visibly ripple, bend, and soften with depth & wakes.
+        float ndotl_sun = max(dot(n_seabed, sun_dir), 0.0);
+        float ndotl_refr = max(dot(n_seabed, -refr_in), 0.0);
+        if (!deep_open && water_depth > 0.03 && vert_depth < 2.6 && t_water < 34.0 &&
+            (ndotl_sun > 0.01 || ndotl_refr > 0.01 || wake_foam > 1.0e-3))
+        {
+            sun_vis_refr = max(lt2_through(p_entry + vec3(0.0, 0.0, 0.015), sun_dir, sun_reach,
+                LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)), vec3(0.0));
+            sun_vis_traced = true;
+
+            if (ndotl_sun > 0.01 && vert_depth > 0.03)
+            {
+                vec3 ray_origin = p_seabed + n_geom_w * max(0.03, 0.0015 * t_seabed);
+                vec3 sun_vis_straight = max(lt2_through(ray_origin, sun_dir, sun_reach,
+                    LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)), vec3(0.0));
+
+                float vis_r = clamp(lt2_luminance(sun_vis_refr), 0.0, 1.0);
+                float vis_s = clamp(lt2_luminance(sun_vis_straight), 0.0, 1.0);
+                float depth_soften = smoothstep(0.45, 2.2, vert_depth) * 0.25;
+                float shadow_bend_w = smoothstep(0.03, 0.16, water_depth) *
+                    (1.0 - smoothstep(1.5, 2.6, vert_depth)) * (1.0 - smoothstep(14.0, 34.0, t_water)) *
+                    (1.0 - open_frac) * submerge_w * (1.0 - depth_soften);
+
+                if (abs(vis_r - vis_s) > 0.02 && shadow_bend_w > 0.01)
+                {
+                    vec3 amb_rgb = max(sky_irr * 0.85, vec3(0.06));
+                    vec3 sun_rgb = sun_col * ndotl_sun;
+                    vec3 total_rgb = amb_rgb + sun_rgb;
+                    if (vis_r < vis_s)
+                    {
+                        vec3 lit_to_shad = clamp(amb_rgb / max(total_rgb, vec3(1.0e-4)), vec3(0.24), vec3(1.0));
+                        behind *= mix(vec3(1.0), lit_to_shad, clamp((vis_s - vis_r) * shadow_bend_w, 0.0, 1.0));
+                    }
+                    else if (seabed_lum > 0.008)
+                    {
+                        vec3 shad_to_lit = clamp(total_rgb / max(amb_rgb, vec3(1.0e-4)), vec3(1.0), vec3(2.4));
+                        behind *= mix(vec3(1.0), shad_to_lit, clamp((vis_r - vis_s) * shadow_bend_w, 0.0, 1.0));
+                    }
+                    seabed_lum = lt2_luminance(behind);
+                    seabed_illum = clamp(seabed_lum * 3.0, 0.12, 1.0);
+                }
+            }
+        }
+        else if (wake_foam > 1.0e-3 && t_water < 38.0)
+        {
+            sun_vis_refr = max(lt2_through(p_water + vec3(0.0, 0.0, 0.02), sun_dir, sun_reach,
+                LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)), vec3(0.0));
+            sun_vis_traced = true;
+        }
+    }
+
+    // 2. Physically grounded water column in-scattering: driven by sky irradiance, sunlit scatter
+    // (modulated in shallow shadowed zones so shadowed shore water never glows turquoise), and
+    // live SHaRC multi-bounce GI at the seabed (bringing indoor pool glow & warm sand bounce).
+    vec3 water_illum = sky_irr;
+    float shallow_sun_vis = sun_vis_traced ?
+        mix(clamp(lt2_luminance(sun_vis_refr), 0.15, 1.0), 1.0, smoothstep(0.35, 1.45, vert_depth)) :
+        mix(clamp(seabed_lum * 4.0, 0.15, 1.0), 1.0, smoothstep(0.30, 1.35, vert_depth));
+    if (best_sun >= 0)
+        water_illum += sun_col * (max(sun_dir.z, 0.0) * 0.28 * shallow_sun_vis);
+    if (!deep_open && (pass.lane[LT2_LANE_REFLECT].z & LT2_REFLECT_PT_SHARC) != 0u)
+    {
+        vec3 sharc_rad;
+        if (sharc_query(p_seabed, n_geom_w, eye, sharc_rad) ||
+            sharc_query_lod(p_seabed, n_geom_w, eye, 1, sharc_rad))
+            water_illum += min(sharc_rad, vec3(4.0)) * 0.45;
+    }
+    const vec3 scatter_albedo = vec3(0.024, 0.105, 0.145);
+    vec3 volume_scatter = (vec3(1.0) - transmittance) * scatter_albedo * min(water_illum, vec3(3.5));
+
+    // Aerated white-water wake foam crests: lit by actual Snell-refracted sun visibility + subtle
+    // ambient sky floor (0.18) so wakes never glow neon-cyan inside shadows or dark caves.
+    vec3 wake_add = vec3(0.0);
+    if (wake_foam > 1.0e-3)
+    {
+        vec3 wake_vis = sun_vis_traced ? clamp(sun_vis_refr, vec3(0.0), vec3(1.0)) : vec3(shallow_sun_vis);
+        vec3 wake_light = has_valid_sun ?
+            (min(sky_irr * 0.52 + sun_col * (max(sun_dir.z, 0.0) * 0.28), vec3(2.0)) *
+                mix(vec3(0.18), vec3(1.0), wake_vis)) :
+            (min(water_illum, vec3(1.2)) * 0.35);
+        float foam_alpha = smoothstep(0.02, 0.85, wake_foam) * 0.28;
+        wake_add = vec3(0.92, 0.96, 0.98) * wake_light * foam_alpha;
+    }
+
     // 3. Animated sunlit underwater caustics with Snell projection, ripple perturbation, and
-    // real RT sun shadow visibility + surface luminance guard (never glows inside shadows/night).
+    // Snell-refracted RT sun shadow visibility + surface luminance guard (never glows in shadows/night).
     vec3 caustic_add = vec3(0.0);
     float caustic_lum_guard = smoothstep(0.004, 0.04, seabed_lum);
-    if (best_sun >= 0 && sun_dir.z > 0.08 && best_lum > 0.02 && caustic_lum_guard > 0.01 &&
-        vert_depth > 0.02 && vert_depth < 2.4 && t_water < 34.0)
+    if (has_valid_sun && caustic_lum_guard > 0.01 &&
+        !deep_open && vert_depth > 0.02 && vert_depth < 2.4 && t_water < 34.0)
     {
-        vec3 n_seabed = lt2_unfold(unpackSnorm2x16(texelFetch(lt2_uint[LT2_IMAGE_FULL_GUIDES], at, 0).x));
-        if (dot(n_seabed, n_seabed) < 0.5 || dot(n_seabed, n_geom_w) < 0.0)
-            n_seabed = n_geom_w;
-
-        // Snell refraction of incoming sunlight (air -> water, n1/n2 = 1 / 1.333 = 0.75).
-        vec3 refr_sun = normalize(refract(-sun_dir, vec3(0.0, 0.0, 1.0), 0.75));
-        float ndotl = max(dot(n_seabed, -refr_sun), 0.0);
+        float ndotl = max(dot(n_seabed, -refr_in), 0.0);
         // Smooth focus ramp: waves need a sliver of depth to focus rays, then scatter softens at depth.
         float depth_env = smoothstep(0.02, 0.25, vert_depth) * exp(-vert_depth * 0.45);
         // Fade caustics gently at distance to avoid sub-pixel aliasing and distant RT rays.
@@ -598,30 +721,22 @@ void main()
 
         if (env > 0.02)
         {
-            float t_proj = vert_depth / max(-refr_sun.z, 0.18);
-            vec2 caustic_p = p_seabed.xy + refr_sun.xy * t_proj + wake_warp;
-
-            // Perturb slightly with the real water ripple normal encoded in glass.layer.
-            vec3 refl_dir = lt2_unfold(unpackSnorm2x16(water_words.w));
-            vec3 n_water_raw = refl_dir - view_dir;
-            if (dot(n_water_raw, n_water_raw) > 1.0e-4)
-            {
-                vec3 n_water = normalize(n_water_raw);
-                if (n_water.z > 0.0)
-                    caustic_p += n_water.xy * clamp(vert_depth * 0.22, 0.0, 0.28);
-            }
+            vec2 caustic_p = p_entry.xy + wake_warp * 0.55;
+            if (n_water.z > 0.0)
+                caustic_p += n_water.xy * clamp(vert_depth * 0.16, 0.0, 0.22);
 
             vec3 c_rgb = water_caustics_rgb(caustic_p, vert_depth, pass.time.x);
 
             if (max(c_rgb.r, max(c_rgb.g, c_rgb.b)) > 0.05)
             {
-                // Real RT sun shadow visibility at the seabed point (cliffs, Warthogs, Chief, trees
-                // cast crisp shadows across the underwater caustics).
-                vec3 ray_origin = p_seabed + n_geom_w * max(0.03, 0.0015 * t_seabed);
-                vec3 sun_vis = max(lt2_through(ray_origin, sun_dir, sun_reach, LT2_MASK_SUN,
-                    uvec3(LT2_SKIP_NONE)), vec3(0.0));
+                if (!sun_vis_traced)
+                {
+                    sun_vis_refr = max(lt2_through(p_entry + vec3(0.0, 0.0, 0.015), sun_dir, sun_reach,
+                        LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)), vec3(0.0));
+                    sun_vis_traced = true;
+                }
 
-                if (any(greaterThan(sun_vis, vec3(1.0e-4))))
+                if (any(greaterThan(sun_vis_refr, vec3(1.0e-4))))
                 {
                     vec3 albedo = texelFetch(lt2_float[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], at, 0).rgb;
                     if (dot(albedo, vec3(1.0)) < 1.0e-3)
@@ -630,9 +745,9 @@ void main()
                         albedo = clamp(albedo, vec3(0.05), vec3(0.95));
 
                     // Attenuate caustic light along both downward sun path and upward view path.
-                    float down_path = vert_depth / max(-refr_sun.z, 0.25);
+                    float down_path = vert_depth / max(-refr_in.z, 0.25);
                     vec3 caustic_T = exp(-sigma_a * min(optical_depth + down_path * 0.55, 10.0));
-                    vec3 sun_caustic = (albedo * (1.0 / 3.14159265)) * sun_col * sun_vis * c_rgb *
+                    vec3 sun_caustic = (albedo * (1.0 / 3.14159265)) * sun_col * sun_vis_refr * c_rgb *
                         caustic_T * (env * 1.80 * wake_caustic_boost);
                     // Gentle highlight knee keeps shallow reef caustics crisp without clipping.
                     float sc_lum = lt2_luminance(sun_caustic);

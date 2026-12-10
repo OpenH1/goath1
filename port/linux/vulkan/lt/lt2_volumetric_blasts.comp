@@ -1,12 +1,12 @@
 // LT2_VOLUMETRIC_BLASTS.COMP
 //
 // Procedural 3D Raymarched Volumetric Explosions, Fireballs, Plasma Bursts,
-// Fuel Rods, Wraith Mortars, Needler Supercombines & Refractive Shockwaves.
+// Fuel Rods, Wraith Mortars & Needler Supercombines.
 //
 // Dispatched right after lt2_weather_precip.comp and BEFORE lt2_pt_bloom_down.comp
 // at native output resolution in linear HDR (gamma-2.2 encoded target at
-// LT2_IMAGE_OWN_EFFECTS + 1) so incandescent fireball cores and luminous shockwave
-// rims feed naturally into the 5-mip optical HDR bloom pyramid.
+// LT2_IMAGE_OWN_EFFECTS + 1) so incandescent fireball cores feed naturally into
+// the 5-mip optical HDR bloom pyramid.
 //
 // Zero rayQueryEXT usage (100% RADV & NVIDIA compatible): uses exact scene depth
 // from LT2_IMAGE_FULL_INPUTS and live dynamic combat lights from lt2_lights_at().
@@ -36,7 +36,6 @@ layout(local_size_x = 8, local_size_y = 8) in;
 shared uint  s_tile_blasts[LT2_BLASTS_MAX];
 shared float s_tile_dists[LT2_BLASTS_MAX];
 shared uint  s_tile_count;
-shared vec3  s_tile[12][12];
 
 struct BlastRecord
 {
@@ -62,19 +61,6 @@ BlastRecord blast_load(uint idx)
     b.kind     = lt2_buffers[LT2_BUFFER_FRAME].words[base + 6u];
     b.seed     = lt2_buffers[LT2_BUFFER_FRAME].words[base + 7u];
     return b;
-}
-
-vec3 blast_tile_sample(vec2 pos)
-{
-    vec2 p = clamp(pos, vec2(0.0), vec2(11.0));
-    ivec2 i0 = ivec2(floor(p));
-    ivec2 i1 = min(i0 + 1, ivec2(11));
-    vec2 f = p - vec2(i0);
-    vec3 c00 = s_tile[i0.y][i0.x];
-    vec3 c10 = s_tile[i0.y][i1.x];
-    vec3 c01 = s_tile[i1.y][i0.x];
-    vec3 c11 = s_tile[i1.y][i1.x];
-    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
 // Fast smooth 3D value noise + rotated 3-octave FBM (zero axis-aligned grid artifacts)
@@ -125,47 +111,39 @@ float blast_fbm3(vec3 p)
     return v;
 }
 
-// Compute buoyant rise, fireball radius, and shockwave radius for a blast at normalized age u.
-void blast_geometry(BlastRecord b, float u, out float rise_z, out float r_fire, out float r_shock)
+// Compute buoyant rise and fireball radius for a blast at normalized age u.
+void blast_geometry(BlastRecord b, float u, out float rise_z, out float r_fire)
 {
     float rise_rate = 0.78;
     float expand_hi = 1.24;
-    float shock_hi  = 2.65;
     if (b.kind == BLAST_KIND_VEHICLE)
     {
         rise_rate = 1.05;
         expand_hi = 1.38;
-        shock_hi  = 2.95;
     }
     else if (b.kind == BLAST_KIND_PLASMA)
     {
         rise_rate = 0.28;
         expand_hi = 1.12;
-        shock_hi  = 2.55;
     }
     else if (b.kind == BLAST_KIND_FUEL_ROD)
     {
         rise_rate = 0.48;
         expand_hi = 1.18;
-        shock_hi  = 2.60;
     }
     else if (b.kind == BLAST_KIND_WRAITH)
     {
         rise_rate = 0.56;
         expand_hi = 1.30;
-        shock_hi  = 3.10;
     }
     else if (b.kind == BLAST_KIND_NEEDLER)
     {
         rise_rate = 0.22;
         expand_hi = 1.05;
-        shock_hi  = 2.40;
     }
 
-    rise_z  = b.radius * rise_rate * pow(max(u, 0.0), 0.82);
-    r_fire  = b.radius * mix(0.28, expand_hi, pow(max(u, 0.0), 0.34));
-    float u_sw = clamp(u / 0.65, 0.0, 1.0);
-    r_shock = b.radius * (0.16 + shock_hi * pow(max(u_sw, 0.0), 0.58));
+    rise_z = b.radius * rise_rate * pow(max(u, 0.0), 0.82);
+    r_fire = b.radius * mix(0.28, expand_hi, pow(max(u, 0.0), 0.34));
 }
 
 // Kind-specific physical emission palette (linear HDR) for normalized temperature temp in [0..1.8].
@@ -244,88 +222,70 @@ vec3 blast_emission_color(uint kind, float temp)
 }
 
 void blast_material_props(uint kind,
-    out vec3 smoke_albedo, out vec3 core_color, out vec3 shock_color,
+    out vec3 smoke_albedo, out vec3 core_color,
     out float emit_gain, out float extinction_scale, out float cool_exp,
-    out float boil_amp, out float freq, out float refr_strength, out float sw_glow_gain)
+    out float boil_amp, out float freq)
 {
     if (kind == BLAST_KIND_PLASMA)
     {
         smoke_albedo     = vec3(0.05, 0.09, 0.20);
         core_color       = vec3(0.18, 0.68, 1.00);
-        shock_color      = vec3(0.24, 0.78, 1.00);
         emit_gain        = 2.6;
         extinction_scale = 2.40;
         cool_exp         = 0.85;
         boil_amp         = 0.68;
         freq             = 2.75;
-        refr_strength    = 1.20;
-        sw_glow_gain     = 0.58;
     }
     else if (kind == BLAST_KIND_FUEL_ROD)
     {
         smoke_albedo     = vec3(0.03, 0.10, 0.06);
         core_color       = vec3(0.20, 1.00, 0.28);
-        shock_color      = vec3(0.20, 1.00, 0.38);
         emit_gain        = 2.5;
         extinction_scale = 2.60;
         cool_exp         = 0.90;
         boil_amp         = 0.68;
         freq             = 2.60;
-        refr_strength    = 1.15;
-        sw_glow_gain     = 0.52;
     }
     else if (kind == BLAST_KIND_WRAITH)
     {
         smoke_albedo     = vec3(0.04, 0.05, 0.14);
         core_color       = vec3(0.32, 0.52, 1.00);
-        shock_color      = vec3(0.36, 0.58, 1.00);
         emit_gain        = 2.8;
         extinction_scale = 2.75;
         cool_exp         = 0.88;
         boil_amp         = 0.72;
         freq             = 2.40;
-        refr_strength    = 1.35;
-        sw_glow_gain     = 0.62;
     }
     else if (kind == BLAST_KIND_NEEDLER)
     {
         smoke_albedo     = vec3(0.10, 0.03, 0.14);
         core_color       = vec3(1.00, 0.20, 0.72);
-        shock_color      = vec3(1.00, 0.24, 0.76);
         emit_gain        = 3.0;
         extinction_scale = 2.10;
         cool_exp         = 0.78;
         boil_amp         = 0.74;
         freq             = 3.20;
-        refr_strength    = 1.10;
-        sw_glow_gain     = 0.64;
     }
     else if (kind == BLAST_KIND_VEHICLE)
     {
         smoke_albedo     = vec3(0.025, 0.022, 0.020);
         core_color       = vec3(1.00, 0.38, 0.05);
-        shock_color      = vec3(1.00, 0.68, 0.34);
         emit_gain        = 2.4;
         extinction_scale = 3.60;
         cool_exp         = 1.15;
         boil_amp         = 0.74;
         freq             = 2.35;
-        refr_strength    = 1.35;
-        sw_glow_gain     = 0.34;
     }
     else
     {
         // BLAST_KIND_FIRE
         smoke_albedo     = vec3(0.035, 0.030, 0.026);
         core_color       = vec3(1.00, 0.42, 0.06);
-        shock_color      = vec3(1.00, 0.72, 0.38);
         emit_gain        = 2.4;
         extinction_scale = 3.20;
         cool_exp         = 1.10;
         boil_amp         = 0.72;
         freq             = 2.55;
-        refr_strength    = 1.20;
-        sw_glow_gain     = 0.32;
     }
 }
 
@@ -403,10 +363,12 @@ void main()
         if (b.duration > 1.0e-3 && b.age >= 0.0 && b.age < b.duration && b.radius > 1.0e-3)
         {
             float u = clamp(b.age / b.duration, 0.0, 1.0);
-            float rise_z, r_fire, r_shock;
-            blast_geometry(b, u, rise_z, r_fire, r_shock);
+            float rise_z, r_fire;
+            blast_geometry(b, u, rise_z, r_fire);
 
-            float r_bound = max(rise_z + r_fire * 1.40, u < 0.65 ? (r_shock + 0.18 * b.radius) : 0.0);
+            vec3 center = b.pos + vec3(0.0, 0.0, rise_z);
+            float r_plume = r_fire * 1.34;
+            float r_bound = r_plume + 0.15 * b.radius;
 
             // Conservative bounding cone of this 8x8 pixel tile (+1px apron margin).
             vec2 uv00 = (vec2(group_origin - own.corners.xy) - 1.0) / vp_size;
@@ -424,7 +386,7 @@ void main()
                                 min(dot(tile_dir, r01), dot(tile_dir, r11)));
             float sin_tile = sqrt(max(1.0 - min_dot * min_dot, 0.0)) + 0.015;
 
-            vec3 to_c = b.pos - cam_pos;
+            vec3 to_c = center - cam_pos;
             float dist2 = dot(to_c, to_c);
             float proj = dot(to_c, tile_dir);
             bool hit = dist2 <= r_bound * r_bound;
@@ -470,40 +432,19 @@ void main()
         }
     }
 
-    // =========================================================================
-    // STAGE 1: Load 12x12 Linear-HDR LDS Tile (8x8 + 2px apron) & Exact Depth
-    // =========================================================================
-    ivec2 cmin = own.corners.xy;
-    ivec2 cmax = max(own.corners.zw - 1, cmin);
-    for (uint idx = tid; idx < 144u; idx += 64u)
-    {
-        int lx = int(idx % 12u);
-        int ly = int(idx / 12u);
-        ivec2 sp = clamp(group_origin + ivec2(lx - 2, ly - 2), cmin, cmax);
-        vec3 enc = texelFetch(lt2_float[LT2_BLAST_TARGET], sp, 0).rgb;
-        vec3 lin = pow(max(enc, vec3(0.0)), vec3(2.2));
-        if (any(isnan(lin)) || any(isinf(lin)))
-            lin = vec3(0.0);
-        s_tile[ly][lx] = lin;
-    }
     barrier();
 
+    // =========================================================================
+    // STAGE 1: Camera Ray & Exact Scene Depth
+    // =========================================================================
     ivec2 pixel = group_origin + ivec2(gl_LocalInvocationID.xy);
     if (any(greaterThanEqual(pixel, own.corners.zw)))
         return;
-
-    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
-    vec2 tile_center = vec2(lid) + 2.0;
-    vec3 bg_lin = s_tile[lid.y + 2][lid.x + 2];
 
     vec2 uv = (vec2(pixel - own.corners.xy) + 0.5) / vp_size;
     vec2 screen = uv * 2.0 - 1.0;
 
     vec3 ray_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
-    float right_len = length(pass.camera[2].xyz);
-    float down_len  = length(pass.camera[3].xyz);
-    vec3 cam_right = right_len > 1.0e-5 ? (pass.camera[2].xyz / right_len) : vec3(1.0, 0.0, 0.0);
-    vec3 cam_down  = down_len  > 1.0e-5 ? (pass.camera[3].xyz / down_len)  : vec3(0.0, 0.0, -1.0);
 
     // Exact scene surface distance from LT2_IMAGE_FULL_INPUTS (identical to lt2_weather_precip.comp).
     ivec2 in_min = own.inputs_rect.xy;
@@ -522,173 +463,132 @@ void main()
 
     vec3  accum_rgb = vec3(0.0);
     float T = 1.0;
-    vec2  refr_px = vec2(0.0);
-    vec3  shock_add = vec3(0.0);
 
     // =========================================================================
-    // STAGES 2 & 3: Volumetric Fireball Raymarch + Refractive Shockwave Shell
+    // STAGE 2: 14-Step Domain-Warped 3D FBM Fireball & Smoke Plume Raymarch
     // =========================================================================
     for (uint bi = 0u; bi < tile_n; ++bi)
     {
+        if (T <= 0.015)
+            break;
+
         BlastRecord b = blast_load(s_tile_blasts[bi]);
         float u = clamp(b.age / max(b.duration, 1.0e-3), 0.0, 1.0);
-        float rise_z, r_fire, r_shock;
-        blast_geometry(b, u, rise_z, r_fire, r_shock);
+        float rise_z, r_fire;
+        blast_geometry(b, u, rise_z, r_fire);
 
-        vec3 smoke_albedo, core_color, shock_color;
-        float emit_gain, extinction_scale, cool_exp, boil_amp, freq, refr_strength, sw_glow_gain;
-        blast_material_props(b.kind, smoke_albedo, core_color, shock_color,
-            emit_gain, extinction_scale, cool_exp, boil_amp, freq, refr_strength, sw_glow_gain);
+        vec3 smoke_albedo, core_color;
+        float emit_gain, extinction_scale, cool_exp, boil_amp, freq;
+        blast_material_props(b.kind, smoke_albedo, core_color,
+            emit_gain, extinction_scale, cool_exp, boil_amp, freq);
 
-        // ----- STAGE 2: 14-Step Domain-Warped 3D FBM Fireball & Smoke Plume -----
-        if (T > 0.015)
+        vec3 center = b.pos + vec3(0.0, 0.0, rise_z);
+        float r_outer = r_fire * 1.34;
+        vec3 oc = cam_pos - center;
+        float b_dot = dot(oc, ray_dir);
+        float c_dot = dot(oc, oc) - r_outer * r_outer;
+        float disc = b_dot * b_dot - c_dot;
+
+        if (disc > 0.0)
         {
-            vec3 center = b.pos + vec3(0.0, 0.0, rise_z);
-            float r_outer = r_fire * 1.34;
-            vec3 oc = cam_pos - center;
-            float b_dot = dot(oc, ray_dir);
-            float c_dot = dot(oc, oc) - r_outer * r_outer;
-            float disc = b_dot * b_dot - c_dot;
+            float sdisc = sqrt(disc);
+            float t0 = max(-b_dot - sdisc, 0.05);
+            float t1 = min(-b_dot + sdisc, t_surf);
 
-            if (disc > 0.0)
+            if (t1 > t0)
             {
-                float sdisc = sqrt(disc);
-                float t0 = max(-b_dot - sdisc, 0.05);
-                float t1 = min(-b_dot + sdisc, t_surf);
+                // Cache dynamic scene lighting once per blast center.
+                vec3 env_lit = blast_scene_light(center);
+                float flash = exp(-u * 9.5);
+                float fire_cool = pow(max(1.0 - u, 0.0), cool_exp);
+                float life_env = smoothstep(0.0, 0.035, u) * smoothstep(1.0, 0.60, u);
+                float plume_stretch = (b.kind == BLAST_KIND_FIRE || b.kind == BLAST_KIND_VEHICLE) ? 0.34 : 0.16;
+                float z_scale = 1.0 / (1.0 + plume_stretch * u);
 
-                if (t1 > t0)
+                vec3 seed_off = vec3(
+                    fract(float(b.seed & 0xFFFFu) * 0.01317),
+                    fract(float((b.seed >> 8u) & 0xFFFFu) * 0.01731),
+                    fract(float((b.seed >> 16u) & 0xFFFFu) * 0.02113)) * 53.0;
+
+                const int STEPS = 14;
+                float dt = (t1 - t0) / float(STEPS);
+                float inv_r_fire = 1.0 / max(r_fire, 1.0e-3);
+                float soft_depth_w = max(0.30 * r_fire, 0.15);
+
+                for (int s = 0; s < STEPS; ++s)
                 {
-                    // Cache dynamic scene lighting once per blast center.
-                    vec3 env_lit = blast_scene_light(center);
-                    float flash = exp(-u * 9.5);
-                    float fire_cool = pow(max(1.0 - u, 0.0), cool_exp);
-                    float life_env = smoothstep(0.0, 0.035, u) * smoothstep(1.0, 0.60, u);
-                    float plume_stretch = (b.kind == BLAST_KIND_FIRE || b.kind == BLAST_KIND_VEHICLE) ? 0.34 : 0.16;
-                    float z_scale = 1.0 / (1.0 + plume_stretch * u);
+                    float t = t0 + (float(s) + ign) * dt;
+                    vec3 q = cam_pos + ray_dir * t;
+                    vec3 rel = (q - center) * inv_r_fire;
+                    rel.z *= z_scale;
+                    float r_norm = length(rel);
 
-                    vec3 seed_off = vec3(
-                        fract(float(b.seed & 0xFFFFu) * 0.01317),
-                        fract(float((b.seed >> 8u) & 0xFFFFu) * 0.01731),
-                        fract(float((b.seed >> 16u) & 0xFFFFu) * 0.02113)) * 53.0;
+                    // Outward radial boil + buoyant upward convection advection.
+                    vec3 adv = rel * freq - vec3(0.0, 0.0, b.age * 1.45) + seed_off;
+                    vec3 warp = vec3(
+                        blast_noise3(adv * 0.82 + vec3(1.7, 9.2, 3.4)),
+                        blast_noise3(adv * 0.82 + vec3(8.3, 2.8, 6.1)),
+                        blast_noise3(adv * 0.82 + vec3(4.1, 7.5, 1.9))) - 0.5;
+                    float fbm = blast_fbm3(adv + warp * 1.10);
+                    float fine_curl = blast_noise3(adv * 2.65 + warp * 1.40);
+                    float billow = clamp(fbm * 0.72 + fine_curl * 0.28, 0.0, 1.0);
 
-                    const int STEPS = 14;
-                    float dt = (t1 - t0) / float(STEPS);
-                    float inv_r_fire = 1.0 / max(r_fire, 1.0e-3);
-                    float soft_depth_w = max(0.30 * r_fire, 0.15);
+                    float r_turb = r_norm - (billow - 0.46) * boil_amp;
+                    float shell = 1.0 - smoothstep(0.24, 1.02, r_turb);
+                    if (shell <= 1.0e-4)
+                        continue;
 
-                    for (int s = 0; s < STEPS; ++s)
-                    {
-                        float t = t0 + (float(s) + ign) * dt;
-                        vec3 q = cam_pos + ray_dir * t;
-                        vec3 rel = (q - center) * inv_r_fire;
-                        rel.z *= z_scale;
-                        float r_norm = length(rel);
+                    // Soft intersection against scene depth (zero hard clipping on walls/ground).
+                    float depth_fade = smoothstep(0.0, soft_depth_w, t_surf - t);
+                    float density = shell * (0.35 + 1.25 * billow) * life_env * depth_fade;
+                    if (density <= 1.0e-4)
+                        continue;
 
-                        // Outward radial boil + buoyant upward convection advection.
-                        vec3 adv = rel * freq - vec3(0.0, 0.0, b.age * 1.45) + seed_off;
-                        vec3 warp = vec3(
-                            blast_noise3(adv * 0.82 + vec3(1.7, 9.2, 3.4)),
-                            blast_noise3(adv * 0.82 + vec3(8.3, 2.8, 6.1)),
-                            blast_noise3(adv * 0.82 + vec3(4.1, 7.5, 1.9))) - 0.5;
-                        float fbm = blast_fbm3(adv + warp * 1.10);
-                        float fine_curl = blast_noise3(adv * 2.65 + warp * 1.40);
-                        float billow = clamp(fbm * 0.72 + fine_curl * 0.28, 0.0, 1.0);
+                    // High-contrast fiery fissures inside dark outer soot/plasma smoke billows.
+                    float crack = smoothstep(0.42, 0.76, billow);
+                    float core_heat = smoothstep(0.95, 0.18, r_turb);
+                    float temp = clamp(
+                        (core_heat * 0.92 + crack * 0.68 - 0.22) * fire_cool +
+                        flash * (1.25 - 0.60 * r_norm),
+                        0.0, 1.5);
+                    // Sharpen emission toward hot cracks & core so outer lobes read as dark billowing smoke
+                    float fire_mask = smoothstep(0.18, 0.52, temp);
+                    vec3 emit = blast_emission_color(b.kind, temp) * (emit_gain * fire_mask * (1.0 + 2.2 * flash));
 
-                        float r_turb = r_norm - (billow - 0.46) * boil_amp;
-                        float shell = 1.0 - smoothstep(0.24, 1.02, r_turb);
-                        if (shell <= 1.0e-4)
-                            continue;
+                    // Smoke scattering: internal fire core illumination + external dynamic lights.
+                    float core_atten = 1.0 / (0.32 + r_norm * r_norm * 3.2);
+                    vec3 core_lit = core_color * (core_atten * (0.45 * fire_cool + 1.4 * flash) * (0.25 + 0.75 * billow));
+                    float top_grad = 0.35 + 0.65 * clamp(rel.z * 0.5 + 0.5, 0.0, 1.0);
+                    vec3 smoke_lit = smoke_albedo * (env_lit * top_grad + core_lit);
 
-                        // Soft intersection against scene depth (zero hard clipping on walls/ground).
-                        float depth_fade = smoothstep(0.0, soft_depth_w, t_surf - t);
-                        float density = shell * (0.35 + 1.25 * billow) * life_env * depth_fade;
-                        if (density <= 1.0e-4)
-                            continue;
+                    float sigma_t = density * extinction_scale;
+                    float step_T = exp(-sigma_t * dt);
+                    float step_a = 1.0 - step_T;
+                    vec3 step_rad = smoke_lit * step_a + emit * (density * dt * (1.0 - 0.35 * step_a));
 
-                        // High-contrast fiery fissures inside dark outer soot/plasma smoke billows.
-                        float crack = smoothstep(0.42, 0.76, billow);
-                        float core_heat = smoothstep(0.95, 0.18, r_turb);
-                        float temp = clamp(
-                            (core_heat * 0.92 + crack * 0.68 - 0.22) * fire_cool +
-                            flash * (1.25 - 0.60 * r_norm),
-                            0.0, 1.5);
-                        // Sharpen emission toward hot cracks & core so outer lobes read as dark billowing smoke
-                        float fire_mask = smoothstep(0.18, 0.52, temp);
-                        vec3 emit = blast_emission_color(b.kind, temp) * (emit_gain * fire_mask * (1.0 + 2.2 * flash));
-
-                        // Smoke scattering: internal fire core illumination + external dynamic lights.
-                        float core_atten = 1.0 / (0.32 + r_norm * r_norm * 3.2);
-                        vec3 core_lit = core_color * (core_atten * (0.45 * fire_cool + 1.4 * flash) * (0.25 + 0.75 * billow));
-                        float top_grad = 0.35 + 0.65 * clamp(rel.z * 0.5 + 0.5, 0.0, 1.0);
-                        vec3 smoke_lit = smoke_albedo * (env_lit * top_grad + core_lit);
-
-                        float sigma_t = density * extinction_scale;
-                        float step_T = exp(-sigma_t * dt);
-                        float step_a = 1.0 - step_T;
-                        vec3 step_rad = smoke_lit * step_a + emit * (density * dt * (1.0 - 0.35 * step_a));
-
-                        accum_rgb += T * step_rad;
-                        T *= step_T;
-                        if (T < 0.015)
-                            break;
-                    }
-                }
-            }
-        }
-
-        // ----- STAGE 3: Expanding Refractive + Luminous Fresnel Shockwave Shell (u < 0.65) -----
-        if (u < 0.65)
-        {
-            float u_sw = u / 0.65;
-            vec3 oc_sw = cam_pos - b.pos;
-            float b_sw = dot(oc_sw, ray_dir);
-            float c_sw = dot(oc_sw, oc_sw) - r_shock * r_shock;
-            float disc_sw = b_sw * b_sw - c_sw;
-
-            if (disc_sw > 0.0)
-            {
-                float t_sw = -b_sw - sqrt(disc_sw);
-                if (t_sw > 0.08 && t_sw < t_surf)
-                {
-                    vec3 p_sw = cam_pos + ray_dir * t_sw;
-                    vec3 n_sw = normalize(p_sw - b.pos);
-                    float ndotv = clamp(dot(n_sw, -ray_dir), 0.0, 1.0);
-                    float fresnel = pow(max(1.0 - ndotv, 0.0), 4.0);
-                    float rim     = pow(max(1.0 - ndotv, 0.0), 7.5);
-
-                    float sw_depth = smoothstep(0.0, max(0.28 * b.radius, 0.18), t_surf - t_sw);
-                    float sw_life  = (1.0 - u_sw) * (1.0 - u_sw) * smoothstep(0.0, 0.05, u_sw);
-                    float sw_env   = sw_life * sw_depth;
-
-                    if (sw_env > 1.0e-4)
-                    {
-                        // Project spherical shell normal into screen axes + subtle heat-ripple shimmer.
-                        vec2 n_scr = vec2(dot(n_sw, cam_right), dot(n_sw, cam_down));
-                        float ripple = 0.85 + 0.30 * blast_noise3(p_sw * 3.8 + vec3(0.0, 0.0, b.age * 7.0));
-                        refr_px += n_scr * (fresnel * sw_env * refr_strength * ripple * 2.2);
-
-                        // Whisper-thin luminous shockwave rim (pure refraction dominates interior, zero soap-bubble fill).
-                        float sw_flash = 1.0 + 1.2 * exp(-u_sw * 6.0);
-                        shock_add += shock_color * (rim * sw_glow_gain * sw_env * sw_flash);
-                    }
+                    accum_rgb += T * step_rad;
+                    T *= step_T;
+                    if (T < 0.015)
+                        break;
                 }
             }
         }
     }
 
     // =========================================================================
-    // STAGE 4: Composite Refracted Linear-HDR Background + Volumetric Radiance
+    // STAGE 3: Composite Linear-HDR Background + Volumetric Radiance
     // =========================================================================
-    bool has_refr = dot(refr_px, refr_px) > 1.0e-4;
-    if (!has_refr && T > 0.9999 && !any(greaterThan(accum_rgb + shock_add, vec3(1.0e-5))))
+    if (T > 0.9999 && !any(greaterThan(accum_rgb, vec3(1.0e-5))))
         return;
 
-    vec3 base_lin = has_refr ?
-        blast_tile_sample(tile_center + clamp(refr_px, vec2(-1.95), vec2(1.95))) : bg_lin;
+    vec4 orig = texelFetch(lt2_float[LT2_BLAST_TARGET], pixel, 0);
+    vec3 bg_lin = pow(max(orig.rgb, vec3(0.0)), vec3(2.2));
+    if (any(isnan(bg_lin)) || any(isinf(bg_lin)))
+        bg_lin = vec3(0.0);
 
     // Chromatic-preserving soft filmic shoulder on blast emission so fiery orange / electric plasma
     // stays richly saturated while scorching white-hot cores still trigger optical HDR bloom.
-    vec3 blast_hdr = max(accum_rgb + shock_add, vec3(0.0));
+    vec3 blast_hdr = max(accum_rgb, vec3(0.0));
     float b_peak = max(blast_hdr.r, max(blast_hdr.g, blast_hdr.b));
     if (b_peak > 1.0e-5)
     {
@@ -699,11 +599,10 @@ void main()
         blast_hdr = mix(blast_col, vec3(mapped), hot);
     }
 
-    vec3 out_lin = max(base_lin * T + blast_hdr, vec3(0.0));
+    vec3 out_lin = max(bg_lin * T + blast_hdr, vec3(0.0));
     if (any(isnan(out_lin)) || any(isinf(out_lin)))
         out_lin = bg_lin;
 
-    vec4 orig = texelFetch(lt2_float[LT2_BLAST_TARGET], pixel, 0);
     vec3 out_enc = pow(out_lin, vec3(1.0 / 2.2));
     imageStore(lt2_float_out[LT2_BLAST_TARGET], pixel, vec4(out_enc, orig.a));
 }

@@ -61,6 +61,7 @@ most boxes */
 #define EFFECTS_TILE 128u
 #define EFFECTS_ACROSS 16u
 #define EFFECTS_TILES (EFFECTS_ACROSS * EFFECTS_ACROSS)
+#define EFFECTS_TILE_HASH 512u
 #define EFFECTS_TILE_NONE 0xFFFFu
 #define EFFECTS_TILES_A_FRAME 16
 /* the structures, each with its inputs (boxes, then the instance), scratch
@@ -134,7 +135,7 @@ static struct
 	quads in that order */
 	struct xgpu_lt_effect *frame_quads, *ordered;
 	float (*spheres)[4];
-	uint64_t *order;
+	uint64_t *order, *order_scratch;
 	struct xgpu_vulkan_image *atlas;
 	/* the tiles to make this frame (their textures, as found as it began) */
 	struct
@@ -148,6 +149,7 @@ static struct
 		uint64_t stamp;
 		uint64_t used;
 	} tiles[EFFECTS_TILES];
+	uint16_t tile_hash[EFFECTS_TILE_HASH];
 	/* (the atlas kernel's stamp its tiles were copied with: xgpu_vulkan_lt2_kernels_stamp) */
 	unsigned atlas_stamp;
 	uint64_t frame_number;
@@ -494,8 +496,9 @@ static int effects_make(void)
 	effects.frame_quads = malloc(EFFECTS_MOST * sizeof(struct xgpu_lt_effect));
 	effects.ordered = malloc(EFFECTS_MOST * sizeof(struct xgpu_lt_effect));
 	effects.order = malloc(EFFECTS_MOST * sizeof(uint64_t));
+	effects.order_scratch = malloc(EFFECTS_MOST * sizeof(uint64_t));
 	effects.spheres = malloc(EFFECTS_MOST * sizeof(effects.spheres[0]));
-	if (!effects.frame_quads || !effects.ordered || !effects.order || !effects.spheres)
+	if (!effects.frame_quads || !effects.ordered || !effects.order || !effects.order_scratch || !effects.spheres)
 		return 0;
 	effects.failed = 0;
 	effects.made = 1;
@@ -548,6 +551,59 @@ static void effects_box(const struct xgpu_lt_effect *quad, VkAabbPositionsKHR *b
 	box->maxZ = high[2];
 }
 
+static uint32_t effects_tile_hash_slot(uint64_t stamp)
+{
+	uint64_t h = stamp * 0x9e3779b97f4a7c15ull;
+
+	h ^= h >> 32;
+	return (uint32_t)h & (EFFECTS_TILE_HASH - 1u);
+}
+
+static void effects_tile_hash_insert(uint64_t stamp, uint32_t tile)
+{
+	uint32_t mask = EFFECTS_TILE_HASH - 1u;
+	uint32_t slot;
+
+	if (!stamp)
+		return;
+	slot = effects_tile_hash_slot(stamp);
+	while (effects.tile_hash[slot])
+		slot = (slot + 1u) & mask;
+	effects.tile_hash[slot] = (uint16_t)(tile + 1u);
+}
+
+static void effects_tile_hash_remove(uint64_t stamp, uint32_t tile)
+{
+	uint32_t mask = EFFECTS_TILE_HASH - 1u;
+	uint32_t slot, cur, home;
+
+	if (!stamp)
+		return;
+	slot = effects_tile_hash_slot(stamp);
+	while (effects.tile_hash[slot])
+	{
+		if (effects.tile_hash[slot] == (uint16_t)(tile + 1u))
+			break;
+		slot = (slot + 1u) & mask;
+	}
+	if (!effects.tile_hash[slot])
+		return;
+	cur = slot;
+	for (;;)
+	{
+		cur = (cur + 1u) & mask;
+		if (!effects.tile_hash[cur])
+			break;
+		home = effects_tile_hash_slot(effects.tiles[effects.tile_hash[cur] - 1u].stamp);
+		if (((cur - home) & mask) >= ((cur - slot) & mask))
+		{
+			effects.tile_hash[slot] = effects.tile_hash[cur];
+			slot = cur;
+		}
+	}
+	effects.tile_hash[slot] = 0u;
+}
+
 /* the group's texture's tile (EFFECTS_TILE_NONE: none yet): kept by its
 texels' stamp, else the least recently used one taken and its copy into the
 atlas queued (for the frame's draw entry, at most EFFECTS_TILES_A_FRAME) */
@@ -565,12 +621,31 @@ static uint32_t effects_tile(const struct effects_group *group)
 	if (!description || description->type != XGPU_VULKAN_IMAGE_2D || description->depth_or_layers != 1)
 		return EFFECTS_TILE_NONE;
 	stamp = xgpu_vulkan_image_content(image);
-	for (k = 0; k < EFFECTS_TILES; k++)
-		if (effects.tiles[k].stamp == stamp)
+	if (stamp)
+	{
+		uint32_t mask = EFFECTS_TILE_HASH - 1u;
+		uint32_t slot = effects_tile_hash_slot(stamp);
+
+		while (effects.tile_hash[slot])
 		{
-			effects.tiles[k].used = effects.frame_number;
-			return k;
+			k = (uint32_t)effects.tile_hash[slot] - 1u;
+			if (effects.tiles[k].stamp == stamp)
+			{
+				effects.tiles[k].used = effects.frame_number;
+				return k;
+			}
+			slot = (slot + 1u) & mask;
 		}
+	}
+	else
+	{
+		for (k = 0; k < EFFECTS_TILES; k++)
+			if (effects.tiles[k].stamp == stamp)
+			{
+				effects.tiles[k].used = effects.frame_number;
+				return k;
+			}
+	}
 	if (effects.copy_count >= EFFECTS_TILES_A_FRAME)
 		return EFFECTS_TILE_NONE;
 	/* (the least recently used tile, not one of this frame's) */
@@ -580,8 +655,11 @@ static uint32_t effects_tile(const struct effects_group *group)
 			victim = k;
 	if (victim == EFFECTS_TILES)
 		return EFFECTS_TILE_NONE;
+	if (effects.tiles[victim].stamp)
+		effects_tile_hash_remove(effects.tiles[victim].stamp, victim);
 	effects.tiles[victim].stamp = stamp;
 	effects.tiles[victim].used = effects.frame_number;
+	effects_tile_hash_insert(stamp, victim);
 	effects.copies[effects.copy_count].tile = victim;
 	effects.copies[effects.copy_count].image = image;
 	effects.copy_count++;
@@ -599,13 +677,6 @@ static uint32_t effects_spread(uint32_t v)
 	return v;
 }
 
-static int effects_order_compare(const void *a, const void *b)
-{
-	uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-
-	return x < y ? -1 : x > y;
-}
-
 /* the frame's quads (with their tiles) in the order of their middles'
 Morton codes over their bounds, into effects.ordered, and each run of
 EFFECTS_CLUSTER's box (the union of theirs) into boxes; the boxes' count */
@@ -613,6 +684,8 @@ static uint32_t effects_cluster(uint32_t count, VkAabbPositionsKHR *boxes)
 {
 	float low[3] = { 1.0e30f, 1.0e30f, 1.0e30f }, high[3] = { -1.0e30f, -1.0e30f, -1.0e30f }, scale[3];
 	uint32_t index, k, box_count = (count + EFFECTS_CLUSTER - 1) / EFFECTS_CLUSTER;
+	uint32_t hist[4][256];
+	uint64_t *src = effects.order, *dst = effects.order_scratch;
 
 	for (index = 0; index < count; index++)
 		for (k = 0; k < 3; k++)
@@ -622,6 +695,7 @@ static uint32_t effects_cluster(uint32_t count, VkAabbPositionsKHR *boxes)
 		}
 	for (k = 0; k < 3; k++)
 		scale[k] = high[k] > low[k] ? 1023.0f / (high[k] - low[k]) : 0.0f;
+	memset(hist, 0, sizeof(hist));
 	for (index = 0; index < count; index++)
 	{
 		const float *middle = effects.frame_quads[index].middle;
@@ -630,11 +704,48 @@ static uint32_t effects_cluster(uint32_t count, VkAabbPositionsKHR *boxes)
 			effects_spread((uint32_t)((middle[2] - low[2]) * scale[2])) << 2;
 
 		effects.order[index] = (uint64_t)code << 32 | index;
+		hist[0][code & 0xFFu]++;
+		hist[1][(code >> 8) & 0xFFu]++;
+		hist[2][(code >> 16) & 0xFFu]++;
+		hist[3][(code >> 24) & 0xFFu]++;
 	}
-	qsort(effects.order, count, sizeof(effects.order[0]), effects_order_compare);
+	/* 4-pass 8-bit stable LSD radix sort over the 30-bit Morton code: preserves
+	initial ascending index order for equal codes, matching uint64_t sort order. */
+	if (count > 1u)
+	{
+		uint32_t pass;
+
+		for (pass = 0; pass < 4u; pass++)
+		{
+			uint32_t shift = 32u + pass * 8u;
+			uint32_t first_byte = (uint32_t)(src[0] >> shift) & 0xFFu;
+			uint32_t sum = 0, b;
+			uint64_t *tmp;
+
+			if (hist[pass][first_byte] == count)
+				continue;
+			for (b = 0; b < 256u; b++)
+			{
+				uint32_t c = hist[pass][b];
+
+				hist[pass][b] = sum;
+				sum += c;
+			}
+			for (index = 0; index < count; index++)
+			{
+				uint64_t v = src[index];
+				uint32_t byte = (uint32_t)(v >> shift) & 0xFFu;
+
+				dst[hist[pass][byte]++] = v;
+			}
+			tmp = src;
+			src = dst;
+			dst = tmp;
+		}
+	}
 	for (index = 0; index < count; index++)
 	{
-		const struct xgpu_lt_effect *quad = &effects.frame_quads[(uint32_t)effects.order[index]];
+		const struct xgpu_lt_effect *quad = &effects.frame_quads[(uint32_t)src[index]];
 		float wide = 1.0f + fabsf(quad->taper), twist = fabsf(quad->along[0] * quad->across[0] +
 			quad->along[1] * quad->across[1] + quad->along[2] * quad->across[2]) * wide;
 
@@ -847,6 +958,7 @@ void xgpu_vulkan_lt2_effects_draw(struct xgpu_vulkan_lt2_frame *frame)
 			effects.atlas_stamp = stamp;
 			for (k = 0; k < EFFECTS_TILES; k++)
 				effects.tiles[k].stamp = 0;
+			memset(effects.tile_hash, 0, sizeof(effects.tile_hash));
 		}
 	}
 	/* (the structure, the quads and the atlas in their slots since the
@@ -861,7 +973,13 @@ void xgpu_vulkan_lt2_effects_draw(struct xgpu_vulkan_lt2_frame *frame)
 		own[0] = effects.copies[k].tile;
 		/* (not made: found again, and made, by a later frame) */
 		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_effects_atlas.comp", groups, own, sizeof(own), &written, 1))
-			effects.tiles[effects.copies[k].tile].stamp = 0;
+		{
+			uint32_t tile = effects.copies[k].tile;
+
+			if (effects.tiles[tile].stamp)
+				effects_tile_hash_remove(effects.tiles[tile].stamp, tile);
+			effects.tiles[tile].stamp = 0;
+		}
 	}
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_EFFECTS + 1, NULL);
 	effects.copy_count = 0;

@@ -128,6 +128,12 @@ vec4 lt2_reflect_debug(vec3 colour, vec3 specular)
 // body too: a mirror shows the player); from the weapon's pixels, which start inside that body, not the body
 #define LT2_MASK_REFLECTIONS 0x1Bu
 #define LT2_MASK_AO 0x13u
+#ifndef LT2_PATH_MASK_PLAYER
+#define LT2_PATH_MASK_PLAYER 0x08u
+#endif
+// Frosted/forward glass reflections omit the viewer's own 3P skinned body (LT2_PATH_MASK_PLAYER)
+// so glass in front of the player does not flicker as the camera/body shifts behind it.
+#define LT2_MASK_REFLECTIONS_GLASS (LT2_MASK_REFLECTIONS & ~LT2_PATH_MASK_PLAYER)
 #ifndef LT2_PATH_MASK_GLOW
 #define LT2_PATH_MASK_GLOW 0x20u
 #endif
@@ -414,7 +420,7 @@ bool lt2_clear_skipping(vec3 origin, vec3 d, float t_max, uint mask, vec2 cone, 
 // the first LT2_REFLECT_LIGHTS_MOST that light it (as lane F's cap), each unshadowed (lt2_light_unshadowed, its gel
 // in) at its emitter's middle, and where shadows is set, the first LT2_REFLECT_LIGHTS_SHADOWED a shadow ray to it (its
 // owner and carrier left out; the hit's own object shadows it, as lane F's); a light's unlit instance gets none of it
-vec3 lt2_changing_at(vec3 p, vec3 n, vec3 shaded, uint owner, float wide, bool shadows)
+vec3 lt2_changing_at(vec3 p, vec3 n, vec3 shaded, uint owner, float wide, bool shadows, uint shadow_mask)
 {
     vec3 e = vec3(0.0);
     uvec2 range = lt2_lights_at(p);
@@ -436,7 +442,7 @@ vec3 lt2_changing_at(vec3 p, vec3 n, vec3 shaded, uint owner, float wide, bool s
         {
             vec3 to = q - origin;
             float d = length(to), t_max = d - max(l.extent.x, 0.0);
-            if (t_max > 0.0 && !lt2_clear_skipping(origin, to / d, t_max, LT2_MASK_SUN, vec2(wide, 0.0),
+            if (t_max > 0.0 && !lt2_clear_skipping(origin, to / d, t_max, shadow_mask, vec2(wide, 0.0),
                 uvec3(m.owner, m.carrier, 0u)))
                 continue;
         }
@@ -606,7 +612,7 @@ vec3 lt2_pt_reflect_lamp_e(uint k, vec3 p, vec3 face, vec3 shaded, out vec3 y)
 }
 
 vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool is_bsp, float wide,
-    out vec3 indirect_fill)
+    uint shadow_mask, out vec3 indirect_fill)
 {
     indirect_fill = vec3(0.0);
     const uint LAMPS_BUF = LT2_BUFFER_OWN_STILL + 1;
@@ -688,7 +694,7 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
         {
             vec3 to = y - origin;
             float d = length(to);
-            if (d > 0.01 && !lt2_clear(origin, to / d, d - 0.005, LT2_MASK_SUN, vec2(wide, 0.0)))
+            if (d > 0.01 && !lt2_clear(origin, to / d, d - 0.005, shadow_mask, vec2(wide, 0.0)))
                 continue;
         }
         e += lamp_e;
@@ -701,7 +707,7 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
 // SHaRC world-space radiance cache at the bounce hit (never at the reflection hit itself, so
 // reflected surfaces keep 100% crisp anisotropic textures, bump normals, and live shadows with
 // zero 0.3m voxel blockiness and zero double-counting of direct light).
-vec3 lt2_pt_reflect_gi_sharc(vec3 p, vec3 n, vec3 shaded, float wide, out bool had_gi)
+vec3 lt2_pt_reflect_gi_sharc(vec3 p, vec3 n, vec3 shaded, float wide, uint shadow_mask, out bool had_gi)
 {
     had_gi = false;
     vec3 gi_dir = normalize(shaded + vec3(0.0, 0.0, 0.35));
@@ -710,7 +716,7 @@ vec3 lt2_pt_reflect_gi_sharc(vec3 p, vec3 n, vec3 shaded, float wide, out bool h
     vec3 gi_origin = p + n * lt2_ray_lift(wide);
     rayQueryEXT gq;
     vec3 dummy_through;
-    LT2_RAY_WALK(gq, rayQueryInitializeEXT(gq, scene, 0u, LT2_MASK_SUN, gi_origin, 0.0, gi_dir, 64.0))
+    LT2_RAY_WALK(gq, rayQueryInitializeEXT(gq, scene, 0u, shadow_mask, gi_origin, 0.0, gi_dir, 64.0))
     {
         if (lt2_candidate_taken(gq, gi_dir, vec2(0.0), false, dummy_through))
             rayQueryConfirmIntersectionEXT(gq);
@@ -817,7 +823,7 @@ void lt2_material_approximate(uint at, vec2 st, vec2 dx, vec2 dy, out vec3 albed
 // the suns' direct light at a point (normal n geometric, shaded the bump's, both toward where the ray came from): one
 // shadow ray along each sun's axis (the same every frame), E / pi as the still and direct images hold it. A sun's
 // colour is its unblocked light on a surface facing it, in those units (lane D's lt2_lights.glsl)
-vec3 lt2_suns_at(vec3 p, vec3 n, vec3 shaded, float wide)
+vec3 lt2_suns_at(vec3 p, vec3 n, vec3 shaded, float wide, uint shadow_mask)
 {
     vec3 e = vec3(0.0);
     vec3 origin = p + n * lt2_ray_lift(wide);
@@ -829,7 +835,7 @@ vec3 lt2_suns_at(vec3 p, vec3 n, vec3 shaded, float wide)
         float cosine = max(dot(shaded, l), 0.0);
         if (cosine <= 0.0 || dot(n, l) <= 0.0 || 2.0 * sun.extent.x > LT2_SUN_WIDEST || lt2_luminance(sun.colour.rgb) <= 0.0)
             continue;
-        if (lt2_clear(origin, l, LT2_REFLECT_REACH, LT2_MASK_SUN, vec2(wide, 0.0)))
+        if (lt2_clear(origin, l, LT2_REFLECT_REACH, shadow_mask, vec2(wide, 0.0)))
             e += sun.colour.rgb * cosine;
     }
     return e;
@@ -1040,6 +1046,7 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
             lt2_reflect_kind = c.custom == 0 ? vec3(0.0, 0.5, 0.0) : vec3(0.0, 1.0, 1.0);
         }
     }
+    uint shadow_mask = LT2_MASK_SUN & (mask | 0x03u);
     if (!lit && (flags & LT2_REFLECT_PT_SHARC) != 0u)
     {
         uint bsp_tri = 0xFFFFFFFFu;
@@ -1054,19 +1061,19 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
             }
         }
         vec3 lamp_fill;
-        vec3 lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, lamp_fill);
+        vec3 lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask, lamp_fill);
         bool had_gi;
-        vec3 gi_e = lt2_pt_reflect_gi_sharc(p, n, shaded, wide, had_gi);
+        vec3 gi_e = lt2_pt_reflect_gi_sharc(p, n, shaded, wide, shadow_mask, had_gi);
         e += had_gi ? (lamp_e + gi_e) : (lamp_e * 1.15 + min(lamp_fill * 0.08, vec3(0.28)) + gi_e);
         lt2_reflect_kind = had_gi ? vec3(0.0, 1.0, 0.25) : vec3(0.5, 0.5, 0.0);
     }
     // (the still answer has the suns in it (the lightmap's, or the bake's from its visibilities), with no ray;
     // elsewhere one shadow ray a sun)
     if (suns && !baked)
-        e += lt2_suns_at(p, n, shaded, wide);
+        e += lt2_suns_at(p, n, shaded, wide, shadow_mask);
     // (the changing lights: the muzzle flashes, plasma, explosions, the flashlight)
     if ((flags & LT2_REFLECT_LIGHTS) != 0u)
-        e += lt2_changing_at(p, n, shaded, uint(c.custom), wide, (flags & LT2_REFLECT_LIGHT_SHADOWS) != 0u);
+        e += lt2_changing_at(p, n, shaded, uint(c.custom), wide, (flags & LT2_REFLECT_LIGHT_SHADOWS) != 0u, shadow_mask);
     lt2_reflect_seen[0] = c.t < 32.0 ? vec3(c.t / 32.0) : vec3(1.0, 0.0, 0.0);
     lt2_reflect_seen[1] = e;
     lt2_reflect_seen[2] = albedo;

@@ -1413,6 +1413,112 @@ static void weather_rt_scan_bsp_baseline(
 	}
 }
 
+static boolean weather_rt_camera_in_polyhedron(
+	struct structure_bsp *bsp)
+{
+	short indices[MAXIMUM_NUMBER_OF_VISIBLE_WEATHER_POLYHEDRA];
+	short count;
+	short i;
+
+	if (!bsp || bsp->weather_polyhedra.count <= 0)
+		return FALSE;
+	count = weather_polyhedra_find(indices, 0.25f);
+	for (i = 0; i < count; i++)
+	{
+		struct structure_weather_polyhedron *polyhedron = TAG_BLOCK_GET_ELEMENT(
+			&bsp->weather_polyhedra,
+			indices[i],
+			struct structure_weather_polyhedron);
+		short plane_index;
+
+		if (polyhedron->planes.count <= 0)
+			continue;
+		for (plane_index = 0; plane_index < polyhedron->planes.count; plane_index++)
+		{
+			real_plane3d *plane = TAG_BLOCK_GET_ELEMENT(
+				&polyhedron->planes,
+				plane_index,
+				real_plane3d);
+
+			if (plane3d_distance_to_point(plane, &render.camera.position) < 0.f)
+				break;
+		}
+		if (plane_index == polyhedron->planes.count)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static boolean weather_rt_pvs_has_exterior_weather(
+	struct structure_bsp *bsp,
+	short *palette_out,
+	long *definition_out,
+	unsigned int *kind_out)
+{
+	unsigned long *cluster_pvs;
+	short cluster_index;
+	boolean saw_sky_cluster = FALSE;
+
+	if (!bsp || render.cluster_index == NONE ||
+		render.cluster_index < 0 || render.cluster_index >= bsp->clusters.count ||
+		bsp->cluster_data.size <= 0)
+	{
+		return FALSE;
+	}
+	cluster_pvs = structure_bsp_get_cluster_pvs(bsp, (short)render.cluster_index);
+	if (!cluster_pvs)
+		return FALSE;
+
+	for (cluster_index = 0; cluster_index < bsp->clusters.count; cluster_index++)
+	{
+		struct structure_cluster const *cluster;
+		short pal;
+
+		if (!BIT_VECTOR_TEST_FLAG(cluster_pvs, cluster_index))
+			continue;
+		cluster = TAG_BLOCK_GET_ELEMENT(
+			&bsp->clusters,
+			cluster_index,
+			struct structure_cluster);
+		pal = cluster->weather_palette_index;
+		if (pal != NONE && pal < bsp->weather_palette.count)
+		{
+			struct structure_weather_palette_entry const *entry = TAG_BLOCK_GET_ELEMENT(
+				&bsp->weather_palette,
+				pal,
+				struct structure_weather_palette_entry);
+			unsigned int k = weather_rt_classify_definition(entry->particle_system.index, entry->name, NULL);
+
+			if (k != _weather_particle_port_none && entry->particle_system.index != NONE)
+			{
+				if (palette_out)
+					*palette_out = pal;
+				if (definition_out)
+					*definition_out = entry->particle_system.index;
+				if (kind_out)
+					*kind_out = k;
+				return TRUE;
+			}
+		}
+		if (cluster->sky_index != NONE)
+			saw_sky_cluster = TRUE;
+	}
+
+	if (saw_sky_cluster &&
+		weather_rt_cached_kind != _weather_particle_port_none &&
+		weather_rt_cached_definition != NONE)
+	{
+		if (palette_out)
+			*palette_out = weather_rt_cached_palette;
+		if (definition_out)
+			*definition_out = weather_rt_cached_definition;
+		if (kind_out)
+			*kind_out = weather_rt_cached_kind;
+		return TRUE;
+	}
+	return FALSE;
+}
+
 int weather_particle_systems_port_state(
 	struct weather_particle_port_state *out)
 {
@@ -1422,6 +1528,10 @@ int weather_particle_systems_port_state(
 	short palette_index = NONE;
 	long definition_index = NONE;
 	boolean under_water = FALSE;
+	boolean camera_in_polyhedron = FALSE;
+	boolean camera_cluster_has_weather = FALSE;
+	boolean camera_cluster_indoors = FALSE;
+	boolean bsp_has_weather = FALSE;
 	int visor_active = 0;
 	real wind_x = 0.f, wind_y = 0.f, wind_z = 0.f;
 
@@ -1438,6 +1548,8 @@ int weather_particle_systems_port_state(
 		return 0;
 	if (bsp != weather_rt_cached_bsp)
 		weather_rt_scan_bsp_baseline(bsp);
+	bsp_has_weather = (weather_rt_cached_kind != _weather_particle_port_none &&
+		weather_rt_cached_definition != NONE) ? TRUE : FALSE;
 
 	/* Determine underwater + active cluster weather palette (read-only) */
 	if (render.cluster_index != NONE)
@@ -1455,6 +1567,7 @@ int weather_particle_systems_port_state(
 		palette_index = sys->weather_palette_index;
 		under_water = sys->under_water;
 	}
+	camera_in_polyhedron = weather_rt_camera_in_polyhedron(bsp);
 
 	/* First-person visor gate: 1st-person gameplay only (no 3P/vehicles, cinematics, UI map, or underwater) */
 	if (!under_water &&
@@ -1498,7 +1611,7 @@ int weather_particle_systems_port_state(
 	if (!render_particle_systems_enabled || !weather)
 		return 0;
 
-	/* Prefer current cluster's rain/snow palette; fall back to BSP outdoor baseline for open doorways */
+	/* Check whether the camera's own cluster has an active rain/snow palette */
 	if (palette_index != NONE && palette_index < bsp->weather_palette.count)
 	{
 		struct structure_weather_palette_entry const *entry = TAG_BLOCK_GET_ELEMENT(
@@ -1507,17 +1620,45 @@ int weather_particle_systems_port_state(
 			struct structure_weather_palette_entry);
 		unsigned int k = weather_rt_classify_definition(entry->particle_system.index, entry->name, NULL);
 
-		if (k != _weather_particle_port_none)
+		if (k != _weather_particle_port_none && entry->particle_system.index != NONE)
 		{
 			kind = k;
 			definition_index = entry->particle_system.index;
+			camera_cluster_has_weather = TRUE;
 		}
 	}
-	if (kind == _weather_particle_port_none && weather_rt_cached_kind != _weather_particle_port_none)
+
+	/* Distinguish camera_cluster_indoors vs bsp_has_weather:
+	 * If the camera's own cluster has no weather (palette_index == NONE) OR is inside a
+	 * weather-blocking polyhedron, NEVER allow visor weather. Only allow exterior weather
+	 * to remain active when looking out through open doorways/windows into a visible outdoor
+	 * weather cluster (with strict GPU roof occlusion blocking everything indoors). */
+	camera_cluster_indoors = (!camera_cluster_has_weather || camera_in_polyhedron) ? TRUE : FALSE;
+	if (camera_cluster_indoors)
+		visor_active = 0;
+
+	if (!camera_cluster_has_weather)
 	{
-		kind = weather_rt_cached_kind;
-		palette_index = weather_rt_cached_palette;
-		definition_index = weather_rt_cached_definition;
+		short pvs_palette = NONE;
+		long pvs_definition = NONE;
+		unsigned int pvs_kind = _weather_particle_port_none;
+
+		if (!bsp_has_weather)
+			return 0;
+		if (render.cluster_index != NONE)
+		{
+			if (!weather_rt_pvs_has_exterior_weather(bsp, &pvs_palette, &pvs_definition, &pvs_kind))
+				return 0;
+			kind = pvs_kind;
+			palette_index = pvs_palette;
+			definition_index = pvs_definition;
+		}
+		else
+		{
+			kind = weather_rt_cached_kind;
+			palette_index = weather_rt_cached_palette;
+			definition_index = weather_rt_cached_definition;
+		}
 	}
 	if (kind == _weather_particle_port_none || definition_index == NONE)
 		return 0;

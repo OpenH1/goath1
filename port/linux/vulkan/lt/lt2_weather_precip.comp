@@ -1,18 +1,26 @@
 // LT2_WEATHER_PRECIP.COMP
 //
 // Pillars 2, 3 & 4 of Unified RT Weather (Rain + Snow + Spartan MJOLNIR Visor):
-//   - Pillar 2: 3D world-anchored roof-occluded & depth-occluded precipitation
-//       * Rain: 5 wind-aligned cylindrical parallax shells with near-shell LDS refraction
-//       * Snow: 6 3D parallax shells with curl turbulence & tumbling bokeh-softened hex flakes
-//       * Dynamically lit by AIR_IMAGE (LT2_IMAGE_OWN_LIGHTS + 1) + up to 6 nearby dynamic
-//         combat lights from lt2_lights_at(q) with Henyey-Greenstein phase (flashlights,
-//         plasma bolts, muzzle flashes, explosions light rain streaks & snowflakes!).
+//   - Pillar 2: 3D world-space roof-occluded & depth-occluded precipitation
+//       * Rain: 7 logarithmic 3D world-space volumetric rain shells (0.85..34 wu) with per-column
+//         randomized fall speeds (0.72x..1.38x), spatially varying wind-gust slant (11..18 deg)
+//         & turbulence sway, exact 3D ray-to-streak closest approach (razor-thin 1-2px tapered
+//         motion-blurred streaks, natural zenith foreshortening), plus distant wind-driven misty
+//         rain curtains (12.5..27 wu).
+//       * Snow: 6 3D parallax shells with curl turbulence & tumbling bokeh-softened hex flakes,
+//         roof-tested strictly at each flake's FINAL jittered 3D world position fc.
+//       * Dynamically lit by AIR_IMAGE (LT2_IMAGE_OWN_LIGHTS + 1) + up to 8 nearby dynamic
+//         combat lights from lt2_lights_at(q) with dual-lobe Henyey-Greenstein forward scattering
+//         and glancing specular catchlights (Pelican spotlights, Chief's flashlight, plasma bolts,
+//         explosions & glowing portals light nearby raindrops with silvery-blue catchlight halos).
 //   - Pillar 3: Surface micro-detail
 //       * Rain: impact rebound splashes synchronized with Pillar 1's 0.42 wu ripple grid + spray mist
 //       * Snow: crisp 1px diamond HDR snow-crystal micro-glints on bright exposed snow
-//   - Pillar 4: Spartan MJOLNIR Visor droplets & melting snowflakes (1st-person gameplay only,
-//       edge-biased so reticle stays crystal clear, GPU-tracked smooth drying under shelter,
-//       zero-copy LDS background refraction via 12x12 shared tile).
+//   - Pillar 4: Photorealistic Spartan MJOLNIR Visor water beads & melting snowflakes (1P gameplay
+//       only, outer 35% visor ring so center crosshair stays 100% clear, monotonic sticky-slip
+//       gravity rolling beads with zero snap-back teleporting, race-free read-only wide 12..26px
+//       inverted-lens background refraction, darkened meniscus lower rim, live-sky upper Fresnel
+//       reflection crescent, and warm bottom internal caustic bounce).
 //
 // Dispatched right BEFORE bloom at native output resolution in linear HDR (gamma-2.2 encoded
 // target at LT2_IMAGE_OWN_EFFECTS + 1) for both Path Traced and Hybrid LT2 modes.
@@ -22,12 +30,15 @@
 #include "lt2_common.glsl"
 #include "lt2_lights.glsl"
 #include "lt2_weather_surface.glsl"
+#include "sky.glsl"
+#include "pt_display.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
 #define LT2_WEATHER_TARGET (LT2_IMAGE_OWN_EFFECTS + 1)
 #define LT2_WEATHER_AIR    (LT2_IMAGE_OWN_LIGHTS + 1)
 #define WEATHER_PI         3.14159265
+#define WEATHER_TAU        6.28318530
 
 shared vec3 s_tile[12][12];
 
@@ -70,9 +81,131 @@ float weather_hg(float cos_theta, float g)
     return (1.0 - g2) / (denom * sqrt(denom));
 }
 
+// Read-only live sky radiance from LT2_IMAGE_SKY_MIP (trilinear) or LT2_IMAGE_SKY (bilinear).
+vec3 weather_sky_sample(vec3 d, float lod)
+{
+    vec3 dir = normalize(d);
+    if (textureSize(lt2_float[LT2_IMAGE_SKY_MIP], 0).x >= 256)
+    {
+        vec3 s = textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_MIP], lt2_linear),
+            sky_square(dir), lod).rgb;
+        if (!any(isnan(s)) && !any(isinf(s)))
+            return max(s, vec3(0.0));
+    }
+    if (textureSize(lt2_float[LT2_IMAGE_SKY], 0).x == 2 * SKY_SIZE)
+    {
+        vec2 q = sky_square(dir) * float(SKY_SIZE) - 0.5;
+        ivec2 i = ivec2(floor(q));
+        vec2 f = q - vec2(i);
+        ivec2 top = ivec2(SKY_SIZE - 1);
+        vec3 a = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i, ivec2(0), top), 0).rgb;
+        vec3 b = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i + ivec2(1, 0), ivec2(0), top), 0).rgb;
+        vec3 c = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i + ivec2(0, 1), ivec2(0), top), 0).rgb;
+        vec3 e = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i + ivec2(1, 1), ivec2(0), top), 0).rgb;
+        vec3 s = mix(mix(a, b, f.x), mix(c, e, f.x), f.y);
+        if (!any(isnan(s)) && !any(isinf(s)))
+            return max(s, vec3(0.0));
+    }
+    return vec3(0.08, 0.11, 0.16);
+}
+
+// Race-free read-only wide inverted-lens background sampler for Spartan visor water beads.
+// Samples ONLY read-only images (LT2_IMAGE_FULL_INPUTS, LT2_IMAGE_FULL_DIFFUSE_ALBEDO,
+// LT2_IMAGE_FULL_EMISSION, LT2_IMAGE_FINAL, LT2_IMAGE_SKY_MIP/SKY) — NEVER touches pixels
+// written by other workgroups in LT2_WEATHER_TARGET, eliminating all cross-workgroup data races
+// while delivering genuine wide 12..26px optical inverted-lens refraction with macro bokeh softness.
+vec3 weather_sample_visor_lens(vec2 uv_r, ivec2 in_min, ivec2 in_max, vec2 in_size,
+    vec3 fallback_lin)
+{
+    ivec2 final_sz = textureSize(lt2_float[LT2_IMAGE_FINAL], 0);
+    ivec2 alb_sz = textureSize(lt2_float[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], 0);
+    bool have_final = (final_sz.x >= 4 && final_sz.y >= 4);
+    bool have_gbuf = have_final && (alb_sz.x > in_max.x && alb_sz.y > in_max.y);
+    bool have_em = textureSize(lt2_float[LT2_IMAGE_FULL_EMISSION], 0).x > in_max.x;
+
+    vec2 scr_r = clamp(uv_r, vec2(0.002), vec2(0.998)) * 2.0 - 1.0;
+    vec3 ray_r = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, scr_r, 1.0));
+
+    if (!have_final)
+        return fallback_lin;
+
+    int row = final_sz.y - 1;
+    vec4 p0 = texelFetch(lt2_float[LT2_IMAGE_FINAL], ivec2(0, row), 0);
+    vec4 p2 = texelFetch(lt2_float[LT2_IMAGE_FINAL], ivec2(2, row), 0);
+    vec4 p8 = texelFetch(lt2_float[LT2_IMAGE_FINAL], ivec2(8, row), 0);
+    int half_w = max(final_sz.x / 2, 1);
+    int light_w = clamp(int(p2.x + 0.5), 1, half_w);
+    float exposure = (p8.y > 0.0 && !isnan(p8.y) && !isinf(p8.y)) ? min(p8.y, 1.0) : 1.0;
+    ivec2 lmin = clamp(ivec2(p0.xy), ivec2(0), ivec2(max(light_w - 1, 0), max(row - 1, 0)));
+    ivec2 lmax = clamp(ivec2(p0.zw) - 1, lmin, ivec2(max(light_w - 1, 0), max(row - 1, 0)));
+    vec2 lsize = vec2(max(lmax - lmin + 1, ivec2(1)));
+
+    // 4-tap rotated bokeh cross (+/- 1.5 input px) smooths raw 1-spp PT noise into authentic
+    // convex water-bead optical macro defocus.
+    const vec2 taps[4] = vec2[4](
+        vec2( 1.35,  0.55),
+        vec2(-1.35, -0.55),
+        vec2(-0.55,  1.35),
+        vec2( 0.55, -1.35)
+    );
+    vec2 inv_in = 1.0 / max(in_size, vec2(1.0));
+    vec3 accum = vec3(0.0);
+    float valid_w = 0.0;
+    float fallback_lum = max(weather_luma(fallback_lin), 0.03);
+    vec3 fallback_chroma = fallback_lin / fallback_lum;
+
+    for (int i = 0; i < 4; ++i)
+    {
+        vec2 uvt = clamp(uv_r + taps[i] * inv_in, vec2(0.002), vec2(0.998));
+        ivec2 ipx = clamp(ivec2(vec2(in_min) + uvt * in_size), in_min, in_max);
+        uvec4 w = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, ipx);
+        bool surf = (w.y & LT2_INPUT_PRESENT) != 0u;
+        vec3 tap_rad;
+        if (!surf)
+        {
+            tap_rad = weather_sky_sample(ray_r, 1.5) * exposure;
+        }
+        else
+        {
+            ivec2 lpx = clamp(ivec2(vec2(lmin) + uvt * lsize), lmin, lmax);
+            vec3 diff_l = max(lt2_fetch(LT2_IMAGE_FINAL, lpx).rgb, vec3(0.0));
+            vec3 spec_l = max(lt2_fetch(LT2_IMAGE_FINAL, lpx + ivec2(light_w, 0)).rgb, vec3(0.0));
+            if (have_gbuf)
+            {
+                vec3 alb = max(lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, ipx).rgb, vec3(0.0));
+                vec3 em = have_em ? max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, ipx).rgb, vec3(0.0)) : vec3(0.0);
+                tap_rad = (diff_l * alb + spec_l + em) * exposure;
+            }
+            else
+            {
+                // Hybrid mode fallback (no G-buffer diffuse albedo): modulate lighting by local chroma.
+                tap_rad = (diff_l * 0.48 * fallback_chroma + spec_l) * exposure;
+            }
+        }
+        if (!any(isnan(tap_rad)) && !any(isinf(tap_rad)))
+        {
+            // Clamp extreme raw 1-spp fireflies per tap before bokeh average.
+            accum += min(max(tap_rad, vec3(0.0)), vec3(6.0));
+            valid_w += 1.0;
+        }
+    }
+
+    if (valid_w <= 0.5)
+        return fallback_lin;
+    vec3 lens_lin = pt_shoulder(accum / valid_w, false);
+
+    // Match atmospheric fog / transparent inscatter present in LT2_WEATHER_TARGET (e.g. c10 swamp fog)
+    // via a 1-tap local residual so beads never look unnaturally dark against misty distant backgrounds.
+    ivec2 ipx0 = clamp(ivec2(vec2(in_min) + clamp(uv_r, vec2(0.002), vec2(0.998)) * in_size), in_min, in_max);
+    vec3 fog_match = max(fallback_lin - lens_lin, vec3(0.0));
+    float fog_blend = (lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, ipx0).y & LT2_INPUT_PRESENT) != 0u ? 0.30 : 0.12;
+    return lens_lin + min(fog_match * fog_blend, vec3(0.28));
+}
+
 // Fast volumetric precipitation lighting at world point q:
 //   1) AIR_IMAGE (sun + sky + probe GI + temporal air light) with first-order HG phase
-//   2) Up to 6 nearby live combat lights from lt2_lights_at(q) with exact HG phase
+//   2) Up to 8 nearby live combat lights from lt2_lights_at(q) with dual-lobe HG forward
+//      scattering & glancing specular catchlight (Pelican headlights, flashlight, plasma, portals).
 vec3 weather_light_at(vec3 q, vec3 ray_dir, vec2 uv, float dist_along, float g_phase)
 {
     vec3 air_rad = vec3(0.0);
@@ -102,7 +235,7 @@ vec3 weather_light_at(vec3 q, vec3 ray_dir, vec2 uv, float dist_along, float g_p
             vec3 e0 = max((a0.rgb * w0 + a1.rgb * w1) / wsum, vec3(0.0));
             vec3 e1 = (b0.rgb * w0 + b1.rgb * w1) / wsum;
             float e0_lum = max(weather_luma(e0), 1.0e-4);
-            float phase = clamp(1.0 + (1.5 * g_phase) * dot(e1, -ray_dir) / e0_lum, 0.4, 2.4);
+            float phase = clamp(1.0 + (1.65 * g_phase) * dot(e1, -ray_dir) / e0_lum, 0.35, 2.75);
             air_rad = e0 * phase;
             air_ok = true;
         }
@@ -110,20 +243,20 @@ vec3 weather_light_at(vec3 q, vec3 ray_dir, vec2 uv, float dist_along, float g_p
 
     if (!air_ok)
     {
-        // Fallback: subtle sky + first sun if air cell wasn't marked live.
-        air_rad = vec3(0.10, 0.12, 0.16);
+        air_rad = vec3(0.06, 0.08, 0.11);
         if (lt2_sun_count() > 0)
         {
             Lt2Light sun = lt2_sun(0);
             float hg = weather_hg(dot(normalize(sun.axis.xyz), -ray_dir), g_phase);
-            air_rad += sun.colour.rgb * (0.22 * hg);
+            air_rad += sun.colour.rgb * (0.20 * hg);
         }
     }
 
-    // Dynamic combat lights (flashlights, plasma bolts, explosions, headlights, muzzle flashes).
+    // Dynamic combat lights (Pelican headlights, Chief's flashlight, plasma bolts, portals, explosions).
     vec3 dyn_rad = vec3(0.0);
     uvec2 lr = lt2_lights_at(q);
-    uint cnt = min(lr.y, 6u);
+    uint cnt = min(lr.y, 8u);
+    bool is_rain_phase = (g_phase > 0.5);
     for (uint i = 0u; i < cnt; ++i)
     {
         uint row = lt2_light_row(lr.x + i);
@@ -150,18 +283,23 @@ vec3 weather_light_at(vec3 q, vec3 ray_dir, vec2 uv, float dist_along, float g_p
             if (cone <= 0.001)
                 continue;
         }
-        float gain = (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? (LT2_FLASHLIGHT_GAIN * 0.65) :
-            (m.flags & LT2_LIGHT_FLAG_HEADLIGHT) != 0u ? (LT2_HEADLIGHT_GAIN * 0.45) :
-            (m.flags & LT2_LIGHT_FLAG_GLOWING) != 0u ? (LT2_GLOWING_GAIN * 0.55) : 1.0;
-        float hg = weather_hg(dot(ldir, -ray_dir), g_phase);
-        float atten = win * cone * gain * hg / max(d2, 0.35);
+        float gain = (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? (LT2_FLASHLIGHT_GAIN * 0.85) :
+            (m.flags & LT2_LIGHT_FLAG_HEADLIGHT) != 0u ? (LT2_HEADLIGHT_GAIN * 0.65) :
+            (m.flags & LT2_LIGHT_FLAG_GLOWING) != 0u ? (LT2_GLOWING_GAIN * 0.65) : 1.15;
+        float cos_t = dot(ldir, -ray_dir);
+        // Dual-lobe HG forward scatter + glancing cylindrical rain specular catchlight.
+        float hg = 0.78 * weather_hg(cos_t, g_phase) + 0.22;
+        float glance = is_rain_phase ? (1.0 + 0.55 * (1.0 - abs(ldir.z)) * smoothstep(-0.2, 0.85, cos_t)) : 1.0;
+        float atten = win * cone * gain * hg * glance / max(d2, 0.30);
         dyn_rad += max(l.colour.rgb, vec3(0.0)) * atten;
     }
 
-    // Gentle HDR highlight compression on ambient air while letting dynamic lights punch cleanly.
-    vec3 base_lit = air_rad / (1.0 + 0.30 * max(air_rad.r, max(air_rad.g, air_rad.b)));
-    vec3 total = max(base_lit, vec3(0.055, 0.065, 0.085)) + min(dyn_rad * 0.42, vec3(4.5));
-    return any(isnan(total)) || any(isinf(total)) ? vec3(0.08) : total;
+    // Moody low ambient floor for unlit swamp rain while letting spotlights/headlights sparkle cleanly.
+    vec3 base_lit = air_rad / (1.0 + 0.32 * max(air_rad.r, max(air_rad.g, air_rad.b)));
+    vec3 floor_lit = is_rain_phase ? vec3(0.028, 0.036, 0.048) : vec3(0.055, 0.065, 0.085);
+    vec3 dyn_scaled = min(dyn_rad * (is_rain_phase ? 0.52 : 0.42), is_rain_phase ? vec3(7.5) : vec3(4.5));
+    vec3 total = max(base_lit, floor_lit) + dyn_scaled;
+    return any(isnan(total)) || any(isinf(total)) ? vec3(0.06) : total;
 }
 
 // Soft anti-aliased tumbling hexagonal snowflake SDF in local 2D cell coordinates.
@@ -175,90 +313,168 @@ float weather_hex_flake(vec2 d, float radius, float angle, float softness)
     return 1.0 - smoothstep(max(radius - softness, 0.0), radius + softness, shape);
 }
 
-// Pillar 4 helper: Spartan MJOLNIR visor raindrop dome + gravity-trickling rivulet layer.
-void weather_visor_rain(vec2 uv, float aspect, float edge_w, float visor_wet, float t,
-    out vec2 refr_px, out float spec_mask, out float rim_mask, out vec2 drop_n)
+// Evaluate one optical water bead dome (gravity-sagged hemisphere) and accumulate into visor outputs.
+void weather_accum_bead(vec2 d_in, float rad, float weight, float refr_scale,
+    inout float best_mask, inout vec2 best_n2, inout float best_dome,
+    inout float best_refr_scale, inout float best_r2)
 {
-    refr_px = vec2(0.0);
-    spec_mask = 0.0;
-    rim_mask = 0.0;
-    drop_n = vec2(0.0);
+    // Subtle gravity sag: slightly fuller lower lobe than upper lobe.
+    vec2 d = d_in;
+    d.y *= (d.y > 0.0 ? 0.88 : 1.08);
+    float inv_r = 1.0 / max(rad, 1.0e-5);
+    vec2 n2 = d * inv_r;
+    float r2 = dot(n2, n2);
+    if (r2 >= 1.0 || weight <= 0.005)
+        return;
 
-    // Layer 1: fine beaded mist droplets (denser in peripheral ring, ultra-sparse at center)
+    float mask = smoothstep(1.0, 0.72, r2) * weight;
+    if (mask > best_mask)
     {
-        vec2 grid = vec2(26.0 * aspect, 26.0);
+        best_mask = mask;
+        best_n2 = n2;
+        best_dome = sqrt(max(1.0 - r2, 0.0));
+        best_refr_scale = refr_scale;
+        best_r2 = r2;
+    }
+}
+
+// Pillar 4 helper: Photorealistic Spartan MJOLNIR visor water beads (3 multi-scale layers).
+//   - Layer 1: Tiny crisp micro-mist spray beads
+//   - Layer 2: Medium clinging hemispherical/teardrop beads
+//   - Layer 3: Rolling gravity beads with monotonic sticky-slip motion (ZERO snap-back teleporting!)
+//              and glistening curved wet trails with pinched-off wake micro-beads
+void weather_visor_rain(vec2 uv, float aspect, float edge_w, float visor_wet, float t, float pitch_sin,
+    out float bead_mask, out vec2 bead_n2, out float bead_dome, out float bead_r2,
+    out float bead_refr_uv, out float trail_mask, out vec2 trail_n2)
+{
+    bead_mask = 0.0;
+    bead_n2 = vec2(0.0);
+    bead_dome = 1.0;
+    bead_r2 = 1.0;
+    bead_refr_uv = 0.0;
+    trail_mask = 0.0;
+    trail_n2 = vec2(0.0);
+
+    if (edge_w <= 0.01)
+        return;
+
+    float grav_factor = mix(1.0, 0.30, abs(clamp(pitch_sin, -0.95, 0.95)));
+    float t_mod = mod(t, 2048.0);
+
+    // Layer 1: tiny crisp micro-mist beads (outer visor ring, smooth birth & evaporation)
+    {
+        vec2 grid = vec2(34.0 * aspect, 34.0);
         vec2 p = uv * grid;
         vec2 cell = floor(p);
         vec2 f = fract(p) - 0.5;
         vec3 h = lt2_weather_hash23(cell + vec2(3.1, 7.7));
 
-        float appear_prob = mix(0.04, 0.62, edge_w) * visor_wet;
+        float appear_prob = 0.56 * edge_w * visor_wet;
         if (h.z < appear_prob)
         {
-            float life = fract(t * (0.05 + 0.06 * h.x) + h.y * 13.7);
-            float env = smoothstep(0.0, 0.10, life) * smoothstep(1.0, 0.80, life);
+            float life = fract(t_mod * (0.045 + 0.055 * h.x) + h.y * 13.7);
+            float env = smoothstep(0.0, 0.14, life) * smoothstep(1.0, 0.72, life);
             vec2 center = (h.xy - 0.5) * 0.52;
-            vec2 d = f - center;
-            float rad = mix(0.11, 0.24, h.x) * (0.75 + 0.25 * env);
-            float r2 = dot(d, d) / max(rad * rad, 1.0e-5);
-            if (r2 < 1.0 && env > 0.01)
-            {
-                float dome = sqrt(1.0 - r2);
-                vec2 n2 = d / max(rad, 1.0e-4);
-                float mask = smoothstep(1.0, 0.65, r2) * env * visor_wet;
-                refr_px += -n2 * (1.35 * mask);
-                drop_n += n2 * mask;
-                // Crisp dome top-edge highlight + subtle dark/bright wet rim.
-                float hi = pow(clamp(dot(normalize(vec3(n2, dome)), normalize(vec3(-0.35, -0.55, 0.76))), 0.0, 1.0), 22.0);
-                spec_mask = max(spec_mask, (hi * 1.15 + (1.0 - dome) * 0.18) * mask);
-                rim_mask = max(rim_mask, smoothstep(0.55, 0.95, r2) * mask * 0.45);
-            }
+            float rad = mix(0.11, 0.21, h.x) * (0.72 + 0.28 * env);
+            weather_accum_bead(f - center, rad, env * edge_w * visor_wet, 0.011,
+                bead_mask, bead_n2, bead_dome, bead_refr_uv, bead_r2);
         }
     }
 
-    // Layer 2: larger gravity-trickling rivulet teardrops with subtle wobble trail (outer visor)
-    if (edge_w > 0.08)
+    // Layer 2: medium clinging water-lens droplets (outer 35% ring, crisp inverted miniature world)
+    if (edge_w > 0.06)
     {
-        vec2 grid = vec2(9.5 * aspect, 5.5);
-        vec2 st = uv * grid;
-        float col_id = floor(st.x);
-        float col_seed = lt2_weather_hash21(vec2(col_id, 19.3));
-        float speed = 0.26 + 0.22 * col_seed;
-        float y_shift = st.y - t * speed;
-        vec2 cell = vec2(col_id, floor(y_shift));
-        vec3 h = lt2_weather_hash23(cell + vec2(41.2, 13.7));
+        vec2 grid = vec2(14.5 * aspect, 14.5);
+        vec2 p = uv * grid;
+        vec2 cell = floor(p);
+        vec2 f = fract(p) - 0.5;
+        vec3 h = lt2_weather_hash23(cell + vec2(27.4, 61.9));
 
-        if (h.z < 0.55 * edge_w * visor_wet)
+        float appear_prob = 0.46 * edge_w * visor_wet;
+        if (h.z < appear_prob)
         {
-            vec2 f = vec2(fract(st.x) - 0.5, fract(y_shift) - 0.5);
-            // Subtle organic horizontal wobble as the rivulet trickles downward.
-            float wobble = sin(st.y * 6.5 + h.x * 6.2831 + t * 0.8) * 0.085;
-            float drop_x = (h.x - 0.5) * 0.48 + wobble;
-            // Periodic stick-slip trickle motion.
-            float phase = fract(t * 0.45 + h.y);
-            float drop_y = (h.y - 0.5) * 0.35 + (phase - 0.5) * 0.32;
-            vec2 d = (f - vec2(drop_x, drop_y)) * vec2(1.0, 0.62);
-            float rad = mix(0.11, 0.18, h.y);
-            float r2 = dot(d, d) / max(rad * rad, 1.0e-5);
-            if (r2 < 1.0)
+            float life = fract(t_mod * (0.032 + 0.038 * h.y) + h.x * 19.1);
+            float env = smoothstep(0.0, 0.12, life) * smoothstep(1.0, 0.78, life);
+            // Gentle slow downward gravity creep over droplet lifetime (no snap-back: fades out smoothly).
+            float creep_y = (life - 0.5) * 0.12 * grav_factor;
+            vec2 center = (h.xy - 0.5) * 0.42 + vec2(0.0, creep_y);
+            float rad = mix(0.14, 0.25, h.x) * (0.78 + 0.22 * env);
+            weather_accum_bead(f - center, rad, env * edge_w * visor_wet, 0.019,
+                bead_mask, bead_n2, bead_dome, bead_refr_uv, bead_r2);
+        }
+    }
+
+    // Layer 3: larger rolling gravity beads with monotonic sticky-slip motion + glistening curved trail.
+    // Smooth birth at top of visor & smooth exit at bottom — ZERO fract() teleportation!
+    if (edge_w > 0.12)
+    {
+        float v_bounds = smoothstep(0.0, 0.09, uv.y) * smoothstep(1.0, 0.88, uv.y);
+        if (v_bounds > 0.01)
+        {
+            vec2 grid = vec2(8.0 * aspect, 4.5);
+            vec2 st = uv * grid;
+            float col_id = floor(st.x);
+            float col_seed = lt2_weather_hash21(vec2(col_id, 19.3));
+            float base_spd = (0.17 + 0.19 * col_seed) * grav_factor;
+
+            // Strictly monotonically increasing sticky-slip progress:
+            // d(slip)/d(phase_t) = 1 + 0.135 * 2*pi * cos(...) >= 0.152 > 0 everywhere!
+            // Beads pause briefly (stick), then surge downward (slip) without EVER snapping backward.
+            float phase_t = t_mod * base_spd + col_seed * 17.3;
+            float slip = phase_t + 0.135 * sin(phase_t * WEATHER_TAU);
+            float y_scroll = st.y - slip;
+
+            vec2 cell = vec2(col_id, floor(y_scroll));
+            vec3 h = lt2_weather_hash23(cell + vec2(41.2, 13.7));
+            if (h.z < 0.48 * edge_w * visor_wet)
             {
-                float dome = sqrt(1.0 - r2);
-                vec2 n2 = d / max(rad, 1.0e-4);
-                float mask = smoothstep(1.0, 0.58, r2) * edge_w * visor_wet;
-                refr_px += -n2 * (1.85 * mask);
-                drop_n += n2 * mask;
-                float hi = pow(clamp(dot(normalize(vec3(n2, dome)), normalize(vec3(-0.32, -0.58, 0.75))), 0.0, 1.0), 28.0);
-                spec_mask = max(spec_mask, (hi * 1.45 + (1.0 - dome) * 0.22) * mask);
-                rim_mask = max(rim_mask, smoothstep(0.50, 0.96, r2) * mask * 0.55);
-            }
-            else if (f.y < drop_y && f.y > drop_y - 0.38)
-            {
-                // Faint thin residual moisture trail behind the sliding teardrop.
-                float trail_dx = abs(f.x - drop_x) / max(rad * 0.42, 1.0e-4);
-                float trail_fade = smoothstep(drop_y - 0.38, drop_y, f.y) * smoothstep(1.0, 0.15, trail_dx);
-                float tmask = trail_fade * edge_w * visor_wet * 0.35;
-                refr_px += vec2(-(f.x - drop_x) * 4.5, 0.0) * tmask;
-                spec_mask = max(spec_mask, tmask * 0.18);
+                vec2 f = vec2(fract(st.x) - 0.5, fract(y_scroll));
+                // Screen-anchored curved wiggle path so residual trail tracks the exact path just slid!
+                float wobble = sin(st.y * 4.2 + col_seed * WEATHER_TAU) * 0.105 +
+                    sin(st.y * 9.7 + h.x * WEATHER_TAU) * 0.042;
+                float drop_x = (h.x - 0.5) * 0.36 + wobble;
+                // Keep head strictly inside [0.58, 0.80] and trail strictly inside [0.06, drop_y].
+                float drop_y = 0.68 + (h.y - 0.5) * 0.20;
+                float rad = mix(0.115, 0.175, h.y);
+                float roll_w = edge_w * visor_wet * v_bounds;
+
+                // Teardrop head (elongated gently vertically by aspect ratio 8.0 / 4.5)
+                vec2 d_head = vec2(f.x - drop_x, (f.y - drop_y) * (8.0 / 4.5) * 0.72);
+                weather_accum_bead(d_head, rad, roll_w, 0.025,
+                    bead_mask, bead_n2, bead_dome, bead_refr_uv, bead_r2);
+
+                // Glistening curved wet trail + tiny pinched-off wake micro-beads above the sliding drop
+                if (f.y < drop_y && f.y > drop_y - 0.52)
+                {
+                    float trail_u = (drop_y - f.y) / 0.52; // 0 right behind head, 1 at top of trail
+                    float trail_w = rad * mix(0.36, 0.14, trail_u);
+                    float dx = f.x - drop_x;
+                    float tx = abs(dx) / max(trail_w, 1.0e-4);
+                    if (tx < 1.0)
+                    {
+                        float t_fade = smoothstep(1.0, 0.05, trail_u) * smoothstep(1.0, 0.20, tx);
+                        float tm = t_fade * roll_w * 0.55;
+                        if (tm > trail_mask)
+                        {
+                            trail_mask = tm;
+                            trail_n2 = vec2(dx / max(trail_w, 1.0e-4), 0.15);
+                        }
+                    }
+
+                    // Pinched-off micro-beads sitting along the curved wake trail (screen-locked in st.y!)
+                    float wake_y = st.y * 5.2;
+                    float w_cell = floor(wake_y);
+                    float w_f = fract(wake_y) - 0.5;
+                    vec3 wh = lt2_weather_hash23(vec2(col_id * 3.7 + w_cell, 83.1));
+                    if (wh.z < 0.52)
+                    {
+                        vec2 wd = vec2((f.x - drop_x) * 3.8, w_f);
+                        float wr = mix(0.11, 0.22, wh.x) * (1.0 - 0.45 * trail_u);
+                        float w_fade = smoothstep(1.0, 0.10, trail_u) * smoothstep(0.0, 0.12, trail_u);
+                        weather_accum_bead(wd, wr, w_fade * roll_w * 0.85, 0.009,
+                            bead_mask, bead_n2, bead_dome, bead_refr_uv, bead_r2);
+                    }
+                }
             }
         }
     }
@@ -266,14 +482,19 @@ void weather_visor_rain(vec2 uv, float aspect, float edge_w, float visor_wet, fl
 
 // Pillar 4 helper: Spartan MJOLNIR visor melting snowflakes (outer peripheral ring).
 void weather_visor_snow(vec2 uv, float aspect, float edge_w, float visor_wet, float t,
-    out vec2 refr_px, out float frost_alpha, out float drop_spec)
+    out float frost_alpha, out float bead_mask, out vec2 bead_n2, out float bead_dome,
+    out float bead_r2, out float bead_refr_uv)
 {
-    refr_px = vec2(0.0);
     frost_alpha = 0.0;
-    drop_spec = 0.0;
+    bead_mask = 0.0;
+    bead_n2 = vec2(0.0);
+    bead_dome = 1.0;
+    bead_r2 = 1.0;
+    bead_refr_uv = 0.0;
     if (edge_w <= 0.05)
         return;
 
+    float t_mod = mod(t, 2048.0);
     vec2 grid = vec2(15.0 * aspect, 15.0);
     vec2 p = uv * grid;
     vec2 cell = floor(p);
@@ -282,7 +503,7 @@ void weather_visor_snow(vec2 uv, float aspect, float edge_w, float visor_wet, fl
 
     if (h.z < 0.48 * edge_w * visor_wet)
     {
-        float life = fract(t * (0.11 + 0.08 * h.x) + h.y * 19.3);
+        float life = fract(t_mod * (0.11 + 0.08 * h.x) + h.y * 19.3);
         vec2 center = (h.xy - 0.5) * 0.54;
         vec2 d = f - center;
         float base_r = mix(0.11, 0.21, h.x);
@@ -295,18 +516,13 @@ void weather_visor_snow(vec2 uv, float aspect, float edge_w, float visor_wet, fl
         float appear = smoothstep(0.0, 0.08, life);
         float rad = base_r * mix(1.0, 0.72, melt) * (0.4 + 0.6 * evap);
 
-        float hex = weather_hex_flake(d, rad, h.x * 6.2831, 0.045);
+        float hex = weather_hex_flake(d, rad, h.x * WEATHER_TAU, 0.045);
         frost_alpha = hex * (1.0 - melt) * appear * edge_w * visor_wet * 0.68;
 
-        float r2 = dot(d, d) / max(rad * rad, 1.0e-5);
-        if (r2 < 1.0 && melt > 0.02)
+        if (melt > 0.02)
         {
-            float dome = sqrt(1.0 - r2);
-            vec2 n2 = d / max(rad, 1.0e-4);
-            float wmask = smoothstep(1.0, 0.60, r2) * melt * evap * edge_w * visor_wet;
-            refr_px = -n2 * (1.20 * wmask);
-            float hi = pow(clamp(dot(normalize(vec3(n2, dome)), normalize(vec3(-0.35, -0.55, 0.76))), 0.0, 1.0), 20.0);
-            drop_spec = (hi * 1.1 + (1.0 - dome) * 0.16) * wmask;
+            weather_accum_bead(d, rad, melt * evap * edge_w * visor_wet, 0.015,
+                bead_mask, bead_n2, bead_dome, bead_refr_uv, bead_r2);
         }
     }
 }
@@ -349,8 +565,14 @@ void main()
     vec2 screen = uv * 2.0 - 1.0;
 
     vec3 cam_pos = pass.camera[0].xyz;
+    vec3 cam_fwd = normalize(pass.camera[1].xyz);
+    vec3 cam_right = normalize(pass.camera[2].xyz);
+    vec3 cam_down = normalize(pass.camera[3].xyz);
     vec3 ray_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
+    float px_per_wu = (2.0 * length(pass.camera[2].xyz)) / max(vp_size.x, 1.0);
+
     float t_now = pass.time.x;
+    float t_wrap = mod(t_now, 4096.0);
     float precip = clamp(pass.weather_params.y, 0.0, 1.0);
     float surf_inten = clamp(pass.weather_params.z, 0.0, 1.0);
     float fall_speed = max(pass.weather_params.w, 1.0);
@@ -376,91 +598,179 @@ void main()
 
     vec3 precip_add = vec3(0.0);
     float precip_alpha = 0.0;
-    vec2 refr_px = vec2(0.0);
+    vec2 rain_refr_px = vec2(0.0);
 
     // =========================================================================
-    // MODE A: RAIN (5 tilted world-anchored cylindrical shells + splashes)
+    // MODE A: SOTA 3D WORLD-SPACE VOLUMETRIC RAIN (7 depth shells + curtains + splashes)
     // =========================================================================
     if (kind == 1)
     {
-        vec3 fall_dir = lt2_weather_fall_dir();
-        vec3 up_axis = -fall_dir;
-        // World-fixed orthonormal horizontal frame perpendicular to up_axis (zero camera swim).
-        vec3 ref_x = abs(up_axis.x) < 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
-        vec3 ax = normalize(ref_x - up_axis * dot(ref_x, up_axis));
-        vec3 ay = cross(up_axis, ax);
-
         if (precip > 0.01)
         {
-            const float radii[5] = float[5](1.2, 2.8, 5.5, 11.0, 22.0);
-            const float cell_w[5] = float[5](0.17, 0.22, 0.30, 0.44, 0.68);
-            const float cell_h[5] = float[5](1.75, 2.05, 2.45, 3.00, 3.80);
-            const float op_w[5]   = float[5](0.42, 0.38, 0.32, 0.25, 0.17);
+            // Enforce noticeable diagonal wind slant (11..18 deg) anchored in world space.
+            vec2 raw_wxy = wind.xy;
+            float raw_wlen = length(raw_wxy);
+            vec2 wind_dir = raw_wlen > 0.05 ? (raw_wxy / raw_wlen) : normalize(vec2(0.88, -0.47));
+            vec2 wind_perp = vec2(-wind_dir.y, wind_dir.x);
+            float base_wspd = clamp(max(raw_wlen, fall_speed * 0.205), fall_speed * 0.205, fall_speed * 0.315);
+            vec2 base_wind_xy = wind_dir * base_wspd;
+            // Shear invariant along falling drops: p.xy + p.z * shear == const for all time t!
+            vec2 shear = base_wind_xy / fall_speed;
 
-            vec2 r_perp = vec2(dot(ray_dir, ax), dot(ray_dir, ay));
-            float r_len = length(r_perp);
-            float theta = atan(r_perp.y, r_perp.x);
-            vec3 tang = -sin(theta) * ax + cos(theta) * ay;
-            float zenith_fade = smoothstep(0.03, 0.20, r_len);
+            const float rain_dists[7]   = float[7](0.85, 1.65, 3.1, 5.8, 10.5, 19.0, 34.0);
+            const float rain_cell_xy[7] = float[7](0.24, 0.36, 0.54, 0.84, 1.32, 2.10, 3.35);
+            const float rain_cell_z[7]  = float[7](1.25, 1.55, 1.95, 2.50, 3.30, 4.40, 6.00);
+            const float rain_weight[7]  = float[7](0.54, 0.52, 0.46, 0.38, 0.30, 0.22, 0.15);
 
-            if (zenith_fade > 0.005)
+            for (int s = 0; s < 7; ++s)
             {
-                for (int s = 0; s < 5; ++s)
+                float D = rain_dists[s];
+                if (D >= t_surf + rain_cell_xy[s] * 0.65)
+                    break;
+
+                vec3 q = cam_pos + ray_dir * D;
+
+                // World-anchored wind-sheared vertical column (100% parallax-locked when strafing/turning).
+                vec2 q_sheared = q.xy + q.z * shear;
+                vec2 col_id = floor(q_sheared / rain_cell_xy[s]);
+                vec3 col_h = lt2_weather_hash23(col_id + vec2(float(s) * 23.7, float(s) * 41.3));
+
+                // Per-drop randomized fall speed (0.72x..1.38x) & phase -> zero lockstep rows.
+                float drop_spd = fall_speed * mix(0.72, 1.38, col_h.x);
+                float z_phase = col_h.y * rain_cell_z[s] * 7.31;
+                float z_adv = q.z + t_wrap * drop_spd + z_phase;
+                float cz = floor(z_adv / rain_cell_z[s]);
+
+                vec3 h = weather_hash33(vec3(col_id, cz) +
+                    vec3(float(s) * 17.1, float(s) * 31.7, float(s) * 53.3));
+                if (h.z > mix(0.28, 0.80, precip))
+                    continue;
+
+                // Bounded spatial + temporal wind-gust sway (never drifts over long sessions).
+                float gust_wave = 0.5 + 0.5 * sin(dot(q.xy, wind_dir) * 0.085 - t_wrap * 0.95 +
+                    sin(dot(q.xy, wind_perp) * 0.06 + t_wrap * 0.42) * 1.4);
+                float gust_spd = mix(base_wspd * 0.84, min(base_wspd * 1.30, fall_speed * 0.345), gust_wave);
+                float cross_sway = sin(dot(q.xy, wind_perp) * 0.14 + q.z * 0.09 - t_wrap * 1.35) *
+                    (fall_speed * 0.048);
+                vec2 eff_wind_xy = wind_dir * gust_spd + wind_perp * cross_sway;
+
+                float sway_x = sin(q.z * 0.13 + t_wrap * (1.35 + 0.85 * col_h.z) + h.x * WEATHER_TAU) *
+                    (0.10 * rain_cell_xy[s]);
+                float sway_y = cos(q.z * 0.11 - t_wrap * (1.15 + 0.75 * h.y) + col_h.z * WEATHER_TAU) *
+                    (0.10 * rain_cell_xy[s]);
+
+                // Reconstruct exact 3D world-space raindrop center.
+                float z_jitter = fract(h.x * 13.7 + h.y * 7.1);
+                float drop_z = (cz + 0.20 + 0.60 * z_jitter) * rain_cell_z[s] - (t_wrap * drop_spd + z_phase);
+                vec2 drop_xy = (col_id + vec2(0.18) + h.xy * 0.64) * rain_cell_xy[s] +
+                    vec2(sway_x, sway_y) - drop_z * shear;
+                vec3 drop_pos = vec3(drop_xy, drop_z);
+
+                // Per-drop 3D velocity vector (gust tilt + subtle per-drop angle jitter).
+                vec2 drop_wxy = eff_wind_xy + (h.xy - 0.5) * (fall_speed * 0.09);
+                vec3 drop_vel = vec3(drop_wxy.x, drop_wxy.y, -drop_spd);
+                float vel_len = length(drop_vel);
+                vec3 streak_dir = drop_vel / max(vel_len, 1.0e-4);
+
+                // Physical motion-blurred shutter length proportional to drop speed.
+                float shutter = mix(0.024, 0.036, h.y);
+                float streak_len = clamp(vel_len * shutter * (1.0 + 0.012 * D), 0.18, rain_cell_z[s] * 0.44);
+                float half_len = 0.5 * streak_len;
+
+                // Exact 3D closest approach between view ray and 3D raindrop streak segment.
+                vec3 w0 = cam_pos - drop_pos;
+                float b_dot = dot(ray_dir, streak_dir);
+                float denom = max(1.0 - b_dot * b_dot, 1.0e-4);
+                float d_r = dot(ray_dir, w0);
+                float d_s = dot(streak_dir, w0);
+                float u_closest = (abs(b_dot) > 0.996) ? 0.0 : clamp((d_s - b_dot * d_r) / denom, -half_len, half_len);
+
+                vec3 seg_pt = drop_pos + streak_dir * u_closest;
+                vec3 to_seg = seg_pt - cam_pos;
+                float t_seg = dot(to_seg, ray_dir);
+                if (t_seg <= 0.28 || t_seg >= t_surf)
+                    continue;
+
+                float axial = abs(t_seg - D) / (rain_cell_xy[s] * 0.68);
+                if (axial >= 1.0)
+                    continue;
+
+                vec3 perp = to_seg - ray_dir * t_seg;
+                float dist2 = dot(perp, perp);
+
+                // Razor-thin 1-2px bright glistening core (soft near-camera bokeh on shell 0).
+                float px_w = px_per_wu * t_seg;
+                float phys_r = max(pass.weather_wind.w * mix(0.20, 0.34, h.y), 0.0038);
+                float core_r = (s == 0) ? max(phys_r * 1.45, px_w * 1.40) : max(phys_r, px_w * 0.80);
+                float inv_r2 = 1.0 / max(core_r * core_r, 1.0e-7);
+                if (dist2 > 5.5 * core_r * core_r)
+                    continue;
+
+                float core = exp(-dist2 * inv_r2);
+                float soft_halo = exp(-dist2 * inv_r2 * 0.22) * (s == 0 ? 0.42 : 0.22);
+                float radial = core + soft_halo;
+                if (radial < 0.015)
+                    continue;
+
+                // Tapered streak profile: bright leading drop head (u = +half_len), soft trailing tail.
+                float along = (half_len - u_closest) / max(streak_len, 1.0e-4);
+                float tail = smoothstep(0.0, 0.14, along) * pow(clamp(1.0 - along, 0.0, 1.0), 1.55);
+                float head_glint = exp(-pow((along - 0.12) * 9.0, 2.0)) * 0.75;
+                // When looking straight up/down along streak_dir, foreshorten cleanly to round bokeh drop.
+                float foreshorten = smoothstep(0.92, 0.995, abs(b_dot));
+                float profile = mix(tail + head_glint * core, 1.0, foreshorten);
+                float depth_env = smoothstep(1.0, 0.28, axial);
+
+                // Strict roof occlusion at the FINAL 3D streak point seg_pt!
+                float roof_vis = lt2_weather_air_exposure(seg_pt);
+                if (roof_vis <= 0.01)
+                    continue;
+
+                float a = radial * profile * depth_env * rain_weight[s] * precip * roof_vis;
+                if (a < 0.004)
+                    continue;
+
+                // Subtle +/- 1.5px LDS micro-refraction on nearest bokeh rain shells.
+                if (s < 2)
                 {
-                    float R = radii[s];
-                    float t_hit = R / max(r_len, 0.10);
-                    if (t_hit >= t_surf)
-                        continue;
+                    float side = clamp(dot(perp, cam_right) / max(core_r, 1.0e-4), -1.5, 1.5);
+                    rain_refr_px += vec2(side * 0.85, 0.20) * (a * (s == 0 ? 2.2 : 1.1));
+                }
 
-                    vec3 q = cam_pos + ray_dir * t_hit;
-                    float roof_vis = lt2_weather_air_exposure(q);
-                    if (roof_vis <= 0.01)
-                        continue;
+                // Cyberpunk-style volumetric catchlight: forward-scattered & glancing specular halos.
+                vec3 lit = weather_light_at(seg_pt, ray_dir, uv, t_seg, 0.68);
+                float glint_boost = 1.05 + 0.85 * core * (1.0 - along);
+                precip_add += lit * tint * (a * glint_boost);
+                precip_alpha = min(precip_alpha + a * 0.36, 0.65);
+            }
 
-                    // World-anchored cylindrical UVs so streaks stay locked in world space when walking.
-                    float u_wu = theta * R + dot(cam_pos, tang) * 0.65 + float(s) * 3.71;
-                    float v_wu = dot(q, up_axis) + t_now * fall_speed * (0.92 + 0.16 * float(s & 1));
+            // Distant wind-driven misty rain sheets / curtains (12.5 wu & 27.0 wu) for atmospheric depth.
+            for (int c = 0; c < 2; ++c)
+            {
+                float Dc = (c == 0) ? 12.5 : 27.0;
+                if (Dc >= t_surf)
+                    break;
+                vec3 qc = cam_pos + ray_dir * Dc;
+                float c_vis = lt2_weather_air_exposure(qc);
+                if (c_vis <= 0.02)
+                    continue;
 
-                    vec2 g = vec2(u_wu / cell_w[s], v_wu / cell_h[s]);
-                    vec2 cid = floor(g);
-                    vec2 cf = fract(g);
-                    vec3 h = lt2_weather_hash23(cid + vec2(float(s) * 17.3, float(s) * 31.1));
-
-                    // Density gate by precipitation intensity.
-                    if (h.z > mix(0.28, 0.78, precip))
-                        continue;
-
-                    float x_center = 0.22 + 0.56 * h.x;
-                    float dx = (cf.x - x_center) * cell_w[s];
-                    // Streak width in world units (crisp ~1-2px thin glistening threads).
-                    float streak_w = max(pass.weather_wind.w * (0.42 + 0.25 * h.y), 0.0065) *
-                        (1.0 + 0.04 * t_hit);
-                    float across = exp(-(dx * dx) / max(streak_w * streak_w, 1.0e-6));
-                    if (across < 0.02)
-                        continue;
-
-                    // Tapered vertical streak profile: bright leading drop head, soft trailing tail.
-                    float v_start = 0.08 + 0.30 * h.y;
-                    float v_len = mix(0.28, 0.58, h.x) * clamp(r_len * 1.4, 0.28, 1.0);
-                    float along = (cf.y - v_start) / max(v_len, 0.05);
-                    if (along < 0.0 || along > 1.0)
-                        continue;
-                    float tail = pow(1.0 - along, 1.65) * smoothstep(0.0, 0.10, along);
-                    float a = across * tail * op_w[s] * precip * roof_vis * zenith_fade;
-                    if (a < 0.005)
-                        continue;
-
-                    // Subtle +/- 1.5px background refraction on the two nearest rain shells.
-                    if (s < 2)
-                    {
-                        float side = clamp(dx / max(streak_w, 1.0e-4), -1.5, 1.5);
-                        refr_px += vec2(side * 0.95, 0.25) * (a * (s == 0 ? 2.4 : 1.3));
-                    }
-
-                    vec3 lit = weather_light_at(q, ray_dir, uv, t_hit, 0.55);
-                    // Wet dielectric Fresnel glint on falling raindrops.
-                    precip_add += lit * tint * (a * (1.15 + 0.65 * (1.0 - along)));
-                    precip_alpha = min(precip_alpha + a * 0.45, 0.65);
+                vec2 qc_sh = qc.xy + qc.z * shear;
+                float along_w = dot(qc_sh, wind_dir);
+                float across_w = dot(qc_sh, wind_perp);
+                float gust_drift = t_wrap * (1.6 + 0.65 * float(c));
+                vec2 n_uv = vec2(along_w * 0.13 - gust_drift * 0.24 + across_w * 0.08,
+                    qc.z * 0.042 + t_wrap * fall_speed * 0.042);
+                float n0 = lt2_weather_noise2(n_uv + vec2(float(c) * 19.3, float(c) * 7.1));
+                float n1 = lt2_weather_noise2(n_uv * vec2(2.4, 1.8) + vec2(11.7, -t_wrap * 0.62));
+                float curtain = smoothstep(0.42, 0.84, n0 * 0.62 + n1 * 0.38);
+                float soft_z = smoothstep(0.0, 4.5, t_surf - Dc);
+                float c_alpha = curtain * c_vis * soft_z * precip * (c == 0 ? 0.048 : 0.072);
+                if (c_alpha > 0.002)
+                {
+                    vec3 c_lit = weather_light_at(qc, ray_dir, uv, Dc, 0.62);
+                    precip_add += c_lit * tint * (c_alpha * 0.72);
+                    precip_alpha = min(precip_alpha + c_alpha * 0.30, 0.68);
                 }
             }
         }
@@ -481,7 +791,7 @@ void main()
                     vec2 sp = p_surf.xy / LT2_WEATHER_RIPPLE_CELL0;
                     vec2 cell = floor(sp);
                     vec3 h = lt2_weather_hash23(cell);
-                    float life = fract(t_now * rate * (0.78 + 0.44 * h.z) + h.x * 6.2831853);
+                    float life = fract(t_now * rate * (0.78 + 0.44 * h.z) + h.x * WEATHER_TAU);
                     if (life < 0.18)
                     {
                         vec2 center = cell + vec2(0.22) + h.xy * 0.56;
@@ -517,13 +827,10 @@ void main()
             for (int s = 0; s < 6; ++s)
             {
                 float D = dists[s];
-                if (D >= t_surf)
+                if (D >= t_surf + cells[s] * 0.55)
                     break;
 
                 vec3 q = cam_pos + ray_dir * D;
-                float roof_vis = lt2_weather_air_exposure(q);
-                if (roof_vis <= 0.01)
-                    continue;
 
                 // Wind advection + 3D sinusoidal curl turbulence.
                 vec3 drift = vec3(-wind.x, -wind.y, fall_speed * (0.85 + 0.12 * float(s & 3))) * t_now;
@@ -560,14 +867,20 @@ void main()
                 float flake_r = base_flake * mix(0.68, 1.38, h.x) * (1.0 + 0.035 * D);
                 // Soft near-camera depth-of-field bokeh on shell 0.
                 float soft = s == 0 ? flake_r * 0.72 : max(flake_r * 0.35, 0.004 * D);
-                float spin = h.y * 6.2831 + t_now * mix(-2.2, 2.2, h.x);
+                float spin = h.y * WEATHER_TAU + t_now * mix(-2.2, 2.2, h.x);
                 float flake = weather_hex_flake(d2, flake_r, spin, soft);
                 flake *= smoothstep(1.0, 0.35, axial);
                 if (flake < 0.008)
                     continue;
 
+                // Strict roof occlusion evaluated at the FINAL jittered 3D flake position fc
+                // (never at coarse voxel center q) so flakes cannot pop +/-2.7 wu into tunnels!
+                float roof_vis = lt2_weather_air_exposure(fc);
+                if (roof_vis <= 0.01)
+                    continue;
+
                 float a = flake * weights[s] * precip * roof_vis;
-                vec3 lit = weather_light_at(q, ray_dir, uv, D, 0.25);
+                vec3 lit = weather_light_at(fc, ray_dir, uv, proj, 0.25);
                 precip_add += lit * tint * (a * 1.25);
                 precip_alpha = min(precip_alpha + a * 0.62, 0.80);
             }
@@ -584,7 +897,6 @@ void main()
                 vec3 h = weather_hash33(cell);
                 if (h.z > 0.86)
                 {
-                    // Micro-facet normal tilted randomly around surface normal.
                     vec3 jitter = (h * 2.0 - 1.0) * 0.55;
                     vec3 m_n = normalize(n_geom + jitter);
                     vec3 l_dir = normalize(vec3(0.25, 0.15, 0.95));
@@ -606,66 +918,131 @@ void main()
     }
 
     // =========================================================================
-    // PILLAR 4: SPARTAN MJOLNIR VISOR DROPLETS & MELTING SNOWFLAKES
+    // PILLAR 4: PHOTOREALISTIC SPARTAN MJOLNIR VISOR WATER BEADS & MELTING SNOW
     // =========================================================================
-    vec3 visor_add = vec3(0.0);
+    float visor_bead_mask = 0.0;
+    vec2 visor_n2 = vec2(0.0);
+    float visor_dome = 1.0;
+    float visor_r2 = 1.0;
+    float visor_refr_uv = 0.0;
+    float visor_trail_mask = 0.0;
+    vec2 visor_trail_n2 = vec2(0.0);
     float visor_frost = 0.0;
-    float visor_rim = 0.0;
+    vec3 visor_cam_lit = vec3(0.0);
+    float visor_aspect = vp_size.x / max(vp_size.y, 1.0);
+
     if (pass.weather_tint.w > 0.5 && textureSize(lt2_float[LT2_IMAGE_WEATHER_ROOF], 0).x >= 64)
     {
         float visor_wet = texelFetch(lt2_float[LT2_IMAGE_WEATHER_ROOF], ivec2(0, 0), 0).b;
         if (!isnan(visor_wet) && !isinf(visor_wet) && visor_wet > 0.01)
         {
             visor_wet = clamp(visor_wet, 0.0, 1.0);
-            float aspect = vp_size.x / max(vp_size.y, 1.0);
-            vec2 p_cent = (uv - 0.5) * vec2(aspect, 1.0);
-            // Edge-biased framing: clean reticle center, lush peripheral visor framing.
-            float edge_w = smoothstep(0.22, 0.72, length(p_cent));
-            vec3 cam_fwd = normalize(pass.camera[1].xyz);
-            vec3 cam_lit = weather_light_at(cam_pos + cam_fwd * 0.5, ray_dir, uv, 0.5, 0.35);
+            vec2 p_cent = (uv - 0.5) * vec2(visor_aspect, 1.0);
+            // Outer 35% peripheral visor ring: keeps center crosshair 100% spotless for aiming.
+            float edge_w = smoothstep(0.28, 0.74, length(p_cent));
+            if (edge_w > 0.005)
+            {
+                if (kind == 1)
+                {
+                    weather_visor_rain(uv, visor_aspect, edge_w, visor_wet, t_now, cam_fwd.z,
+                        visor_bead_mask, visor_n2, visor_dome, visor_r2, visor_refr_uv,
+                        visor_trail_mask, visor_trail_n2);
+                }
+                else if (kind == 2)
+                {
+                    weather_visor_snow(uv, visor_aspect, edge_w, visor_wet, t_now,
+                        visor_frost, visor_bead_mask, visor_n2, visor_dome, visor_r2, visor_refr_uv);
+                }
 
-            if (kind == 1)
-            {
-                vec2 v_refr, v_n;
-                float v_spec, v_rim;
-                weather_visor_rain(uv, aspect, edge_w, visor_wet, t_now, v_refr, v_spec, v_rim, v_n);
-                refr_px += v_refr;
-                visor_add += (cam_lit + vec3(0.18, 0.22, 0.28)) * tint * (v_spec * 0.72);
-                visor_rim = v_rim;
-            }
-            else if (kind == 2)
-            {
-                vec2 v_refr;
-                float v_frost, v_spec;
-                weather_visor_snow(uv, aspect, edge_w, visor_wet, t_now, v_refr, v_frost, v_spec);
-                refr_px += v_refr;
-                visor_frost = v_frost;
-                visor_add += (cam_lit + vec3(0.20, 0.24, 0.30)) * tint * (v_spec * 0.65 + v_frost * 0.85);
+                if (visor_bead_mask > 0.004 || visor_trail_mask > 0.004 || visor_frost > 0.004)
+                    visor_cam_lit = weather_light_at(cam_pos + cam_fwd * 0.5, ray_dir, uv, 0.5, 0.35);
             }
         }
     }
 
+    bool has_rain_refr = dot(rain_refr_px, rain_refr_px) > 1.0e-4;
+    bool has_visor = (visor_bead_mask > 0.004 || visor_trail_mask > 0.004 || visor_frost > 0.004);
+
     // Skip global store when this pixel received zero precipitation/visor contribution.
-    bool has_refr = dot(refr_px, refr_px) > 1.0e-4;
-    if (!has_refr && precip_alpha < 1.0e-4 && visor_frost < 1.0e-4 &&
-        visor_rim < 1.0e-4 && !any(greaterThan(precip_add + visor_add, vec3(1.0e-5))))
+    if (!has_rain_refr && !has_visor && precip_alpha < 1.0e-4 &&
+        !any(greaterThan(precip_add, vec3(1.0e-5))))
         return;
 
-    // Sample background from 12x12 LDS tile (safely clamped within the 2px apron).
-    vec3 base_lin = has_refr ?
-        weather_tile_sample(tile_center + clamp(refr_px, vec2(-1.95), vec2(1.95))) : bg_lin;
+    // 1) Composite world-space precipitation + subtle LDS micro-refraction for near bokeh rain.
+    vec3 base_lin = has_rain_refr ?
+        weather_tile_sample(tile_center + clamp(rain_refr_px, vec2(-1.95), vec2(1.95))) : bg_lin;
+    float keep_precip = clamp(1.0 - precip_alpha * 0.40, 0.18, 1.0);
+    vec3 out_lin = max(base_lin * keep_precip + precip_add, vec3(0.0));
 
-    // Subtle droplet rim darkening for crisp glass-water contrast on the visor.
-    if (visor_rim > 0.001)
-        base_lin *= (1.0 - visor_rim * 0.22);
+    // 2) Composite photorealistic optical Spartan visor water beads, wet trails & melting frost.
+    if (visor_trail_mask > 0.004 && visor_bead_mask < 0.5)
+    {
+        vec2 t_off = clamp(-visor_trail_n2 * (1.35 * visor_trail_mask), vec2(-1.85), vec2(1.85));
+        vec3 t_bg = weather_tile_sample(tile_center + t_off);
+        vec3 t_spec = (visor_cam_lit + weather_sky_sample(vec3(0.0, 0.0, 1.0), 3.0) * 0.35) * tint *
+            (visor_trail_mask * 0.16);
+        out_lin = mix(out_lin, t_bg * (1.0 - visor_trail_mask * 0.08) + t_spec, visor_trail_mask * 0.65);
+    }
 
-    // Blend precipitation transmittance & frost, then add lit linear HDR radiance.
-    float keep = clamp((1.0 - precip_alpha * 0.42) * (1.0 - visor_frost * 0.55), 0.15, 1.0);
-    vec3 out_lin = max(base_lin * keep + precip_add + visor_add, vec3(0.0));
+    if (visor_bead_mask > 0.004)
+    {
+        // Wide inverted-lens refraction (12..26px at 1080p-1440p) via 100% race-free read-only buffers.
+        vec2 refr_uv_off = -visor_n2 * (visor_refr_uv * (0.48 + 0.52 * visor_dome)) /
+            vec2(visor_aspect, 1.0);
+        vec2 uv_r = clamp(uv + refr_uv_off, vec2(0.002), vec2(0.998));
+
+        // Local micro-refraction fallback inside LDS tile for close-in continuity.
+        vec3 local_refr = weather_tile_sample(tile_center + clamp(-visor_n2 * 1.85, vec2(-1.95), vec2(1.95)));
+        vec3 lens_lin = weather_sample_visor_lens(uv_r, in_min, in_max, in_size, local_refr);
+
+        // Subtle chromatic dispersion along the grazing meniscus edge of the water lens.
+        float disp = smoothstep(0.45, 0.95, visor_r2) * 0.075;
+        lens_lin.r *= (1.0 + disp * visor_n2.x);
+        lens_lin.b *= (1.0 - disp * visor_n2.x);
+
+        // 1) Crisp darkened meniscus lower-edge refraction rim (total internal reflection at contact).
+        float meniscus = smoothstep(0.56, 0.96, visor_r2) *
+            mix(0.48, 1.0, smoothstep(-0.35, 0.70, visor_n2.y));
+        vec3 bead_col = lens_lin * (1.0 - meniscus * 0.56);
+
+        // 2) Bright upper Fresnel sky & nearby-light reflection crescent (reacts to head pitch & lights!).
+        vec3 n3_world = normalize(cam_right * visor_n2.x + cam_down * visor_n2.y - cam_fwd * visor_dome);
+        vec3 refl_dir = reflect(ray_dir, n3_world);
+        float fresnel = 0.025 + 0.975 * pow(clamp(1.0 - visor_dome, 0.0, 1.0), 3.6);
+        vec3 env_refl = weather_sky_sample(refl_dir, 1.0);
+        // Key upper specular crescent aligned to world-up projected into visor frame + local combat light.
+        vec2 up_screen = vec2(dot(vec3(0.0, 0.0, 1.0), cam_right), dot(vec3(0.0, 0.0, 1.0), cam_down));
+        float up_len = length(up_screen);
+        vec2 key_2d = up_len > 0.08 ? (up_screen / up_len) : vec2(-0.28, -0.96);
+        vec3 key_dir = normalize(vec3(key_2d * 0.62 + vec2(-0.18, 0.0), 0.78));
+        vec3 n3_local = normalize(vec3(visor_n2, visor_dome));
+        float spec_hi = pow(clamp(dot(n3_local, key_dir), 0.0, 1.0), 34.0);
+        float upper_crescent = smoothstep(0.20, -0.75, visor_n2.y) * smoothstep(0.25, 0.88, visor_r2);
+        vec3 sky_up = weather_sky_sample(vec3(0.0, 0.0, 1.0), 2.5);
+        vec3 spec_col = (visor_cam_lit * 0.85 + env_refl * 0.55 + sky_up * 0.25 + vec3(0.06, 0.08, 0.11)) * tint;
+        bead_col += spec_col * (spec_hi * 1.35 + fresnel * (0.28 + 0.42 * upper_crescent));
+
+        // 3) Warm/bright bottom internal caustic bounce (light focused through dome onto lower belly).
+        float caustic = smoothstep(0.15, 0.78, visor_n2.y) *
+            smoothstep(0.18, 0.64, visor_r2) * smoothstep(0.98, 0.74, visor_r2);
+        vec3 caustic_col = (visor_cam_lit * 0.65 + sky_up * 0.30 + lens_lin * 0.55) *
+            vec3(1.04, 1.02, 0.96);
+        bead_col += caustic_col * (caustic * 0.68);
+
+        // Preserve any foreground precipitation streaks gently while letting the visor bead sit on top.
+        out_lin = mix(out_lin, max(bead_col, vec3(0.0)), clamp(visor_bead_mask, 0.0, 1.0));
+    }
+
+    if (visor_frost > 0.004)
+    {
+        vec3 frost_col = (visor_cam_lit + vec3(0.20, 0.24, 0.30)) * tint * (visor_frost * 0.85);
+        out_lin = out_lin * (1.0 - visor_frost * 0.55) + frost_col;
+    }
+
     if (any(isnan(out_lin)) || any(isinf(out_lin)))
         out_lin = bg_lin;
 
     vec4 orig = texelFetch(lt2_float[LT2_WEATHER_TARGET], pixel, 0);
-    vec3 out_enc = pow(out_lin, vec3(1.0 / 2.2));
+    vec3 out_enc = pow(max(out_lin, vec3(0.0)), vec3(1.0 / 2.2));
     imageStore(lt2_float_out[LT2_WEATHER_TARGET], pixel, vec4(out_enc, orig.a));
 }

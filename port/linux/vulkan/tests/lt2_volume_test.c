@@ -14,6 +14,13 @@ void xgpu_vulkan_lt2_kernel_prepare(const char *kernel) { (void)kernel; }
 uint32_t xgpu_vulkan_lt2_lights_air_stamp(void) { return stamp; }
 void xgpu_vulkan_lt_grid_set(struct xgpu_vulkan_image *image) { bound = image; }
 int xgpu_vulkan_lt_grid_bound(const struct xgpu_vulkan_image *image) { return image && image == bound; }
+int xgpu_vulkan_lt2_lights_changing_beams(struct xgpu_vulkan_lt2_volume_spot *out, int capacity)
+{
+	(void)out;
+	(void)capacity;
+	return 0;
+}
+int xgpu_vulkan_pt_on(void) { return 0; }
 
 int xgpu_vulkan_lt_fog_now(const float eye[3], float fog[4][4])
 {

@@ -6,13 +6,16 @@ Crease-Preserving PN-Triangle / Phong Load-Time Tessellation for Iconic
 
 When a map's tags load (after warthog_tires_3d_tags_loaded so Warthog 3D
 tires and Scorpion 3D track cleats are preserved untouched):
-- Filters to curated 1P weapons and iconic curved vehicles (LOD slots 4 and 3),
-  skipping flat/transparent/decal/HUD/tire/tread shaders and stripped parts.
+- Filters to curated organic/curved Covenant 1P weapons and curved vehicles
+  (LOD slots 4 and 3), skipping angular hard-surface UNSC weapons,
+  flat/transparent/decal/HUD/tire/tread shaders and stripped parts.
 - Unpacks compressed (32B, bypassing Bungie's /255 node_weight bug) and
   uncompressed (68B) model vertex buffers safely.
-- Welds coincident positions (eps = 1e-4) per dominant bone so UV seams remain
-  100% watertight while separately articulated sub-parts never weld together.
-- Detects >= 45-degree creases, boundary/non-manifold edges, and bone-set
+- Welds coincident positions (eps = 1e-4) per dominant bone and compatible
+  authored normal (< 25 degrees) so UV seams remain 100% watertight while
+  separately articulated sub-parts and Bungie's hard-edge splits never weld
+  together.
+- Detects >= 25-degree creases, boundary/non-manifold edges, and bone-set
   boundaries on undirected welded edges. Pure-flat parts are skipped cleanly.
 - Subdivides adaptively (K=3 for <= 650 tris, K=2 for <= 4000 tris, stepping
   down to stay strictly under 32k tris and 48k verts / 16-bit index limit)
@@ -21,7 +24,7 @@ tires and Scorpion 3D track cleats are preserved untouched):
 - Interpolates rigged 2-bone skinning weights across up to 6 corner influences
   (merging duplicates, keeping top 2, renormalizing w0 + w1 = 1) for both
   global and local node parts.
-- Recomputes crease-aware (< 45-degree) area-weighted smooth normals and
+- Recomputes crease-aware (< 25-degree) area-weighted smooth normals and
   Gram-Schmidt re-orthogonalized TBN frames preserving original handedness.
 - Backs up original buffers (up to 512 parts) and restores/frees cleanly on
   map unload. Controlled by HALO_MODEL_TESSELLATION (default ON unless "0").
@@ -77,15 +80,15 @@ enum
 	MTESS_MAX_SUBDIV_VERTS = 48000,
 };
 
-/* cos(45 degrees) */
-#define MTESS_CREASE_COS 0.70710678f
+/* cos(25 degrees) */
+#define MTESS_CREASE_COS 0.90630779f
 /* Spatial weld tolerance (Halo world units) and grid cell size (> 2 * eps) */
 #define MTESS_WELD_EPS 1e-4f
 #define MTESS_WELD_CELL 2.5e-4f
 /* PN-triangle edge damping toward linear (prevents thin bevel bulging) */
-#define MTESS_PN_EDGE_DAMP 0.75f
-/* Damped Vlachos center elevation factor (0.5 * 0.75 = 0.375) */
-#define MTESS_PN_CENTER_FACTOR 0.375f
+#define MTESS_PN_EDGE_DAMP 0.55f
+/* Damped Vlachos center elevation factor */
+#define MTESS_PN_CENTER_FACTOR 0.25f
 
 /* ---------- structures */
 
@@ -294,15 +297,13 @@ static boolean model_tessellation_enabled(void)
 
 static int classify_target_model(char const *name)
 {
+	/* Keep PN-tessellation strictly for smooth organic/curved Covenant 1P
+	weapons; hard-surface angular UNSC weapons (assault rifle, pistol, sniper
+	rifle, shotgun, rocket launcher — 1P and 3P) keep crisp machined silhouettes. */
 	static char const *const fp_weapons[] =
 	{
-		"weapons/assault rifle/fp/fp",
-		"weapons/pistol/fp/fp",
-		"weapons/sniper rifle/fp/fp",
-		"weapons/shotgun/fp/fp",
 		"weapons/plasma rifle/fp/fp",
 		"weapons/plasma pistol/fp/fp",
-		"weapons/rocket launcher/fp/fp",
 		"weapons/needler/fp/fp",
 	};
 	static char const *const vehicle_prefixes[] =
@@ -310,6 +311,7 @@ static int classify_target_model(char const *name)
 		"vehicles/ghost/",
 		"vehicles/banshee/",
 		"vehicles/wraith/",
+		"vehicles/c_dropship/",
 		"vehicles/pelican/",
 		"vehicles/warthog/",
 		"vehicles/rwarthog/",
@@ -558,6 +560,7 @@ static long build_position_welds(
 	unsigned long mask;
 	long *head = NULL;
 	long *next = NULL;
+	real_vector3d *weld_nrm = NULL;
 	long weld_count = 0;
 	real inv_cell = 1.0f / cell_size;
 	real tol2 = eps * eps;
@@ -569,10 +572,12 @@ static long build_position_welds(
 
 	head = (long *)malloc(hash_size * sizeof(long));
 	next = (long *)malloc((size_t)vcount * sizeof(long));
-	if (!head || !next)
+	weld_nrm = (real_vector3d *)malloc((size_t)vcount * sizeof(*weld_nrm));
+	if (!head || !next || !weld_nrm)
 	{
 		safe_free(head);
 		safe_free(next);
+		safe_free(weld_nrm);
 		for (v = 0; v < vcount; v++)
 		{
 			vert_weld[v] = v;
@@ -588,6 +593,7 @@ static long build_position_welds(
 	for (v = 0; v < vcount; v++)
 	{
 		real_point3d p = verts[v].position;
+		real_vector3d n = verts[v].normal;
 		short dom_node = vertex_dominant_node(&verts[v]);
 		long ix = (long)floor((double)(p.x * inv_cell));
 		long iy = (long)floor((double)(p.y * inv_cell));
@@ -606,7 +612,10 @@ static long build_position_welds(
 
 					while (w != NONE)
 					{
-						if (weld_node[w] == dom_node)
+						/* Respect Bungie's hard-edge normal splits: only weld coincident
+						vertices whose authored normals agree within the 25-degree crease limit. */
+						if (weld_node[w] == dom_node &&
+							vec3_dot(&n, &weld_nrm[w]) >= MTESS_CREASE_COS)
 						{
 							real ex = p.x - weld_pos[w].x;
 							real ey = p.y - weld_pos[w].y;
@@ -635,6 +644,7 @@ static long build_position_welds(
 
 			weld_pos[w] = p;
 			weld_node[w] = dom_node;
+			weld_nrm[w] = n;
 			next[w] = head[slot];
 			head[slot] = w;
 			vert_weld[v] = w;
@@ -643,6 +653,7 @@ static long build_position_welds(
 
 	safe_free(head);
 	safe_free(next);
+	safe_free(weld_nrm);
 	return weld_count;
 }
 
@@ -1152,7 +1163,7 @@ static boolean subdivide_pn_mesh(
 	return TRUE;
 }
 
-/* ---------- Crease-Aware Normal (45-deg) & Gram-Schmidt TBN Recomputation */
+/* ---------- Crease-Aware Normal (25-deg) & Gram-Schmidt TBN Recomputation */
 
 static void recompute_normals_and_tangents(
 	struct model_vertex_uncompressed *verts,
@@ -1691,7 +1702,7 @@ static boolean process_model_part(
 		weld_tri_idx[cursor[wc]++] = t;
 	}
 
-	/* 6. Classify every welded edge (45-deg crease / boundary / bone boundary)
+	/* 6. Classify every welded edge (25-deg crease / boundary / bone boundary)
 	and precompute canonical cubic Bezier control points (b_lo, b_hi) */
 	for (slot = 0; slot < edge_table_size; slot++)
 	{
@@ -1786,7 +1797,7 @@ static boolean process_model_part(
 	if (sub_vcount <= 0 || sub_vcount >= UNSIGNED_SHORT_MAX || sub_tcount <= 0)
 		goto cleanup;
 
-	/* 8. Weld subdivided mesh positions & recompute crease-aware (45-deg) normals + TBN */
+	/* 8. Weld subdivided mesh positions & recompute crease-aware (25-deg) normals + TBN */
 	sub_vert_weld = (long *)malloc((size_t)sub_vcount * sizeof(long));
 	sub_weld_pos = (real_point3d *)malloc((size_t)sub_vcount * sizeof(*sub_weld_pos));
 	sub_weld_node = (short *)malloc((size_t)sub_vcount * sizeof(short));

@@ -1429,11 +1429,72 @@ struct lt2_frame_light
 	int identified, slot;
 };
 
+static uint32_t lt2_id_hash_raw(const uint32_t id[2])
+{
+	uint32_t h = id[0] * 0x9e3779b1u ^ id[1] * 0x85ebca6bu;
+
+	h ^= h >> 16;
+	h *= 0x7feb352du;
+	h ^= h >> 15;
+	return h;
+}
+
+static int lt2_still_ht_has(const struct lt2_lights *lights, const int *ht, uint32_t mask, const uint32_t id[2])
+{
+	uint32_t slot;
+
+	if (!ht)
+		return lt2_still_find(lights, id) >= 0;
+	slot = lt2_id_hash_raw(id) & mask;
+	while (ht[slot])
+	{
+		int idx = ht[slot] - 1;
+
+		if (lights->still_ids[idx][0] == id[0] && lights->still_ids[idx][1] == id[1])
+			return 1;
+		slot = (slot + 1u) & mask;
+	}
+	return 0;
+}
+
 static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input *input,
 	struct lt2_frame_light *out)
 {
 	int row, count = 0;
 	unsigned char *matched = NULL;
+	int still_ht_stack[512];
+	int *still_ht = NULL, *still_ht_heap = NULL;
+	uint32_t still_ht_mask = 0;
+
+	if (lights->still_count > 0)
+	{
+		int cap = 64, i;
+
+		while (cap < lights->still_count * 2)
+			cap *= 2;
+		if (cap <= 512)
+		{
+			still_ht = still_ht_stack;
+			memset(still_ht, 0, (size_t)cap * sizeof(int));
+		}
+		else
+		{
+			still_ht_heap = calloc((size_t)cap, sizeof(int));
+			still_ht = still_ht_heap;
+		}
+		if (still_ht)
+		{
+			still_ht_mask = (uint32_t)(cap - 1);
+			for (i = 0; i < lights->still_count; i++)
+			{
+				uint32_t slot = lt2_id_hash_raw(lights->still_ids[i]) & still_ht_mask;
+
+				while (still_ht[slot])
+					slot = (slot + 1u) & still_ht_mask;
+				still_ht[slot] = i + 1;
+			}
+		}
+	}
 
 	if (input->path_traced && input->list && input->listed > 0)
 	{
@@ -1478,7 +1539,8 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 			/* (still: the bake's, where its still set has it; one it has not,
 			whose gel is not there yet or past the set's room, lit as a
 			changing light meanwhile) */
-			if (input->bits && (input->bits[record] & SCENE_LIGHT_STILL) && lt2_still_find(lights, r->id) >= 0)
+			if (input->bits && (input->bits[record] & SCENE_LIGHT_STILL) &&
+				lt2_still_ht_has(lights, still_ht, still_ht_mask, r->id))
 				continue;
 			if (r->gel_slot >= XGPU_LT_GEL_TEXTURE)
 				gel = lt2_gel(lights, input, (uint32_t)(r->gel_slot - XGPU_LT_GEL_TEXTURE));
@@ -1488,7 +1550,8 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 			if (gel < 0)
 				continue;
 			lt2_from_record(r, gel, input->cookie_width, input->path_traced,
-				lt2_lightmap_fixture(r) && lt2_still_find(lights, r->id) >= 0 ? LT2_LIGHT_STILL_COPY : 0u, light->t);
+				lt2_lightmap_fixture(r) && lt2_still_ht_has(lights, still_ht, still_ht_mask, r->id) ?
+					LT2_LIGHT_STILL_COPY : 0u, light->t);
 			light->identified = !(r->flags & XGPU_LT_LIGHT_UNSTABLE_ID);
 			memcpy(light->id, r->id, sizeof(light->id));
 			/* (a vehicle's headlight's other lamps: its copies in the list,
@@ -1549,7 +1612,8 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 				continue;
 			if (!(r->range > 0.0f) || !(r->power[0] > 0.0f || r->power[1] > 0.0f || r->power[2] > 0.0f))
 				continue;
-			if (input->bits && (input->bits[k] & SCENE_LIGHT_STILL) && lt2_still_find(lights, r->id) >= 0)
+			if (input->bits && (input->bits[k] & SCENE_LIGHT_STILL) &&
+				lt2_still_ht_has(lights, still_ht, still_ht_mask, r->id))
 				continue;
 			if (r->gel_slot >= XGPU_LT_GEL_TEXTURE)
 				gel = lt2_gel(lights, input, (uint32_t)(r->gel_slot - XGPU_LT_GEL_TEXTURE));
@@ -1559,13 +1623,15 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 				continue;
 			light = &out[count];
 			lt2_from_record(r, gel, input->cookie_width, input->path_traced,
-				lt2_lightmap_fixture(r) && lt2_still_find(lights, r->id) >= 0 ? LT2_LIGHT_STILL_COPY : 0u, light->t);
+				lt2_lightmap_fixture(r) && lt2_still_ht_has(lights, still_ht, still_ht_mask, r->id) ?
+					LT2_LIGHT_STILL_COPY : 0u, light->t);
 			light->identified = !(r->flags & XGPU_LT_LIGHT_UNSTABLE_ID);
 			memcpy(light->id, r->id, sizeof(light->id));
 			light->slot = -1;
 			count++;
 		}
 	}
+	free(still_ht_heap);
 	return count;
 }
 
@@ -1733,11 +1799,42 @@ static int lt2_lamps_most(const struct lt2_lights_input *input)
 	return (input->glows ? input->glow_count : 0) + (input->lamps ? input->lamp_count : 0);
 }
 
+struct lt2_rank_item
+{
+	float rank;
+	int index;
+};
+
+static int lt2_rank_compare(const void *a, const void *b)
+{
+	const struct lt2_rank_item *x = (const struct lt2_rank_item *)a;
+	const struct lt2_rank_item *y = (const struct lt2_rank_item *)b;
+
+	if (x->rank > y->rank)
+		return -1;
+	if (x->rank < y->rank)
+		return 1;
+	return x->index < y->index ? -1 : x->index > y->index;
+}
+
+static uint32_t lt2_lamp_pair_hash(uint32_t owner, uint32_t instance)
+{
+	uint32_t h = owner * 0x9e3779b1u ^ instance * 0x85ebca6bu;
+
+	h ^= h >> 16;
+	h *= 0x7feb352du;
+	h ^= h >> 15;
+	return h;
+}
+
 static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *input, struct lt2_frame_light *out)
 {
 	struct lt2_lamp_group *groups;
 	float *rank;
 	int count = 0, index, k, taken = 0, *chosen, most = lt2_lamps_most(input), capacity = lights->lamp_capacity;
+	int group_ht_stack[512];
+	int *group_ht = NULL, *group_ht_heap = NULL;
+	uint32_t group_ht_mask = 0;
 
 	lights->lamp_owner_count = 0;
 	if (most <= 0)
@@ -1766,6 +1863,24 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 	groups = lights->lamp_groups;
 	rank = lights->lamp_rank;
 	chosen = lights->lamp_chosen;
+	{
+		int ht_cap = 64;
+
+		while (ht_cap < most * 2)
+			ht_cap *= 2;
+		if (ht_cap <= 512)
+		{
+			group_ht = group_ht_stack;
+			memset(group_ht, 0, (size_t)ht_cap * sizeof(int));
+		}
+		else
+		{
+			group_ht_heap = calloc((size_t)ht_cap, sizeof(int));
+			group_ht = group_ht_heap;
+		}
+		if (group_ht)
+			group_ht_mask = (uint32_t)(ht_cap - 1);
+	}
 	for (index = 0; input->glows && index < input->glow_count; index++)
 	{
 		const struct lt2_glow_in *glow = &input->glows[index];
@@ -1786,16 +1901,45 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 		its rays pass it and nothing else of its owner's (a vehicle's legs
 		about its glowing ring, a holder about its weapon); its owner's
 		glows no ray meets one light) */
-		for (group = 0; group < count && (groups[group].owner != glow->owner ||
-			groups[group].instance != glow->instance); group++)
-			;
-		if (group == count)
+		if (group_ht)
 		{
-			memset(&groups[group], 0, sizeof(groups[group]));
-			groups[group].owner = glow->owner;
-			groups[group].instance = glow->instance;
-			groups[group].mesh = glow->instance == LT2_GLOW_UNMET ? LT2_GLOW_UNMET : glow->mesh;
-			count++;
+			uint32_t slot = lt2_lamp_pair_hash(glow->owner, glow->instance) & group_ht_mask;
+
+			group = count;
+			while (group_ht[slot])
+			{
+				int g = group_ht[slot] - 1;
+
+				if (groups[g].owner == glow->owner && groups[g].instance == glow->instance)
+				{
+					group = g;
+					break;
+				}
+				slot = (slot + 1u) & group_ht_mask;
+			}
+			if (group == count)
+			{
+				memset(&groups[group], 0, sizeof(groups[group]));
+				groups[group].owner = glow->owner;
+				groups[group].instance = glow->instance;
+				groups[group].mesh = glow->instance == LT2_GLOW_UNMET ? LT2_GLOW_UNMET : glow->mesh;
+				group_ht[slot] = group + 1;
+				count++;
+			}
+		}
+		else
+		{
+			for (group = 0; group < count && (groups[group].owner != glow->owner ||
+				groups[group].instance != glow->instance); group++)
+				;
+			if (group == count)
+			{
+				memset(&groups[group], 0, sizeof(groups[group]));
+				groups[group].owner = glow->owner;
+				groups[group].instance = glow->instance;
+				groups[group].mesh = glow->instance == LT2_GLOW_UNMET ? LT2_GLOW_UNMET : glow->mesh;
+				count++;
+			}
 		}
 		for (k = 0; k < 3; k++)
 		{
@@ -1830,15 +1974,43 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 		glow = 0.2126f * lamp->radiance[0] + 0.7152f * lamp->radiance[1] + 0.0722f * lamp->radiance[2];
 		if (!lamp->owner || !(area > 0.0f) || !(glow > 0.0f) || !(area < 1.0e6f) || !(glow < 1.0e6f))
 			continue;
-		for (group = 0; group < count && (groups[group].owner != lamp->owner ||
-			groups[group].instance != 0xffffffffu); group++)
-			;
-		if (group == count)
+		if (group_ht)
 		{
-			memset(&groups[group], 0, sizeof(groups[group]));
-			groups[group].owner = lamp->owner;
-			groups[group].instance = groups[group].mesh = 0xffffffffu;
-			count++;
+			uint32_t slot = lt2_lamp_pair_hash(lamp->owner, 0xffffffffu) & group_ht_mask;
+
+			group = count;
+			while (group_ht[slot])
+			{
+				int g = group_ht[slot] - 1;
+
+				if (groups[g].owner == lamp->owner && groups[g].instance == 0xffffffffu)
+				{
+					group = g;
+					break;
+				}
+				slot = (slot + 1u) & group_ht_mask;
+			}
+			if (group == count)
+			{
+				memset(&groups[group], 0, sizeof(groups[group]));
+				groups[group].owner = lamp->owner;
+				groups[group].instance = groups[group].mesh = 0xffffffffu;
+				group_ht[slot] = group + 1;
+				count++;
+			}
+		}
+		else
+		{
+			for (group = 0; group < count && (groups[group].owner != lamp->owner ||
+				groups[group].instance != 0xffffffffu); group++)
+				;
+			if (group == count)
+			{
+				memset(&groups[group], 0, sizeof(groups[group]));
+				groups[group].owner = lamp->owner;
+				groups[group].instance = groups[group].mesh = 0xffffffffu;
+				count++;
+			}
 		}
 		for (k = 0; k < 3; k++)
 		{
@@ -1860,6 +2032,7 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 		groups[group].weight += glow * area;
 		groups[group].area += area;
 	}
+	free(group_ht_heap);
 	/* (the strongest at the eye) */
 	for (index = 0; index < count; index++)
 	{
@@ -1880,15 +2053,40 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 			lt2_lamp_half_length(&groups[index])))
 			rank[index] = 0.0f;
 	}
-	/* (the strongest first: an insertion) */
-	for (index = 0; index < count; index++)
+	/* (the strongest first: qsort preserving index order on equal rank) */
 	{
-		if (!(rank[index] > 0.0f))
-			continue;
-		for (k = taken; k > 0 && rank[chosen[k - 1]] < rank[index]; k--)
-			chosen[k] = chosen[k - 1];
-		chosen[k] = index;
-		taken++;
+		struct lt2_rank_item stack_items[256];
+		struct lt2_rank_item *items = count <= 256 ? stack_items : malloc((size_t)count * sizeof(*items));
+
+		if (items)
+		{
+			for (index = 0; index < count; index++)
+			{
+				if (!(rank[index] > 0.0f))
+					continue;
+				items[taken].rank = rank[index];
+				items[taken].index = index;
+				taken++;
+			}
+			if (taken > 1)
+				qsort(items, (size_t)taken, sizeof(*items), lt2_rank_compare);
+			for (index = 0; index < taken; index++)
+				chosen[index] = items[index].index;
+			if (items != stack_items)
+				free(items);
+		}
+		else
+		{
+			for (index = 0; index < count; index++)
+			{
+				if (!(rank[index] > 0.0f))
+					continue;
+				for (k = taken; k > 0 && rank[chosen[k - 1]] < rank[index]; k--)
+					chosen[k] = chosen[k - 1];
+				chosen[k] = index;
+				taken++;
+			}
+		}
 	}
 	for (index = 0; index < taken; index++)
 	{
@@ -1977,14 +2175,30 @@ static int lt2_list_only(const struct lt2_lights_input *input, struct lt2_frame_
 	return count;
 }
 
+static uint32_t lt2_unid_hash(const float t0[4], float shape)
+{
+	uint32_t w[5], h;
+	int i;
+
+	memcpy(w, t0, sizeof(float) * 4u);
+	memcpy(&w[4], &shape, sizeof(float));
+	h = 0x811c9dc5u;
+	for (i = 0; i < 5; i++)
+		h = (h ^ w[i]) * 0x9e3779b1u;
+	h ^= h >> 16;
+	h *= 0x7feb352du;
+	h ^= h >> 15;
+	return h;
+}
+
 /* the frame's lights given their slots: the same light's (its id; a light
 without one, the same place, shape and reach) where it had one, else a free
 one */
 static void lt2_slots(struct lt2_lights *lights, struct lt2_frame_light *frame, int count, int *gone,
-	int *gone_count)
+	int *gone_count, int compact_limit)
 {
 	unsigned char *taken;
-	int index, slot;
+	int index, slot, scan_top;
 
 	/* (room for every light: its own slot, or a new one; the slots grow) */
 	if (!lt2_slots_room(lights, lights->top + count))
@@ -1992,23 +2206,125 @@ static void lt2_slots(struct lt2_lights *lights, struct lt2_frame_light *frame, 
 	gone = lights->gone;
 	taken = lights->taken;
 	memset(taken, 0, (size_t)lights->slot_capacity);
-	for (index = 0; index < count; index++)
+	scan_top = lights->top;
+	if (compact_limit > 0 && compact_limit < scan_top)
+		scan_top = compact_limit;
+	if (scan_top > 0 && count > 0)
 	{
-		struct lt2_frame_light *light = &frame[index];
+		int id_head_stack[1024], unid_head_stack[1024], next_stack[512];
+		int *id_head = NULL, *unid_head = NULL, *next = NULL;
+		int *heap_buf = NULL;
+		int ht_cap = 64, has_unid = 0;
+		uint32_t ht_mask = 0;
 
-		for (slot = 0; slot < lights->top; slot++)
+		while (ht_cap < scan_top * 2)
+			ht_cap *= 2;
+		if (ht_cap <= 1024 && scan_top <= 512)
 		{
-			const struct lt2_lights_slot *s = &lights->slots[slot];
-			const float (*was)[4] = lights->rows[lights->changing_row + slot];
-
-			if (!s->used || taken[slot] || s->identified != light->identified)
-				continue;
-			if (light->identified ? s->id[0] == light->id[0] && s->id[1] == light->id[1] :
-				!memcmp(was[0], light->t[0], sizeof(was[0])) && was[2][3] == light->t[2][3])
+			id_head = id_head_stack;
+			unid_head = unid_head_stack;
+			next = next_stack;
+		}
+		else
+		{
+			heap_buf = malloc(((size_t)ht_cap * 2u + (size_t)scan_top) * sizeof(int));
+			if (heap_buf)
 			{
-				light->slot = slot;
-				taken[slot] = 1;
-				break;
+				id_head = heap_buf;
+				unid_head = heap_buf + ht_cap;
+				next = heap_buf + ht_cap * 2;
+			}
+		}
+		if (id_head)
+		{
+			ht_mask = (uint32_t)(ht_cap - 1);
+			memset(id_head, 0xFF, (size_t)ht_cap * sizeof(int));
+			memset(unid_head, 0xFF, (size_t)ht_cap * sizeof(int));
+			/* Insert from scan_top - 1 down to 0 so each bucket chain is in strictly ascending slot order. */
+			for (slot = scan_top - 1; slot >= 0; slot--)
+			{
+				const struct lt2_lights_slot *s = &lights->slots[slot];
+
+				if (!s->used)
+					continue;
+				if (s->identified)
+				{
+					uint32_t bucket = lt2_id_hash_raw(s->id) & ht_mask;
+
+					next[slot] = id_head[bucket];
+					id_head[bucket] = slot;
+				}
+				else
+				{
+					const float (*was)[4] = lights->rows[lights->changing_row + slot];
+					uint32_t bucket = lt2_unid_hash(was[0], was[2][3]) & ht_mask;
+
+					next[slot] = unid_head[bucket];
+					unid_head[bucket] = slot;
+					has_unid = 1;
+				}
+			}
+			for (index = 0; index < count; index++)
+			{
+				struct lt2_frame_light *light = &frame[index];
+
+				if (light->identified)
+				{
+					uint32_t bucket = lt2_id_hash_raw(light->id) & ht_mask;
+
+					for (slot = id_head[bucket]; slot >= 0; slot = next[slot])
+					{
+						const struct lt2_lights_slot *s = &lights->slots[slot];
+
+						if (!taken[slot] && s->id[0] == light->id[0] && s->id[1] == light->id[1])
+						{
+							light->slot = slot;
+							taken[slot] = 1;
+							break;
+						}
+					}
+				}
+				else if (has_unid)
+				{
+					uint32_t bucket = lt2_unid_hash(light->t[0], light->t[2][3]) & ht_mask;
+
+					for (slot = unid_head[bucket]; slot >= 0; slot = next[slot])
+					{
+						const float (*was)[4] = lights->rows[lights->changing_row + slot];
+
+						if (!taken[slot] && !memcmp(was[0], light->t[0], sizeof(was[0])) &&
+							was[2][3] == light->t[2][3])
+						{
+							light->slot = slot;
+							taken[slot] = 1;
+							break;
+						}
+					}
+				}
+			}
+			free(heap_buf);
+		}
+		else
+		{
+			for (index = 0; index < count; index++)
+			{
+				struct lt2_frame_light *light = &frame[index];
+
+				for (slot = 0; slot < scan_top; slot++)
+				{
+					const struct lt2_lights_slot *s = &lights->slots[slot];
+					const float (*was)[4] = lights->rows[lights->changing_row + slot];
+
+					if (!s->used || taken[slot] || s->identified != light->identified)
+						continue;
+					if (light->identified ? s->id[0] == light->id[0] && s->id[1] == light->id[1] :
+						!memcmp(was[0], light->t[0], sizeof(was[0])) && was[2][3] == light->t[2][3])
+					{
+						light->slot = slot;
+						taken[slot] = 1;
+						break;
+					}
+				}
 			}
 		}
 	}
@@ -2127,7 +2443,7 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 			}
 		}
 	}
-	lt2_slots(lights, frame, count, NULL, &gone_count);
+	lt2_slots(lights, frame, count, NULL, &gone_count, input->skip_grid && count <= 1024 ? 1024 : 0);
 	gone = lights->gone;
 	/* (the boxes of cells to make: a gone light's, a moved one's old and new) */
 	room = lights->regions_capacity;

@@ -205,6 +205,7 @@ the rest vertices' and the skinned positions' words, a frame's jobs and
 matrices' words, and the frames its GPU time is logged over */
 #define RT_SKIN_FRAMES 6u
 #define RT_SKINNED 1024u
+#define RT_SKINNED_HASH 2048u
 #define RT_SKIN_RESTS (8u << 20)
 #define RT_SKIN_OUTS (8u << 20)
 /* (the rest and output buffers start at so many words, and double as they
@@ -357,6 +358,9 @@ struct rt_skinned
 	VkDeviceAddress address;
 	struct rt_buffer own;
 	VkDeviceSize bytes, update_scratch;
+	VkAccelerationStructureBuildSizesInfoKHR cached_sizes;
+	uint32_t cached_vertex_count, cached_opaque_count, cached_tri_count, cached_part_count;
+	int cached_omm, sizes_cached;
 	uint32_t out_at, vertex_count;
 	int built, due, named;
 	/* (sleeping BLAS rebuild: refits accumulated since last full build,
@@ -553,6 +557,9 @@ static struct
 	VkDescriptorSet hit_sets[RT_HIT_SETS];
 	uint64_t hit_set_versions[RT_HIT_SETS], hit_set_used[RT_HIT_SETS];
 	uint64_t hit_version, textures_serial;
+	uint64_t textures_unresolved[(RT_TEXTURE_SLOTS + 63u) / 64u];
+	uint32_t textures_unresolved_count, texture_max_slot, texture_keepalive_cursor;
+	int omm_wanted_any;
 	int hit_current;
 	/* the skinning: its pipeline (made at its first use), the rest
 	vertices' buffer (words used), the output's (its slots: bump, then the
@@ -605,6 +612,7 @@ static struct
 	uint32_t free_out_count;
 	struct rt_skinned *skinned[RT_SKINNED];
 	uint32_t skinned_count;
+	uint16_t skinned_hash[RT_SKINNED_HASH];
 	/* (some object's pose is yet to be skinned: the scene built again) */
 	int skin_due;
 	/* (sleeping skinned BLAS rebuild: last frame serial checked for sleep,
@@ -1642,6 +1650,7 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 			for (index = header->opaque_count; index < triangle_count; index++)
 				mesh->omm_materials[index - header->opaque_count] = triangle_materials[index];
 			mesh->omm = RT_OMM_WANTED;
+			rt.omm_wanted_any = 1;
 		}
 		else
 		{
@@ -1808,6 +1817,29 @@ static void rt_texture_changed(uint32_t slot)
 	rt.texture_versions[slot] = rt.hit_version + 1u;
 }
 
+static void rt_texture_unresolved_set(uint32_t slot)
+{
+	uint64_t bit = 1ull << (slot & 63u);
+
+	if (!(rt.textures_unresolved[slot >> 6] & bit))
+	{
+		rt.textures_unresolved[slot >> 6] |= bit;
+		rt.textures_unresolved_count++;
+	}
+}
+
+static void rt_texture_unresolved_clear(uint32_t slot)
+{
+	uint64_t bit = 1ull << (slot & 63u);
+
+	if (rt.textures_unresolved[slot >> 6] & bit)
+	{
+		rt.textures_unresolved[slot >> 6] &= ~bit;
+		if (rt.textures_unresolved_count)
+			rt.textures_unresolved_count--;
+	}
+}
+
 void xgpu_vulkan_rt_textures(const struct xgpu_world_rt_texture *textures, uint32_t count)
 {
 	uint32_t index;
@@ -1825,6 +1857,14 @@ void xgpu_vulkan_rt_textures(const struct xgpu_world_rt_texture *textures, uint3
 		rt_texture_changed(slot);
 		rt.texture_views[slot] = VK_NULL_HANDLE;
 		rt.cube_views[slot] = VK_NULL_HANDLE;
+		if (textures[index].stage.source != XGPU_STREAM_SOURCE_NONE)
+		{
+			if (slot > rt.texture_max_slot)
+				rt.texture_max_slot = slot;
+			rt_texture_unresolved_set(slot);
+		}
+		else
+			rt_texture_unresolved_clear(slot);
 	}
 }
 
@@ -1849,6 +1889,14 @@ void xgpu_vulkan_rt_fog_screen_maps(const struct xgpu_stream_texture_stage *stag
 		rt_texture_changed(slot);
 		rt.texture_views[slot] = VK_NULL_HANDLE;
 		rt.cube_views[slot] = VK_NULL_HANDLE;
+		if (stage.source != XGPU_STREAM_SOURCE_NONE)
+		{
+			if (slot > rt.texture_max_slot)
+				rt.texture_max_slot = slot;
+			rt_texture_unresolved_set(slot);
+		}
+		else
+			rt_texture_unresolved_clear(slot);
 		rt.hit_version++;
 	}
 }
@@ -1973,6 +2021,7 @@ static void rt_texture_find(uint32_t slot)
 		rt.texture_views[slot] = view;
 		rt.hit_version++;
 	}
+	rt_texture_unresolved_clear(slot);
 }
 
 uint64_t xgpu_vulkan_rt_cube_version(uint32_t slot)
@@ -1984,7 +2033,7 @@ uint64_t xgpu_vulkan_rt_cube_version(uint32_t slot)
 
 static void rt_textures_find(void)
 {
-	uint32_t slot, id, found = 0;
+	uint32_t slot, id, found = 0, limit;
 	uint64_t serial = xgpu_vulkan_serial();
 
 	if (rt.textures_serial == serial || !rt.hit_layout)
@@ -1996,8 +2045,10 @@ static void rt_textures_find(void)
 	rt_omm_make() can build their OMMs before rt_meshes_build() builds their
 	first BLAS, avoiding a throwaway non-OMM BLAS build and compaction on BSP
 	switches. */
-	if (rt.micromaps && !rt.omm_failed)
+	if (rt.micromaps && !rt.omm_failed && rt.omm_wanted_any)
 	{
+		int any_wanted = 0;
+
 		for (id = 1; id < XGPU_STREAM_WORLD_AO_MESHES; id++)
 		{
 			const struct rt_mesh *mesh = rt.meshes[id];
@@ -2005,6 +2056,7 @@ static void rt_textures_find(void)
 
 			if (!mesh || mesh->omm != RT_OMM_WANTED || !mesh->omm_materials)
 				continue;
+			any_wanted = 1;
 			for (index = 0; index < mesh->count - mesh->opaque_count; index++)
 			{
 				uint32_t material = mesh->omm_materials[index];
@@ -2020,19 +2072,72 @@ static void rt_textures_find(void)
 					rt_texture_find(alpha_slot);
 			}
 		}
+		if (!any_wanted)
+			rt.omm_wanted_any = 0;
 	}
-	for (slot = 1; slot < RT_TEXTURE_SLOTS; slot++)
+	limit = rt.texture_max_slot;
+	if (!limit)
+		return;
+	if (limit >= RT_TEXTURE_SLOTS)
+		limit = RT_TEXTURE_SLOTS - 1u;
+	if (rt_settling)
 	{
-		if (rt.textures[slot].source == XGPU_STREAM_SOURCE_NONE)
-			continue;
 		/* (under the loading screen every already-received slot: rt_settle) */
-		if (!rt.texture_views[slot] && !rt_settling)
+		for (slot = 1; slot <= limit; slot++)
 		{
-			if (found >= RT_TEXTURES_FOUND)
+			if (rt.textures[slot].source == XGPU_STREAM_SOURCE_NONE)
 				continue;
-			found++;
+			rt_texture_find(slot);
 		}
-		rt_texture_find(slot);
+		return;
+	}
+	/* Resolve newly arrived / unresolved slots first (up to RT_TEXTURES_FOUND per frame)
+	using the sparse unresolved bitset so steady-state frames do zero full-table scans. */
+	if (rt.textures_unresolved_count)
+	{
+		uint32_t words = (limit >> 6) + 1u, w;
+
+		for (w = 0; w < words && found < RT_TEXTURES_FOUND; w++)
+		{
+			uint64_t mask = rt.textures_unresolved[w];
+
+			while (mask && found < RT_TEXTURES_FOUND)
+			{
+				uint32_t bit = (uint32_t)__builtin_ctzll(mask);
+				uint32_t s = (w << 6) | bit;
+
+				mask &= mask - 1ull;
+				if (s == 0 || s > limit || rt.textures[s].source == XGPU_STREAM_SOURCE_NONE)
+				{
+					rt_texture_unresolved_clear(s);
+					continue;
+				}
+				if (!rt.texture_views[s])
+					found++;
+				rt_texture_find(s);
+			}
+		}
+	}
+	/* Rolling 1/32 keep-alive slice over already-resolved active slots so every texture
+	stays fresh in the 30-second cache and sees updates without scanning all 4100 slots
+	on every frame. */
+	{
+		uint32_t budget = (limit + 31u) / 32u, checked;
+
+		if (budget < 16u)
+			budget = 16u;
+		if (budget > limit)
+			budget = limit;
+		slot = rt.texture_keepalive_cursor;
+		if (slot < 1u || slot > limit)
+			slot = 1u;
+		for (checked = 0; checked < budget; checked++)
+		{
+			if (rt.textures[slot].source != XGPU_STREAM_SOURCE_NONE && rt.texture_views[slot])
+				rt_texture_find(slot);
+			slot = slot < limit ? slot + 1u : 1u;
+		}
+		rt.texture_keepalive_cursor = slot;
 	}
 }
 
@@ -2103,6 +2208,10 @@ void xgpu_vulkan_rt_textures_again(void)
 	memset(rt.texture_views, 0, sizeof(rt.texture_views));
 	rt.textures_all_version = rt.hit_version + 1u;
 	memset(rt.cube_views, 0, sizeof(rt.cube_views));
+	memset(rt.textures_unresolved, 0, sizeof(rt.textures_unresolved));
+	rt.textures_unresolved_count = 0;
+	rt.texture_max_slot = 0;
+	rt.texture_keepalive_cursor = 1;
 	rt.textures_serial = 0;
 	rt.hit_version++;
 }
@@ -5073,9 +5182,37 @@ static void rt_emitter_slot_words(uint32_t *words)
 	}
 }
 
+static uint32_t rt_glow_rigid_hash(uint32_t owner, const float transform[3][4])
+{
+	uint32_t words[12], h = owner * 0x9e3779b1u ^ 0x85ebca6bu;
+	int i;
+
+	memcpy(words, transform, sizeof(words));
+	for (i = 0; i < 12; i++)
+		h = (h ^ words[i]) * 0x9e3779b1u;
+	h ^= h >> 16;
+	h *= 0x7feb352du;
+	h ^= h >> 15;
+	return h;
+}
+
+static uint32_t rt_glow_skinned_hash(uint32_t owner, uint32_t fact0)
+{
+	uint32_t h = owner * 0x9e3779b1u ^ fact0 * 0x85ebca6bu;
+
+	h ^= h >> 16;
+	h *= 0x7feb352du;
+	h ^= h >> 15;
+	return h;
+}
+
 int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_GLOW_JOB_WORDS], int most)
 {
 	static float distances[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM];
+	static uint32_t *rigid_ht, *skinned_ht;
+	static uint32_t ht_alloc;
+	uint32_t ht_cap = 0, ht_mask = 0;
+	int ht_built = 0, ht_ok = 0;
 	uint32_t index;
 	int count = 0, k;
 
@@ -5129,6 +5266,85 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 			if (!rt.glow_count[index])
 				continue;
 			job[15] = XGPU_VULKAN_RT_GLOW_ALL;
+			/* Lazily build O(1) carrier lookup hash tables on the first GLOW
+			instance of the frame so carrier resolution is O(N) total instead of O(N^2). */
+			if (!ht_built)
+			{
+				ht_built = 1;
+				ht_cap = 256u;
+				while (ht_cap < rt.given_count * 2u)
+					ht_cap *= 2u;
+				if (ht_cap > ht_alloc)
+				{
+					uint32_t *new_rigid = malloc(ht_cap * sizeof(uint32_t));
+					uint32_t *new_skinned = malloc(ht_cap * sizeof(uint32_t));
+
+					if (new_rigid && new_skinned)
+					{
+						free(rigid_ht);
+						free(skinned_ht);
+						rigid_ht = new_rigid;
+						skinned_ht = new_skinned;
+						ht_alloc = ht_cap;
+					}
+					else
+					{
+						free(new_rigid);
+						free(new_skinned);
+					}
+				}
+				if (rigid_ht && skinned_ht && ht_cap <= ht_alloc)
+				{
+					ht_mask = ht_cap - 1u;
+					memset(rigid_ht, 0, ht_cap * sizeof(uint32_t));
+					memset(skinned_ht, 0, ht_cap * sizeof(uint32_t));
+					for (other = 0; other < rt.given_count; other++)
+					{
+						const struct xgpu_world_ao_instance *part = &rt.given[other];
+						const struct rt_mesh *pmesh;
+
+						if (rt.built_of[other] == RT_NOT_BUILT || part->mesh >= XGPU_STREAM_WORLD_AO_MESHES ||
+							!(pmesh = rt.meshes[part->mesh]) ||
+							(part->kind != XGPU_WORLD_AO_INSTANCE_OBJECT &&
+								part->kind != XGPU_WORLD_AO_INSTANCE_PLAYER &&
+								part->kind != XGPU_WORLD_AO_INSTANCE_SHADOWLESS))
+							continue;
+						if (!pmesh->skinned)
+						{
+							uint32_t slot = rt_glow_rigid_hash(part->owner, part->transform) & ht_mask;
+
+							while (rigid_ht[slot])
+							{
+								const struct xgpu_world_ao_instance *cur = &rt.given[rigid_ht[slot] - 1u];
+
+								if (cur->owner == part->owner &&
+									!memcmp(cur->transform, part->transform, sizeof(part->transform)))
+									break;
+								slot = (slot + 1u) & ht_mask;
+							}
+							if (!rigid_ht[slot])
+								rigid_ht[slot] = other + 1u;
+						}
+						else if (rt.facts_known && rt.facts[other][0] != 0xFFFFFFFFu)
+						{
+							uint32_t fact0 = rt.facts[other][0];
+							uint32_t slot = rt_glow_skinned_hash(part->owner, fact0) & ht_mask;
+
+							while (skinned_ht[slot])
+							{
+								uint32_t cur_idx = skinned_ht[slot] - 1u;
+
+								if (rt.given[cur_idx].owner == part->owner && rt.facts[cur_idx][0] == fact0)
+									break;
+								slot = (slot + 1u) & ht_mask;
+							}
+							if (!skinned_ht[slot])
+								skinned_ht[slot] = other + 1u;
+						}
+					}
+					ht_ok = 1;
+				}
+			}
 			/* (its carrier: its object's rigid instance a ray meets on the
 			node it rides, the same owner's at the same transform, the part
 			its glow is drawn on; a needler's crystals' its gun's. Never a
@@ -5137,19 +5353,40 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 			rays passed the whole Shade, its lowered pod and its legs, so a
 			ring hidden in an empty Shade lit the legs and the pod's top
 			cyan from inside) */
-			for (other = 0; other < rt.given_count; other++)
+			if (ht_ok)
 			{
-				const struct xgpu_world_ao_instance *part = &rt.given[other];
+				uint32_t slot = rt_glow_rigid_hash(given->owner, given->transform) & ht_mask;
 
-				if (part->owner == given->owner && part != given && rt.built_of[other] != RT_NOT_BUILT &&
-					part->mesh < XGPU_STREAM_WORLD_AO_MESHES && rt.meshes[part->mesh] &&
-					!rt.meshes[part->mesh]->skinned &&
-					(part->kind == XGPU_WORLD_AO_INSTANCE_OBJECT || part->kind == XGPU_WORLD_AO_INSTANCE_PLAYER ||
-						part->kind == XGPU_WORLD_AO_INSTANCE_SHADOWLESS) &&
-					!memcmp(part->transform, given->transform, sizeof(given->transform)))
+				while (rigid_ht[slot])
 				{
-					job[18] = rt.built_of[other];
-					break;
+					uint32_t cur_idx = rigid_ht[slot] - 1u;
+					const struct xgpu_world_ao_instance *part = &rt.given[cur_idx];
+
+					if (part->owner == given->owner &&
+						!memcmp(part->transform, given->transform, sizeof(given->transform)))
+					{
+						job[18] = rt.built_of[cur_idx];
+						break;
+					}
+					slot = (slot + 1u) & ht_mask;
+				}
+			}
+			else
+			{
+				for (other = 0; other < rt.given_count; other++)
+				{
+					const struct xgpu_world_ao_instance *part = &rt.given[other];
+
+					if (part->owner == given->owner && part != given && rt.built_of[other] != RT_NOT_BUILT &&
+						part->mesh < XGPU_STREAM_WORLD_AO_MESHES && rt.meshes[part->mesh] &&
+						!rt.meshes[part->mesh]->skinned &&
+						(part->kind == XGPU_WORLD_AO_INSTANCE_OBJECT || part->kind == XGPU_WORLD_AO_INSTANCE_PLAYER ||
+							part->kind == XGPU_WORLD_AO_INSTANCE_SHADOWLESS) &&
+						!memcmp(part->transform, given->transform, sizeof(given->transform)))
+					{
+						job[18] = rt.built_of[other];
+						break;
+					}
 				}
 			}
 			/* (a held weapon whose own mesh is skinned: its SCENE_INSTANCE_OBJECT
@@ -5159,19 +5396,39 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 			if (job[18] == 0xFFFFFFFFu && rt.facts_known && rt.facts[index][0] != 0xFFFFFFFFu &&
 				((rt.facts[index][0] & 0xFFFFu) + 1u) != given->owner)
 			{
-				for (other = 0; other < rt.given_count; other++)
+				if (ht_ok)
 				{
-					const struct xgpu_world_ao_instance *part = &rt.given[other];
+					uint32_t fact0 = rt.facts[index][0];
+					uint32_t slot = rt_glow_skinned_hash(given->owner, fact0) & ht_mask;
 
-					if (part->owner == given->owner && part != given && rt.built_of[other] != RT_NOT_BUILT &&
-						part->mesh < XGPU_STREAM_WORLD_AO_MESHES && rt.meshes[part->mesh] &&
-						rt.meshes[part->mesh]->skinned &&
-						(part->kind == XGPU_WORLD_AO_INSTANCE_OBJECT || part->kind == XGPU_WORLD_AO_INSTANCE_PLAYER ||
-							part->kind == XGPU_WORLD_AO_INSTANCE_SHADOWLESS) &&
-						rt.facts[other][0] == rt.facts[index][0])
+					while (skinned_ht[slot])
 					{
-						job[18] = rt.built_of[other];
-						break;
+						uint32_t cur_idx = skinned_ht[slot] - 1u;
+
+						if (rt.given[cur_idx].owner == given->owner && rt.facts[cur_idx][0] == fact0)
+						{
+							job[18] = rt.built_of[cur_idx];
+							break;
+						}
+						slot = (slot + 1u) & ht_mask;
+					}
+				}
+				else
+				{
+					for (other = 0; other < rt.given_count; other++)
+					{
+						const struct xgpu_world_ao_instance *part = &rt.given[other];
+
+						if (part->owner == given->owner && part != given && rt.built_of[other] != RT_NOT_BUILT &&
+							part->mesh < XGPU_STREAM_WORLD_AO_MESHES && rt.meshes[part->mesh] &&
+							rt.meshes[part->mesh]->skinned &&
+							(part->kind == XGPU_WORLD_AO_INSTANCE_OBJECT || part->kind == XGPU_WORLD_AO_INSTANCE_PLAYER ||
+								part->kind == XGPU_WORLD_AO_INSTANCE_SHADOWLESS) &&
+							rt.facts[other][0] == rt.facts[index][0])
+						{
+							job[18] = rt.built_of[other];
+							break;
+						}
 					}
 				}
 			}
@@ -5780,11 +6037,75 @@ done:
 	return made;
 }
 
+static uint32_t rt_skinned_hash_slot(uint32_t key)
+{
+	uint32_t h = key * 0x9e3779b1u;
+
+	h ^= h >> 16;
+	return h & (RT_SKINNED_HASH - 1u);
+}
+
+static void rt_skinned_hash_insert(uint32_t key, uint32_t index)
+{
+	uint32_t mask = RT_SKINNED_HASH - 1u;
+	uint32_t slot = rt_skinned_hash_slot(key);
+
+	while (rt.skinned_hash[slot])
+		slot = (slot + 1u) & mask;
+	rt.skinned_hash[slot] = (uint16_t)(index + 1u);
+}
+
+static void rt_skinned_hash_update(uint32_t key, uint32_t old_index, uint32_t new_index)
+{
+	uint32_t mask = RT_SKINNED_HASH - 1u;
+	uint32_t slot = rt_skinned_hash_slot(key);
+
+	while (rt.skinned_hash[slot])
+	{
+		if (rt.skinned_hash[slot] == (uint16_t)(old_index + 1u))
+		{
+			rt.skinned_hash[slot] = (uint16_t)(new_index + 1u);
+			return;
+		}
+		slot = (slot + 1u) & mask;
+	}
+}
+
+static void rt_skinned_hash_remove(uint32_t key)
+{
+	uint32_t mask = RT_SKINNED_HASH - 1u;
+	uint32_t slot = rt_skinned_hash_slot(key), cur, home;
+
+	while (rt.skinned_hash[slot])
+	{
+		if (rt.skinned[rt.skinned_hash[slot] - 1u]->owner == key)
+			break;
+		slot = (slot + 1u) & mask;
+	}
+	if (!rt.skinned_hash[slot])
+		return;
+	cur = slot;
+	for (;;)
+	{
+		cur = (cur + 1u) & mask;
+		if (!rt.skinned_hash[cur])
+			break;
+		home = rt_skinned_hash_slot(rt.skinned[rt.skinned_hash[cur] - 1u]->owner);
+		if (((cur - home) & mask) >= ((cur - slot) & mask))
+		{
+			rt.skinned_hash[slot] = rt.skinned_hash[cur];
+			slot = cur;
+		}
+	}
+	rt.skinned_hash[slot] = 0u;
+}
+
 /* a skinned object let go of (its structure once the GPU is past the work
 recorded so far, its output's slot taken again) */
 static void rt_skinned_release(uint32_t index)
 {
 	struct rt_skinned *object = rt.skinned[index];
+	uint32_t last;
 
 	/* (an instance naming its key names no structure now) */
 	rt.instances_serial++;
@@ -5800,19 +6121,29 @@ static void rt_skinned_release(uint32_t index)
 		rt.free_outs[rt.free_out_count].count = object->vertex_count;
 		rt.free_out_count++;
 	}
+	rt_skinned_hash_remove(object->owner);
 	free(object);
-	rt.skinned[index] = rt.skinned[--rt.skinned_count];
+	last = --rt.skinned_count;
+	if (index != last)
+	{
+		rt.skinned[index] = rt.skinned[last];
+		rt_skinned_hash_update(rt.skinned[index]->owner, last, index);
+	}
 }
 
 /* the skinned object of a key (NULL none) */
 static struct rt_skinned *rt_skinned_find(uint32_t key)
 {
-	uint32_t index;
+	uint32_t mask = RT_SKINNED_HASH - 1u;
+	uint32_t slot = rt_skinned_hash_slot(key);
 
-	for (index = 0; index < rt.skinned_count; index++)
+	while (rt.skinned_hash[slot])
 	{
-		if (rt.skinned[index]->owner == key)
-			return rt.skinned[index];
+		struct rt_skinned *object = rt.skinned[rt.skinned_hash[slot] - 1u];
+
+		if (object->owner == key)
+			return object;
+		slot = (slot + 1u) & mask;
 	}
 	return NULL;
 }
@@ -5822,10 +6153,13 @@ output's slot taken as it is first skinned, rt_skinned_out) */
 static struct rt_skinned *rt_skinned_of(uint32_t key, uint32_t mesh_id)
 {
 	struct rt_skinned *object;
-	uint32_t index;
+	uint32_t mask = RT_SKINNED_HASH - 1u;
+	uint32_t slot = rt_skinned_hash_slot(key);
 
-	for (index = 0; index < rt.skinned_count; index++)
+	while (rt.skinned_hash[slot])
 	{
+		uint32_t index = rt.skinned_hash[slot] - 1u;
+
 		if (rt.skinned[index]->owner == key)
 		{
 			if (rt.skinned[index]->mesh == mesh_id)
@@ -5834,6 +6168,7 @@ static struct rt_skinned *rt_skinned_of(uint32_t key, uint32_t mesh_id)
 			rt_skinned_release(index);
 			break;
 		}
+		slot = (slot + 1u) & mask;
 	}
 	if (rt.skinned_count >= RT_SKINNED)
 		return NULL;
@@ -5844,7 +6179,9 @@ static struct rt_skinned *rt_skinned_of(uint32_t key, uint32_t mesh_id)
 	object->mesh = mesh_id;
 	object->out_at = RT_NO_OUT;
 	object->named = 1;
-	rt.skinned[rt.skinned_count++] = object;
+	rt.skinned[rt.skinned_count] = object;
+	rt_skinned_hash_insert(key, rt.skinned_count);
+	rt.skinned_count++;
 	return object;
 }
 
@@ -6094,9 +6431,29 @@ static void rt_skin(VkCommandBuffer commands)
 		}
 		/* its structure, the first time (or a fresh MODE_BUILD_KHR in place) */
 		rt_skinned_geometry(mesh, object, full_rebuild, geometries[jobs], ranges[jobs], &infos[jobs], primitives);
-		memset(&sizes, 0, sizeof(sizes));
-		sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
-		rt.sizes(rt.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &infos[jobs], primitives, &sizes);
+		{
+			int has_omm = mesh->omm == RT_OMM_MADE;
+
+			if (object->sizes_cached && object->cached_vertex_count == mesh->vertex_count &&
+				object->cached_opaque_count == mesh->opaque_count && object->cached_tri_count == mesh->count &&
+				object->cached_part_count == infos[jobs].geometryCount && object->cached_omm == has_omm)
+			{
+				sizes = object->cached_sizes;
+			}
+			else
+			{
+				memset(&sizes, 0, sizeof(sizes));
+				sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+				rt.sizes(rt.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &infos[jobs], primitives, &sizes);
+				object->cached_sizes = sizes;
+				object->cached_vertex_count = mesh->vertex_count;
+				object->cached_opaque_count = mesh->opaque_count;
+				object->cached_tri_count = mesh->count;
+				object->cached_part_count = infos[jobs].geometryCount;
+				object->cached_omm = has_omm;
+				object->sizes_cached = 1;
+			}
+		}
 		if (!object->structure)
 		{
 			VkAccelerationStructureCreateInfoKHR create;
@@ -9376,6 +9733,7 @@ void xgpu_vulkan_rt_destroy(void)
 		rt_buffer_free(&object->own);
 		free(object);
 	}
+	memset(rt.skinned_hash, 0, sizeof(rt.skinned_hash));
 	for (which = 0; which < (int)RT_SKIN_FRAMES; which++)
 		rt_buffer_free(&rt.skin_frames[which]);
 	rt_buffer_free(&rt.rests);

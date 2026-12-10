@@ -158,6 +158,11 @@ struct light_source_effect
 	real radius;
 	real time;
 	real classic_radius;
+	/* optional strength multiplier (0: 1.0) */
+	real strength;
+	/* emit even when lt_lights_effect_glows() sees glowing particles
+	(e.g. c40's cinematic orange teleporter ring) */
+	boolean always_emit;
 };
 
 /* (colors borrowed: the needler's "needle flare", 0.94 0.44 1; the plasma
@@ -188,10 +193,27 @@ static struct light_source_object const light_source_objects[] =
 	{ 'vehi', "vehicles\\wraith\\wraith", "hover thrusters", _light_source_steady, NONE, { 0.30f, 0.60f, 0.60f }, 3.5f,
 		{ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 1.5f },
 	{ 'vehi', "vehicles\\c_dropship\\c_dropship", "hover thrusters", _light_source_steady, NONE,
-		{ 0.30f, 0.60f, 0.60f }, 4.5f, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 1.5f },
+		{ 0.30f, 0.60f, 0.60f }, 9.0f, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 1.5f, 1.20f, TRUE },
 	/* Pelican troop-bay ceiling strip interior light (rear bay center, soft cool-white) */
 	{ 'vehi', "vehicles\\pelican\\pelican", NULL, _light_source_steady, NONE,
 		{ 0.92f, 0.96f, 1.00f }, 5.5f, { -1.2f, 0.0f, 0.55f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 4.0f, 0.78f, TRUE },
+	/* Pelican 4 VTOL hover thruster pods (front/rear left/right): blue-white engine glow below nozzles */
+	{ 'vehi', "vehicles\\pelican\\pelican", "hover thrusters", _light_source_steady, NONE,
+		{ 0.65f, 0.85f, 1.00f }, 14.0f, { 0.45f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 5.5f, 1.55f, TRUE },
+	/* Pelican rear main jet thrusters: warm amber-white exhaust glow */
+	{ 'vehi', "vehicles\\pelican\\pelican", "jet thrusters", _light_source_steady, NONE,
+		{ 1.00f, 0.74f, 0.42f }, 12.0f, { 0.55f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 4.5f, 1.35f, TRUE },
+	/* Pelican under-hull engine wash: illuminates hovering hull belly & chasm below */
+	{ 'vehi', "vehicles\\pelican\\pelican", NULL, _light_source_steady, NONE,
+		{ 0.90f, 0.84f, 0.68f }, 15.0f, { 0.0f, 0.0f, -1.25f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 5.0f, 0.90f, TRUE },
+	/* Pelican exterior cockpit canopy & nose landing spotlight */
+	{ 'vehi', "vehicles\\pelican\\pelican", NULL, _light_source_steady, NONE,
+		{ 1.00f, 0.90f, 0.72f }, 14.0f, { 3.2f, 0.0f, 0.35f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 5.0f, 0.95f, TRUE },
+	/* Pelican port (left) and starboard (right) wingtip navigation lights */
+	{ 'vehi', "vehicles\\pelican\\pelican", NULL, _light_source_steady, NONE,
+		{ 1.00f, 0.16f, 0.10f }, 8.5f, { 0.2f, 3.4f, 0.45f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 3.0f, 0.85f, TRUE },
+	{ 'vehi', "vehicles\\pelican\\pelican", NULL, _light_source_steady, NONE,
+		{ 0.14f, 1.00f, 0.34f }, 8.5f, { 0.2f, -3.4f, 0.45f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 3.0f, 0.85f, TRUE },
 	{ 'vehi', "vehicles\\lifepod_entry\\lifepod_entry", "burn", _light_source_burn, NONE, { 1.00f, 0.81f, 0.36f }, 6.0f,
 		{ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 4.0f },
 	{ 'scen', "scenery\\vehicles\\lifepod_atmosphere_entry\\lifepod_atmosphere_entry", "burn", _light_source_burn,
@@ -257,7 +279,7 @@ static struct light_source_effect const light_source_effects[] =
 		6.0f, 0.15f },
 	{ "levels\\c10\\scenery\\mri lightning\\mri light flash", _light_source_flash, { 0.60f, 0.85f, 0.99f }, 6.0f,
 		0.15f },
-	{ "cinematics\\effects\\teleportation\\teleportation", _light_source_flash, { 0.98f, 0.73f, 0.00f }, 4.5f, 1.0f, 3.0f },
+	{ "cinematics\\effects\\teleportation\\teleportation", _light_source_flash, { 1.00f, 0.48f, 0.10f }, 16.0f, 4.5f, 4.5f, 1.45f, TRUE },
 	/* fires and sparks, while they last */
 	{ "effects\\burning large", _light_source_burn, { 1.00f, 0.60f, 0.25f }, 6.5f, 0.0f, 4.0f },
 	{ "effects\\c10_lift_falling_burning large", _light_source_burn, { 1.00f, 0.60f, 0.25f }, 6.5f, 0.0f, 4.0f },
@@ -303,6 +325,10 @@ static struct
 	long object_definitions[NUMBEROF(light_source_objects)];
 	/* teleporter shield scenery tag, for skipping duplicate ground-pad lights */
 	long teleporter_shield_definition;
+	/* large dropship vehicle tags, kept visible across wide chasms (b40) */
+	long pelican_definition;
+	long dropship_definition;
+	real range_override;
 	real_point3d teleporter_shields[64];
 	short teleporter_shield_count;
 	struct light_source_flash flashes[LIGHT_SOURCES_FLASHES];
@@ -341,6 +367,8 @@ static void light_sources_find(
 	light_sources.any_objects = FALSE;
 	light_sources.any_effects = FALSE;
 	light_sources.teleporter_shield_definition = tag_loaded('scen', "scenery\\teleporter_shield\\teleporter");
+	light_sources.pelican_definition = tag_loaded('vehi', "vehicles\\pelican\\pelican");
+	light_sources.dropship_definition = tag_loaded('vehi', "vehicles\\c_dropship\\c_dropship");
 	for (row = 0; row < (short)NUMBEROF(light_source_objects); row++)
 	{
 		light_sources.object_definitions[row] = tag_loaded(light_source_objects[row].group,
@@ -453,12 +481,13 @@ static struct light_source *light_sources_add(
 	struct light_source *source;
 	real_vector3d offset;
 	real distance, intensity;
+	real max_range = light_sources.range_override > 0.0f ? light_sources.range_override : LIGHT_SOURCES_RANGE;
 
 	if (!(strength > 0.0f) || !(radius > 0.0f))
 		return NULL;
 	vector_from_points3d(&render.camera.position, position, &offset);
 	distance = magnitude3d(&offset);
-	if (distance - radius > LIGHT_SOURCES_RANGE)
+	if (distance - radius > max_range)
 		return NULL;
 	intensity = strength * MAX(color->red, MAX(color->green, color->blue));
 	if (!(intensity > 0.0f))
@@ -517,11 +546,12 @@ static void light_sources_effects(
 
 		if (row < 0)
 			continue;
-		/* (with the ray-traced lighting, an effect whose particles glow
-		lights by them, its real source: lt_lights.c's glowing particles) */
-		if (lt_lights_effect_glows(effect_index))
-			continue;
 		entry = &light_source_effects[row];
+		/* (with the ray-traced lighting, an effect whose particles glow
+		lights by them, its real source: lt_lights.c's glowing particles;
+		always_emit entries such as cinematic teleportation keep their own light) */
+		if (!entry->always_emit && lt_lights_effect_glows(effect_index))
+			continue;
 		light_sources_effect_position(object_index, &position);
 		if (entry->kind == _light_source_flash)
 		{
@@ -563,10 +593,13 @@ static void light_sources_effects(
 		if (going)
 		{
 			real radius = entry->classic_radius > 0.0f && !lt_lights_pass_on() ? entry->classic_radius : entry->radius;
+			real strength = entry->strength > 0.0f ? entry->strength : 1.0f;
 
 			light_sources_add(&position, radius, &entry->color,
-				light_sources_flicker(time, (unsigned long)effect_index), FALSE,
-				LIGHT_SOURCES_KEY(1, effect_index, row, 0));
+				strength * (entry->kind == _light_source_pulse
+					? light_sources_pulse(time, (unsigned long)effect_index)
+					: light_sources_flicker(time, (unsigned long)effect_index)),
+				FALSE, LIGHT_SOURCES_KEY(1, effect_index, row, 0));
 		}
 	}
 	/* (the flashes, as long as they last, their effects gone or not; one
@@ -592,9 +625,10 @@ static void light_sources_effects(
 		fraction = MAX(fraction, 0.0f);
 		{
 			real radius = entry->classic_radius > 0.0f && !lt_lights_pass_on() ? entry->classic_radius : entry->radius;
+			real strength = entry->strength > 0.0f ? entry->strength : 1.0f;
 
 			light_sources_add(&flash->position, radius * (0.6f + 0.4f * (1.0f - fraction)), &entry->color,
-				1.0f - fraction, FALSE, LIGHT_SOURCES_KEY(1, flash->effect_index, flash->row, 0));
+				strength * (1.0f - fraction), FALSE, LIGHT_SOURCES_KEY(1, flash->effect_index, flash->row, 0));
 		}
 	}
 }
@@ -720,10 +754,25 @@ static void light_sources_objects(
 			render_interpolation_object_origin(iterator.index,
 				&light_sources.teleporter_shields[light_sources.teleporter_shield_count++]);
 		}
-		if (distance_squared3d(&object->object.bounding_sphere_center, &render.camera.position) >
-			range_limit * range_limit)
 		{
-			continue;
+			real object_range = range_limit;
+
+			/* Keep large dropships (Pelican, Spirit) lit across wide chasms like b40 */
+			if (object->object.type == _object_type_vehicle &&
+				(object->object.bounding_sphere_radius > 3.5f ||
+					(light_sources.pelican_definition != NONE &&
+						object->definition_index == light_sources.pelican_definition) ||
+					(light_sources.dropship_definition != NONE &&
+						object->definition_index == light_sources.dropship_definition)))
+			{
+				object_range = lt_lights_pass_on() ? 512.0f : 128.0f;
+			}
+			if (distance_squared3d(&object->object.bounding_sphere_center, &render.camera.position) >
+				object_range * object_range)
+			{
+				continue;
+			}
+			light_sources.range_override = object_range > range_limit ? object_range : 0.0f;
 		}
 		for (row = 0; row < (short)NUMBEROF(light_source_objects); row++)
 		{
@@ -862,6 +911,7 @@ static void light_sources_objects(
 					source->baked = TRUE;
 			}
 		}
+		light_sources.range_override = 0.0f;
 	}
 }
 

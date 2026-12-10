@@ -21,6 +21,20 @@ vec3 lt2_weather_fall_dir()
     return normalize(vec3(pass.weather_wind.xy, -fall_speed));
 }
 
+// Nearly-vertical roof-occlusion ray direction: clamp horizontal wind tilt to max ~12 deg
+// (tan(12 deg) ~= 0.2126) so low-fall-speed snow/wind never tilts 65 deg through BSP void
+// outside hollow tunnel walls and ceilings.
+vec3 lt2_weather_roof_dir()
+{
+    float fall_speed = max(pass.weather_params.w, 1.0);
+    vec2 w_xy = pass.weather_wind.xy;
+    float w_len = length(w_xy);
+    float max_horiz = fall_speed * 0.21255656;
+    if (w_len > max_horiz && w_len > 1.0e-5)
+        w_xy *= max_horiz / w_len;
+    return normalize(vec3(w_xy, -fall_speed));
+}
+
 float lt2_weather_hash21(vec2 p)
 {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -56,7 +70,7 @@ float lt2_weather_roof_pcf(vec3 p, float low_off, float high_off)
     if (textureSize(lt2_float[LT2_IMAGE_WEATHER_ROOF], 0).x < 64)
         return 0.0;
 
-    vec3 fdir = lt2_weather_fall_dir();
+    vec3 fdir = lt2_weather_roof_dir();
     float dz = (pass.camera[0].z - p.z) / min(fdir.z, -0.05);
     vec2 proj_xy = p.xy + fdir.xy * dz;
     vec2 uv = (proj_xy - pass.weather_roof.xy) * pass.weather_roof.z;

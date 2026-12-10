@@ -1521,6 +1521,17 @@ void object_cause_damage(
 	damage_definition = &damage_effect->damage;
 	damage_was_modified = FALSE;
 	parent_takes_body_damage = TRUE;
+#ifdef HALO_PORT_RAGDOLLS
+	/* port: render-only melee ray against visible ragdolls along the swing
+	when the melee struck another object (skipping object_index itself) */
+	if (damage_definition->category == _damage_category_melee)
+	{
+		real_vector3d melee_delta;
+
+		scale_vector3d(&damage->direction, 0.9f, &melee_delta);
+		ragdolls_note_ray_hit(&damage->origin, &melee_delta, 7.8f, object_index);
+	}
+#endif
 
 	match_assert(
 		"c:\\halo\\SOURCE\\objects\\damage.c",
@@ -2054,6 +2065,19 @@ void area_of_effect_cause_damage(
 	}
 
 	breakable_surface_damage_area_of_effect(damage);
+#ifdef HALO_PORT_RAGDOLLS
+	/* port: render-only blast wake/kick for visible ragdolls within blast
+	radius whose simulated pose moved away from Halo's frozen death origin */
+	if (definition->cutoff_radius > 0.f)
+	{
+		ragdolls_note_area_blast(
+			&damage->origin,
+			definition->cutoff_radius,
+			definition->falloff_radius,
+			definition->damage.instantaneous_acceleration,
+			damage->owner_object_index);
+	}
+#endif
 	return;
 }
 

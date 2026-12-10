@@ -285,6 +285,7 @@ static struct
 
 /* (effects.c) */
 boolean effects_port_get(long effect_index, long *definition_index, real_point3d *position, boolean *one_time);
+boolean effects_port_one_time(long effect_index);
 
 static void lt_effect_made(long effect_index)
 {
@@ -1108,10 +1109,19 @@ index, owner the share's count), then the share's records flagged
 XGPU_LT_LIGHT_SURVEYED, which the backend gathers into one set
 (xgpu_vulkan_lt_lights.c); a BSP of none says so, a set of none. */
 #define LT_STILL_A_FRAME 64
+#define LT_STILL_BSP_CACHE 16
 
 /* (dynamic_lights.c) every fixture's light lit live, wherever the camera is */
 long dynamic_lights_fixtures_survey(struct halo_dynamic_light *lights, unsigned long long *keys, long *objects,
 	long most);
+
+struct lt_still_bsp_entry
+{
+	unsigned int fingerprint, generation;
+	int bsp_index, count;
+	long room;
+	struct xgpu_stream_lt_light *records;
+};
 
 static struct
 {
@@ -1125,7 +1135,24 @@ static struct
 	struct halo_dynamic_light *fixtures;
 	unsigned long long *fixture_keys;
 	long *fixture_objects;
+	/* per-BSP cache for the loaded scenario so switching back across a BSP
+	seam restores the exact surveyed records and generation without re-surveying */
+	void const *cache_scenario;
+	struct lt_still_bsp_entry cache[LT_STILL_BSP_CACHE];
 } lt_still;
+
+static void lt_still_cache_invalidate(void)
+{
+	int index;
+
+	lt_still.cache_scenario = NULL;
+	for (index = 0; index < LT_STILL_BSP_CACHE; index++)
+	{
+		lt_still.cache[index].bsp_index = NONE;
+		lt_still.cache[index].generation = 0u;
+		lt_still.cache[index].count = 0;
+	}
+}
 
 /* the survey's room for count lights (games and fixtures together, the
 list built from them its suns and skies more): FALSE where it cannot be */
@@ -1199,8 +1226,8 @@ static void lt_still_changes(int *came, int *went)
 }
 
 /* the survey made (frame: the frame's inputs, for the falloff and the
-level's live lighting) */
-static void lt_still_survey(struct lt_inputs const *frame)
+level's live lighting); returns TRUE when completed */
+static boolean lt_still_survey(struct lt_inputs const *frame)
 {
 	static struct lt_inputs in;
 	int enhanced = halo_dynamic_lights_enhanced(), games = 0, written, index;
@@ -1257,20 +1284,20 @@ static void lt_still_survey(struct lt_inputs const *frame)
 	/* (every one: where there was not room for them all, room made for the
 	count and surveyed again) */
 	if (!lt_still_room(games + 64))
-		return;
+		return FALSE;
 	fixtures = dynamic_lights_fixtures_survey(lt_still.fixtures, lt_still.fixture_keys, lt_still.fixture_objects,
 		lt_still.fixtures_room);
 	if (fixtures > lt_still.fixtures_room)
 	{
 		if (!lt_still_room(games + fixtures))
-			return;
+			return FALSE;
 		fixtures = dynamic_lights_fixtures_survey(lt_still.fixtures, lt_still.fixture_keys, lt_still.fixture_objects,
 			lt_still.fixtures_room);
 		if (fixtures > lt_still.fixtures_room)
 			fixtures = lt_still.fixtures_room;
 	}
 	if (!lt_still_room(games + fixtures))
-		return;
+		return FALSE;
 	for (index = 0; index < (int)fixtures; index++)
 	{
 		lt_gather_one(&lt_still.inputs[games + index], &lt_still.fixtures[index], lt_still.fixture_keys[index],
@@ -1308,6 +1335,7 @@ static void lt_still_survey(struct lt_inputs const *frame)
 		platform_log("lt lights: the BSP's still lights: %d (%d the game's, %ld fixtures'; %d came, %d went), "
 			"generation %06x", lt_still.count, games, fixtures, came, went, lt_still.generation);
 	}
+	return TRUE;
 }
 
 /* this frame's share of the survey after count records (no more than
@@ -1315,14 +1343,60 @@ maximum): the count with it */
 static int lt_still_append(struct lt_inputs const *frame, struct xgpu_stream_lt_light *lights, int count, int maximum)
 {
 	unsigned int fingerprint = lt_still_fingerprint(frame);
+	void const *scenario = global_scenario_try_and_get();
+	int bsp_index = global_structure_bsp_index;
 	struct xgpu_stream_lt_light *head;
 	int share;
 
+	if (scenario != lt_still.cache_scenario)
+	{
+		lt_still_cache_invalidate();
+		lt_still.cache_scenario = scenario;
+	}
 	if (!lt_still.made || fingerprint != lt_still.fingerprint)
 	{
-		lt_still.made = 1;
-		lt_still.fingerprint = fingerprint;
-		lt_still_survey(frame);
+		boolean cache_hit = FALSE;
+
+		if (bsp_index >= 0 && bsp_index < LT_STILL_BSP_CACHE)
+		{
+			struct lt_still_bsp_entry const *entry = &lt_still.cache[bsp_index];
+
+			if (entry->bsp_index == bsp_index && entry->fingerprint == fingerprint &&
+				entry->generation != 0u &&
+				(entry->count == 0 ||
+					lt_array_room(&lt_still.records, &lt_still.records_room, entry->count, sizeof(*lt_still.records))))
+			{
+				if (entry->count > 0)
+					memcpy(lt_still.records, entry->records, sizeof(lt_still.records[0]) * (size_t)entry->count);
+				lt_still.count = entry->count;
+				lt_still.generation = entry->generation;
+				lt_still.next = 0;
+				lt_still.made = 1;
+				lt_still.fingerprint = fingerprint;
+				cache_hit = TRUE;
+			}
+		}
+		if (!cache_hit)
+		{
+			lt_still.made = 1;
+			lt_still.fingerprint = fingerprint;
+			if (lt_still_survey(frame) && bsp_index >= 0 && bsp_index < LT_STILL_BSP_CACHE &&
+				lt_still.generation != 0u)
+			{
+				struct lt_still_bsp_entry *entry = &lt_still.cache[bsp_index];
+
+				if (lt_still.count == 0 ||
+					lt_array_room(&entry->records, &entry->room, lt_still.count, sizeof(*entry->records)))
+				{
+					if (lt_still.count > 0)
+						memcpy(entry->records, lt_still.records, sizeof(entry->records[0]) * (size_t)lt_still.count);
+					entry->bsp_index = bsp_index;
+					entry->fingerprint = fingerprint;
+					entry->generation = lt_still.generation;
+					entry->count = lt_still.count;
+				}
+			}
+		}
 	}
 	if (count >= maximum)
 		return count;
@@ -1487,6 +1561,8 @@ static int lt_sprite_mean_count;
 void lt_lights_particles_new_map(void)
 {
 	lt_sprite_mean_count = 0;
+	lt_still_cache_invalidate();
+	lt_still.made = 0;
 }
 
 /* how a particle's definition glows: its blend (LT_PARTICLE_BLEND_*), -1
@@ -1618,7 +1694,7 @@ int lt_lights_effect_glows(long effect_index)
 {
 	long particle_index;
 
-	if (effect_index == NONE || !particle_data || !lt_lights_pass_on())
+	if (effect_index == NONE || !particle_data || !lt_lights_pass_on() || !effects_port_one_time(effect_index))
 		return FALSE;
 	for (particle_index = data_next_index(particle_data, NONE); particle_index != NONE;
 		particle_index = data_next_index(particle_data, particle_index))
@@ -2270,7 +2346,6 @@ static struct
 } lt_glows;
 
 /* (effects.c) */
-boolean effects_port_one_time(long effect_index);
 long effects_port_next(long effect_index, long *definition_index, long *object_index, boolean *going,
 	real_point3d *position);
 
@@ -2389,9 +2464,54 @@ static int lt_long_order(void const *a, void const *b)
 	return x < y ? -1 : x > y;
 }
 
+static boolean lt_str_contains_ci(char const *haystack, char const *needle)
+{
+	char const *p;
+
+	if (!haystack || !needle || !*needle)
+		return FALSE;
+	for (p = haystack; *p; p++)
+	{
+		char const *a = p;
+		char const *b = needle;
+
+		while (*a && *b)
+		{
+			unsigned char ca = (unsigned char)*a;
+			unsigned char cb = (unsigned char)*b;
+
+			if (ca >= 'A' && ca <= 'Z')
+				ca = (unsigned char)(ca + ('a' - 'A'));
+			if (cb >= 'A' && cb <= 'Z')
+				cb = (unsigned char)(cb + ('a' - 'A'));
+			if (ca != cb)
+				break;
+			a++;
+			b++;
+		}
+		if (!*b)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* looping cinematic/teleportation effects (such as c40's intro orange teleporter
+ring) also emit RT glow lights from their particles when they have no light part */
+static boolean lt_effect_looping_glows(long definition_index)
+{
+	char const *name;
+
+	if (definition_index == NONE)
+		return FALSE;
+	name = tag_get_name(definition_index);
+	if (!name)
+		return FALSE;
+	return lt_str_contains_ci(name, "teleport") || lt_str_contains_ci(name, "cinematics\\");
+}
+
 /* an effect's slot for a sprite of it: its own, else made where the effect
-plays once and has no light of its own, at the place it made its parts
-(lt_effect_made: alive still or not) */
+plays once (or is a looping cinematic/teleportation effect) and has no light
+of its own, at the place it made its parts (lt_effect_made: alive still or not) */
 static struct lt_glow *lt_glow_effect(long effect)
 {
 	struct lt_glow *glow;
@@ -2404,7 +2524,9 @@ static struct lt_glow *lt_glow_effect(long effect)
 		return NULL;
 	if ((glow = lt_glow_slot(effect, 0, FALSE)) != NULL)
 		return glow;
-	if (lt_effects.made[absolute].handle != effect || !lt_effects.made[absolute].one_time ||
+	if (lt_effects.made[absolute].handle != effect ||
+		(!lt_effects.made[absolute].one_time &&
+			!lt_effect_looping_glows(lt_effects.made[absolute].definition)) ||
 		!(glow = lt_glow_slot(effect, 0, TRUE)))
 		return NULL;
 	glow->place[0] = lt_effects.made[absolute].place.x;
@@ -2439,7 +2561,7 @@ static void lt_glows_effects(void)
 		struct lt_glow *glow;
 
 		lt_glows.effect_count++;
-		if (!effects_port_one_time(handle))
+		if (!effects_port_one_time(handle) && !lt_effect_looping_glows(definition_index))
 			continue;
 		/* (an effect on a moving object moves with it) */
 		if ((glow = lt_glow_slot(handle, 0, FALSE)) != NULL)

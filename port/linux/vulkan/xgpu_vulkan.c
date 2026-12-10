@@ -16605,7 +16605,7 @@ static struct
 	char path[1024];
 	uint64_t pending_made, pending_other;
 	uint64_t saved_made, saved_other;
-} cache_saver = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER };
+} cache_saver = { .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER };
 
 static int pipeline_cache_write_file(const char *path, const void *data, size_t size)
 {

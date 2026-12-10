@@ -92,6 +92,10 @@ enum
 	SKY_PLANET_FLAG_STAGE1_MASK = 32,
 	/* Sentinel bit so world_rt material indices in material[0] can never trigger sky_planet.frag */
 	SKY_PLANET_FLAG_MAGIC = 16384,
+	/* Bits 15..21 (7 bits, 1..127): quantized disc_rv / disc_ru in [0.375, 2.34375]
+	   (0 = default 1.0, 41 = exact 1.0). Keeps kind_code < 2^22 so float32 + 0.5f is exact. */
+	SKY_PLANET_ASPECT_SHIFT = 15,
+	SKY_PLANET_ASPECT_MASK = 127,
 
 	/* galaxy_sky.c / sky_layers.h SKY_LAYER_PLANET */
 	SKY_PLANET_MENU_LAYER_INDEX = 3,
@@ -520,7 +524,7 @@ static float sky_clampf(float v, float lo, float hi)
 }
 
 /* One-time CPU bitmap analysis (< 0.2 ms per planet bitmap):
-   Fits DISC vs SPHERE, (disc_cx, disc_cy, disc_r), sun phase (lx, ly, lz),
+   Fits DISC vs SPHERE, (disc_cx, disc_cy, disc_ru, disc_rv), sun phase (lx, ly, lz),
    and gas-giant cloud band tilt (or moon deterministic seed). */
 static void sky_analyze_bitmap(
 	long bitmap_tag_index,
@@ -529,7 +533,8 @@ static void sky_analyze_bitmap(
 	int *out_is_sphere,
 	float *out_cx,
 	float *out_cy,
-	float *out_r,
+	float *out_ru,
+	float *out_rv,
 	float out_sun[3],
 	float *out_band_angle)
 {
@@ -548,7 +553,7 @@ static void sky_analyze_bitmap(
 	float corner_a_mean, corner_l_mean;
 	int is_disc = 1;
 	int has_alpha_mask = 0;
-	float disc_cx = 0.5f, disc_cy = 0.5f, disc_r = 0.48f;
+	float disc_cx = 0.5f, disc_cy = 0.5f, disc_ru = 0.48f, disc_rv = 0.48f;
 	float lx = -0.62f, ly = -0.35f, lz = 0.70f;
 	float band_angle = 0.0f;
 	unsigned long hist[64];
@@ -558,7 +563,8 @@ static void sky_analyze_bitmap(
 	*out_is_sphere = 0;
 	*out_cx = disc_cx;
 	*out_cy = disc_cy;
-	*out_r = disc_r;
+	*out_ru = disc_ru;
+	*out_rv = disc_rv;
 	out_sun[0] = lx;
 	out_sun[1] = ly;
 	out_sun[2] = lz;
@@ -665,7 +671,8 @@ static void sky_analyze_bitmap(
 		*out_is_sphere = 1;
 		disc_cx = 0.5f;
 		disc_cy = 0.5f;
-		disc_r = 0.5f;
+		disc_ru = 0.5f;
+		disc_rv = 0.5f;
 	}
 	else
 	{
@@ -702,19 +709,37 @@ static void sky_analyze_bitmap(
 		{
 			float span_u = u_max - u_min;
 			float span_v = v_max - v_min;
-			float min_span = span_u < span_v ? span_u : span_v;
-			float max_span = span_u > span_v ? span_u : span_v;
+			float span_u_px = span_u * (float)w;
+			float span_v_px = span_v * (float)h;
+			float min_px = span_u_px < span_v_px ? span_u_px : span_v_px;
+			float max_px = span_u_px > span_v_px ? span_u_px : span_v_px;
 
-			if (has_alpha_mask || min_span >= 0.80f * max_span)
+			if (has_alpha_mask)
 			{
+				/* Alpha channel outlines the full disc (lit + dark side): preserve exact UV radii */
 				disc_cx = 0.5f * (u_min + u_max);
 				disc_cy = 0.5f * (v_min + v_max);
-				disc_r = 0.25f * (span_u + span_v);
+				disc_ru = 0.5f * span_u;
+				disc_rv = 0.5f * span_v;
+			}
+			else if (min_px >= 0.80f * max_px)
+			{
+				/* Full/gibbous lit disc on black background: fit pixel-circular radius (handles w != h) */
+				float r_px = 0.25f * (span_u_px + span_v_px);
+
+				disc_cx = 0.5f * (u_min + u_max);
+				disc_cy = 0.5f * (v_min + v_max);
+				disc_ru = r_px / (float)w;
+				disc_rv = r_px / (float)h;
 			}
 			else
 			{
-				/* Additive crescent on black background: fit outer rim around quad center */
+				/* Additive crescent on black background: fit outer rim in pixel-isotropic space */
+				float max_wh = (float)(w > h ? w : h);
+				float scale_u = (float)w / max_wh;
+				float scale_v = (float)h / max_wh;
 				float r_max = 0.0f;
+				float r_fit;
 				unsigned long r_hist[64];
 				unsigned long total_lit = 0;
 
@@ -727,8 +752,8 @@ static void sky_analyze_bitmap(
 						if (lums[y * w + x] > lum_thresh)
 						{
 							float u = ((float)x + 0.5f) / (float)w;
-							float du = u - 0.5f;
-							float dv = v - 0.5f;
+							float du = (u - 0.5f) * scale_u;
+							float dv = (v - 0.5f) * scale_v;
 							float rr = sqrtf(du * du + dv * dv);
 							int bin = (int)(rr * 126.0f);
 
@@ -742,7 +767,7 @@ static void sky_analyze_bitmap(
 				}
 				disc_cx = 0.5f;
 				disc_cy = 0.5f;
-				disc_r = r_max;
+				r_fit = r_max;
 				if (total_lit > 32)
 				{
 					unsigned long target = (total_lit * 98UL) / 100UL;
@@ -754,17 +779,20 @@ static void sky_analyze_bitmap(
 						acc += r_hist[bin];
 						if (acc >= target)
 						{
-							disc_r = ((float)bin + 0.5f) / 126.0f;
+							r_fit = ((float)bin + 0.5f) / 126.0f;
 							break;
 						}
 					}
 				}
+				disc_ru = r_fit / scale_u;
+				disc_rv = r_fit / scale_v;
 			}
 		}
 
 		disc_cx = sky_clampf(disc_cx, 0.15f, 0.85f);
 		disc_cy = sky_clampf(disc_cy, 0.15f, 0.85f);
-		disc_r = sky_clampf(disc_r, 0.15f, 0.495f);
+		disc_ru = sky_clampf(disc_ru, 0.15f, 0.495f);
+		disc_rv = sky_clampf(disc_rv, 0.15f, 0.495f);
 	}
 
 	/* Pass 2: Build disc luminance histogram for dark-floor estimation */
@@ -775,8 +803,8 @@ static void sky_analyze_bitmap(
 		for (x = 0; x < w; x++)
 		{
 			float u = ((float)x + 0.5f) / (float)w;
-			float dx = (u - disc_cx) / disc_r;
-			float dy = (v - disc_cy) / disc_r;
+			float dx = (u - disc_cx) / disc_ru;
+			float dy = (v - disc_cy) / disc_rv;
 
 			if (!is_disc || (dx * dx + dy * dy <= 0.94f))
 			{
@@ -817,8 +845,8 @@ static void sky_analyze_bitmap(
 			for (x = 0; x < w; x++)
 			{
 				float u = ((float)x + 0.5f) / (float)w;
-				float dx = (u - disc_cx) / disc_r;
-				float dy = (v - disc_cy) / disc_r;
+				float dx = (u - disc_cx) / disc_ru;
+				float dy = (v - disc_cy) / disc_rv;
 
 				if (!is_disc || (dx * dx + dy * dy <= 0.94f))
 				{
@@ -840,8 +868,8 @@ static void sky_analyze_bitmap(
 				for (x = 0; x < w; x++)
 				{
 					float u = ((float)x + 0.5f) / (float)w;
-					float dx = (u - disc_cx) / disc_r;
-					float dy = (v - disc_cy) / disc_r;
+					float dx = (u - disc_cx) / disc_ru;
+					float dy = (v - disc_cy) / disc_rv;
 
 					if (!is_disc || (dx * dx + dy * dy <= 0.94f))
 					{
@@ -909,8 +937,8 @@ static void sky_analyze_bitmap(
 				for (x = hp_r + 1; x + hp_r + 1 < w; x += step)
 				{
 					float u = ((float)x + 0.5f) / (float)w;
-					float dx = (u - disc_cx) / disc_r;
-					float dy = (v - disc_cy) / disc_r;
+					float dx = (u - disc_cx) / disc_ru;
+					float dy = (v - disc_cy) / disc_rv;
 					float excess;
 
 					if (is_disc && (dx * dx + dy * dy > 0.72f))
@@ -954,7 +982,8 @@ static void sky_analyze_bitmap(
 
 	*out_cx = disc_cx;
 	*out_cy = disc_cy;
-	*out_r = disc_r;
+	*out_ru = disc_ru;
+	*out_rv = disc_rv;
 	out_sun[0] = lx;
 	out_sun[1] = ly;
 	out_sun[2] = lz;
@@ -1320,7 +1349,7 @@ void sky_planets_tags_loaded(void)
 			int is_sphere = 0;
 			int is_space = sky_is_space;
 			int kind_code;
-			float disc_cx, disc_cy, disc_r;
+			float disc_cx, disc_cy, disc_ru, disc_rv;
 			float sun_dir[3];
 			float band_angle;
 			int ring_is_vertical = 0;
@@ -1451,6 +1480,9 @@ void sky_planets_tags_loaded(void)
 			}
 			else
 			{
+				float aspect_vu;
+				int aspect_q;
+
 				sky_analyze_bitmap(
 					stage0_bitmap,
 					body_kind,
@@ -1458,7 +1490,8 @@ void sky_planets_tags_loaded(void)
 					&is_sphere,
 					&disc_cx,
 					&disc_cy,
-					&disc_r,
+					&disc_ru,
+					&disc_rv,
 					sun_dir,
 					&band_angle);
 
@@ -1472,12 +1505,20 @@ void sky_planets_tags_loaded(void)
 				if (has_stage1_mask)
 					kind_code |= SKY_PLANET_FLAG_STAGE1_MASK;
 
+				aspect_vu = sky_clampf(disc_rv / (disc_ru > 0.05f ? disc_ru : 0.05f), 0.375f, 2.34375f);
+				aspect_q = (int)((aspect_vu - 0.375f) * 64.0f + 0.5f) + 1;
+				if (aspect_q < 1)
+					aspect_q = 1;
+				if (aspect_q > SKY_PLANET_ASPECT_MASK)
+					aspect_q = SKY_PLANET_ASPECT_MASK;
+				kind_code |= (aspect_q << SKY_PLANET_ASPECT_SHIFT);
+
 				entry = &sky_planet_entries[sky_planet_count++];
 				entry->shader = shader;
 				entry->params[0] = (float)kind_code;
 				entry->params[1] = disc_cx;
 				entry->params[2] = disc_cy;
-				entry->params[3] = disc_r;
+				entry->params[3] = disc_ru;
 				entry->params[4] = sun_dir[0];
 				entry->params[5] = sun_dir[1];
 				entry->params[6] = sun_dir[2];
@@ -1509,13 +1550,13 @@ void sky_planets_tags_loaded(void)
 					wrote = snprintf(
 						summary + summary_len,
 						sizeof(summary) - summary_len,
-						"%s%s[%s/%s%s c=(%.2f,%.2f) r=%.2f s1=%d]",
+						"%s%s[%s/%s%s c=(%.2f,%.2f) r=(%.2f,%.2f) s1=%d]",
 						summary_len ? ", " : "",
 						short_name,
 						body_kind == SKY_PLANET_KIND_GAS_GIANT ? "gas" : "moon",
 						is_sphere ? "sphere" : "disc",
 						is_space ? ",space" : ",day",
-						disc_cx, disc_cy, disc_r, has_stage1_mask);
+						disc_cx, disc_cy, disc_ru, disc_rv, has_stage1_mask);
 				}
 				if (wrote > 0)
 				{

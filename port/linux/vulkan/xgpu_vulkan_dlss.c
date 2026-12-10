@@ -869,11 +869,24 @@ static int rr_output_storage(const struct xgpu_vulkan_image *image)
 		xgpu_vulkan_image_storage(image) && xgpu_vulkan_image_view(image);
 }
 
+/* Optional HALO_PT_RR_PRESET override (a..f or 1..6; default 0 = NGX default). */
+static uint32_t rr_preset_from_env(void)
+{
+	const char *env = getenv("HALO_PT_RR_PRESET");
+	if (!env || !env[0])
+		return 0;
+	if (env[0] >= 'a' && env[0] <= 'f' && !env[1])
+		return (uint32_t)(env[0] - 'a' + 1);
+	if (env[0] >= 'A' && env[0] <= 'F' && !env[1])
+		return (uint32_t)(env[0] - 'A' + 1);
+	return (uint32_t)strtoul(env, NULL, 10);
+}
+
 /* Allocate the feature before PT is allowed to bypass its resolve. Resizes
    and cold starts get an ordinary playable frame while this occurs. */
 static int rr_arm(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int direct)
 {
-	struct openh1_dlss_rr_create create = { { w, h }, { ow, oh }, 0 };
+	struct openh1_dlss_rr_create create = { { w, h }, { ow, oh }, rr_preset_from_env() };
 	VkCommandBuffer commands;
 	int ok;
 	if (dlss.rr.feature && dlss.rr.decoded.width == w && dlss.rr.decoded.height == h &&

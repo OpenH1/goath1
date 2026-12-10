@@ -540,7 +540,10 @@ void main()
                 bool valid = true;
                 if (glossy)
                 {
-                    float alpha = max(v.roughness * v.roughness, 0.001);
+                    // Match ReSTIR Glossy's max(v.roughness, 0.10) floor on spec_eligible pixels so the
+                    // VNDF draw, wf_spec_vndf_pdf_pi(), wf_spec_target(), and final shading agree exactly.
+                    float sample_r = spec_eligible ? max(v.roughness, 0.10) : v.roughness;
+                    float alpha = max(sample_r * sample_r, 0.001);
                     vec2 u_spec = wf_random_pair(rh);
                     vec3 hv = delta ? v.n : pt_visible_normal(v.v, v.n, alpha, u_spec);
                     ray = reflect(-v.v, hv);

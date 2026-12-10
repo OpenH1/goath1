@@ -232,7 +232,7 @@ enum
 	/* bodies whose pose is a ragdoll's, awake or asleep */
 	RAGDOLL_SLOTS = 28,
 	/* awake at once */
-	RAGDOLL_ACTIVE = 10,
+	RAGDOLL_ACTIVE = 18,
 	RAGDOLL_MAXIMUM_NODES = MAXIMUM_NODES_PER_MODEL,
 	/* a rig's joints of the body, and its bodies */
 	RAGDOLL_MAXIMUM_PARTICLES = 24,
@@ -409,11 +409,12 @@ for each metre up (1.7: 30 degrees; ragdoll_vehicle_ramp) */
 #define RAGDOLL_STRUCK_BUMPER 0.35f
 #define RAGDOLL_STRUCK_RAMP 1.7f
 /* a ragdoll this far from its body's root node is let go (world units:
-150 m; only a body put elsewhere) */
-#define RAGDOLL_TETHER 50.0f
+~200 m; only a body put elsewhere, relaxed so corpses rolling down long ramps
+or stairs stay interactive) */
+#define RAGDOLL_TETHER 65.0f
 /* asleep, its body moved this far by the game with no room among the awake
-to follow it: let go (world units: 6 m) */
-#define RAGDOLL_BODY_MOVED 2.0f
+to follow it: let go (world units: ~12 m) */
+#define RAGDOLL_BODY_MOVED 4.0f
 /* the drawn sphere: around the parts, this much more */
 #define RAGDOLL_SPHERE_MARGIN 0.12f
 #define RAGDOLL_SOLID_FLAGS FLAG(_collision_test_structure_bit)
@@ -587,6 +588,11 @@ struct ragdoll
 	/* impact thud audio throttle and previous pelvis velocity (wu/tick) */
 	short impact_sound_cooldown;
 	real_vector3d root_velocity;
+	/* last tick kicked by Halo's damage system (deduplicates AoE/melee) and
+	same-tick multi-pellet attenuation for render-only ray hits */
+	unsigned long last_damage_hit_tick;
+	unsigned long last_ray_tick;
+	short ray_hits_this_tick;
 };
 
 /* why a ragdoll takes over from the body (the log's words) */
@@ -712,6 +718,10 @@ struct ragdoll_falling_damage
 
 static struct ragdoll ragdolls[RAGDOLL_SLOTS];
 static struct ragdoll_rig ragdoll_rigs[RAGDOLL_SLOTS];
+static short ragdoll_kept_count;
+static short ragdoll_bsp_defer_structure = NONE;
+static short ragdoll_bsp_defer_ticks;
+static void ragdoll_sleep(struct ragdoll *ragdoll, char const *why);
 /* by an object's absolute index, its ragdoll's slot plus one (0: none) */
 static unsigned char ragdoll_slot_by_object[MAXIMUM_OBJECTS_PER_MAP];
 static struct ragdoll_pending ragdoll_pending[RAGDOLL_PENDING];
@@ -2603,6 +2613,49 @@ static boolean ragdoll_world_ready(
 	{
 		return FALSE;
 	}
+	/* (same map and game state, only the structure BSP changed on a loading
+	zone: swap the static level mesh and breakable panes in place without
+	tearing down the Jolt PhysicsSystem or worker pool; the new BSP's BVH
+	builds off-thread in physics_jolt_add_mesh or hits the per-BSP cache) */
+	if (ragdoll_world.built && ragdoll_world.generation == ragdoll_generation && physics_jolt_exists())
+	{
+		short slot, pane;
+
+		started = ragdoll_now();
+		for (slot = 0; slot < RAGDOLL_SLOTS; slot++)
+		{
+			if (ragdolls[slot].state == _ragdoll_awake)
+				ragdoll_sleep(&ragdolls[slot], "structure switch");
+		}
+		if (ragdoll_world.level_body != NONE)
+		{
+			physics_jolt_remove_body(ragdoll_world.level_body);
+			ragdoll_world.level_body = NONE;
+		}
+		for (pane = 0; pane < ragdoll_world.pane_count; pane++)
+		{
+			if (ragdoll_world.panes[pane] != NONE)
+			{
+				physics_jolt_remove_body(ragdoll_world.panes[pane]);
+				ragdoll_world.panes[pane] = NONE;
+			}
+		}
+		ragdoll_world.pane_count = 0;
+		ragdoll_level_mesh();
+		ragdoll_world_vehicles(FALSE);
+		ragdoll_world_machines(FALSE);
+		physics_jolt_optimize();
+		{
+			struct physics_jolt_stats stats;
+
+			physics_jolt_get_stats(&stats);
+			platform_log("ragdolls: structure switch world: %ld triangles (structure %d and %ld scenery), %d panes, "
+				"%d bodies, swapped in %.1f ms, %.2f MB", ragdoll_world.level_triangles, (int)ragdoll_world.structure,
+				ragdoll_world.level_scenery, (int)ragdoll_world.pane_count, stats.bodies, ragdoll_ms_since(started),
+				(double)stats.bytes_now / 1048576.0);
+		}
+		return TRUE;
+	}
 	started = ragdoll_now();
 	ragdoll_world_release();
 	gravity[0] = gravity[1] = 0.f;
@@ -3225,6 +3278,8 @@ static void ragdoll_release(
 	ragdoll_jolt_release(ragdoll);
 	ragdoll->state = _ragdoll_free;
 	ragdoll->object_index = NONE;
+	if (ragdoll_kept_count > 0)
+		ragdoll_kept_count--;
 	ragdoll_stats.released[reason]++;
 }
 
@@ -3567,9 +3622,13 @@ static boolean ragdoll_start(
 	ragdoll->rest_ticks = 0;
 	ragdoll->impact_sound_cooldown = 0;
 	ragdoll->root_velocity = object->object.translational_velocity;
+	ragdoll->last_damage_hit_tick = 0;
+	ragdoll->last_ray_tick = 0;
+	ragdoll->ray_hits_this_tick = 0;
 	ragdoll->drawn_frame = ragdoll_frames;
 	ragdoll_pose_make(ragdoll);
 	ragdoll_slot_by_object[absolute_index] = (unsigned char)(slot + 1);
+	ragdoll_kept_count++;
 	ragdoll_stats.started++;
 	ragdoll_stats.start_ms += ragdoll_ms_since(started);
 	if (ragdolls_debug())
@@ -3854,6 +3913,61 @@ static short ragdoll_room(
 		}
 	}
 	return chosen;
+}
+
+static short ragdoll_count_awake(
+	void)
+{
+	short slot, count = 0;
+
+	for (slot = 0; slot < RAGDOLL_SLOTS; slot++)
+		count += ragdolls[slot].state == _ragdoll_awake;
+	return count;
+}
+
+/* oldest / quietest awake ragdoll other than exclude_slot, put to sleep when a
+player shoots or blasts a settled corpse at the active budget */
+static short ragdoll_evict_awake(
+	short exclude_slot)
+{
+	short slot, chosen = NONE;
+
+	for (slot = 0; slot < RAGDOLL_SLOTS; slot++)
+	{
+		struct ragdoll const *ragdoll = &ragdolls[slot];
+
+		if (slot == exclude_slot || ragdoll->state != _ragdoll_awake)
+			continue;
+		if (chosen == NONE || ragdoll->still_ticks > ragdolls[chosen].still_ticks ||
+			(ragdoll->still_ticks == ragdolls[chosen].still_ticks && ragdoll->woken < ragdolls[chosen].woken))
+		{
+			chosen = slot;
+		}
+	}
+	return chosen;
+}
+
+/* guarantee room under RAGDOLL_ACTIVE before waking keep_slot by sleeping the
+oldest / quietest other active ragdoll instead of dropping the new wake */
+static void ragdoll_make_room_for_wake(
+	short keep_slot)
+{
+	short slot, awake_others = 0;
+
+	for (slot = 0; slot < RAGDOLL_SLOTS; slot++)
+	{
+		if (slot != keep_slot && ragdolls[slot].state == _ragdoll_awake)
+			awake_others++;
+	}
+	while (awake_others >= RAGDOLL_ACTIVE)
+	{
+		short victim = ragdoll_evict_awake(keep_slot);
+
+		if (victim == NONE)
+			break;
+		ragdoll_sleep(&ragdolls[victim], "made room (woken)");
+		awake_others--;
+	}
 }
 
 /* ---------- the death animation */
@@ -4432,6 +4546,9 @@ void ragdolls_reset(
 		ragdolls[slot].jolt = NONE;
 	}
 	ragdoll_pending_count = 0;
+	ragdoll_kept_count = 0;
+	ragdoll_bsp_defer_structure = NONE;
+	ragdoll_bsp_defer_ticks = 0;
 	ragdoll_last_death = NONE;
 	memset(ragdoll_notes, 0, sizeof(ragdoll_notes));
 	memset(ragdoll_slot_by_object, 0, sizeof(ragdoll_slot_by_object));
@@ -4622,12 +4739,14 @@ void ragdolls_note_damage_hit(
 		short hit_body;
 
 		ragdoll->blow = TRUE;
+		ragdoll->last_damage_hit_tick = ragdoll_ticks;
 		/* (its bodies still, what the blow gives them their velocities:
 		ragdoll_jolt_kick) */
 		for (index = 0; index < ragdoll->particle_count; index++)
 			before[index] = ragdoll->particles[index].previous = ragdoll->particles[index].position;
 		if (ragdoll->state == _ragdoll_asleep)
 		{
+			ragdoll_make_room_for_wake((short)(ragdoll - ragdolls));
 			ragdoll->state = _ragdoll_awake;
 			ragdoll->still_ticks = 0;
 			ragdoll->awake_ticks = 0;
@@ -4641,7 +4760,9 @@ void ragdolls_note_damage_hit(
 		else
 		{
 			ragdoll->still_ticks = 0;
+			ragdoll->awake_ticks = MIN(ragdoll->awake_ticks, RAGDOLL_AWAKE_TICKS / 2);
 			ragdoll->rest_ticks = 0;
+			ragdoll->woken = ++ragdoll_sequence;
 		}
 		hit_note.hit_count = note->hit_count;
 		ragdoll_apply_note(ragdoll, object, &hit_note);
@@ -4659,6 +4780,450 @@ void ragdolls_note_damage(
 	struct damage_data const *damage)
 {
 	ragdolls_note_damage_hit(object_index, damage, NONE, NONE);
+}
+
+/* render-only segment vs sphere test: returns TRUE if segment [origin, origin + delta]
+passes within radius of center, writing the closest parameter t in [0, 1] */
+static boolean ragdoll_segment_sphere(
+	real_point3d const *origin,
+	real_vector3d const *delta,
+	real delta_len_sq,
+	real_point3d const *center,
+	real radius,
+	real *out_t)
+{
+	real_vector3d to_center;
+	real t, dx, dy, dz, dist_sq;
+
+	ragdoll_between(origin, center, &to_center);
+	t = ragdoll_dot(&to_center, delta) / delta_len_sq;
+	t = PIN(t, 0.f, 1.f);
+	dx = origin->x + delta->i * t - center->x;
+	dy = origin->y + delta->j * t - center->y;
+	dz = origin->z + delta->k * t - center->z;
+	dist_sq = dx * dx + dy * dy + dz * dz;
+	if (dist_sq <= radius * radius)
+	{
+		*out_t = t;
+		return TRUE;
+	}
+	return FALSE;
+}
+
+/* render-only segment vs capsule test (closest distance between segment
+[origin, origin + delta] and bone segment [a, b]): returns TRUE on hit with
+ray parameter out_t and bone parameter out_u in [0, 1] */
+static boolean ragdoll_segment_capsule(
+	real_point3d const *origin,
+	real_vector3d const *delta,
+	real delta_len_sq,
+	real_point3d const *a,
+	real_point3d const *b,
+	real radius,
+	real *out_t,
+	real *out_u)
+{
+	real_vector3d d2, r;
+	real aa = delta_len_sq, ee, ff, cc, bb, denom, s, u;
+	real dx, dy, dz, dist_sq;
+
+	ragdoll_between(a, b, &d2);
+	ee = ragdoll_dot(&d2, &d2);
+	if (ee <= 1e-8f)
+	{
+		*out_u = 0.f;
+		return ragdoll_segment_sphere(origin, delta, delta_len_sq, a, radius, out_t);
+	}
+	ragdoll_between(a, origin, &r);
+	ff = ragdoll_dot(&d2, &r);
+	cc = ragdoll_dot(delta, &r);
+	bb = ragdoll_dot(delta, &d2);
+	denom = aa * ee - bb * bb;
+	if (denom > 1e-8f)
+		s = PIN((bb * ff - cc * ee) / denom, 0.f, 1.f);
+	else
+		s = 0.f;
+	u = (bb * s + ff) / ee;
+	if (u < 0.f)
+	{
+		u = 0.f;
+		s = PIN(-cc / aa, 0.f, 1.f);
+	}
+	else if (u > 1.f)
+	{
+		u = 1.f;
+		s = PIN((bb - cc) / aa, 0.f, 1.f);
+	}
+	dx = (origin->x + delta->i * s) - (a->x + d2.i * u);
+	dy = (origin->y + delta->j * s) - (a->y + d2.j * u);
+	dz = (origin->z + delta->k * s) - (a->z + d2.k * u);
+	dist_sq = dx * dx + dy * dy + dz * dz;
+	if (dist_sq <= radius * radius)
+	{
+		*out_t = s;
+		*out_u = u;
+		return TRUE;
+	}
+	return FALSE;
+}
+
+/* deterministic render-only ray/segment hit against live/settled ragdoll limbs:
+never modifies game state; wakes and applies localized directional impulse +
+rotational snap directly to the struck limb in Jolt */
+static void ragdoll_ray_hit_internal(
+	real_point3d const *origin,
+	real_vector3d const *delta,
+	real impulse,
+	long source_object_index,
+	boolean skip_damaged_this_tick)
+{
+	real_point3d seg_min, seg_max, end;
+	real delta_len_sq;
+	short slot, best_slot = NONE, best_body = NONE;
+	real best_t = 2.f;
+
+	if (!ragdolls_enabled() || ragdoll_kept_count <= 0 || !origin || !delta || !(impulse > 0.f))
+		return;
+	if (!ragdoll_finite(origin) || !ragdoll_finite((real_point3d const *)delta))
+		return;
+	delta_len_sq = ragdoll_dot(delta, delta);
+	if (!(delta_len_sq > 1e-8f))
+		return;
+	end.x = origin->x + delta->i;
+	end.y = origin->y + delta->j;
+	end.z = origin->z + delta->k;
+	seg_min.x = MIN(origin->x, end.x);
+	seg_min.y = MIN(origin->y, end.y);
+	seg_min.z = MIN(origin->z, end.z);
+	seg_max.x = MAX(origin->x, end.x);
+	seg_max.y = MAX(origin->y, end.y);
+	seg_max.z = MAX(origin->z, end.z);
+
+	for (slot = 0; slot < RAGDOLL_SLOTS; slot++)
+	{
+		struct ragdoll const *ragdoll = &ragdolls[slot];
+		struct ragdoll_rig const *rig = &ragdoll_rigs[slot];
+		real bound_radius, t_bound;
+		short body;
+
+		if (ragdoll->state == _ragdoll_free || ragdoll->generation != ragdoll_generation ||
+			ragdoll->jolt == NONE || ragdoll->jolt_generation != physics_jolt_generation())
+		{
+			continue;
+		}
+		if (source_object_index != NONE && ragdoll->object_index == source_object_index)
+			continue;
+		if (skip_damaged_this_tick &&
+			(ragdoll->last_damage_hit_tick == ragdoll_ticks || ragdoll->last_ray_tick == ragdoll_ticks))
+			continue;
+		/* (fast AABB + world-space bounding sphere rejection) */
+		bound_radius = ragdoll->radius + 0.15f;
+		if (ragdoll->center.x + bound_radius < seg_min.x || ragdoll->center.x - bound_radius > seg_max.x ||
+			ragdoll->center.y + bound_radius < seg_min.y || ragdoll->center.y - bound_radius > seg_max.y ||
+			ragdoll->center.z + bound_radius < seg_min.z || ragdoll->center.z - bound_radius > seg_max.z)
+		{
+			continue;
+		}
+		if (!ragdoll_segment_sphere(origin, delta, delta_len_sq, &ragdoll->center, bound_radius, &t_bound))
+			continue;
+
+		/* (test ray against each limb's actual world-space hull sphere and bone
+		capsule from the live/settled ragdoll pose, not Halo's frozen node_matrices) */
+		for (body = 0; body < ragdoll->particle_count && body < rig->body_count; body++)
+		{
+			struct ragdoll_particle const *particle = &ragdoll->particles[body];
+			struct ragdoll_rig_body const *rig_body = &rig->bodies[body];
+			real_matrix4x3 const *pose = &ragdoll->pose[particle->node_index];
+			real_point3d local_center, hull_center;
+			real max_half, avg_half, r_hull, t_hit;
+
+			local_center.x = rig_body->box_centre[0];
+			local_center.y = rig_body->box_centre[1];
+			local_center.z = rig_body->box_centre[2];
+			matrix4x3_transform_point(pose, &local_center, &hull_center);
+			max_half = MAX(rig_body->half[0], MAX(rig_body->half[1], rig_body->half[2]));
+			avg_half = (rig_body->half[0] + rig_body->half[1] + rig_body->half[2]) * 0.3333333f;
+			r_hull = PIN(MAX(particle->radius, 0.75f * max_half) + 0.015f, 0.045f, 0.18f);
+			if (ragdoll_segment_sphere(origin, delta, delta_len_sq, &hull_center, r_hull, &t_hit) &&
+				t_hit < best_t)
+			{
+				best_t = t_hit;
+				best_slot = slot;
+				best_body = body;
+			}
+			if (particle->parent != NONE && particle->parent < ragdoll->particle_count)
+			{
+				real_point3d const *p_parent = &ragdoll->pose[ragdoll->particles[particle->parent].node_index].position;
+				real_point3d const *p_child = &pose->position;
+				real r_cap = PIN(MAX(particle->radius, avg_half) + 0.015f, 0.04f, 0.14f);
+				real u_hit;
+
+				if (ragdoll_segment_capsule(origin, delta, delta_len_sq, p_parent, p_child, r_cap, &t_hit, &u_hit) &&
+					t_hit < best_t)
+				{
+					best_t = t_hit;
+					best_slot = slot;
+					best_body = u_hit < 0.35f ? particle->parent : body;
+				}
+			}
+		}
+	}
+
+	if (best_slot == NONE || best_body == NONE)
+		return;
+
+	{
+		struct ragdoll *ragdoll = &ragdolls[best_slot];
+		struct ragdoll_rig const *rig = &ragdoll_rigs[best_slot];
+		struct ragdoll_damage_note ray_note;
+		float velocities[RAGDOLL_MAXIMUM_PARTICLES * 3];
+		real_vector3d dir;
+		real kick_ms;
+		boolean headshot;
+		short index;
+
+		if (ragdoll->last_ray_tick != ragdoll_ticks)
+		{
+			ragdoll->last_ray_tick = ragdoll_ticks;
+			ragdoll->ray_hits_this_tick = 0;
+		}
+		else if (ragdoll->ray_hits_this_tick >= 8)
+		{
+			return;
+		}
+		/* (attenuate multi-pellet same-tick hits so shotgun blasts feel punchy
+		without launching corpses into orbit) */
+		kick_ms = impulse / (1.f + 0.55f * (real)ragdoll->ray_hits_this_tick);
+		ragdoll->ray_hits_this_tick++;
+
+		headshot = best_body < rig->body_count && ragdoll_name_has(rig->bodies[best_body].node_name, "head");
+		if (headshot)
+			kick_ms *= 1.25f;
+		kick_ms = PIN(kick_ms, 2.8f, 11.5f);
+
+		dir = *delta;
+		if (ragdoll_normalize(&dir) < 1e-5f)
+			return;
+		/* (shooting downward into a resting corpse: lift slightly so floor
+		friction does not swallow the bullet kick) */
+		if (dir.k < 0.25f)
+		{
+			dir.k = 0.25f;
+			ragdoll_normalize(&dir);
+		}
+
+		ragdoll_make_room_for_wake(best_slot);
+		ragdoll->blow = TRUE;
+		if (ragdoll->state == _ragdoll_asleep)
+		{
+			ragdoll->state = _ragdoll_awake;
+			ragdoll->still_ticks = 0;
+			ragdoll->awake_ticks = 0;
+			ragdoll->rest_ticks = 0;
+			ragdoll->woken = ++ragdoll_sequence;
+			ragdoll_stats.woken++;
+			if (ragdolls_debug())
+			{
+				platform_log("ragdolls: %08lx (%s) woken by ray hit on %s (%.1f m/s)",
+					(unsigned long)ragdoll->object_index, ragdoll_object_name(ragdoll->object_index),
+					best_body < rig->body_count ? rig->bodies[best_body].node_name : "limb", (double)kick_ms);
+			}
+		}
+		else
+		{
+			ragdoll->still_ticks = 0;
+			ragdoll->awake_ticks = MIN(ragdoll->awake_ticks, RAGDOLL_AWAKE_TICKS / 2);
+			ragdoll->rest_ticks = 0;
+			ragdoll->woken = ++ragdoll_sequence;
+		}
+
+		for (index = 0; index < ragdoll->particle_count; index++)
+		{
+			real weight;
+
+			if (index == best_body)
+				weight = 1.0f;
+			else if (ragdoll->particles[index].parent == best_body ||
+				ragdoll->particles[best_body].parent == index)
+				weight = 0.50f;
+			else
+				weight = 0.14f;
+			velocities[3 * index + 0] = (float)(dir.i * kick_ms * weight);
+			velocities[3 * index + 1] = (float)(dir.j * kick_ms * weight);
+			velocities[3 * index + 2] = (float)(dir.k * kick_ms * weight);
+		}
+		physics_jolt_rig_set_active(ragdoll->jolt, TRUE);
+		physics_jolt_rig_add_velocities(ragdoll->jolt, velocities, ragdoll->particle_count, FALSE);
+
+		memset(&ray_note, 0, sizeof(ray_note));
+		ray_note.headshot = headshot;
+		ray_note.origin.x = origin->x + delta->i * best_t;
+		ray_note.origin.y = origin->y + delta->j * best_t;
+		ray_note.origin.z = origin->z + delta->k * best_t;
+		ray_note.direction = dir;
+		ray_note.speed = kick_ms / (RAGDOLL_JOLT_METRES * TICKS_PER_SECOND);
+		ragdoll_jolt_kick_torque(ragdoll, best_body, &ray_note);
+	}
+}
+
+void ragdolls_note_ray_hit(
+	real_point3d const *origin,
+	real_vector3d const *delta,
+	real impulse,
+	long source_object_index)
+{
+	ragdoll_ray_hit_internal(origin, delta, impulse, source_object_index, FALSE);
+}
+
+/* render-only area-of-effect blast against visible ragdolls whose simulated
+pose moved inside an explosion's radius even if Halo's frozen death origin was
+outside the blast sphere or occluded */
+void ragdolls_note_area_blast(
+	real_point3d const *origin,
+	real radius,
+	real falloff_radius,
+	real acceleration,
+	long source_object_index)
+{
+	short slot;
+
+	(void)source_object_index;
+	if (!ragdolls_enabled() || ragdoll_kept_count <= 0 || !origin || !(radius > 0.f) || !ragdoll_finite(origin))
+		return;
+	for (slot = 0; slot < RAGDOLL_SLOTS; slot++)
+	{
+		struct ragdoll *ragdoll = &ragdolls[slot];
+		struct collision_result los;
+		real_vector3d to_center;
+		real dist, reach, radius_delta, scale, blast_ms;
+		float velocities[RAGDOLL_MAXIMUM_PARTICLES * 3];
+		short index;
+
+		if (ragdoll->state == _ragdoll_free || ragdoll->generation != ragdoll_generation ||
+			ragdoll->jolt == NONE || ragdoll->jolt_generation != physics_jolt_generation())
+		{
+			continue;
+		}
+		/* (skip if Halo's own AoE damage already kicked this corpse on this tick) */
+		if (ragdoll->last_damage_hit_tick == ragdoll_ticks)
+			continue;
+		ragdoll_between(origin, &ragdoll->center, &to_center);
+		dist = ragdoll_length(&to_center);
+		reach = radius + ragdoll->radius;
+		if (!(dist <= reach))
+			continue;
+		if (dist > 0.05f && collision_test_vector(RAGDOLL_SOLID_FLAGS, origin, &to_center, NONE, &los))
+			continue;
+		radius_delta = reach - falloff_radius;
+		if (radius_delta > 0.f)
+			scale = PIN(1.f - (dist - falloff_radius) / radius_delta, 0.f, 1.f);
+		else
+			scale = 1.f;
+		if (!(scale > 0.05f))
+			continue;
+		blast_ms = PIN(MAX(acceleration * RAGDOLL_JOLT_METRES, 5.5f) * scale, 2.5f, 13.5f);
+
+		ragdoll_make_room_for_wake(slot);
+		ragdoll->blow = TRUE;
+		if (ragdoll->state == _ragdoll_asleep)
+		{
+			ragdoll->state = _ragdoll_awake;
+			ragdoll->still_ticks = 0;
+			ragdoll->awake_ticks = 0;
+			ragdoll->rest_ticks = 0;
+			ragdoll->woken = ++ragdoll_sequence;
+			ragdoll_stats.woken++;
+			if (ragdolls_debug())
+			{
+				platform_log("ragdolls: %08lx (%s) woken by area blast (%.1f m/s)",
+					(unsigned long)ragdoll->object_index, ragdoll_object_name(ragdoll->object_index),
+					(double)blast_ms);
+			}
+		}
+		else
+		{
+			ragdoll->still_ticks = 0;
+			ragdoll->awake_ticks = MIN(ragdoll->awake_ticks, RAGDOLL_AWAKE_TICKS / 2);
+			ragdoll->rest_ticks = 0;
+			ragdoll->woken = ++ragdoll_sequence;
+		}
+
+		for (index = 0; index < ragdoll->particle_count; index++)
+		{
+			real_point3d const *pos = &ragdoll->pose[ragdoll->particles[index].node_index].position;
+			real_vector3d push;
+			real part_dist, part_scale;
+
+			ragdoll_between(origin, pos, &push);
+			part_dist = ragdoll_normalize(&push);
+			if (part_dist < 1e-5f)
+			{
+				push.i = 0.f;
+				push.j = 0.f;
+				push.k = 1.f;
+			}
+			push.k += 0.35f;
+			ragdoll_normalize(&push);
+			part_scale = reach > 0.f ? PIN(1.f - 0.35f * (part_dist / reach), 0.55f, 1.0f) : 1.0f;
+			velocities[3 * index + 0] = (float)(push.i * blast_ms * part_scale);
+			velocities[3 * index + 1] = (float)(push.j * blast_ms * part_scale);
+			velocities[3 * index + 2] = (float)(push.k * blast_ms * part_scale);
+		}
+		physics_jolt_rig_set_active(ragdoll->jolt, TRUE);
+		physics_jolt_rig_add_velocities(ragdoll->jolt, velocities, ragdoll->particle_count, FALSE);
+	}
+}
+
+/* render-only local player melee ray check: when a player melees a ragdoll
+whose simulated pose drifted away from Halo's frozen hitbox (so units.c found
+best_object_index == NONE), wake and kick the visible ragdoll limb cleanly */
+static void ragdoll_check_player_melee(
+	void)
+{
+	short local_player_index;
+
+	if (ragdoll_kept_count <= 0)
+		return;
+	for (local_player_index = 0; local_player_index < MAXIMUM_LOCAL_PLAYERS; local_player_index++)
+	{
+		long player_index = local_player_get_player_index(local_player_index);
+		struct player_datum const *player;
+		struct object_datum *object;
+		struct biped_datum const *biped;
+		struct unit_datum const *unit;
+
+		if (player_index == NONE)
+			continue;
+		player = player_get(player_index);
+		if (!player || player->unit_index == NONE)
+			continue;
+		object = object_try_and_get(player->unit_index);
+		if (!object || object->object.type != _object_type_biped ||
+			TEST_FLAG(object->object.damage_flags, _object_dead_bit))
+		{
+			continue;
+		}
+		biped = (struct biped_datum const *)object;
+		unit = (struct unit_datum const *)object;
+		/* (bipeds.c fires unit_cause_player_melee_damage when player_melee_ticks
+		== player_melee_attack_tick, then decrements player_melee_ticks by 1) */
+		if (biped->biped.player_melee_attack_tick > 0 &&
+			biped->biped.player_melee_ticks == biped->biped.player_melee_attack_tick - 1)
+		{
+			struct object_marker marker;
+			real_point3d ray_origin;
+			real_vector3d delta;
+
+			if (object_get_marker_by_name(player->unit_index, "head", &marker, 1) == 1)
+				ray_origin = marker.matrix.position;
+			else
+				ray_origin = object->object.bounding_sphere_center;
+			delta.i = unit->unit.aiming_vector.i * 0.95f;
+			delta.j = unit->unit.aiming_vector.j * 0.95f;
+			delta.k = unit->unit.aiming_vector.k * 0.95f;
+			ragdoll_ray_hit_internal(&ray_origin, &delta, 7.8f, player->unit_index, TRUE);
+		}
+	}
 }
 
 /* (Jolt's memory ran out: an allocation was refused and its world's reserve
@@ -4704,11 +5269,41 @@ void ragdolls_tick(
 		return;
 	}
 	/* (the world with the level in it made as the level starts, not at the
-	first death; a dedicated server's game none: it draws nothing) */
+	first death; a dedicated server's game none: it draws nothing. On a mid-level
+	BSP loading-zone switch with no awake or pending ragdolls, defer the static
+	mesh swap by 2 ticks off the heavy BSP-load frame itself) */
 	if (!ragdolls_dedicated() && global_scenario_get() && global_scenario_get()->type != _scenario_type_main_menu)
-		ragdoll_world_ready();
+	{
+		if (ragdoll_world.built && ragdoll_world.generation == ragdoll_generation &&
+			ragdoll_world.structure != global_structure_bsp_index && !ragdoll_pending_count &&
+			ragdoll_count_awake() == 0)
+		{
+			if (ragdoll_bsp_defer_structure != global_structure_bsp_index)
+			{
+				ragdoll_bsp_defer_structure = global_structure_bsp_index;
+				ragdoll_bsp_defer_ticks = 2;
+			}
+			else if (ragdoll_bsp_defer_ticks > 0)
+			{
+				ragdoll_bsp_defer_ticks--;
+			}
+			if (ragdoll_bsp_defer_ticks <= 0)
+			{
+				ragdoll_bsp_defer_structure = NONE;
+				ragdoll_world_ready();
+			}
+		}
+		else
+		{
+			ragdoll_bsp_defer_structure = NONE;
+			ragdoll_bsp_defer_ticks = 0;
+			ragdoll_world_ready();
+		}
+	}
 	if (ragdolls_out_of_memory())
 		return;
+	if (ragdoll_kept_count > 0)
+		ragdoll_check_player_melee();
 	/* (nothing to do but keep the vehicles where the game has them) */
 	for (slot = 0; slot < RAGDOLL_SLOTS && ragdolls[slot].state == _ragdoll_free; slot++)
 		;
@@ -4881,12 +5476,23 @@ void ragdolls_tick(
 			ragdoll->jolt_generation == physics_jolt_generation() && physics_jolt_rig_active(ragdoll->jolt))
 		{
 			if (woken_awake >= RAGDOLL_ACTIVE)
+			{
+				short victim = ragdoll_evict_awake(slot);
+
+				if (victim != NONE)
+				{
+					ragdoll_sleep(&ragdolls[victim], "made room (woken)");
+					woken_awake--;
+				}
+			}
+			if (woken_awake >= RAGDOLL_ACTIVE)
 				physics_jolt_rig_set_active(ragdoll->jolt, FALSE);
 			else
 			{
 				ragdoll->state = _ragdoll_awake;
 				ragdoll->still_ticks = 0;
 				ragdoll->awake_ticks = 0;
+				ragdoll->rest_ticks = 0;
 				ragdoll->woken = ++ragdoll_sequence;
 				ragdoll_stats.woken++;
 				woken_awake++;

@@ -56,6 +56,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 #include <mutex>
 #include <new>
 #include <thread>
+#include <vector>
 
 #include "../game/physics_jolt.h"
 
@@ -339,10 +340,69 @@ public:
 	}
 };
 
-/* (physics_jolt_add_mesh) the last level mesh made, and what it was made
-from; physics_jolt_forget_meshes lets it go */
-ShapeRefC level_kept;
-unsigned long long level_kept_key;
+/* (physics_jolt_add_mesh) cached static level meshes for the current map (up to
+16 BSPs so switching back and forth between BSPs is 0 ms); physics_jolt_forget_meshes
+lets them go on map unload */
+const int LEVEL_CACHE_SIZE = 16;
+
+struct level_cache_entry
+{
+	unsigned long long key = 0;
+	unsigned long long stamp = 0;
+	ShapeRefC shape;
+};
+
+level_cache_entry level_cache[LEVEL_CACHE_SIZE];
+unsigned long long level_cache_stamp = 0;
+
+ShapeRefC level_cache_find(unsigned long long key)
+{
+	for (int i = 0; i < LEVEL_CACHE_SIZE; i++)
+	{
+		if (level_cache[i].shape && level_cache[i].key == key)
+		{
+			level_cache[i].stamp = ++level_cache_stamp;
+			return level_cache[i].shape;
+		}
+	}
+	return nullptr;
+}
+
+void level_cache_store(unsigned long long key, ShapeRefC const &shape)
+{
+	if (!shape || reserve.out_of_memory.load(std::memory_order_relaxed))
+		return;
+	int chosen = 0;
+	for (int i = 0; i < LEVEL_CACHE_SIZE; i++)
+	{
+		if (level_cache[i].shape && level_cache[i].key == key)
+		{
+			level_cache[i].shape = shape;
+			level_cache[i].stamp = ++level_cache_stamp;
+			return;
+		}
+		if (!level_cache[i].shape)
+		{
+			chosen = i;
+			break;
+		}
+		if (level_cache[i].stamp < level_cache[chosen].stamp)
+			chosen = i;
+	}
+	level_cache[chosen].key = key;
+	level_cache[chosen].shape = shape;
+	level_cache[chosen].stamp = ++level_cache_stamp;
+}
+
+void level_cache_clear(void)
+{
+	for (int i = 0; i < LEVEL_CACHE_SIZE; i++)
+	{
+		level_cache[i].shape = nullptr;
+		level_cache[i].key = 0;
+		level_cache[i].stamp = 0;
+	}
+}
 
 void trace(const char *format, ...);
 
@@ -446,6 +506,9 @@ unsigned long long mesh_key(float const *vertices, int vertex_count, int const *
 under one static compound: Jolt's build of a mesh holds some 250 bytes a
 triangle at once, a campaign level's 80,000 triangles 20 MB in one piece */
 const int MESH_PIECE_TRIANGLES = 4096;
+/* level meshes with at least this many triangles are cached per-BSP and built
+asynchronously off the game thread when no ragdoll is currently active */
+const int ASYNC_MESH_MIN_TRIANGLES = 1024;
 
 /* the step's temporary memory: a fixed 1 MB (a dozen ragdolls in a level use
 a few hundred KB), and past it, should a step need more, its own blocks */
@@ -676,7 +739,7 @@ struct world
 	object_vs_broad broad_filter;
 	object_vs_object pair_filter;
 	PhysicsSystem system;
-	step_temporary temporary { 2 * 1024 * 1024 };
+	step_temporary temporary { 3 * 1024 * 1024 };
 	ragdoll_job_pool jobs { cMaxPhysicsJobs, cMaxPhysicsBarriers, choose_worker_threads() };
 	Array<BodyID> bodies;
 	Array<bool> added;
@@ -783,8 +846,11 @@ void mesh_pieces(float const *vertices, int const *triangles, int triangle_count
 	}
 }
 
-/* a triangle mesh's shape, in pieces when it is large; null: none */
-ShapeRefC mesh_shape(float const *vertices, int vertex_count, int const *triangles, int triangle_count)
+/* a triangle mesh's shape, in pieces when it is large; null: none.
+cancel != nullptr when invoked on the background mesh-builder thread (checks
+cancellation between pieces and avoids logging off the game thread). */
+ShapeRefC mesh_shape(float const *vertices, int vertex_count, int const *triangles, int triangle_count,
+	std::atomic<bool> const *cancel = nullptr)
 {
 	Array<int> order;
 	Array<std::pair<int, int>> pieces;
@@ -795,8 +861,9 @@ ShapeRefC mesh_shape(float const *vertices, int vertex_count, int const *triangl
 	mesh_pieces(vertices, triangles, triangle_count, order, pieces);
 	for (std::pair<int, int> const &piece : pieces)
 	{
-		/* (out of memory: no more pieces, the reserve kept for the rest) */
-		if (reserve.out_of_memory.load(std::memory_order_relaxed))
+		/* (out of memory or cancelled: no more pieces, the reserve kept for the rest) */
+		if (reserve.out_of_memory.load(std::memory_order_relaxed) ||
+			(cancel && cancel->load(std::memory_order_relaxed)))
 			return nullptr;
 		VertexList points;
 		IndexedTriangleList list;
@@ -830,7 +897,8 @@ ShapeRefC mesh_shape(float const *vertices, int vertex_count, int const *triangl
 		if (shape.HasError())
 		{
 			/* (a piece all of degenerate triangles has none to keep) */
-			trace("mesh: %s", shape.GetError().c_str());
+			if (!cancel)
+				trace("mesh: %s", shape.GetError().c_str());
 			continue;
 		}
 		if (pieces.size() == 1)
@@ -838,7 +906,8 @@ ShapeRefC mesh_shape(float const *vertices, int vertex_count, int const *triangl
 		else
 			compound.AddShape(Vec3::sZero(), Quat::sIdentity(), shape.Get());
 	}
-	if (reserve.out_of_memory.load(std::memory_order_relaxed))
+	if (reserve.out_of_memory.load(std::memory_order_relaxed) ||
+		(cancel && cancel->load(std::memory_order_relaxed)))
 		return nullptr;
 	if (pieces.size() > 1)
 	{
@@ -849,12 +918,110 @@ ShapeRefC mesh_shape(float const *vertices, int vertex_count, int const *triangl
 		Shape::ShapeResult shape = compound.Create();
 		if (shape.HasError())
 		{
-			trace("mesh: %s", shape.GetError().c_str());
+			if (!cancel)
+				trace("mesh: %s", shape.GetError().c_str());
 			return nullptr;
 		}
 		whole = shape.Get();
 	}
 	return whole;
+}
+
+/* background BVH builder for static level BSP meshes so BSP switches never
+hitch the game thread while MeshShapeSettings::Create() runs */
+struct async_mesh_build
+{
+	std::thread worker;
+	std::atomic<bool> done{false};
+	std::atomic<bool> cancel{false};
+	bool active = false;
+	int slot = -1;
+	unsigned long long key = 0;
+	int vertex_count = 0;
+	int triangle_count = 0;
+	std::vector<float> vertices;
+	std::vector<int> triangles;
+	ShapeRefC result;
+
+	~async_mesh_build()
+	{
+		cancel.store(true, std::memory_order_release);
+		if (worker.joinable())
+			worker.join();
+	}
+} async_mesh;
+
+bool has_active_ragdolls(void)
+{
+	if (!the_world)
+		return false;
+	for (Ref<Ragdoll> const &ragdoll : the_world->ragdolls)
+	{
+		if (ragdoll && ragdoll->IsActive(false))
+			return true;
+	}
+	return false;
+}
+
+void cancel_pending_level_mesh(void)
+{
+	if (!async_mesh.active)
+		return;
+	async_mesh.cancel.store(true, std::memory_order_release);
+	if (async_mesh.worker.joinable())
+		async_mesh.worker.join();
+	async_mesh.active = false;
+	async_mesh.result = nullptr;
+	async_mesh.vertices.clear();
+	async_mesh.vertices.shrink_to_fit();
+	async_mesh.triangles.clear();
+	async_mesh.triangles.shrink_to_fit();
+	async_mesh.slot = -1;
+	async_mesh.key = 0;
+}
+
+void finish_pending_level_mesh(bool wait)
+{
+	if (!async_mesh.active)
+		return;
+	if (!wait && !async_mesh.done.load(std::memory_order_acquire))
+		return;
+	if (async_mesh.worker.joinable())
+		async_mesh.worker.join();
+	async_mesh.active = false;
+	ShapeRefC shape = std::move(async_mesh.result);
+	unsigned long long key = async_mesh.key;
+	int slot = async_mesh.slot;
+	bool was_cancelled = async_mesh.cancel.load(std::memory_order_relaxed);
+	async_mesh.vertices.clear();
+	async_mesh.vertices.shrink_to_fit();
+	async_mesh.triangles.clear();
+	async_mesh.triangles.shrink_to_fit();
+	async_mesh.slot = -1;
+	async_mesh.key = 0;
+
+	if (!shape || was_cancelled || !the_world || reserve.out_of_memory.load(std::memory_order_relaxed))
+	{
+		if (the_world && slot >= 0 && slot < (int)the_world->bodies.size() && the_world->bodies[slot].IsInvalid())
+			the_world->free_bodies.push_back(slot);
+		return;
+	}
+	level_cache_store(key, shape);
+	if (slot >= 0 && slot < (int)the_world->bodies.size() && the_world->bodies[slot].IsInvalid())
+	{
+		BodyCreationSettings body(shape, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, layers::STATIC);
+		BodyID id = the_world->system.GetBodyInterfaceNoLock().CreateAndAddBody(body, EActivation::DontActivate);
+		if (!id.IsInvalid())
+		{
+			the_world->bodies[slot] = id;
+			the_world->added[slot] = true;
+			the_world->system.OptimizeBroadPhase();
+		}
+		else
+		{
+			the_world->free_bodies.push_back(slot);
+		}
+	}
 }
 
 int add_moving(RefConst<Shape> const &shape, float const position[3], float const rotation[4])
@@ -913,9 +1080,9 @@ int physics_jolt_create(int maximum_bodies, float const gravity[3])
 	}
 	the_world = new world();
 	world_generation++;
-	/* (pairs and contacts: what up to ten awake ragdolls need, their room taken
-	from the temporary allocator each step) */
-	the_world->system.Init((uint)maximum_bodies, 0, 8192, 2048, the_world->layer_map, the_world->broad_filter,
+	/* (pairs and contacts: what up to eighteen awake ragdolls need, their room
+	taken from the temporary allocator each step) */
+	the_world->system.Init((uint)maximum_bodies, 0, 16384, 4096, the_world->layer_map, the_world->broad_filter,
 		the_world->pair_filter);
 	the_world->system.SetGravity(vec(gravity));
 	the_world->system.SetContactListener(&the_world->contact_listener);
@@ -932,6 +1099,7 @@ int physics_jolt_create(int maximum_bodies, float const gravity[3])
 
 void physics_jolt_destroy(void)
 {
+	cancel_pending_level_mesh();
 	if (!the_world)
 		return;
 	for (Ref<Ragdoll> &ragdoll : the_world->ragdolls)
@@ -952,13 +1120,18 @@ void physics_jolt_destroy(void)
 	delete the_world;
 	the_world = nullptr;
 	if (reserve.out_of_memory.load(std::memory_order_relaxed))
+	{
+		level_cache_clear();
 		hull_cache_clear();
+	}
 	reserve.refusing.store(false, std::memory_order_relaxed);
 	reserve_release();
 }
 
 int physics_jolt_exists(void)
 {
+	if (the_world)
+		finish_pending_level_mesh(false);
 	return the_world != nullptr;
 }
 
@@ -969,8 +1142,8 @@ unsigned int physics_jolt_generation(void)
 
 void physics_jolt_forget_meshes(void)
 {
-	level_kept = nullptr;
-	level_kept_key = 0;
+	cancel_pending_level_mesh();
+	level_cache_clear();
 	hull_cache_clear();
 	if (!the_world)
 		reserve_release();
@@ -990,22 +1163,56 @@ int physics_jolt_add_mesh(float const *vertices, int vertex_count, int const *tr
 {
 	if (!the_world || triangle_count <= 0 || reserve.out_of_memory.load(std::memory_order_relaxed))
 		return -1;
-	/* (the same level as the last world's - made again after a checkpoint
-	revert -: its mesh kept, not made again) */
+	finish_pending_level_mesh(false);
+	/* (cached level BSPs for this map - checkpoint reverts and BSP back-and-forth
+	switches hit here in 0 ms without rebuilding the BVH) */
 	unsigned long long key = mesh_key(vertices, vertex_count, triangles, triangle_count);
-	ShapeRefC shape;
-	if (level_kept && key == level_kept_key)
-		shape = level_kept;
-	else
+	ShapeRefC shape = level_cache_find(key);
+	if (!shape)
 	{
+		/* (build large level BSP meshes asynchronously off the game thread when no
+		ragdoll is currently active, swapping the finished ShapeRefC in on a later
+		tick or before the next physics step in < 0.3 ms) */
+		if (triangle_count >= ASYNC_MESH_MIN_TRIANGLES && !has_active_ragdolls() &&
+			reserve.refuse_after.load(std::memory_order_relaxed) == 0 &&
+			!reserve.refusing.load(std::memory_order_relaxed))
+		{
+			if (async_mesh.active)
+			{
+				int old_slot = async_mesh.slot;
+				cancel_pending_level_mesh();
+				if (old_slot >= 0 && old_slot < (int)the_world->bodies.size() &&
+					the_world->bodies[old_slot].IsInvalid())
+				{
+					the_world->free_bodies.push_back(old_slot);
+				}
+			}
+			int slot = keep(BodyID(), false);
+			async_mesh.vertices.assign(vertices, vertices + (size_t)vertex_count * 3);
+			async_mesh.triangles.assign(triangles, triangles + (size_t)triangle_count * 3);
+			async_mesh.slot = slot;
+			async_mesh.key = key;
+			async_mesh.vertex_count = vertex_count;
+			async_mesh.triangle_count = triangle_count;
+			async_mesh.result = nullptr;
+			async_mesh.done.store(false, std::memory_order_release);
+			async_mesh.cancel.store(false, std::memory_order_release);
+			async_mesh.active = true;
+			async_mesh.worker = std::thread([]()
+			{
+				ShapeRefC built = mesh_shape(async_mesh.vertices.data(), async_mesh.vertex_count,
+					async_mesh.triangles.data(), async_mesh.triangle_count, &async_mesh.cancel);
+				if (!async_mesh.cancel.load(std::memory_order_relaxed))
+					async_mesh.result = std::move(built);
+				async_mesh.done.store(true, std::memory_order_release);
+			});
+			return slot;
+		}
 		shape = mesh_shape(vertices, vertex_count, triangles, triangle_count);
 		if (!shape)
 			return -1;
-		if (triangle_count > MESH_PIECE_TRIANGLES)
-		{
-			level_kept = shape;
-			level_kept_key = key;
-		}
+		if (triangle_count >= ASYNC_MESH_MIN_TRIANGLES)
+			level_cache_store(key, shape);
 	}
 	BodyCreationSettings body(shape, RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, layers::STATIC);
 	BodyID id = the_world->system.GetBodyInterfaceNoLock().CreateAndAddBody(body, EActivation::DontActivate);
@@ -1047,6 +1254,18 @@ int physics_jolt_add_moving_hull(float const *points, int point_count, float con
 
 void physics_jolt_remove_body(int body)
 {
+	if (async_mesh.active && async_mesh.slot == body)
+	{
+		cancel_pending_level_mesh();
+		if (the_world && body >= 0 && body < (int)the_world->bodies.size())
+		{
+			the_world->bodies[body] = BodyID();
+			the_world->added[body] = false;
+			the_world->free_bodies.push_back(body);
+		}
+		return;
+	}
+	finish_pending_level_mesh(false);
 	BodyID id = body_id(body);
 	if (id.IsInvalid())
 		return;
@@ -1122,6 +1341,8 @@ void physics_jolt_step(float dt, int collision_steps)
 {
 	if (!the_world || reserve.out_of_memory.load(std::memory_order_relaxed))
 		return;
+	/* (guarantee any background BSP level mesh build has landed before stepping) */
+	finish_pending_level_mesh(true);
 	/* (adaptive CCD: keep LinearCast only on fast-moving limbs > 3-4 m/s so
 	settling bodies use cheap Discrete collision detection) */
 	{
@@ -1156,6 +1377,8 @@ void physics_jolt_step(float dt, int collision_steps)
 
 void physics_jolt_get_stats(struct physics_jolt_stats *stats)
 {
+	if (the_world)
+		finish_pending_level_mesh(false);
 	std::memset(stats, 0, sizeof(*stats));
 	stats->bytes_now = memory.now.load(std::memory_order_relaxed);
 	stats->bytes_peak = memory.peak.load(std::memory_order_relaxed);
@@ -1184,6 +1407,7 @@ int physics_jolt_rig_create(struct physics_jolt_rig_body const *in, int count, s
 		options = &none;
 	if (!the_world || count <= 0 || reserve.out_of_memory.load(std::memory_order_relaxed))
 		return -1;
+	finish_pending_level_mesh(false);
 	if (!room_for(RAGDOLL_ROOM))
 	{
 		trace("no ragdoll: the C heap has no %u MB free in one piece", (unsigned)(RAGDOLL_ROOM >> 20));
@@ -1473,7 +1697,10 @@ void physics_jolt_rig_add_velocity(int ragdoll, int body, float const velocity[3
 	bodies.SetLinearVelocity(id, next);
 	if (next.LengthSq() > 3.5f * 3.5f)
 		bodies.SetMotionQuality(id, EMotionQuality::LinearCast);
-	bodies.ActivateBody(id);
+	/* (activate every body of the woken rig and reset its sleep timer so Jolt
+	cannot re-sleep it on the very next substep) */
+	for (BodyID part_id : r->GetBodyIDs())
+		bodies.ActivateBody(part_id);
 }
 
 void physics_jolt_rig_add_velocities(int ragdoll, float const *velocities, int count, int uniform)
@@ -1485,11 +1712,13 @@ void physics_jolt_rig_add_velocities(int ragdoll, float const *velocities, int c
 	if (count > body_count)
 		count = body_count;
 	BodyInterface &bodies = the_world->system.GetBodyInterfaceNoLock();
+	bool any = false;
 	if (uniform)
 	{
 		Vec3 add = vec(velocities);
 		if (add.GetX() == 0.f && add.GetY() == 0.f && add.GetZ() == 0.f)
 			return;
+		any = true;
 		for (int body = 0; body < count; body++)
 		{
 			BodyID id = r->GetBodyID(body);
@@ -1497,7 +1726,6 @@ void physics_jolt_rig_add_velocities(int ragdoll, float const *velocities, int c
 			bodies.SetLinearVelocity(id, next);
 			if (next.LengthSq() > 3.5f * 3.5f)
 				bodies.SetMotionQuality(id, EMotionQuality::LinearCast);
-			bodies.ActivateBody(id);
 		}
 	}
 	else
@@ -1507,13 +1735,20 @@ void physics_jolt_rig_add_velocities(int ragdoll, float const *velocities, int c
 			float const *v = &velocities[3 * body];
 			if (v[0] == 0.f && v[1] == 0.f && v[2] == 0.f)
 				continue;
+			any = true;
 			BodyID id = r->GetBodyID(body);
 			Vec3 next = bodies.GetLinearVelocity(id) + vec(v);
 			bodies.SetLinearVelocity(id, next);
 			if (next.LengthSq() > 3.5f * 3.5f)
 				bodies.SetMotionQuality(id, EMotionQuality::LinearCast);
-			bodies.ActivateBody(id);
 		}
+	}
+	/* (explicitly activate every body of the woken rig and reset every body's
+	sleep timer so Jolt does not re-sleep the rig on the next substep) */
+	if (any)
+	{
+		for (BodyID part_id : r->GetBodyIDs())
+			bodies.ActivateBody(part_id);
 	}
 }
 
@@ -1623,11 +1858,14 @@ void physics_jolt_rig_set_active(int ragdoll, int active)
 	Ragdoll *r = ragdoll_get(ragdoll);
 	if (!r)
 		return;
+	BodyInterface &bodies = the_world->system.GetBodyInterfaceNoLock();
 	if (active)
-		r->Activate();
+	{
+		for (BodyID id : r->GetBodyIDs())
+			bodies.ActivateBody(id);
+	}
 	else
 	{
-		BodyInterface &bodies = the_world->system.GetBodyInterfaceNoLock();
 		for (BodyID id : r->GetBodyIDs())
 			bodies.DeactivateBody(id);
 	}

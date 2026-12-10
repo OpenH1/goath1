@@ -3541,6 +3541,7 @@ struct water_wake_tracker
 	float last_pos[2];
 	double last_time;
 	int was_submerged;
+	int step_parity;
 };
 
 static struct water_wake_tracker water_wake_cache[WATER_WAKE_CACHE_SIZE];
@@ -3564,6 +3565,7 @@ void world_rt_source_water_wakes_reset(void)
 		water_wake_cache[i].last_pos[1] = 0.0f;
 		water_wake_cache[i].last_time = 0.0;
 		water_wake_cache[i].was_submerged = 0;
+		water_wake_cache[i].step_parity = 0;
 	}
 	memset(water_wake_kind, 0, sizeof(water_wake_kind));
 	water_wake_count = 0;
@@ -3977,6 +3979,7 @@ unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsi
 			entry->last_pos[1] = pos.y;
 			entry->last_time = now;
 			entry->was_submerged = submerged;
+			entry->step_parity = 0;
 			continue;
 		}
 
@@ -3998,26 +4001,70 @@ unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsi
 			{
 				if (!entry->was_submerged)
 				{
-					water_wake_emit(pos.x, pos.y, water_z, 1.1f, 1.1f, 2.2f, 1.2f);
+					water_wake_emit(pos.x, pos.y, water_z, 0.55f, 0.95f, 1.95f, 0.85f);
 					entry->last_pos[0] = pos.x;
 					entry->last_pos[1] = pos.y;
 					entry->last_time = now;
 				}
-				else if (dist_xy >= 0.35f && dt_obj >= 0.08f)
+				else if (dist_xy >= 0.22f && dt_obj >= 0.055f)
 				{
-					strength = 0.35f + 0.55f * v_xy;
-					if (strength < 0.35f)
-						strength = 0.35f;
-					if (strength > 1.0f)
-						strength = 1.0f;
-					water_wake_emit(pos.x, pos.y, water_z, 0.95f, strength, 1.4f, 0.5f);
+					float dir_x, dir_y, perp_x, perp_y, side_sign;
+					float foot_x, foot_y, speed_t, radius, wave_speed, foam_bias;
+					float vx, vy, vlen;
+
+					if (dist_xy > 1.0e-3f)
+					{
+						dir_x = dx / dist_xy;
+						dir_y = dy / dist_xy;
+					}
+					else
+					{
+						vx = obj->object.translational_velocity.i;
+						vy = obj->object.translational_velocity.j;
+						vlen = sqrtf(vx * vx + vy * vy);
+						if (vlen > 1.0e-4f)
+						{
+							dir_x = vx / vlen;
+							dir_y = vy / vlen;
+						}
+						else
+						{
+							dir_x = 1.0f;
+							dir_y = 0.0f;
+						}
+					}
+					perp_x = -dir_y;
+					perp_y = dir_x;
+					side_sign = (entry->step_parity & 1) ? 1.0f : -1.0f;
+					entry->step_parity++;
+
+					/* alternating left/right footstep offset along stride axis */
+					foot_x = pos.x + perp_x * (0.085f * side_sign) - dir_x * 0.04f;
+					foot_y = pos.y + perp_y * (0.085f * side_sign) - dir_y * 0.04f;
+
+					speed_t = v_xy / 2.2f;
+					if (speed_t < 0.0f)
+						speed_t = 0.0f;
+					if (speed_t > 1.0f)
+						speed_t = 1.0f;
+
+					radius = 0.34f + 0.14f * speed_t;
+					strength = 0.32f + 0.48f * v_xy;
+					if (strength < 0.32f)
+						strength = 0.32f;
+					if (strength > 1.05f)
+						strength = 1.05f;
+					wave_speed = 1.15f + 0.35f * speed_t;
+					foam_bias = 0.28f + 0.22f * speed_t;
+
+					water_wake_emit(foot_x, foot_y, water_z, radius, strength, wave_speed, foam_bias);
 					entry->last_pos[0] = pos.x;
 					entry->last_pos[1] = pos.y;
 					entry->last_time = now;
 				}
-				else if (dt_obj >= 0.45f)
+				else if (dt_obj >= 0.65f)
 				{
-					water_wake_emit(pos.x, pos.y, water_z, 0.85f, 0.25f, 1.1f, 0.15f);
+					water_wake_emit(pos.x, pos.y, water_z, 0.32f, 0.18f, 0.85f, 0.04f);
 					entry->last_pos[0] = pos.x;
 					entry->last_pos[1] = pos.y;
 					entry->last_time = now;
@@ -4033,27 +4080,46 @@ unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsi
 		{
 			if (submerged)
 			{
-				if (v_xy > 0.15f && (!entry->was_submerged || dt_obj >= 0.08f))
+				if (v_xy > 0.15f && (!entry->was_submerged || (dist_xy >= 0.32f && dt_obj >= 0.055f) || dt_obj >= 0.09f))
 				{
-					float lx = pos.x - 0.75f * fwd_x + 0.55f * left_x;
-					float ly = pos.y - 0.75f * fwd_y + 0.55f * left_y;
-					float rx = pos.x - 0.75f * fwd_x - 0.55f * left_x;
-					float ry = pos.y - 0.75f * fwd_y - 0.55f * left_y;
+					float lx = pos.x - 0.65f * fwd_x + 0.58f * left_x;
+					float ly = pos.y - 0.65f * fwd_y + 0.58f * left_y;
+					float rx = pos.x - 0.65f * fwd_x - 0.58f * left_x;
+					float ry = pos.y - 0.65f * fwd_y - 0.58f * left_y;
+					float v_norm = v_xy / 4.5f;
+					float radius, wave_speed, foam_bias;
 
-					strength = 0.45f + 0.40f * v_xy;
-					if (strength < 0.45f)
-						strength = 0.45f;
-					if (strength > 1.45f)
-						strength = 1.45f;
-					water_wake_emit(lx, ly, water_z, 2.0f, strength, 2.1f, 1.0f);
-					water_wake_emit(rx, ry, water_z, 2.0f, strength, 2.1f, 1.0f);
+					if (v_norm < 0.0f)
+						v_norm = 0.0f;
+					if (v_norm > 1.0f)
+						v_norm = 1.0f;
+
+					radius = 0.58f + 0.38f * v_norm;
+					strength = 0.60f + 0.55f * v_xy;
+					if (strength < 0.60f)
+						strength = 0.60f;
+					if (strength > 1.65f)
+						strength = 1.65f;
+					wave_speed = 1.65f + 0.95f * v_norm;
+					foam_bias = 0.65f + 0.65f * v_norm;
+
+					water_wake_emit(lx, ly, water_z, radius, strength, wave_speed, foam_bias);
+					water_wake_emit(rx, ry, water_z, radius, strength, wave_speed, foam_bias);
+					if (v_xy > 1.2f && ((entry->step_parity++ & 1) == 0))
+					{
+						float bx = pos.x + 0.65f * fwd_x;
+						float by = pos.y + 0.65f * fwd_y;
+
+						water_wake_emit(bx, by, water_z, 0.48f, strength * 0.55f,
+							wave_speed * 0.95f, foam_bias * 0.75f);
+					}
 					entry->last_pos[0] = pos.x;
 					entry->last_pos[1] = pos.y;
 					entry->last_time = now;
 				}
 				else if (!entry->was_submerged)
 				{
-					water_wake_emit(pos.x, pos.y, water_z, 2.0f, 1.1f, 2.1f, 1.0f);
+					water_wake_emit(pos.x, pos.y, water_z, 0.95f, 1.35f, 2.35f, 1.15f);
 					entry->last_pos[0] = pos.x;
 					entry->last_pos[1] = pos.y;
 					entry->last_time = now;

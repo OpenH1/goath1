@@ -753,8 +753,49 @@ glow_light = 28
 reason = "b40/c40 blinking door status lights (second set): x28 casts a visible glow on the nearby frame"
 
 ["vehicles/pelican/shaders/lights"]
-glow_light = 48
-reason = "Pelican troop-bay interior lamps and exterior nav light strips (schi additive): light sources at the campaign lamps' x48 so the troop bay on a50 glows richly"
+glow_light = 72
+emission_scale = 1.4
+reason = "Pelican troop-bay interior lamps and exterior nav light strips (schi additive): boosted so hovering Pelicans emit visible warm/cyan nav and bay glow"
+
+["vehicles/pelican/*thruster*"]
+glow_light = 75
+emission_scale = 1.8
+reason = "Pelican engine thruster glow shaders: visible warm-orange/cyan jet exhaust glow when hovering and flying"
+
+["vehicles/pelican/*exhaust*"]
+glow_light = 75
+emission_scale = 1.8
+reason = "Pelican engine exhaust shaders: visible jet thruster glow when hovering and flying"
+
+["vehicles/pelican/*jet*"]
+glow_light = 75
+emission_scale = 1.8
+reason = "Pelican jet engine plume shaders: visible thruster emission and dynamic light pool"
+
+["vehicles/pelican/*engine*"]
+glow_light = 75
+emission_scale = 1.6
+reason = "Pelican engine nacelle glow shaders: visible thruster glow beneath hovering Pelicans"
+
+["cinematics/effects/teleportation/*"]
+glow_light = 96
+emission_scale = 2.2
+reason = "c40/c20 intro cinematic orange teleporter ring shaders: strong warm-orange glowing energy ring"
+
+["cinematics/*teleport*"]
+glow_light = 96
+emission_scale = 2.2
+reason = "cinematic teleporter ring shaders (c40 intro Control Room arrival): strong warm-orange glow_light"
+
+["levels/c40/*teleport*"]
+glow_light = 96
+emission_scale = 2.2
+reason = "c40 Two Betrayals teleporter ring shaders: strong warm-orange glow_light"
+
+["effects/*teleport*"]
+glow_light = 75
+emission_scale = 1.8
+reason = "shared teleporter effect ring shaders: warm luminous energy glow"
 
 # ---------- Reflections (lane H): surfaces whose reflection is the real material's
 # (reflectance: F0, the share reflected head-on, Schlick's Fresnel toward 1 at grazing angles; the reflection is then
@@ -1258,13 +1299,13 @@ reason = "Library elevator platform narrow trim bands (c20): subtle trim relief"
 # -- Weapons (FP & 3P receiver, grip, tube & shroud relief + curated PBR contrast)
 
 ["weapons/assault rifle/fp/shaders/gun"]
-roughness = 0.30
-reflectance = 0.50
+roughness = 0.44
+reflectance = 0.36
 body = 1
 parallax = 0.006
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "MA5B Assault Rifle brushed/machined UNSC alloy receiver and barrel shroud: crisp metallic sheen with engraved vents, rivets and seam depth without distorting FP silhouette"
+reason = "MA5B Assault Rifle brushed tactical gunmetal receiver and barrel shroud: authentic matte-satin military alloy without noisy mirror-chrome sparkle"
 
 ["weapons/assault rifle/fp/shaders/grip"]
 roughness = 0.78
@@ -1274,38 +1315,38 @@ relief_ao = 0.38
 reason = "MA5B Assault Rifle matte polymer foregrip and stock: dielectric grip contrast with tactile relief"
 
 ["weapons/assault rifle/shaders/ar lod"]
-roughness = 0.30
-reflectance = 0.50
+roughness = 0.44
+reflectance = 0.36
 body = 1
 parallax = 0.006
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "MA5B Assault Rifle 3P model: matches FP brushed UNSC alloy PBR and receiver relief on carried and dropped rifles"
+reason = "MA5B Assault Rifle 3P model: matches FP brushed tactical gunmetal PBR and receiver relief on carried and dropped rifles"
 
 ["weapons/pistol/fp/shaders/silver"]
-roughness = 0.22
-reflectance = 0.65
+roughness = 0.36
+reflectance = 0.48
 body = 1
 parallax = 0.005
-relief_bump = 0.65
+relief_bump = 0.30
 relief_ao = 0.35
-reason = "M6D Pistol polished alloy slide and upper receiver: bright specular metal with crisp slide serrations and port seams"
+reason = "M6D Pistol brushed alloy slide and upper receiver: crisp brushed gunmetal without noisy mirror-chrome sparkle or exaggerated bump noise"
 
 ["weapons/pistol/fp/shaders/black"]
 roughness = 0.78
 parallax = 0.005
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "M6D Pistol matte polymer frame and grip: dielectric contrast against the polished alloy slide with subtle grip stippling"
+reason = "M6D Pistol matte polymer frame and grip: dielectric contrast against the brushed alloy slide with subtle grip stippling"
 
 ["weapons/pistol/shaders/p lod"]
-roughness = 0.22
-reflectance = 0.65
+roughness = 0.36
+reflectance = 0.48
 body = 1
 parallax = 0.005
-relief_bump = 0.65
+relief_bump = 0.30
 relief_ao = 0.35
-reason = "M6D Pistol 3P model: matches FP polished alloy slide PBR and relief on carried and dropped pistols"
+reason = "M6D Pistol 3P model: matches FP brushed alloy slide PBR and relief on carried and dropped pistols"
 
 ["weapons/shotgun/shaders/shotgun gun"]
 roughness = 0.32
@@ -1317,13 +1358,13 @@ relief_ao = 0.38
 reason = "M90 Shotgun brushed UNSC receiver, ribbed pump forend and heatshield vents: machined metallic sheen with ribbed relief"
 
 ["weapons/sniper rifle/shaders/sniper rifle metal"]
-roughness = 0.28
-reflectance = 0.52
+roughness = 0.45
+reflectance = 0.36
 body = 1
 parallax = 0.006
-relief_bump = 0.65
+relief_bump = 0.40
 relief_ao = 0.35
-reason = "S2 AM Sniper Rifle machined alloy receiver, fluted barrel and scope mount: brushed UNSC metal with crisp engraved seams"
+reason = "S2 AM Sniper Rifle matte tactical steel receiver, fluted barrel and scope mount: crisp tactical metal without chrome sparkle"
 
 ["weapons/sniper rifle/shaders/sniper rifle grip"]
 roughness = 0.76
@@ -1399,13 +1440,13 @@ relief_ao = 0.35
 reason = "Plasma Pistol matte inner grip and housing: dielectric grip contrast with vent relief"
 
 ["weapons/needler/shaders/needler gun"]
-roughness = 0.22
-reflectance = 0.48
+roughness = 0.34
+reflectance = 0.40
 body = 1
 parallax = 0.005
-relief_bump = 0.65
+relief_bump = 0.40
 relief_ao = 0.35
-reason = "Needler glossy Covenant carapace and needle-bay vents: lustrous metallic shell with subtle panel-seam relief"
+reason = "Needler satin iridescent Covenant carapace and needle-bay vents: lustrous metallic shell without noisy 1-spp sparkle"
 
 ["weapons/needler/shaders/needler dull"]
 roughness = 0.74
