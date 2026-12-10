@@ -57,7 +57,7 @@ VkPipelineCache xgpu_vulkan_pipeline_cache(void);
 #endif
 
 #define GARBAGE 16
-#define RR_POOLS 6
+#define RR_POOLS 12
 
 struct dlss_output
 {
@@ -79,7 +79,7 @@ struct dlss_context
 static struct
 {
 	const struct openh1_dlss *calls;
-	int ready, failed_said;
+	int ready, failed_said, wide_barriers;
 	VkDevice device;
 	VkPhysicalDeviceMemoryProperties memory;
 	struct dlss_context contexts[XGPU_VULKAN_FSR_WINDOWS];
@@ -88,6 +88,7 @@ static struct
 		int ready, pending, fresh;
 		VkDescriptorSet sets[2];
 		unsigned reserved_pool;
+		uint32_t preset;
 		char version[64];
 		uint32_t seen_width, seen_height;
 		uint64_t seen_frame, guide_frame, last_frame;
@@ -386,6 +387,20 @@ static void context_release(struct dlss_context *context)
 	memset(context, 0, sizeof(*context));
 }
 
+/* Tight pipeline stage mask for NGX compute/transfer work so RR/SR/FG barriers
+do not stall unrelated graphics/vertex/raster stages; HALO_DLSS_WIDE_BARRIERS=1
+restores VK_PIPELINE_STAGE_ALL_COMMANDS_BIT. */
+static VkPipelineStageFlags dlss_ngx_stage(void)
+{
+	if (!dlss.wide_barriers)
+	{
+		const char *env = getenv("HALO_DLSS_WIDE_BARRIERS");
+		dlss.wide_barriers = (env && atoi(env) > 0) ? 1 : -1;
+	}
+	return dlss.wide_barriers > 0 ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT :
+		(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
+}
+
 /* an image of format the feature or the composition writes (storage) and
 a blit or the feature reads, into the GENERAL layout with the work
 recorded */
@@ -463,7 +478,7 @@ static int image_make(VkCommandBuffer commands, struct dlss_output *image, uint3
 	transition.srcQueueFamilyIndex = transition.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	transition.image = image->image;
 	transition.subresourceRange = view.subresourceRange;
-	dlss.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0,
+	dlss.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dlss_ngx_stage(), 0, 0,
 		NULL, 0, NULL, 1, &transition);
 	return 1;
 }
@@ -617,7 +632,7 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame, const 
 		memory.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 		memory.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
 		memory.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-		dlss.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
+		dlss.vkCmdPipelineBarrier(commands, dlss_ngx_stage(), VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
 			&memory, 0, NULL, 0, NULL);
 		whole[0] = whole[1] = 0;
 		whole[2] = (int32_t)output[0];
@@ -902,6 +917,7 @@ static int rr_arm(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int direct)
 		(direct || image_make(commands, &dlss.rr.encoded, ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT)) &&
 		(dlss.rr.feature = dlss.calls->rr_create(commands, &create)) != NULL;
 	xgpu_vulkan_outside_end(commands);
+	dlss.rr.preset = create.preset;
 	dlss.rr.fresh = 1;
 	return ok;
 }
@@ -950,7 +966,7 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 		rr_transfer(commands, sets[0], xgpu_vulkan_image_view(view->color), xgpu_vulkan_image_view(pt->diffuse_albedo),
 			dlss.rr.decoded.view, render->width, render->height, 0);
 		rr_barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-			VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+			dlss_ngx_stage(), VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 		frame.color = rr_image(&dlss.rr.decoded);
 		frame.output = rr_image(&dlss.rr.denoised);
 		frame.depth = image_of(view->depth, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -968,7 +984,7 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 	if (ok)
 	{
 		VkImageView destination = direct ? xgpu_vulkan_image_view(view->destination) : dlss.rr.encoded.view;
-		rr_barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+		rr_barrier(commands, dlss_ngx_stage(), VK_ACCESS_MEMORY_WRITE_BIT,
 			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 		rr_transfer(commands, sets[1], dlss.rr.denoised.view, xgpu_vulkan_image_view(pt->diffuse_albedo),
 			destination, output->width, output->height, 1);
@@ -982,15 +998,26 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 		}
 		dlss.rr.last_frame = xgpu_vulkan_frame_number();
 		if (dlss.rr.fresh)
+		{
+			char preset_note[32] = "";
+			if (dlss.rr.preset)
+			{
+				if (dlss.rr.preset >= 1 && dlss.rr.preset <= 6)
+					snprintf(preset_note, sizeof(preset_note), ", preset %c (%u)",
+						(char)('A' + dlss.rr.preset - 1), dlss.rr.preset);
+				else
+					snprintf(preset_note, sizeof(preset_note), ", preset %u", dlss.rr.preset);
+			}
 			host_logf(HOST_LOG_INFO, "vulkan: source-lit PT denoised and upscaled by NVIDIA DLSS Ray Reconstruction "
-				"(%ux%u to %ux%u, runtime %s)%s", render->width, render->height, output->width, output->height,
-				dlss.rr.version, direct ? ", encoded directly into the destination" : "");
+				"(%ux%u to %ux%u, runtime %s%s)%s", render->width, render->height, output->width, output->height,
+				dlss.rr.version, preset_note, direct ? ", encoded directly into the destination" : "");
+		}
 	}
 	else if (rr_size(view->color, dlss.rr.decoded.width, dlss.rr.decoded.height) && pt->diffuse_albedo)
 	{
 		/* The opaque pass already used the reversible HDR shoulder. Restore
 		   Halo's ordinary display transfer before SR sees this frame. */
-		rr_barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+		rr_barrier(commands, dlss_ngx_stage(), VK_ACCESS_MEMORY_WRITE_BIT,
 			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 		rr_transfer(commands, sets[1], xgpu_vulkan_image_view(view->color), xgpu_vulkan_image_view(pt->diffuse_albedo),
 			dlss.rr.decoded.view, render->width, render->height, 2);
@@ -1176,7 +1203,7 @@ int xgpu_vulkan_dlss_fg_generate(const struct xgpu_vulkan_framegen_inputs *input
 		memory.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 		memory.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
 		memory.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-		dlss.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
+		dlss.vkCmdPipelineBarrier(commands, dlss_ngx_stage(), VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
 			&memory, 0, NULL, 0, NULL);
 		memset(&region, 0, sizeof(region));
 		region.srcSubresource.aspectMask = region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;

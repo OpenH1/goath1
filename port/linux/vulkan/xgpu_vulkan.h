@@ -698,6 +698,9 @@ if it cannot be made */
 struct xgpu_vulkan_buffer;
 struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create(uint32_t size);
 struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_mirror(uint32_t size);
+/* a small dynamic buffer in ReBAR (HOST_VISIBLE | DEVICE_LOCAL | HOST_COHERENT)
+when available, falling back cleanly to BUFFER_HOST on non-ReBAR GPUs */
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_bar_dynamic(uint32_t size);
 /* its handle, for a draw recorded now (which then reads it) */
 VkBuffer xgpu_vulkan_buffer_handle(struct xgpu_vulkan_buffer *buffer);
 /* its bytes, as the CPU last wrote them */
@@ -1421,6 +1424,19 @@ done (0 for a lost device, only a wake): nonzero if it will be
 host_render_stream.h's fence_ready) */
 int xgpu_vulkan_fence_ready(uint64_t fence);
 int xgpu_vulkan_completion_notify(void (*completed)(uint64_t serial));
+
+/* ---------- bindless & async compute */
+
+/* nonzero when the device enabled Vulkan 1.2 descriptor indexing with
+UPDATE_AFTER_BIND, PARTIALLY_BOUND and runtime descriptor arrays */
+int xgpu_vulkan_update_after_bind(void);
+
+/* dedicated async compute queue + timeline semaphore (clean no-op fallback
+when unavailable, under OpenXR, or disabled via HALO_VK_ASYNC_COMPUTE=0) */
+int xgpu_vulkan_async_compute_available(void);
+VkCommandBuffer xgpu_vulkan_async_compute_begin(void);
+uint64_t xgpu_vulkan_async_compute_submit(VkCommandBuffer cmd, uint64_t wait_graphics_serial);
+void xgpu_vulkan_async_compute_wait_main(uint64_t async_serial, VkPipelineStageFlags dst_stage);
 
 /* the window's size in pixels changed (any thread): the swapchain is made
 again */

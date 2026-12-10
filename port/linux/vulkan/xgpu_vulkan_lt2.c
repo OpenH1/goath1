@@ -26,6 +26,18 @@ the counts of a sparse pass's launch the GPU's own (an indirect dispatch).
 #include <time.h>
 #include <unistd.h>
 
+/* Lane D helpers in xgpu_vulkan_lt2_lights.c for overlapping air-grid compute on async queue. */
+extern void xgpu_vulkan_lt2_lights_draw_deferred(struct xgpu_vulkan_lt2_frame *frame);
+extern void xgpu_vulkan_lt2_lights_air(struct xgpu_vulkan_lt2_frame *frame);
+extern uint64_t xgpu_vulkan_lt2_lights_air_async(struct xgpu_vulkan_lt2_frame *frame);
+
+/* Tracks a descriptor set pinned for an in-flight async compute submission. */
+struct lt2_async_set_ref
+{
+	int kept_index;
+	int pool_index;
+};
+
 _Static_assert(sizeof(struct xgpu_world_ao_pass) == 15 * 16, "the world AO pass as lt2_common.glsl's rows");
 _Static_assert(sizeof(struct xgpu_vulkan_lt2_common) == (15 + 6 + LT2_LANES + 4) * 16, "the uniforms as lt2_common.glsl's");
 
@@ -59,6 +71,7 @@ static struct
 	VkSampler sampler;
 	VkDescriptorPool pools[LT2_POOLS];
 	uint64_t pool_used[LT2_POOLS];
+	uint8_t pool_pinned[LT2_POOLS];
 	int pool;
 	struct
 	{
@@ -112,6 +125,7 @@ static struct
 		uint64_t key, used;
 		VkDescriptorSet set;
 		VkDeviceAddress addresses[2];
+		uint8_t pinned;
 	} kept[LT2_CACHE];
 	uint16_t kept_hash[LT2_CACHE_HASH];
 	/* (kept sets found naming a structure let go of: #1765) */
@@ -162,7 +176,18 @@ static struct
 	int weather_active;
 	int weather_visor_env;
 	struct xgpu_vulkan_image *weather_roof;
-} lt2 = { .whole_frames = LT2_WHOLE_NONE_HELD };
+	/* dedicated async compute queue overlap state (weather roof & air grid) */
+	uint64_t weather_roof_async_serial;
+	struct lt2_async_set_ref weather_roof_async_set;
+	uint64_t air_async_serial;
+	struct lt2_async_set_ref air_async_set;
+	int async_logged;
+	int prev_volume_sun;
+} lt2 = {
+	.whole_frames = LT2_WHOLE_NONE_HELD,
+	.weather_roof_async_set = { -1, -1 },
+	.air_async_set = { -1, -1 },
+};
 
 static void lt2_cache_forget(void);
 static void lt2_section_close(void);
@@ -1232,11 +1257,35 @@ static void lt2_cache_forget(void)
 }
 
 static void lt2_set_write(struct xgpu_vulkan_lt2_frame *frame, VkDescriptorSet set, VkAccelerationStructureKHR structure);
-static VkDescriptorSet lt2_set_once(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure);
+static VkDescriptorSet lt2_set_once_ex(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure,
+	struct lt2_async_set_ref *async_ref);
+
+static void lt2_async_set_release(struct lt2_async_set_ref *ref, uint64_t serial)
+{
+	if (!ref)
+		return;
+	if (ref->kept_index >= 0 && ref->kept_index < LT2_CACHE)
+	{
+		if (lt2.kept[ref->kept_index].pinned > 0)
+			lt2.kept[ref->kept_index].pinned--;
+		if (lt2.kept[ref->kept_index].used < serial)
+			lt2.kept[ref->kept_index].used = serial;
+	}
+	if (ref->pool_index >= 0 && ref->pool_index < LT2_POOLS)
+	{
+		if (lt2.pool_pinned[ref->pool_index] > 0)
+			lt2.pool_pinned[ref->pool_index]--;
+		if (lt2.pool_used[ref->pool_index] < serial)
+			lt2.pool_used[ref->pool_index] = serial;
+	}
+	ref->kept_index = -1;
+	ref->pool_index = -1;
+}
 
 /* the dispatch's set 0 for the frame's slots: the one kept for them, else
-made or reused in place (kept where there is room) */
-static VkDescriptorSet lt2_set(struct xgpu_vulkan_lt2_frame *frame)
+made or reused in place (kept where there is room). When async_ref is non-NULL,
+the returned set (or transient pool) is pinned until lt2_async_set_release(). */
+static VkDescriptorSet lt2_set_ex(struct xgpu_vulkan_lt2_frame *frame, struct lt2_async_set_ref *async_ref)
 {
 	struct lt2_internal *internal = frame->internal;
 	VkAccelerationStructureKHR structure = xgpu_vulkan_rt_scene();
@@ -1245,6 +1294,11 @@ static VkDescriptorSet lt2_set(struct xgpu_vulkan_lt2_frame *frame)
 	uint32_t mask = LT2_CACHE_HASH - 1u, slot;
 	int k, victim = -1, cap = lt2.cache_cap;
 
+	if (async_ref)
+	{
+		async_ref->kept_index = -1;
+		async_ref->pool_index = -1;
+	}
 	if (!structure || !internal->uniforms_ok)
 		return VK_NULL_HANDLE;
 	key = lt2_key(internal, structure, frame->effects);
@@ -1286,7 +1340,17 @@ static VkDescriptorSet lt2_set(struct xgpu_vulkan_lt2_frame *frame)
 				lt2.kept[k].key = 0;
 				break;
 			}
-			lt2.kept[k].used = xgpu_vulkan_serial();
+			{
+				uint64_t serial = xgpu_vulkan_serial();
+
+				if (lt2.kept[k].used < serial)
+					lt2.kept[k].used = serial;
+			}
+			if (async_ref)
+			{
+				lt2.kept[k].pinned++;
+				async_ref->kept_index = k;
+			}
 			return lt2.kept[k].set;
 		}
 		slot = (slot + 1u) & mask;
@@ -1304,7 +1368,7 @@ static VkDescriptorSet lt2_set(struct xgpu_vulkan_lt2_frame *frame)
 				victim = k;
 				break;
 			}
-			if (lt2.kept[k].used > completed)
+			if (lt2.kept[k].pinned || lt2.kept[k].used > completed)
 				continue;
 			if (victim < 0 || (!lt2.kept[k].key && lt2.kept[victim].key) ||
 				((!lt2.kept[k].key) == (!lt2.kept[victim].key) && lt2.kept[k].used < lt2.kept[victim].used))
@@ -1335,31 +1399,54 @@ static VkDescriptorSet lt2_set(struct xgpu_vulkan_lt2_frame *frame)
 			lt2_set_write(frame, lt2.kept[victim].set, structure);
 			lt2.kept[victim].key = key;
 			lt2.kept[victim].used = xgpu_vulkan_serial();
+			if (async_ref)
+			{
+				lt2.kept[victim].pinned++;
+				async_ref->kept_index = victim;
+			}
 			memcpy(lt2.kept[victim].addresses, addresses, sizeof(addresses));
 			lt2_kept_hash_insert(key, victim);
 			return lt2.kept[victim].set;
 		}
 	}
-	return lt2_set_once(frame, structure);
+	return lt2_set_once_ex(frame, structure, async_ref);
+}
+
+static VkDescriptorSet lt2_set(struct xgpu_vulkan_lt2_frame *frame)
+{
+	return lt2_set_ex(frame, NULL);
 }
 
 /* a set for this submission alone, from the pools in turn (the kept sets
 all in use) */
-static VkDescriptorSet lt2_set_once(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure)
+static VkDescriptorSet lt2_set_once_ex(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure,
+	struct lt2_async_set_ref *async_ref)
 {
 	VkDescriptorSetAllocateInfo allocate;
 	VkDescriptorSet set;
+	uint64_t serial = xgpu_vulkan_serial();
 
 	/* (a pool the GPU is done with, reset as it is taken) */
-	if (lt2.pool_used[lt2.pool] != xgpu_vulkan_serial())
+	if (lt2.pool_pinned[lt2.pool] || lt2.pool_used[lt2.pool] != serial)
 	{
-		int next = (lt2.pool + 1) % LT2_POOLS;
+		uint64_t completed = xgpu_vulkan_completed();
+		int tries, found = -1;
 
-		if (lt2.pool_used[next] && xgpu_vulkan_completed() < lt2.pool_used[next])
+		for (tries = 1; tries <= LT2_POOLS; tries++)
+		{
+			int cand = (lt2.pool + tries) % LT2_POOLS;
+
+			if (!lt2.pool_pinned[cand] && (!lt2.pool_used[cand] || completed >= lt2.pool_used[cand]))
+			{
+				found = cand;
+				break;
+			}
+		}
+		if (found < 0)
 			return VK_NULL_HANDLE;
-		lt2.pool = next;
+		lt2.pool = found;
 		lt2.vkResetDescriptorPool(lt2.device, lt2.pools[lt2.pool], 0);
-		lt2.pool_used[lt2.pool] = xgpu_vulkan_serial();
+		lt2.pool_used[lt2.pool] = serial;
 	}
 	memset(&allocate, 0, sizeof(allocate));
 	allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -1370,23 +1457,39 @@ static VkDescriptorSet lt2_set_once(struct xgpu_vulkan_lt2_frame *frame, VkAccel
 	submission's from now; none free, the dispatch not drawn, said once) */
 	if (lt2.vkAllocateDescriptorSets(lt2.device, &allocate, &set) != VK_SUCCESS)
 	{
-		int next = (lt2.pool + 1) % LT2_POOLS;
+		uint64_t completed = xgpu_vulkan_completed();
+		int tries, found = -1;
 
-		if (lt2.pool_used[next] && xgpu_vulkan_completed() < lt2.pool_used[next])
+		for (tries = 1; tries < LT2_POOLS; tries++)
+		{
+			int cand = (lt2.pool + tries) % LT2_POOLS;
+
+			if (!lt2.pool_pinned[cand] && (!lt2.pool_used[cand] || completed >= lt2.pool_used[cand]))
+			{
+				found = cand;
+				break;
+			}
+		}
+		if (found < 0)
 		{
 			if (!lt2.said_full)
 				host_logf(HOST_LOG_WARN, "vulkan: lt2: every descriptor pool in use: a dispatch not drawn");
 			lt2.said_full = 1;
 			return VK_NULL_HANDLE;
 		}
-		lt2.pool = next;
+		lt2.pool = found;
 		lt2.vkResetDescriptorPool(lt2.device, lt2.pools[lt2.pool], 0);
-		lt2.pool_used[lt2.pool] = xgpu_vulkan_serial();
+		lt2.pool_used[lt2.pool] = serial;
 		allocate.descriptorPool = lt2.pools[lt2.pool];
 		if (lt2.vkAllocateDescriptorSets(lt2.device, &allocate, &set) != VK_SUCCESS)
 			return VK_NULL_HANDLE;
 	}
 	lt2_set_write(frame, set, structure);
+	if (async_ref)
+	{
+		lt2.pool_pinned[lt2.pool]++;
+		async_ref->pool_index = lt2.pool;
+	}
 	return set;
 }
 
@@ -1572,6 +1675,230 @@ static VkCommandBuffer lt2_section(struct xgpu_vulkan_lt2_frame *frame)
 	return lt2.section;
 }
 
+static int lt2_ensure_uniforms(struct xgpu_vulkan_lt2_frame *frame)
+{
+	struct lt2_internal *internal = frame ? frame->internal : NULL;
+
+	if (!internal || !internal->uniforms_ok)
+		return 0;
+	if (internal->uniforms_serial != xgpu_vulkan_serial() && frame->common)
+	{
+		unsigned char *bytes = xgpu_vulkan_upload(sizeof(*frame->common), 256, &internal->uniforms);
+
+		if (!bytes)
+			return 0;
+		memcpy(bytes, frame->common, sizeof(*frame->common));
+		internal->uniforms_serial = xgpu_vulkan_serial();
+	}
+	return 1;
+}
+
+static void lt2_async_log_once(void)
+{
+	if (!lt2.async_logged)
+	{
+		host_logf(HOST_LOG_INFO, "vulkan: lt2: async compute queue overlap active for weather roof & air grid");
+		lt2.async_logged = 1;
+	}
+}
+
+static int lt2_weather_roof_async(struct xgpu_vulkan_lt2_frame *frame)
+{
+	struct lt2_internal *internal = frame ? frame->internal : NULL;
+	int k;
+	VkDescriptorSet sets[2];
+	struct lt2_async_set_ref set_ref;
+	VkCommandBuffer acmd;
+	uint64_t g_serial, async_serial;
+	uint32_t dynamic;
+
+	if (!xgpu_vulkan_async_compute_available() || !internal || !lt2_make() || !lt2.weather_roof)
+		return 0;
+	k = lt2_kernel_index("lt2_weather_roof.comp", 1);
+	if (k < 0)
+		return 0;
+	/* Flush prior graphics work (TLAS build, pre-pass, new weather_roof layout transition)
+	 * so async compute waits on a submitted graphics serial. */
+	lt2_section_close();
+	g_serial = xgpu_vulkan_fence();
+	if (!lt2_ensure_uniforms(frame))
+		return 0;
+	sets[0] = lt2_set_ex(frame, &set_ref);
+	sets[1] = xgpu_vulkan_rt_hit_set();
+	if (!sets[0] || !sets[1])
+	{
+		lt2_async_set_release(&set_ref, xgpu_vulkan_serial());
+		return 0;
+	}
+	acmd = xgpu_vulkan_async_compute_begin();
+	if (!acmd)
+	{
+		lt2_async_set_release(&set_ref, xgpu_vulkan_serial());
+		return 0;
+	}
+	dynamic = (uint32_t)internal->uniforms.offset;
+	lt2.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.kernels[k].pipeline);
+	lt2.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.pipeline_layout, 0, 2, sets, 1, &dynamic);
+	lt2.vkCmdDispatch(acmd, 32u, 32u, 1u);
+	async_serial = xgpu_vulkan_async_compute_submit(acmd, g_serial);
+	if (!async_serial)
+	{
+		lt2_async_set_release(&set_ref, xgpu_vulkan_serial());
+		return 0;
+	}
+	lt2.weather_roof_async_serial = async_serial;
+	lt2.weather_roof_async_set = set_ref;
+	lt2_async_log_once();
+	return 1;
+}
+
+static void lt2_weather_roof_wait(VkPipelineStageFlags dst_stage)
+{
+	if (!lt2.weather_roof_async_serial)
+		return;
+	/* Submit overlapped graphics batch first so both queues execute concurrently,
+	 * then arm the timeline wait for the consumer batch that follows. */
+	lt2_section_close();
+	(void)xgpu_vulkan_fence();
+	xgpu_vulkan_async_compute_wait_main(lt2.weather_roof_async_serial, dst_stage);
+	lt2_async_set_release(&lt2.weather_roof_async_set, xgpu_vulkan_serial());
+	lt2.weather_roof_async_serial = 0;
+}
+
+static void lt2_weather_wet_albedo(struct xgpu_vulkan_lt2_frame *frame, const struct xgpu_world_ao_pass *pass,
+	int *pending)
+{
+	struct
+	{
+		int32_t rect[4];
+		int32_t corners[4];
+	} wet_own;
+	uint32_t wet_groups[3];
+	int wet_written = LT2_IMAGE_FULL_DIFFUSE_ALBEDO;
+
+	if (!pending || !*pending)
+		return;
+	*pending = 0;
+	memcpy(wet_own.rect, frame->full_rectangle, sizeof(wet_own.rect));
+	memcpy(wet_own.corners, pass->corners, sizeof(wet_own.corners));
+	wet_groups[0] = (uint32_t)(frame->full_rectangle[2] - frame->full_rectangle[0] + 7) / 8u;
+	wet_groups[1] = (uint32_t)(frame->full_rectangle[3] - frame->full_rectangle[1] + 7) / 8u;
+	wet_groups[2] = 1u;
+	(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_weather_wet_albedo.comp", wet_groups, &wet_own,
+		sizeof(wet_own), &wet_written, 1);
+}
+
+uint64_t xgpu_vulkan_lt2_dispatch_air_async(struct xgpu_vulkan_lt2_frame *frame,
+	const char *mark_kernel, const char *air_kernel, int buffer_slot,
+	const uint32_t mark_groups[3], const void *mark_own, size_t mark_own_bytes,
+	const void *air_own, size_t air_own_bytes)
+{
+	struct lt2_internal *internal = frame ? frame->internal : NULL;
+	struct xgpu_vulkan_buffer *air_buf;
+	VkBuffer air_buf_handle;
+	int k_mark, k_air;
+	VkDescriptorSet sets[2];
+	struct lt2_async_set_ref set_ref;
+	VkCommandBuffer acmd;
+	VkMemoryBarrier barrier;
+	uint64_t g_serial, async_serial;
+	uint32_t dynamic;
+
+	if (!xgpu_vulkan_async_compute_available() || !internal || !lt2_make() ||
+		mark_own_bytes > LT2_OWN_BYTES || air_own_bytes > LT2_OWN_BYTES ||
+		buffer_slot < 0 || buffer_slot >= LT2_BUFFERS)
+		return 0;
+	air_buf = internal->buffers[buffer_slot];
+	if (!air_buf || !(air_buf_handle = xgpu_vulkan_buffer_handle(air_buf)))
+		return 0;
+	k_mark = lt2_kernel_index(mark_kernel, 1);
+	k_air = lt2_kernel_index(air_kernel, 1);
+	if (k_mark < 0 || k_air < 0)
+		return 0;
+	/* Flush prior graphics work (lights upload, GPU grid, lamp grid, new air image/buffer
+	 * init transitions) so the async queue waits on a submitted graphics serial. */
+	lt2_section_close();
+	g_serial = xgpu_vulkan_fence();
+	if (!lt2_ensure_uniforms(frame))
+		return 0;
+	sets[0] = lt2_set_ex(frame, &set_ref);
+	sets[1] = xgpu_vulkan_rt_hit_set();
+	if (!sets[0] || !sets[1])
+	{
+		lt2_async_set_release(&set_ref, xgpu_vulkan_serial());
+		return 0;
+	}
+	acmd = xgpu_vulkan_async_compute_begin();
+	if (!acmd)
+	{
+		lt2_async_set_release(&set_ref, xgpu_vulkan_serial());
+		return 0;
+	}
+	dynamic = (uint32_t)internal->uniforms.offset;
+	/* Chain timeline semaphore wait (COMPUTE_SHADER_BIT) to TRANSFER_BIT before vkCmdFillBuffer. */
+	memset(&barrier, 0, sizeof(barrier));
+	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	barrier.srcAccessMask = 0;
+	barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	lt2.vkCmdPipelineBarrier(acmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		0, 1, &barrier, 0, NULL, 0, NULL);
+	/* Disjoint fills for {0, 1, 1, 0} dispatch/count header (zero WAW overlap). */
+	lt2.vkCmdFillBuffer(acmd, air_buf_handle, 0, 4, 0);
+	lt2.vkCmdFillBuffer(acmd, air_buf_handle, 4, 8, 1);
+	lt2.vkCmdFillBuffer(acmd, air_buf_handle, 12, 4, 0);
+	/* TRANSFER_WRITE -> COMPUTE_SHADER read/write */
+	barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+	lt2.vkCmdPipelineBarrier(acmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		0, 1, &barrier, 0, NULL, 0, NULL);
+	/* Dispatch 1: lt2_lights_air_mark.comp */
+	lt2.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.kernels[k_mark].pipeline);
+	lt2.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.pipeline_layout, 0, 2, sets, 1, &dynamic);
+	if (mark_own && mark_own_bytes)
+		lt2.vkCmdPushConstants(acmd, lt2.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+			(uint32_t)mark_own_bytes, mark_own);
+	lt2.vkCmdDispatch(acmd, mark_groups[0] ? mark_groups[0] : 1u, mark_groups[1] ? mark_groups[1] : 1u,
+		mark_groups[2] ? mark_groups[2] : 1u);
+	/* COMPUTE_SHADER write -> COMPUTE_SHADER + DRAW_INDIRECT read/write */
+	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+		VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+	lt2.vkCmdPipelineBarrier(acmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+		0, 1, &barrier, 0, NULL, 0, NULL);
+	/* Dispatch 2: lt2_lights_air.comp (indirect) */
+	lt2.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.kernels[k_air].pipeline);
+	lt2.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.pipeline_layout, 0, 2, sets, 1, &dynamic);
+	if (air_own && air_own_bytes)
+		lt2.vkCmdPushConstants(acmd, lt2.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+			(uint32_t)air_own_bytes, air_own);
+	lt2.vkCmdDispatchIndirect(acmd, air_buf_handle, 0);
+	xgpu_vulkan_lt2_effects_used(frame->effects);
+	async_serial = xgpu_vulkan_async_compute_submit(acmd, g_serial);
+	if (!async_serial)
+	{
+		lt2_async_set_release(&set_ref, xgpu_vulkan_serial());
+		return 0;
+	}
+	lt2.air_async_serial = async_serial;
+	lt2.air_async_set = set_ref;
+	lt2_async_log_once();
+	return async_serial;
+}
+
+static void lt2_air_wait(VkPipelineStageFlags dst_stage)
+{
+	if (!lt2.air_async_serial)
+		return;
+	/* Submit the overlapped PT wavefront batch first so it runs concurrently with
+	 * async air-grid tracing, then arm the wait for volume/compose/transparents. */
+	lt2_section_close();
+	(void)xgpu_vulkan_fence();
+	xgpu_vulkan_async_compute_wait_main(lt2.air_async_serial, dst_stage);
+	lt2_async_set_release(&lt2.air_async_set, xgpu_vulkan_serial());
+	lt2.air_async_serial = 0;
+}
+
 static int lt2_dispatch_any(struct xgpu_vulkan_lt2_frame *frame, const char *kernel, const uint32_t groups[3],
 	int buffer_slot, uint32_t offset, const void *own, size_t own_bytes, const int *written, int written_count)
 {
@@ -1586,15 +1913,8 @@ static int lt2_dispatch_any(struct xgpu_vulkan_lt2_frame *frame, const char *ker
 	/* Re-upload frame->common into the current submission's transient ring whenever
 	 * a submission boundary (e.g. DLSS-RR or an upload flush) happened since the last
 	 * upload so post-RR dispatches never read a stale ring offset. */
-	if (internal->uniforms_ok && internal->uniforms_serial != xgpu_vulkan_serial() && frame->common)
-	{
-		unsigned char *bytes = xgpu_vulkan_upload(sizeof(*frame->common), 256, &internal->uniforms);
-
-		if (!bytes)
-			return 0;
-		memcpy(bytes, frame->common, sizeof(*frame->common));
-		internal->uniforms_serial = xgpu_vulkan_serial();
-	}
+	if (internal->uniforms_ok && !lt2_ensure_uniforms(frame))
+		return 0;
 	/* (a slot it writes whose image is no storage image: its writes go to
 	the stand-in, lost; said once a slot, as an AMD GPU's black world was
 	not: its images made without storage, xgpu_vulkan.h's
@@ -2085,7 +2405,7 @@ static void pt_di_remember(const struct xgpu_vulkan_lt2_frame *frame, uint64_t n
    1) Primary ReSTIR DI (initial fast-area RIS + temporal reuse, then spatial reuse + sun + changing lights, once per pixel).
    2) L2-resident horizontal stripes for bounce raygen -> pure geometry trace -> split BSP/Model secondary shade -> combine. */
 static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], int rr,
-	const struct pt_trace_args *base, int *rr_guides_done)
+	const struct pt_trace_args *base, int *rr_guides_done, int *air_kicked)
 {
 	const int slot_counts = LT2_BUFFER_OWN_DIRECT + 0;
 	const int slot_pixel_map = LT2_BUFFER_OWN_DIRECT + 1;
@@ -2543,6 +2863,14 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			pt.sharc_mesh = bsp_mesh;
 			pt.sharc_bsp_adapt_frames = 0;
 		}
+	}
+	/* All PT resources and pt.lamp_grid are now ready and read-only for the rest of
+	 * wavefront PT: kick volumetric air lighting onto the dedicated async compute queue
+	 * so it overlaps concurrently with the full 4-8 ms wavefront path-tracing pass. */
+	if (air_kicked && !*air_kicked)
+	{
+		(void)xgpu_vulkan_lt2_lights_air_async(frame);
+		*air_kicked = 1;
 	}
 	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_di.comp", groups, &wf, sizeof(wf),
 		writes_di, fuse_rr_guides ? 5 : 2))
@@ -3043,228 +3371,279 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	}
 	pt.no_materials = 0;
 	lt2.drawn_frames++;
-	groups[0] = (uint32_t)(frame.rectangle[2] - frame.rectangle[0] + 7) / 8;
-	groups[1] = (uint32_t)(frame.rectangle[3] - frame.rectangle[1] + 7) / 8;
-	groups[2] = 1;
-	/* (the scale's: the lanes' inputs at the lighting's resolution) */
-	if (frame.scale > 1)
 	{
-		int32_t full_corners[4];
-		int down[3] = { LT2_IMAGE_INPUTS, LT2_IMAGE_GUIDES, LT2_IMAGE_SPECULAR_ALBEDO };
+		int async_on = xgpu_vulkan_async_compute_available();
+		int weather_roof_async = 0, weather_wet_pending = 0;
+		int air_deferred = path_traced && async_on && xgpu_vulkan_lt2_bake_lattice();
 
-		memcpy(full_corners, pass->corners, sizeof(full_corners));
-		if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_scale_down.comp", groups, full_corners, sizeof(full_corners), down,
-			3))
-			return 0;
-	}
-
-	/* the lanes in order: each puts its image in its slot (the effects'
-	structure first, which the reflections read). Pure wavefront PT at scale == 1
-	replaces LT2_IMAGE_VIS with a 1-time 3D static-lamp grid, skipping the 8.3M
-	eye ray queries of lt2_vis.comp completely. */
-	xgpu_vulkan_lt2_effects_draw(&frame);
-	if (common.weather_params[0] > 0.5f && lt2.weather_roof)
-	{
-		uint32_t roof_groups[3] = { 32u, 32u, 1u };
-		int roof_written = LT2_IMAGE_WEATHER_ROOF;
-
-		(void)xgpu_vulkan_lt2_dispatch(&frame, "lt2_weather_roof.comp", roof_groups, NULL, 0, &roof_written, 1);
-		if (common.weather_params[0] < 1.5f && have_materials && internal.images[LT2_IMAGE_FULL_DIFFUSE_ALBEDO])
+		if (async_on)
+			lt2_async_log_once();
+		groups[0] = (uint32_t)(frame.rectangle[2] - frame.rectangle[0] + 7) / 8;
+		groups[1] = (uint32_t)(frame.rectangle[3] - frame.rectangle[1] + 7) / 8;
+		groups[2] = 1;
+		/* Overlap #1: kick 256x256 weather roof ray-tracing onto async compute right after
+		 * TLAS build & common UBO upload so it runs concurrently with scale-down, effects,
+		 * vis, lights, still/PT sources (and hybrid direct/movers/volume). */
+		if (common.weather_params[0] > 0.5f && lt2.weather_roof && async_on)
 		{
-			struct
-			{
-				int32_t rect[4];
-				int32_t corners[4];
-			} wet_own;
-			uint32_t wet_groups[3];
-			int wet_written = LT2_IMAGE_FULL_DIFFUSE_ALBEDO;
-
-			memcpy(wet_own.rect, frame.full_rectangle, sizeof(wet_own.rect));
-			memcpy(wet_own.corners, pass->corners, sizeof(wet_own.corners));
-			wet_groups[0] = (uint32_t)(frame.full_rectangle[2] - frame.full_rectangle[0] + 7) / 8u;
-			wet_groups[1] = (uint32_t)(frame.full_rectangle[3] - frame.full_rectangle[1] + 7) / 8u;
-			wet_groups[2] = 1u;
-			(void)xgpu_vulkan_lt2_dispatch(&frame, "lt2_weather_wet_albedo.comp", wet_groups, &wet_own,
-				sizeof(wet_own), &wet_written, 1);
+			weather_roof_async = lt2_weather_roof_async(&frame);
+			if (weather_roof_async)
+				weather_wet_pending = common.weather_params[0] < 1.5f && have_materials &&
+					internal.images[LT2_IMAGE_FULL_DIFFUSE_ALBEDO] != NULL;
 		}
-	}
-	if (!(path_traced && pt.wavefront && !pt.reference && pt.bounces == 1 && frame.scale == 1 &&
-		!pt.feedback_mode && !pt.native_width && pt.samples <= 3))
-		xgpu_vulkan_lt2_vis_draw(&frame);
-	/* (the scale's: each lighting texel's distance made its own ray's to
-	the vis's triangle's plane, so every lane's point from it lies on its
-	triangle: lt/lt2_scale_snap.comp; the scale-down's could not, before the
-	vis) */
-	if (frame.scale > 1 && frame.vis)
-	{
-		int snapped = LT2_IMAGE_INPUTS;
-
-		(void)xgpu_vulkan_lt2_dispatch(&frame, "lt2_scale_snap.comp", groups, NULL, 0, &snapped, 1);
-	}
-	xgpu_vulkan_lt2_lights_draw(&frame);
-	/* Refresh visibility.kept now that LT2_IMAGE_LIGHTS is bound, so post-DLSS
-	 * procedural PT sun flare visibility queries read the live sun records. */
-	xgpu_vulkan_lt2_visibility_keep(&frame);
-	xgpu_vulkan_lt2_still_draw(&frame, !path_traced || pt.replay_views);
-	if (path_traced)
-	{
-		int need_near = !(pt.wavefront && !pt.reference && pt.bounces == 1 && frame.scale == 1 &&
-			!pt.feedback_mode && !pt.native_width && pt.samples <= 3);
-		if (!xgpu_vulkan_lt2_pt_sources_draw(&frame, need_near))
-			return 0;
-		/* The camera medium uses the window's fog and the air grid already
-		drawn for transparents. PT provides its own surface light. Skip
-		volumetric fog beams on no-lattice skybox maps (e.g. ui.map). */
-		lt2.volume = xgpu_vulkan_lt2_bake_lattice() ? xgpu_vulkan_lt2_volume_draw(&frame) : 0;
-	}
-	else
-	{
-		xgpu_vulkan_lt2_direct_draw(&frame);
-		xgpu_vulkan_lt2_movers_draw(&frame);
-		/* (the lit air: after the direct light and the probes it reads) */
-		lt2.volume = xgpu_vulkan_lt2_volume_draw(&frame);
-		xgpu_vulkan_lt2_reflect_draw(&frame);
-		xgpu_vulkan_lt2_effects_debug(&frame);
-	}
-
-	/* the light its readers read (lt/lt2_light_read.glsl), at the
-	lighting's resolution at every scale: no light image at the output's.
-	Its last row the readers' parameters, lt2_final's; the images they read
-	with it in the occlusion set (xgpu_vulkan_lt2_read_set): the lighting's
-	and the output's inputs and guides, lane H's reflect image and mirrors
-	(at the output's resolution, where it traced them), lane F's suns at the
-	output's (where on), lane V's sun in the fog at the lighting's (where
-	drawn: upsampled with the light) */
-	lt2.light_read_valid = 0;
-	lt2.final = xgpu_vulkan_lt2_image(lt2.final, XGPU_VULKAN_FORMAT_RGBA32F, frame.width * 2, frame.height + 1);
-	if (!lt2.final)
-		return 0;
-	internal.images[LT2_IMAGE_FINAL] = lt2.final;
-	written = LT2_IMAGE_FINAL;
-	lt2.light_read.light = lt2.final;
-	lt2.light_read.reads[4] = NULL;
-	lt2.light_read.reads[5] = NULL;
-	lt2.light_read.reads[6] = NULL;
-	lt2.light_read.reads[7] = NULL;
-	if (path_traced && !xgpu_vulkan_lt2_bake_lattice())
-	{
-		/* No-lattice skybox map (e.g. ui.map): write only the 9-texel parameter row with
-		 * LT2_READ_PT | LT2_READ_PT_DEFAULT_LIGHT so compose.frag uses classic model_still_light()
-		 * without running Wavefront PT reflections or DLSS Ray Reconstruction over the menu. */
-		struct pt_wf_args wf_default = { 0 };
-		uint32_t one[3] = { 1u, 1u, 1u };
-
-		memcpy(wf_default.full_corners, pass->corners, sizeof(wf_default.full_corners));
-		wf_default.read[0] = frame.scale;
-		wf_default.read[1] = 8 | 32; /* LT2_READ_PT | LT2_READ_PT_DEFAULT_LIGHT */
-		if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt_wf_di_shade.comp", one, &wf_default,
-			sizeof(wf_default), &written, 1))
-			return 0;
-	}
-	else if (path_traced)
-	{
-		struct pt_trace_args args = { 0 };
-		struct xgpu_vulkan_image *resolved = NULL;
-		int rr = !pt.reference && xgpu_vulkan_dlss_pt_enabled(pass->corners, frame.full_width, frame.full_height);
-		int rr_guides_done = 0;
-
-		args.seed[0] = pt.number++;
-		args.seed[1] = (uint32_t)pt.bounces;
-		args.seed[2] = pt.samples ? (uint32_t)pt.samples : 1u;
-		/* lt2_pt.comp: bit 0 keeps the resolve's roughness, bit 1
-		classifies the primary surface for the automatic path budget. */
-		args.seed[3] = (pt.reference ? 0u : 1u) | (pt.samples ? 0u : 2u);
-		if (!pt_model_cubes(&frame))
-			return 0;
-		memcpy(args.full_corners, pass->corners, sizeof(args.full_corners));
-		args.read[0] = frame.scale;
-		lt2.light_read.reads[7] = xgpu_vulkan_lt2_volume_sun();
-		args.read[1] = 8 | (lt2.light_read.reads[7] ? 4 : 0); /* LT2_READ_PT, LT2_READ_AIR */
-		if (!pt_wavefront_trace(&frame, groups, rr, &args, &rr_guides_done) &&
-			(!(pt.feedback_mode || pt.secondary_mode) || !pt_feedback_trace(&frame, groups, rr, &args)))
+		/* (the scale's: the lanes' inputs at the lighting's resolution) */
+		if (frame.scale > 1)
 		{
-			if (rr && !xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt_rr.comp", groups, &args, sizeof(args), &written, 1))
-				rr = 0;
-			if (!rr && !xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt.comp", groups, &args, sizeof(args), &written, 1))
-			{
-				host_logf(HOST_LOG_WARN, "vulkan: source-lit path tracing dispatch failed");
+			int32_t full_corners[4];
+			int down[3] = { LT2_IMAGE_INPUTS, LT2_IMAGE_GUIDES, LT2_IMAGE_SPECULAR_ALBEDO };
+
+			memcpy(full_corners, pass->corners, sizeof(full_corners));
+			if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_scale_down.comp", groups, full_corners, sizeof(full_corners), down,
+				3))
 				return 0;
+		}
+
+		/* the lanes in order: each puts its image in its slot (the effects'
+		structure first, which the reflections read). Pure wavefront PT at scale == 1
+		replaces LT2_IMAGE_VIS with a 1-time 3D static-lamp grid, skipping the 8.3M
+		eye ray queries of lt2_vis.comp completely. */
+		xgpu_vulkan_lt2_effects_draw(&frame);
+		if (common.weather_params[0] > 0.5f && lt2.weather_roof && !weather_roof_async)
+		{
+			uint32_t roof_groups[3] = { 32u, 32u, 1u };
+			int roof_written = LT2_IMAGE_WEATHER_ROOF;
+			int wet_now = common.weather_params[0] < 1.5f && have_materials &&
+				internal.images[LT2_IMAGE_FULL_DIFFUSE_ALBEDO] != NULL;
+
+			(void)xgpu_vulkan_lt2_dispatch(&frame, "lt2_weather_roof.comp", roof_groups, NULL, 0, &roof_written, 1);
+			lt2_weather_wet_albedo(&frame, pass, &wet_now);
+		}
+		if (!(path_traced && pt.wavefront && !pt.reference && pt.bounces == 1 && frame.scale == 1 &&
+			!pt.feedback_mode && !pt.native_width && pt.samples <= 3))
+			xgpu_vulkan_lt2_vis_draw(&frame);
+		/* (the scale's: each lighting texel's distance made its own ray's to
+		the vis's triangle's plane, so every lane's point from it lies on its
+		triangle: lt/lt2_scale_snap.comp; the scale-down's could not, before the
+		vis) */
+		if (frame.scale > 1 && frame.vis)
+		{
+			int snapped = LT2_IMAGE_INPUTS;
+
+			(void)xgpu_vulkan_lt2_dispatch(&frame, "lt2_scale_snap.comp", groups, NULL, 0, &snapped, 1);
+		}
+		if (air_deferred)
+			xgpu_vulkan_lt2_lights_draw_deferred(&frame);
+		else
+			xgpu_vulkan_lt2_lights_draw(&frame);
+		/* Refresh visibility.kept now that LT2_IMAGE_LIGHTS is bound, so post-DLSS
+		 * procedural PT sun flare visibility queries read the live sun records. */
+		xgpu_vulkan_lt2_visibility_keep(&frame);
+		xgpu_vulkan_lt2_still_draw(&frame, !path_traced || pt.replay_views);
+		if (path_traced)
+		{
+			int need_near = !(pt.wavefront && !pt.reference && pt.bounces == 1 && frame.scale == 1 &&
+				!pt.feedback_mode && !pt.native_width && pt.samples <= 3);
+			if (!xgpu_vulkan_lt2_pt_sources_draw(&frame, need_near))
+				return 0;
+			/* When air is not deferred onto async compute, draw volume here in the
+			 * original order; when air_deferred is active, volume runs right after
+			 * PT trace finishes and waits on air_async_serial. */
+			if (!air_deferred)
+				lt2.volume = xgpu_vulkan_lt2_bake_lattice() ? xgpu_vulkan_lt2_volume_draw(&frame) : 0;
+		}
+		else
+		{
+			xgpu_vulkan_lt2_direct_draw(&frame);
+			xgpu_vulkan_lt2_movers_draw(&frame);
+			/* (the lit air: after the direct light and the probes it reads) */
+			lt2.volume = xgpu_vulkan_lt2_volume_draw(&frame);
+			/* Wait for async weather roof before wet albedo and reflect_draw read it. */
+			lt2_weather_roof_wait(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+			lt2_weather_wet_albedo(&frame, pass, &weather_wet_pending);
+			xgpu_vulkan_lt2_reflect_draw(&frame);
+			xgpu_vulkan_lt2_effects_debug(&frame);
+		}
+
+		/* the light its readers read (lt/lt2_light_read.glsl), at the
+		lighting's resolution at every scale: no light image at the output's.
+		Its last row the readers' parameters, lt2_final's; the images they read
+		with it in the occlusion set (xgpu_vulkan_lt2_read_set): the lighting's
+		and the output's inputs and guides, lane H's reflect image and mirrors
+		(at the output's resolution, where it traced them), lane F's suns at the
+		output's (where on), lane V's sun in the fog at the lighting's (where
+		drawn: upsampled with the light) */
+		lt2.light_read_valid = 0;
+		lt2.final = xgpu_vulkan_lt2_image(lt2.final, XGPU_VULKAN_FORMAT_RGBA32F, frame.width * 2, frame.height + 1);
+		if (!lt2.final)
+			return 0;
+		internal.images[LT2_IMAGE_FINAL] = lt2.final;
+		written = LT2_IMAGE_FINAL;
+		lt2.light_read.light = lt2.final;
+		lt2.light_read.reads[4] = NULL;
+		lt2.light_read.reads[5] = NULL;
+		lt2.light_read.reads[6] = NULL;
+		lt2.light_read.reads[7] = NULL;
+		if (path_traced && !xgpu_vulkan_lt2_bake_lattice())
+		{
+			/* No-lattice skybox map (e.g. ui.map): write only the 9-texel parameter row with
+			 * LT2_READ_PT | LT2_READ_PT_DEFAULT_LIGHT so compose.frag uses classic model_still_light()
+			 * without running Wavefront PT reflections or DLSS Ray Reconstruction over the menu. */
+			struct pt_wf_args wf_default = { 0 };
+			uint32_t one[3] = { 1u, 1u, 1u };
+
+			memcpy(wf_default.full_corners, pass->corners, sizeof(wf_default.full_corners));
+			wf_default.read[0] = frame.scale;
+			wf_default.read[1] = 8 | 32; /* LT2_READ_PT | LT2_READ_PT_DEFAULT_LIGHT */
+			if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt_wf_di_shade.comp", one, &wf_default,
+				sizeof(wf_default), &written, 1))
+				return 0;
+		}
+		else if (path_traced)
+		{
+			struct pt_trace_args args = { 0 };
+			struct xgpu_vulkan_image *resolved = NULL;
+			int rr = !pt.reference && xgpu_vulkan_dlss_pt_enabled(pass->corners, frame.full_width, frame.full_height);
+			int rr_guides_done = 0, air_kicked = 0;
+
+			args.seed[0] = pt.number++;
+			args.seed[1] = (uint32_t)pt.bounces;
+			args.seed[2] = pt.samples ? (uint32_t)pt.samples : 1u;
+			/* lt2_pt.comp: bit 0 keeps the resolve's roughness, bit 1
+			classifies the primary surface for the automatic path budget. */
+			args.seed[3] = (pt.reference ? 0u : 1u) | (pt.samples ? 0u : 2u);
+			if (!pt_model_cubes(&frame))
+				return 0;
+			/* Wait for async weather roof before wet albedo and PT shaders sample it. */
+			lt2_weather_roof_wait(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+			lt2_weather_wet_albedo(&frame, pass, &weather_wet_pending);
+			memcpy(args.full_corners, pass->corners, sizeof(args.full_corners));
+			args.read[0] = frame.scale;
+			if (!air_deferred)
+			{
+				lt2.light_read.reads[7] = xgpu_vulkan_lt2_volume_sun();
+				args.read[1] = 8 | (lt2.light_read.reads[7] ? 4 : 0); /* LT2_READ_PT, LT2_READ_AIR */
+				lt2.prev_volume_sun = lt2.light_read.reads[7] != NULL;
 			}
+			else
+				args.read[1] = 8 | (lt2.prev_volume_sun ? 4 : 0);
+			if (!pt_wavefront_trace(&frame, groups, rr, &args, &rr_guides_done, air_deferred ? &air_kicked : NULL))
+			{
+				if (air_deferred && !air_kicked)
+				{
+					(void)xgpu_vulkan_lt2_lights_air_async(&frame);
+					air_kicked = 1;
+				}
+				if (!(pt.feedback_mode || pt.secondary_mode) || !pt_feedback_trace(&frame, groups, rr, &args))
+				{
+					if (rr && !xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt_rr.comp", groups, &args, sizeof(args), &written, 1))
+						rr = 0;
+					if (!rr && !xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt.comp", groups, &args, sizeof(args), &written, 1))
+					{
+						host_logf(HOST_LOG_WARN, "vulkan: source-lit path tracing dispatch failed");
+						return 0;
+					}
+				}
+			}
+			if (air_deferred)
+			{
+				int actual_read1;
+
+				if (!air_kicked)
+					xgpu_vulkan_lt2_lights_air(&frame);
+				lt2_air_wait(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+				lt2.volume = xgpu_vulkan_lt2_bake_lattice() ? xgpu_vulkan_lt2_volume_draw(&frame) : 0;
+				lt2.light_read.reads[7] = xgpu_vulkan_lt2_volume_sun();
+				lt2.prev_volume_sun = lt2.light_read.reads[7] != NULL;
+				actual_read1 = 8 | (lt2.light_read.reads[7] ? 4 : 0);
+				if ((actual_read1 & 4) != (args.read[1] & 4))
+				{
+					float param2[4];
+
+					param2[0] = (float)frame.width;
+					param2[1] = (float)args.read[0];
+					param2[2] = (float)(actual_read1 | (rr_guides_done ? 16 : 0));
+					param2[3] = 0.0f;
+					args.read[1] = actual_read1;
+					lt2_section_close();
+					xgpu_vulkan_image_upload(lt2.final, 0, 0, 2, frame.height, 0, 1, 1, 1, param2,
+						sizeof(param2), sizeof(param2));
+				}
+			}
+			if (pt.logged_width != frame.width || pt.logged_height != frame.height ||
+				pt.logged_full_width != frame.full_width || pt.logged_full_height != frame.full_height)
+			{
+				host_logf(HOST_LOG_INFO, "vulkan: source-lit path tracing dispatched at %ux%u (%u%s spp, %u bounces), render %ux%u",
+					frame.width, frame.height, args.seed[2], pt.samples ? "" : "/2/3", args.seed[1],
+					frame.full_width, frame.full_height);
+				pt.logged_width = frame.width;
+				pt.logged_height = frame.height;
+				pt.logged_full_width = frame.full_width;
+				pt.logged_full_height = frame.full_height;
+			}
+			if (pt.reference)
+				resolved = xgpu_vulkan_pt_mean(&frame, lt2.final);
+			else if (!rr || (!rr_guides_done && !pt_pack_rr_guides(&frame, args.read[1])))
+				resolved = xgpu_vulkan_pt_resolve(&frame, lt2.final);
+			if (resolved)
+				lt2.light_read.light = resolved;
+			/* Keep the PT frame active for forward RT water and RT glass reflections
+			(lt2_reflect_water.comp, lt2_reflect_glass.comp, lt2_glass.comp). */
+			xgpu_vulkan_lt2_reflect_keep(&frame, rr && !resolved ? 2 : 1);
 		}
-		if (pt.logged_width != frame.width || pt.logged_height != frame.height ||
-			pt.logged_full_width != frame.full_width || pt.logged_full_height != frame.full_height)
+		else
 		{
-			host_logf(HOST_LOG_INFO, "vulkan: source-lit path tracing dispatched at %ux%u (%u%s spp, %u bounces), render %ux%u",
-				frame.width, frame.height, args.seed[2], pt.samples ? "" : "/2/3", args.seed[1],
-				frame.full_width, frame.full_height);
-			pt.logged_width = frame.width;
-			pt.logged_height = frame.height;
-			pt.logged_full_width = frame.full_width;
-			pt.logged_full_height = frame.full_height;
-		}
-		if (pt.reference)
-			resolved = xgpu_vulkan_pt_mean(&frame, lt2.final);
-		else if (!rr || (!rr_guides_done && !pt_pack_rr_guides(&frame, args.read[1])))
-			resolved = xgpu_vulkan_pt_resolve(&frame, lt2.final);
-		if (resolved)
-			lt2.light_read.light = resolved;
-		/* Keep the PT frame active for forward RT water and RT glass reflections
-		(lt2_reflect_water.comp, lt2_reflect_glass.comp, lt2_glass.comp). */
-		xgpu_vulkan_lt2_reflect_keep(&frame, rr && !resolved ? 2 : 1);
-	}
-	else
-	{
-		/* (the eye's exposure: 64 bins of two words for each parity, then the
-		exposure, zero at first: lt/lt2_final.comp) */
-		if (!lt2.exposure)
-		{
-			lt2.exposure = xgpu_vulkan_lt2_buffer(LT2_EXPOSURE_BYTES);
+			/* (the eye's exposure: 64 bins of two words for each parity, then the
+			exposure, zero at first: lt/lt2_final.comp) */
 			if (!lt2.exposure)
-				return 0;
-			internal.buffers[LT2_BUFFER_EXPOSURE] = lt2.exposure;
-			xgpu_vulkan_lt2_fill(&frame, LT2_BUFFER_EXPOSURE, 0, LT2_EXPOSURE_BYTES, 0u);
-		}
-		internal.buffers[LT2_BUFFER_EXPOSURE] = lt2.exposure;
-		{
-			struct xgpu_vulkan_image *suns = frame.scale > 1 ? xgpu_vulkan_lt2_direct_suns_full(&frame) : NULL;
-			struct xgpu_vulkan_image *mirrors = frame.scale > 1 ? internal.images[LT2_IMAGE_OWN_REFLECT + 3] : NULL;
-			struct xgpu_vulkan_image *air = xgpu_vulkan_lt2_volume_sun();
-			struct
 			{
-				/* x: HALO_LT2_REFLECT_PREVIEW; y: HALO_LT2_STILL_SHINE */
-				float preview[4];
-				/* the output's window corners; x the scale, y the readers'
-				flags (lt2_light_read.glsl's LT2_READ_*) */
-				int32_t full_corners[4];
-				int32_t read[4];
-			} own;
-			/* (HALO_LT2_REFLECT_PREVIEW=k: the reflections' light times k, a
-			look's preview, the maintainer's choice of their brightness) */
-			static float preview = -1.0f;
-			static unsigned preview_seen;
-
-			memset(&own, 0, sizeof(own));
-			if (xgpu_vulkan_lt2_settings_fresh(&preview_seen))
-				preview = getenv("HALO_LT2_REFLECT_PREVIEW") ? (float)atof(getenv("HALO_LT2_REFLECT_PREVIEW")) : 1.0f;
-			own.preview[0] = preview > 0.0f ? preview : 1.0f;
-			/* (HALO_LT2_STILL_SHINE=white: the still lamps' highlight by their brightness alone, classic's,
-			for the maintainer's choice; else in the light's own colour) */
-			own.preview[1] = getenv("HALO_LT2_STILL_SHINE") && !strcmp(getenv("HALO_LT2_STILL_SHINE"), "white") ? 1.0f :
-				getenv("HALO_LT2_STILL_SHINE") && !strcmp(getenv("HALO_LT2_STILL_SHINE"), "all") ? 2.0f : 0.0f;
-			memcpy(own.full_corners, pass->corners, sizeof(own.full_corners));
-			own.read[0] = frame.scale;
-			own.read[1] = (mirrors ? 1 : 0) | (suns ? 2 : 0) | (air ? 4 : 0);
-			own.read[2] = (int32_t)(lt2.exposure_frames++ & 1u);
-			{
-				int writes[2] = { LT2_IMAGE_FINAL, LT2_WRITES_BUFFER(LT2_BUFFER_EXPOSURE) };
-
-				if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_final.comp", groups, &own, sizeof(own), writes, 2))
+				lt2.exposure = xgpu_vulkan_lt2_buffer(LT2_EXPOSURE_BYTES);
+				if (!lt2.exposure)
 					return 0;
+				internal.buffers[LT2_BUFFER_EXPOSURE] = lt2.exposure;
+				xgpu_vulkan_lt2_fill(&frame, LT2_BUFFER_EXPOSURE, 0, LT2_EXPOSURE_BYTES, 0u);
 			}
-			lt2.light_read.reads[4] = internal.images[LT2_IMAGE_REFLECT];
-			lt2.light_read.reads[5] = mirrors;
-			lt2.light_read.reads[6] = suns;
-			lt2.light_read.reads[7] = air;
+			internal.buffers[LT2_BUFFER_EXPOSURE] = lt2.exposure;
+			{
+				struct xgpu_vulkan_image *suns = frame.scale > 1 ? xgpu_vulkan_lt2_direct_suns_full(&frame) : NULL;
+				struct xgpu_vulkan_image *mirrors = frame.scale > 1 ? internal.images[LT2_IMAGE_OWN_REFLECT + 3] : NULL;
+				struct xgpu_vulkan_image *air = xgpu_vulkan_lt2_volume_sun();
+				struct
+				{
+					/* x: HALO_LT2_REFLECT_PREVIEW; y: HALO_LT2_STILL_SHINE */
+					float preview[4];
+					/* the output's window corners; x the scale, y the readers'
+					flags (lt2_light_read.glsl's LT2_READ_*) */
+					int32_t full_corners[4];
+					int32_t read[4];
+				} own;
+				/* (HALO_LT2_REFLECT_PREVIEW=k: the reflections' light times k, a
+				look's preview, the maintainer's choice of their brightness) */
+				static float preview = -1.0f;
+				static unsigned preview_seen;
+
+				memset(&own, 0, sizeof(own));
+				if (xgpu_vulkan_lt2_settings_fresh(&preview_seen))
+					preview = getenv("HALO_LT2_REFLECT_PREVIEW") ? (float)atof(getenv("HALO_LT2_REFLECT_PREVIEW")) : 1.0f;
+				own.preview[0] = preview > 0.0f ? preview : 1.0f;
+				/* (HALO_LT2_STILL_SHINE=white: the still lamps' highlight by their brightness alone, classic's,
+				for the maintainer's choice; else in the light's own colour) */
+				own.preview[1] = getenv("HALO_LT2_STILL_SHINE") && !strcmp(getenv("HALO_LT2_STILL_SHINE"), "white") ? 1.0f :
+					getenv("HALO_LT2_STILL_SHINE") && !strcmp(getenv("HALO_LT2_STILL_SHINE"), "all") ? 2.0f : 0.0f;
+				memcpy(own.full_corners, pass->corners, sizeof(own.full_corners));
+				own.read[0] = frame.scale;
+				own.read[1] = (mirrors ? 1 : 0) | (suns ? 2 : 0) | (air ? 4 : 0);
+				own.read[2] = (int32_t)(lt2.exposure_frames++ & 1u);
+				{
+					int writes[2] = { LT2_IMAGE_FINAL, LT2_WRITES_BUFFER(LT2_BUFFER_EXPOSURE) };
+
+					if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_final.comp", groups, &own, sizeof(own), writes, 2))
+						return 0;
+				}
+				lt2.light_read.reads[4] = internal.images[LT2_IMAGE_REFLECT];
+				lt2.light_read.reads[5] = mirrors;
+				lt2.light_read.reads[6] = suns;
+				lt2.light_read.reads[7] = air;
+			}
 		}
 	}
 	lt2.light_read.reads[0] = internal.images[LT2_IMAGE_INPUTS];
@@ -3370,6 +3749,10 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 		lt2.cycle_frames++;
 	}
 
+	/* Ensure any pending async compute work (e.g. after an early error exit in lt2_draw)
+	 * is always synchronized and its descriptor set pin released before returning. */
+	lt2_weather_roof_wait(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	lt2_air_wait(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 	/* (the frame's piece of outside work ended: the draws after it wait for
 	it, its full barrier) */
 	lt2_section_close();

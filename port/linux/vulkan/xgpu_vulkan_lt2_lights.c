@@ -107,6 +107,13 @@ lights (none may be lost: the stress check of no caps).
 #include <stdlib.h>
 #include <string.h>
 
+/* Frame-lane helper in xgpu_vulkan_lt2.c for submitting air mark + air lighting
+ * onto the dedicated async compute queue (returns 0 on fallback). */
+extern uint64_t xgpu_vulkan_lt2_dispatch_air_async(struct xgpu_vulkan_lt2_frame *frame,
+	const char *mark_kernel, const char *air_kernel, int buffer_slot,
+	const uint32_t mark_groups[3], const void *mark_own, size_t mark_own_bytes,
+	const void *air_own, size_t air_own_bytes);
+
 _Static_assert(sizeof(struct xgpu_vulkan_lt2_light) == 4 * 4 * sizeof(float), "a light's record: 4 texels");
 _Static_assert(LT2_SHAPE_POINT == LT2_LIGHT_POINT && LT2_SHAPE_SPOT == LT2_LIGHT_SPOT &&
 	LT2_SHAPE_PANEL == LT2_LIGHT_PANEL && LT2_SHAPE_SUN == LT2_LIGHT_SUN && LT2_SHAPE_LINE == LT2_LIGHT_LINE,
@@ -1267,19 +1274,22 @@ void xgpu_vulkan_lt2_sky_tag_mean(float mean[3])
 	memcpy(mean, kept, sizeof(kept));
 }
 
-/* the light in the air: its cells read marked (lt/lt2_lights_air_mark.comp)
-and lit (lt/lt2_lights_air.comp), bound for the draws as the light grid;
-none bound where it is not made */
-static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
+/* Prepare air-grid images, buffers, descriptor slots, and push-constant payloads
+ * on the graphics thread (so any new image layout transitions or buffer zero-fills
+ * are recorded before an async-compute fence). Returns 1 if ready to dispatch. */
+static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_mark_own *mark,
+	struct lt2_air_own *own, uint32_t groups[3], int *wcount)
 {
-	struct lt2_air_mark_own mark;
-	struct lt2_air_own own;
 	struct xgpu_vulkan_image *was;
-	uint32_t groups[3];
-	int written[3], fresh, wcount;
+	int fresh;
 	static unsigned air_seen;
 
 	lt2d.air_stamp = 0;
+	if (!lt2d.made || !lt2_lights.rows || !lt2d.lights || !lt2d.grid)
+	{
+		xgpu_vulkan_lt_grid_set(NULL);
+		return 0;
+	}
 	if (xgpu_vulkan_lt2_settings_fresh(&air_seen))
 	{
 		const char *given = getenv("HALO_LT2_AIR");
@@ -1319,12 +1329,12 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 			xgpu_vulkan_lt2_image_free(lt2d.air_hist[1]);
 			lt2d.air_hist[1] = NULL;
 		}
-		return;
+		return 0;
 	}
 	if (!xgpu_vulkan_lt2_bake_lattice())
 	{
 		xgpu_vulkan_lt_grid_set(NULL);
-		return;
+		return 0;
 	}
 	was = lt2d.air;
 	lt2d.air = xgpu_vulkan_lt2_image(lt2d.air, XGPU_VULKAN_FORMAT_RGBA32F, 2 * XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_ROWS);
@@ -1337,7 +1347,7 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 	if (!lt2d.air || !lt2d.air_buffer)
 	{
 		xgpu_vulkan_lt_grid_set(NULL);
-		return;
+		return 0;
 	}
 	xgpu_vulkan_lt2_set_image(frame, LT2_AIR_IMAGE, lt2d.air);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_LIGHTS, lt2d.air_buffer);
@@ -1373,28 +1383,19 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 		}
 	}
 
-	memset(&mark, 0, sizeof(mark));
-	mark.mode[1] = fresh ? 1.0f : 0.0f;
-	memcpy(mark.corners, frame->pass->corners, sizeof(mark.corners));
+	memset(mark, 0, sizeof(*mark));
+	mark->mode[1] = fresh ? 1.0f : 0.0f;
+	memcpy(mark->corners, frame->pass->corners, sizeof(mark->corners));
 
-	/* (the list's count and the lit kernel's dispatch: 0, 1, 1) */
-	xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_LIGHTS, 0, 16, 0);
-	xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_LIGHTS, 4, 8, 1);
 	groups[0] = (XGPU_LT_GRID_WIDTH + 7) / 8;
 	groups[1] = (XGPU_LT_GRID_HEIGHT + 1 + 7) / 8;
 	groups[2] = 1;
-	written[0] = LT2_AIR_IMAGE;
-	written[1] = LT2_WRITES_BUFFER(LT2_BUFFER_OWN_LIGHTS);
-	if (!xgpu_vulkan_lt2_dispatch(frame, LT2_AIR_MARK_KERNEL, groups, &mark, sizeof(mark), written, 2))
-	{
-		xgpu_vulkan_lt_grid_set(NULL);
-		return;
-	}
-	memset(&own, 0, sizeof(own));
+
+	memset(own, 0, sizeof(*own));
 	/* (the frame's number, from 1: the stamp a cell's history was written
 	with; 0 without the history's images) */
 	if (lt2d.air_sun[0] && lt2d.air_sun[1])
-		own.air[0] = lt2d.air_frames;
+		own->air[0] = lt2d.air_frames;
 	/* In pure PT (where probes are disabled), give the air grid direct access to
 	 * static lamps + the 64x64x32 lamp grid so snow, smoke, and fog receive real
 	 * static lamp lighting and sky occlusion instead of flat unoccluded sky ambient. */
@@ -1403,32 +1404,98 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 		struct xgpu_vulkan_buffer *lamps = xgpu_vulkan_lt2_bake_lamps();
 		struct xgpu_vulkan_buffer *lamp_grid = xgpu_vulkan_lt2_pt_lamp_grid();
 
-		own.air[1] = 1u;
+		own->air[1] = 1u;
 		if (lamps && lamp_grid)
 		{
 			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 1, lamps);
 			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS + 0, lamp_grid);
-			own.air[1] |= 2u;
+			own->air[1] |= 2u;
 		}
 	}
 	if (lt2d.air_temporal && lt2d.air_sun[0] && lt2d.air_sun[1] && lt2d.air_hist[0] && lt2d.air_hist[1])
-		own.air[1] |= 4u;
-	xgpu_vulkan_lt2_sky_tag_mean(own.sky);
-	written[1] = LT2_AIR_SUN_NOW;
-	written[2] = LT2_AIR_HIST_NOW;
-	wcount = (own.air[1] & 4u) ? 3 : 2;
-	if (!xgpu_vulkan_lt2_dispatch_indirect(frame, LT2_AIR_KERNEL, LT2_BUFFER_OWN_LIGHTS, 0, &own, sizeof(own), written,
-		wcount))
-	{
-		xgpu_vulkan_lt_grid_set(NULL);
-		return;
-	}
-	lt2d.air_stamp = own.air[0] ? own.air[0] % 1024u + 1u : 0u;
+		own->air[1] |= 4u;
+	xgpu_vulkan_lt2_sky_tag_mean(own->sky);
+	*wcount = (own->air[1] & 4u) ? 3 : 2;
+	return 1;
+}
+
+static void lt2d_air_finish_state(const struct lt2_air_own *own)
+{
+	lt2d.air_stamp = own->air[0] ? own->air[0] % 1024u + 1u : 0u;
 	xgpu_vulkan_lt_grid_set(lt2d.air);
 	if (!lt2d.air_said)
 		host_logf(HOST_LOG_INFO, "vulkan: lt2: the light in the air (%dx%dx%d cells, those before the surfaces) "
 			"lights the transparents", XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_HEIGHT, XGPU_LT_GRID_DEPTH);
 	lt2d.air_said = 1;
+}
+
+static void lt2d_air_dispatch_inline(struct xgpu_vulkan_lt2_frame *frame, const struct lt2_air_mark_own *mark,
+	const struct lt2_air_own *own, const uint32_t groups[3], int wcount)
+{
+	int written[3];
+
+	/* (the list's count and the lit kernel's dispatch: 0, 1, 1) */
+	xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_LIGHTS, 0, 16, 0);
+	xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_LIGHTS, 4, 8, 1);
+	written[0] = LT2_AIR_IMAGE;
+	written[1] = LT2_WRITES_BUFFER(LT2_BUFFER_OWN_LIGHTS);
+	if (!xgpu_vulkan_lt2_dispatch(frame, LT2_AIR_MARK_KERNEL, groups, mark, sizeof(*mark), written, 2))
+	{
+		xgpu_vulkan_lt_grid_set(NULL);
+		return;
+	}
+	written[1] = LT2_AIR_SUN_NOW;
+	written[2] = LT2_AIR_HIST_NOW;
+	if (!xgpu_vulkan_lt2_dispatch_indirect(frame, LT2_AIR_KERNEL, LT2_BUFFER_OWN_LIGHTS, 0, own, sizeof(*own), written,
+		wcount))
+	{
+		xgpu_vulkan_lt_grid_set(NULL);
+		return;
+	}
+	lt2d_air_finish_state(own);
+}
+
+/* the light in the air: its cells read marked (lt/lt2_lights_air_mark.comp)
+and lit (lt/lt2_lights_air.comp), bound for the draws as the light grid;
+none bound where it is not made */
+void xgpu_vulkan_lt2_lights_air(struct xgpu_vulkan_lt2_frame *frame)
+{
+	struct lt2_air_mark_own mark;
+	struct lt2_air_own own;
+	uint32_t groups[3];
+	int wcount;
+
+	if (!lt2d_air_prepare(frame, &mark, &own, groups, &wcount))
+		return;
+	lt2d_air_dispatch_inline(frame, &mark, &own, groups, wcount);
+}
+
+/* Kick air mark + air lighting onto the dedicated async compute queue to overlap
+ * with independent Pure PT path tracing. Falls back cleanly to inline graphics
+ * dispatch when async compute is unavailable or submission fails. Returns the
+ * async timeline serial (>0) if submitted asynchronously, or 0 if inline/skipped. */
+uint64_t xgpu_vulkan_lt2_lights_air_async(struct xgpu_vulkan_lt2_frame *frame)
+{
+	struct lt2_air_mark_own mark;
+	struct lt2_air_own own;
+	uint32_t groups[3];
+	uint64_t async_serial;
+	int wcount;
+
+	if (!lt2d_air_prepare(frame, &mark, &own, groups, &wcount))
+		return 0;
+	if (xgpu_vulkan_async_compute_available())
+	{
+		async_serial = xgpu_vulkan_lt2_dispatch_air_async(frame, LT2_AIR_MARK_KERNEL, LT2_AIR_KERNEL,
+			LT2_BUFFER_OWN_LIGHTS, groups, &mark, sizeof(mark), &own, sizeof(own));
+		if (async_serial)
+		{
+			lt2d_air_finish_state(&own);
+			return async_serial;
+		}
+	}
+	lt2d_air_dispatch_inline(frame, &mark, &own, groups, wcount);
+	return 0;
 }
 
 uint32_t xgpu_vulkan_lt2_lights_air_stamp(void)
@@ -1572,7 +1639,7 @@ static int lt2d_gpu_grid_dispatch(struct xgpu_vulkan_lt2_frame *frame)
 	return ok;
 }
 
-void xgpu_vulkan_lt2_lights_draw(struct xgpu_vulkan_lt2_frame *frame)
+static void lt2d_lights_draw_core(struct xgpu_vulkan_lt2_frame *frame, int run_air)
 {
 	int index;
 	uint32_t want_lists_words;
@@ -1693,8 +1760,18 @@ void xgpu_vulkan_lt2_lights_draw(struct xgpu_vulkan_lt2_frame *frame)
 	}
 	lt2d_glows(frame);
 	/* (no air while the loading screen holds for the bake: no picture reads it) */
-	if (!xgpu_vulkan_lt2_bake_holding())
-		lt2d_air(frame);
+	if (run_air && !xgpu_vulkan_lt2_bake_holding())
+		xgpu_vulkan_lt2_lights_air(frame);
+}
+
+void xgpu_vulkan_lt2_lights_draw(struct xgpu_vulkan_lt2_frame *frame)
+{
+	lt2d_lights_draw_core(frame, 1);
+}
+
+void xgpu_vulkan_lt2_lights_draw_deferred(struct xgpu_vulkan_lt2_frame *frame)
+{
+	lt2d_lights_draw_core(frame, 0);
 }
 
 int xgpu_vulkan_lt2_lights_still(const struct xgpu_vulkan_lt2_light **lights)

@@ -22,11 +22,14 @@
 //       inverted-lens background refraction, darkened meniscus lower rim, live-sky upper Fresnel
 //       reflection crescent, and warm bottom internal caustic bounce).
 //
-// Dispatched right BEFORE bloom at native output resolution in linear HDR (gamma-2.2 encoded
-// target at LT2_IMAGE_OWN_EFFECTS + 1) for both Path Traced and Hybrid LT2 modes.
+// Dispatched right BEFORE bloom for both Path Traced and Hybrid LT2 modes:
+//   - own.params.x == 0: legacy full-res all-in-one (Pillars 2+3+4 -> LT2_WEATHER_TARGET)
+//   - own.params.x == 1: half-res Pillar 2 ONLY (half_w x half_h -> LT2_WEATHER_HALF),
+//     followed by lt2_weather_precip_upsample.comp at native resolution for 2x2 bilateral
+//     upsample + crisp native Pillar 3 splashes/glints + native Pillar 4 visor beads.
 #version 460
 #extension GL_GOOGLE_include_directive : require
-#define LT2_OWN ivec4 corners; ivec4 inputs_rect;
+#define LT2_OWN ivec4 corners; ivec4 inputs_rect; uvec4 params;
 #include "lt2_common.glsl"
 #include "lt2_lights.glsl"
 #include "lt2_weather_surface.glsl"
@@ -37,6 +40,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 #define LT2_WEATHER_TARGET (LT2_IMAGE_OWN_EFFECTS + 1)
 #define LT2_WEATHER_AIR    (LT2_IMAGE_OWN_LIGHTS + 1)
+#define LT2_WEATHER_HALF   (LT2_IMAGE_OWN_VOLUME + 4)
 #define WEATHER_PI         3.14159265
 #define WEATHER_TAU        6.28318530
 
@@ -529,39 +533,58 @@ void weather_visor_snow(vec2 uv, float aspect, float edge_w, float visor_wet, fl
 
 void main()
 {
-    ivec2 group_origin = own.corners.xy + ivec2(gl_WorkGroupID.xy) * 8;
-    uint tid = gl_LocalInvocationIndex;
+    uint mode = own.params.x;
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    vec2 tile_center = vec2(lid) + 2.0;
+    vec3 bg_lin = vec3(0.0);
+    vec2 vp_size = vec2(max(own.corners.zw - own.corners.xy, ivec2(1)));
+    ivec2 half_sz = max(ivec2(own.params.yz), ivec2(1));
+    ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 pixel = ivec2(0);
+    vec2 uv = vec2(0.0);
 
-    // Load 8x8 + 2px apron (12x12) into shared memory in linear HDR BEFORE any thread returns.
-    ivec2 cmin = own.corners.xy;
-    ivec2 cmax = max(own.corners.zw - 1, cmin);
-    for (uint idx = tid; idx < 144u; idx += 64u)
+    if (mode == 0u)
     {
-        int lx = int(idx % 12u);
-        int ly = int(idx / 12u);
-        ivec2 sp = clamp(group_origin + ivec2(lx - 2, ly - 2), cmin, cmax);
-        vec3 enc = texelFetch(lt2_float[LT2_WEATHER_TARGET], sp, 0).rgb;
-        vec3 lin = pow(max(enc, vec3(0.0)), vec3(2.2));
-        if (any(isnan(lin)) || any(isinf(lin)))
-            lin = vec3(0.0);
-        s_tile[ly][lx] = lin;
-    }
-    barrier();
+        ivec2 group_origin = own.corners.xy + ivec2(gl_WorkGroupID.xy) * 8;
+        uint tid = gl_LocalInvocationIndex;
 
-    ivec2 pixel = group_origin + ivec2(gl_LocalInvocationID.xy);
-    if (any(greaterThanEqual(pixel, own.corners.zw)))
-        return;
+        // Load 8x8 + 2px apron (12x12) into shared memory in linear HDR BEFORE any thread returns.
+        ivec2 cmin = own.corners.xy;
+        ivec2 cmax = max(own.corners.zw - 1, cmin);
+        for (uint idx = tid; idx < 144u; idx += 64u)
+        {
+            int lx = int(idx % 12u);
+            int ly = int(idx / 12u);
+            ivec2 sp = clamp(group_origin + ivec2(lx - 2, ly - 2), cmin, cmax);
+            vec3 enc = texelFetch(lt2_float[LT2_WEATHER_TARGET], sp, 0).rgb;
+            vec3 lin = pow(max(enc, vec3(0.0)), vec3(2.2));
+            if (any(isnan(lin)) || any(isinf(lin)))
+                lin = vec3(0.0);
+            s_tile[ly][lx] = lin;
+        }
+        barrier();
+
+        pixel = group_origin + lid;
+        if (any(greaterThanEqual(pixel, own.corners.zw)))
+            return;
+        bg_lin = s_tile[lid.y + 2][lid.x + 2];
+        uv = (vec2(pixel - own.corners.xy) + 0.5) / vp_size;
+    }
+    else
+    {
+        if (any(greaterThanEqual(hp, half_sz)))
+            return;
+        uv = (vec2(hp) + 0.5) / vec2(half_sz);
+    }
 
     int kind = int(pass.weather_params.x + 0.5);
     if (kind != 1 && kind != 2)
+    {
+        if (mode != 0u)
+            imageStore(lt2_float_out[LT2_WEATHER_HALF], hp, vec4(0.0));
         return;
+    }
 
-    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
-    vec2 tile_center = vec2(lid) + 2.0;
-    vec3 bg_lin = s_tile[lid.y + 2][lid.x + 2];
-
-    vec2 vp_size = vec2(max(own.corners.zw - own.corners.xy, ivec2(1)));
-    vec2 uv = (vec2(pixel - own.corners.xy) + 0.5) / vp_size;
     vec2 screen = uv * 2.0 - 1.0;
 
     vec3 cam_pos = pass.camera[0].xyz;
@@ -569,7 +592,8 @@ void main()
     vec3 cam_right = normalize(pass.camera[2].xyz);
     vec3 cam_down = normalize(pass.camera[3].xyz);
     vec3 ray_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
-    float px_per_wu = (2.0 * length(pass.camera[2].xyz)) / max(vp_size.x, 1.0);
+    vec2 sample_size = (mode != 0u) ? vec2(half_sz) : vp_size;
+    float px_per_wu = (2.0 * length(pass.camera[2].xyz)) / max(sample_size.x, 1.0);
 
     float t_now = pass.time.x;
     float t_wrap = mod(t_now, 4096.0);
@@ -591,9 +615,14 @@ void main()
     float t_surf = has_surface ? (is_fp ? 0.28 : uintBitsToFloat(words.z)) : 1.0e6;
     if (isnan(t_surf) || t_surf < 0.0)
         t_surf = 1.0e6;
+    if (mode != 0u && (is_fp || precip <= 0.01))
+    {
+        imageStore(lt2_float_out[LT2_WEATHER_HALF], hp, vec4(0.0));
+        return;
+    }
     vec3 p_surf = cam_pos + ray_dir * min(t_surf, 1.0e4);
-    vec3 n_geom = has_surface ? lt2_unfold(unpackSnorm2x16(words.x)) : vec3(0.0, 0.0, 1.0);
-    if (has_surface && dot(n_geom, -ray_dir) < 0.0)
+    vec3 n_geom = (mode == 0u && has_surface) ? lt2_unfold(unpackSnorm2x16(words.x)) : vec3(0.0, 0.0, 1.0);
+    if (mode == 0u && has_surface && dot(n_geom, -ray_dir) < 0.0)
         n_geom = -n_geom;
 
     vec3 precip_add = vec3(0.0);
@@ -730,8 +759,8 @@ void main()
                 if (a < 0.004)
                     continue;
 
-                // Subtle +/- 1.5px LDS micro-refraction on nearest bokeh rain shells.
-                if (s < 2)
+                // Subtle +/- 1.5px LDS micro-refraction on nearest bokeh rain shells (legacy full-res mode).
+                if (mode == 0u && s < 2)
                 {
                     float side = clamp(dot(perp, cam_right) / max(core_r, 1.0e-4), -1.5, 1.5);
                     rain_refr_px += vec2(side * 0.85, 0.20) * (a * (s == 0 ? 2.2 : 1.1));
@@ -776,7 +805,7 @@ void main()
         }
 
         // Pillar 3 (Rain): synchronized surface impact splashes & subtle wet ground spray mist.
-        if (has_surface && !is_fp && t_surf < 32.0 && n_geom.z > 0.55 && surf_inten > 0.05)
+        if (mode == 0u && has_surface && !is_fp && t_surf < 32.0 && n_geom.z > 0.55 && surf_inten > 0.05)
         {
             float surf_vis = lt2_weather_sky_exposure(p_surf);
             if (surf_vis > 0.30)
@@ -887,7 +916,7 @@ void main()
         }
 
         // Pillar 3 (Snow): pinpoint 1px HDR snow-crystal micro-sparkle on bright exposed snow.
-        if (has_surface && !is_fp && t_surf < 24.0 && n_geom.z > 0.55)
+        if (mode == 0u && has_surface && !is_fp && t_surf < 24.0 && n_geom.z > 0.55)
         {
             float surf_vis = lt2_weather_sky_exposure(p_surf);
             float bg_lum = weather_luma(bg_lin);
@@ -915,6 +944,19 @@ void main()
                 }
             }
         }
+    }
+
+    // Half-res mode writes Pillar 2 linear radiance + alpha to LT2_WEATHER_HALF and exits;
+    // lt2_weather_precip_upsample.comp performs depth-aware bilateral upsample + Pillars 3 & 4.
+    if (mode != 0u)
+    {
+        if (any(isnan(precip_add)) || any(isinf(precip_add)))
+            precip_add = vec3(0.0);
+        if (isnan(precip_alpha) || isinf(precip_alpha))
+            precip_alpha = 0.0;
+        imageStore(lt2_float_out[LT2_WEATHER_HALF], hp,
+            vec4(max(precip_add, vec3(0.0)), clamp(precip_alpha, 0.0, 1.0)));
+        return;
     }
 
     // =========================================================================

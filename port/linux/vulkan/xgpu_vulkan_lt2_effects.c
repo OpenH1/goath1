@@ -68,6 +68,9 @@ most boxes */
 and quads: one a frame in flight and one more */
 #define EFFECTS_SLOTS 3
 #define EFFECTS_MASK 0x80u
+/* GPU effects prepare compute shader (lt/lt2_effects_prepare.comp) */
+#define EFFECTS_PREP_BINDINGS 5u
+#define EFFECTS_PREP_LOCAL_SIZE 64u
 /* a scratch buffer's start (above every device's least alignment) */
 #define EFFECTS_SCRATCH_ALIGNMENT 256u
 /* the eye of a window's set within this of the frame's (world units: a
@@ -101,6 +104,10 @@ struct effects_buffer
 struct effects_slot
 {
 	struct effects_buffer inputs, bottom_storage, top_storage, scratch;
+	/* GPU prepare staging/storage inputs (raw tile-patched quads, sorted
+	indices) and its descriptor set */
+	struct effects_buffer raw_quads, order_buf;
+	VkDescriptorSet prep_set;
 	VkAccelerationStructureKHR bottom, top;
 	VkDeviceAddress bottom_address;
 	/* its top level built once (later frames update it: its one instance
@@ -155,8 +162,15 @@ static struct
 	uint64_t frame_number;
 	/* the structures and their buffers */
 	VkDevice device;
+	VkPipelineCache cache;
 	VkPhysicalDeviceMemoryProperties memory;
 	struct effects_slot slots[EFFECTS_SLOTS];
+	/* GPU effects prepare compute pipeline (lt/lt2_effects_prepare.comp) */
+	int prep_made, prep_failed;
+	VkDescriptorSetLayout prep_set_layout;
+	VkPipelineLayout prep_pipeline_layout;
+	VkPipeline prep_pipeline;
+	VkDescriptorPool prep_pool;
 	PFN_vkCreateBuffer create_buffer;
 	PFN_vkDestroyBuffer destroy_buffer;
 	PFN_vkGetBufferMemoryRequirements requirements;
@@ -170,6 +184,20 @@ static struct
 	PFN_vkCmdBuildAccelerationStructuresKHR build;
 	PFN_vkGetAccelerationStructureDeviceAddressKHR structure_address;
 	PFN_vkCmdPipelineBarrier pipeline_barrier;
+	PFN_vkCreateDescriptorSetLayout create_set_layout;
+	PFN_vkDestroyDescriptorSetLayout destroy_set_layout;
+	PFN_vkCreatePipelineLayout create_pipeline_layout;
+	PFN_vkDestroyPipelineLayout destroy_pipeline_layout;
+	PFN_vkCreateComputePipelines create_compute_pipelines;
+	PFN_vkDestroyPipeline destroy_pipeline;
+	PFN_vkCreateDescriptorPool create_descriptor_pool;
+	PFN_vkDestroyDescriptorPool destroy_descriptor_pool;
+	PFN_vkAllocateDescriptorSets allocate_descriptor_sets;
+	PFN_vkUpdateDescriptorSets update_descriptor_sets;
+	PFN_vkCmdBindPipeline bind_pipeline;
+	PFN_vkCmdBindDescriptorSets bind_descriptor_sets;
+	PFN_vkCmdPushConstants push_constants;
+	PFN_vkCmdDispatch dispatch;
 	int said;
 } effects = { .waiting_set = -1, .waiting_group = -1, .slot = -1 };
 
@@ -257,6 +285,22 @@ static int effects_debug(void)
 	if (xgpu_vulkan_lt2_settings_fresh(&seen))
 		debug = getenv("HALO_LT2_EFFECTS_DEBUG") ? atoi(getenv("HALO_LT2_EFFECTS_DEBUG")) : 0;
 	return debug;
+}
+
+/* HALO_LT2_GPU_EFFECTS_PREP: 1 (default) GPU compute offload for quad reorder,
+bounding spheres, and cluster AABBs; 0 CPU fallback */
+static int effects_gpu_prep(void)
+{
+	static int enabled = 1;
+	static unsigned seen;
+
+	if (xgpu_vulkan_lt2_settings_fresh(&seen))
+	{
+		const char *env = getenv("HALO_LT2_GPU_EFFECTS_PREP");
+
+		enabled = env ? atoi(env) != 0 : 1;
+	}
+	return enabled;
 }
 
 int xgpu_vulkan_lt2_effects_drawn(const struct xgpu_stream_texture_stage *stage)
@@ -354,6 +398,17 @@ static int effects_buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int 
 	return 1;
 }
 
+static void effects_buffer_free(struct effects_buffer *buffer)
+{
+	if (!buffer)
+		return;
+	if (buffer->buffer && effects.destroy_buffer)
+		effects.destroy_buffer(effects.device, buffer->buffer, NULL);
+	if (buffer->memory && effects.free_memory)
+		effects.free_memory(effects.device, buffer->memory, NULL);
+	memset(buffer, 0, sizeof(*buffer));
+}
+
 static VkAccelerationStructureKHR effects_structure_make(struct effects_buffer *storage,
 	VkAccelerationStructureTypeKHR type, VkDeviceSize size)
 {
@@ -412,6 +467,9 @@ static void effects_build_info(VkAccelerationStructureBuildGeometryInfoKHR *info
 	if (!effects.field) \
 		return 0;
 
+#define EFFECTS_LOAD_OPT(name, field) \
+	effects.field = (void *)device.get_device_proc_addr(device.device, #name);
+
 /* the structures and their buffers, made once (0: they cannot be: no
 effects from then on) */
 static int effects_make(void)
@@ -432,6 +490,7 @@ static int effects_make(void)
 	if (!device.device || !device.get_device_proc_addr)
 		return 0;
 	effects.device = device.device;
+	effects.cache = device.cache;
 	effects.memory = device.memory;
 	EFFECTS_LOAD(vkCreateBuffer, create_buffer)
 	EFFECTS_LOAD(vkDestroyBuffer, destroy_buffer)
@@ -452,6 +511,20 @@ static int effects_make(void)
 	EFFECTS_LOAD(vkCmdBuildAccelerationStructuresKHR, build)
 	EFFECTS_LOAD(vkGetAccelerationStructureDeviceAddressKHR, structure_address)
 	EFFECTS_LOAD(vkCmdPipelineBarrier, pipeline_barrier)
+	EFFECTS_LOAD_OPT(vkCreateDescriptorSetLayout, create_set_layout)
+	EFFECTS_LOAD_OPT(vkDestroyDescriptorSetLayout, destroy_set_layout)
+	EFFECTS_LOAD_OPT(vkCreatePipelineLayout, create_pipeline_layout)
+	EFFECTS_LOAD_OPT(vkDestroyPipelineLayout, destroy_pipeline_layout)
+	EFFECTS_LOAD_OPT(vkCreateComputePipelines, create_compute_pipelines)
+	EFFECTS_LOAD_OPT(vkDestroyPipeline, destroy_pipeline)
+	EFFECTS_LOAD_OPT(vkCreateDescriptorPool, create_descriptor_pool)
+	EFFECTS_LOAD_OPT(vkDestroyDescriptorPool, destroy_descriptor_pool)
+	EFFECTS_LOAD_OPT(vkAllocateDescriptorSets, allocate_descriptor_sets)
+	EFFECTS_LOAD_OPT(vkUpdateDescriptorSets, update_descriptor_sets)
+	EFFECTS_LOAD_OPT(vkCmdBindPipeline, bind_pipeline)
+	EFFECTS_LOAD_OPT(vkCmdBindDescriptorSets, bind_descriptor_sets)
+	EFFECTS_LOAD_OPT(vkCmdPushConstants, push_constants)
+	EFFECTS_LOAD_OPT(vkCmdDispatch, dispatch)
 
 	effects_bottom_geometry(&geometry, 0);
 	effects_build_info(&info, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, &geometry);
@@ -480,6 +553,7 @@ static int effects_make(void)
 				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &slot->scratch) ||
 			!effects_buffer_make(EFFECTS_BOXES * sizeof(VkAabbPositionsKHR) +
 				sizeof(VkAccelerationStructureInstanceKHR),
+				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
 				VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, 1, &slot->inputs))
 			return 0;
 		memset(&address, 0, sizeof(address));
@@ -503,6 +577,186 @@ static int effects_make(void)
 	effects.failed = 0;
 	effects.made = 1;
 	return 1;
+}
+
+static void effects_prep_destroy(void)
+{
+	int k;
+
+	if (effects.prep_pipeline && effects.destroy_pipeline)
+		effects.destroy_pipeline(effects.device, effects.prep_pipeline, NULL);
+	effects.prep_pipeline = VK_NULL_HANDLE;
+	if (effects.prep_pipeline_layout && effects.destroy_pipeline_layout)
+		effects.destroy_pipeline_layout(effects.device, effects.prep_pipeline_layout, NULL);
+	effects.prep_pipeline_layout = VK_NULL_HANDLE;
+	if (effects.prep_pool && effects.destroy_descriptor_pool)
+		effects.destroy_descriptor_pool(effects.device, effects.prep_pool, NULL);
+	effects.prep_pool = VK_NULL_HANDLE;
+	if (effects.prep_set_layout && effects.destroy_set_layout)
+		effects.destroy_set_layout(effects.device, effects.prep_set_layout, NULL);
+	effects.prep_set_layout = VK_NULL_HANDLE;
+	for (k = 0; k < EFFECTS_SLOTS; k++)
+	{
+		effects.slots[k].prep_set = VK_NULL_HANDLE;
+		effects_buffer_free(&effects.slots[k].raw_quads);
+		effects_buffer_free(&effects.slots[k].order_buf);
+	}
+	effects.prep_made = 0;
+}
+
+/* the GPU effects prepare compute pipeline and per-slot buffers/descriptors
+(lt/lt2_effects_prepare.comp); 0 on failure (falls back to CPU) */
+static int effects_prep_make(void)
+{
+	VkShaderModule module;
+	VkDescriptorSetLayoutBinding bindings[EFFECTS_PREP_BINDINGS];
+	VkDescriptorSetLayoutCreateInfo set_info;
+	VkPushConstantRange push;
+	VkPipelineLayoutCreateInfo layout_info;
+	VkComputePipelineCreateInfo pipe_info;
+	VkDescriptorPoolSize pool_size;
+	VkDescriptorPoolCreateInfo pool_info;
+	VkDescriptorSetLayout set_layouts[EFFECTS_SLOTS];
+	VkDescriptorSet sets[EFFECTS_SLOTS];
+	VkDescriptorSetAllocateInfo alloc_info;
+	uint32_t b;
+	int k;
+
+	if (effects.prep_made)
+		return 1;
+	if (effects.prep_failed || !effects.made)
+		return 0;
+	if (!effects.create_set_layout || !effects.destroy_set_layout ||
+		!effects.create_pipeline_layout || !effects.destroy_pipeline_layout ||
+		!effects.create_compute_pipelines || !effects.destroy_pipeline ||
+		!effects.create_descriptor_pool || !effects.destroy_descriptor_pool ||
+		!effects.allocate_descriptor_sets || !effects.update_descriptor_sets ||
+		!effects.bind_pipeline || !effects.bind_descriptor_sets ||
+		!effects.push_constants || !effects.dispatch)
+		goto failed;
+	module = xgpu_vulkan_lt2_kernel_built_in("lt2_effects_prepare.comp");
+	if (!module)
+		goto failed;
+	for (k = 0; k < EFFECTS_SLOTS; k++)
+	{
+		struct effects_slot *slot = &effects.slots[k];
+
+		if (!effects_buffer_make(EFFECTS_MOST * sizeof(struct xgpu_lt_effect),
+				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1, &slot->raw_quads) ||
+			!effects_buffer_make(EFFECTS_MOST * sizeof(uint32_t),
+				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1, &slot->order_buf))
+			goto failed;
+	}
+	memset(bindings, 0, sizeof(bindings));
+	for (b = 0; b < EFFECTS_PREP_BINDINGS; b++)
+	{
+		bindings[b].binding = b;
+		bindings[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		bindings[b].descriptorCount = 1;
+		bindings[b].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	}
+	memset(&set_info, 0, sizeof(set_info));
+	set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	set_info.bindingCount = EFFECTS_PREP_BINDINGS;
+	set_info.pBindings = bindings;
+	if (effects.create_set_layout(effects.device, &set_info, NULL, &effects.prep_set_layout) != VK_SUCCESS)
+	{
+		effects.prep_set_layout = VK_NULL_HANDLE;
+		goto failed;
+	}
+	memset(&push, 0, sizeof(push));
+	push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	push.offset = 0;
+	push.size = sizeof(uint32_t);
+	memset(&layout_info, 0, sizeof(layout_info));
+	layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	layout_info.setLayoutCount = 1;
+	layout_info.pSetLayouts = &effects.prep_set_layout;
+	layout_info.pushConstantRangeCount = 1;
+	layout_info.pPushConstantRanges = &push;
+	if (effects.create_pipeline_layout(effects.device, &layout_info, NULL, &effects.prep_pipeline_layout) != VK_SUCCESS)
+	{
+		effects.prep_pipeline_layout = VK_NULL_HANDLE;
+		goto failed;
+	}
+	memset(&pipe_info, 0, sizeof(pipe_info));
+	pipe_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+	pipe_info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	pipe_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	pipe_info.stage.module = module;
+	pipe_info.stage.pName = "main";
+	pipe_info.layout = effects.prep_pipeline_layout;
+	if (effects.create_compute_pipelines(effects.device, effects.cache, 1, &pipe_info, NULL,
+		&effects.prep_pipeline) != VK_SUCCESS)
+	{
+		effects.prep_pipeline = VK_NULL_HANDLE;
+		goto failed;
+	}
+	xgpu_vulkan_pipeline_cache_grew(1);
+	memset(&pool_size, 0, sizeof(pool_size));
+	pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	pool_size.descriptorCount = EFFECTS_SLOTS * EFFECTS_PREP_BINDINGS;
+	memset(&pool_info, 0, sizeof(pool_info));
+	pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+	pool_info.maxSets = EFFECTS_SLOTS;
+	pool_info.poolSizeCount = 1;
+	pool_info.pPoolSizes = &pool_size;
+	if (effects.create_descriptor_pool(effects.device, &pool_info, NULL, &effects.prep_pool) != VK_SUCCESS)
+	{
+		effects.prep_pool = VK_NULL_HANDLE;
+		goto failed;
+	}
+	for (k = 0; k < EFFECTS_SLOTS; k++)
+		set_layouts[k] = effects.prep_set_layout;
+	memset(&alloc_info, 0, sizeof(alloc_info));
+	alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	alloc_info.descriptorPool = effects.prep_pool;
+	alloc_info.descriptorSetCount = EFFECTS_SLOTS;
+	alloc_info.pSetLayouts = set_layouts;
+	if (effects.allocate_descriptor_sets(effects.device, &alloc_info, sets) != VK_SUCCESS)
+		goto failed;
+	for (k = 0; k < EFFECTS_SLOTS; k++)
+	{
+		struct effects_slot *slot = &effects.slots[k];
+		VkDescriptorBufferInfo buf_info[EFFECTS_PREP_BINDINGS];
+		VkWriteDescriptorSet writes[EFFECTS_PREP_BINDINGS];
+
+		slot->prep_set = sets[k];
+		memset(buf_info, 0, sizeof(buf_info));
+		buf_info[0].buffer = slot->raw_quads.buffer;
+		buf_info[0].offset = 0;
+		buf_info[0].range = EFFECTS_MOST * sizeof(struct xgpu_lt_effect);
+		buf_info[1].buffer = slot->order_buf.buffer;
+		buf_info[1].offset = 0;
+		buf_info[1].range = EFFECTS_MOST * sizeof(uint32_t);
+		buf_info[2].buffer = xgpu_vulkan_buffer_handle(slot->quads);
+		buf_info[2].offset = 0;
+		buf_info[2].range = EFFECTS_MOST * sizeof(struct xgpu_lt_effect);
+		buf_info[3].buffer = xgpu_vulkan_buffer_handle(slot->spheres);
+		buf_info[3].offset = 0;
+		buf_info[3].range = EFFECTS_MOST * 4u * sizeof(float);
+		buf_info[4].buffer = slot->inputs.buffer;
+		buf_info[4].offset = 0;
+		buf_info[4].range = EFFECTS_BOXES * sizeof(VkAabbPositionsKHR);
+		memset(writes, 0, sizeof(writes));
+		for (b = 0; b < EFFECTS_PREP_BINDINGS; b++)
+		{
+			writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			writes[b].dstSet = slot->prep_set;
+			writes[b].dstBinding = b;
+			writes[b].descriptorCount = 1;
+			writes[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+			writes[b].pBufferInfo = &buf_info[b];
+		}
+		effects.update_descriptor_sets(effects.device, EFFECTS_PREP_BINDINGS, writes, 0, NULL);
+	}
+	effects.prep_made = 1;
+	return 1;
+failed:
+	effects_prep_destroy();
+	effects.prep_failed = 1;
+	host_logf(HOST_LOG_WARN, "vulkan: lt2 effects: GPU prepare compute unavailable; using CPU fallback");
+	return 0;
 }
 
 /* ---------- the frame */
@@ -677,13 +931,12 @@ static uint32_t effects_spread(uint32_t v)
 	return v;
 }
 
-/* the frame's quads (with their tiles) in the order of their middles'
-Morton codes over their bounds, into effects.ordered, and each run of
-EFFECTS_CLUSTER's box (the union of theirs) into boxes; the boxes' count */
-static uint32_t effects_cluster(uint32_t count, VkAabbPositionsKHR *boxes)
+/* computes Morton codes over effects.frame_quads[0..count-1] and runs a 4-pass
+8-bit stable LSD radix sort; returns the sorted (code << 32 | index) array */
+static const uint64_t *effects_sort(uint32_t count)
 {
 	float low[3] = { 1.0e30f, 1.0e30f, 1.0e30f }, high[3] = { -1.0e30f, -1.0e30f, -1.0e30f }, scale[3];
-	uint32_t index, k, box_count = (count + EFFECTS_CLUSTER - 1) / EFFECTS_CLUSTER;
+	uint32_t index, k;
 	uint32_t hist[4][256];
 	uint64_t *src = effects.order, *dst = effects.order_scratch;
 
@@ -743,6 +996,18 @@ static uint32_t effects_cluster(uint32_t count, VkAabbPositionsKHR *boxes)
 			dst = tmp;
 		}
 	}
+	return src;
+}
+
+/* CPU fallback: the frame's quads (with their tiles) in the order of their
+middles' Morton codes over their bounds, into effects.ordered, their bounding
+spheres into effects.spheres, and each run of EFFECTS_CLUSTER's box (the union
+of theirs) into boxes; the boxes' count */
+static uint32_t effects_cluster(uint32_t count, VkAabbPositionsKHR *boxes)
+{
+	const uint64_t *src = effects_sort(count);
+	uint32_t index, box_count = (count + EFFECTS_CLUSTER - 1) / EFFECTS_CLUSTER;
+
 	for (index = 0; index < count; index++)
 	{
 		const struct xgpu_lt_effect *quad = &effects.frame_quads[(uint32_t)src[index]];
@@ -778,8 +1043,10 @@ static uint32_t effects_cluster(uint32_t count, VkAabbPositionsKHR *boxes)
 
 /* the slot's structure of its box_count boxes (in its inputs) built in the
 early commands (before the frame's draws, beside the scene's builds: no
-barrier in lt2's work) */
-static void effects_build(struct effects_slot *slot, uint32_t box_count)
+barrier in lt2's work); when gpu_prep is nonzero, dispatches
+lt2_effects_prepare.comp first to gather/reorder quads, compute spheres, and
+reduce cluster AABBs directly on the GPU */
+static void effects_build(struct effects_slot *slot, uint32_t quad_count, uint32_t box_count, int gpu_prep)
 {
 	VkAccelerationStructureInstanceKHR *instance;
 	VkAccelerationStructureGeometryKHR bottom_geometry, top_geometry;
@@ -822,6 +1089,27 @@ static void effects_build(struct effects_slot *slot, uint32_t box_count)
 	barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
 
 	commands = xgpu_vulkan_early_commands();
+	if (gpu_prep)
+	{
+		VkMemoryBarrier prep_barrier;
+		uint32_t groups = (quad_count + EFFECTS_PREP_LOCAL_SIZE - 1u) / EFFECTS_PREP_LOCAL_SIZE;
+
+		xgpu_vulkan_work_timed(commands, "lt2_effects_prepare.comp", 0);
+		effects.bind_pipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, effects.prep_pipeline);
+		effects.bind_descriptor_sets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, effects.prep_pipeline_layout,
+			0, 1, &slot->prep_set, 0, NULL);
+		effects.push_constants(commands, effects.prep_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+			0, sizeof(quad_count), &quad_count);
+		effects.dispatch(commands, groups, 1, 1);
+		memset(&prep_barrier, 0, sizeof(prep_barrier));
+		prep_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		prep_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+		prep_barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_SHADER_READ_BIT;
+		effects.pipeline_barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			0, 1, &prep_barrier, 0, NULL, 0, NULL);
+		xgpu_vulkan_work_timed(commands, NULL, 1);
+	}
 	xgpu_vulkan_work_timed(commands, "lt2_effects_build", 0);
 	ranges = &bottom_range;
 	effects.build(commands, 1, &infos[0], &ranges);
@@ -914,10 +1202,27 @@ void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)
 	}
 	/* their order and boxes; the quads into the slot's buffer (no work reads
 	it now: written at once); the structure */
-	box_count = effects_cluster(set->count, slot->inputs.mapped);
-	xgpu_vulkan_buffer_write(slot->quads, 0, effects.ordered, set->count * (uint32_t)sizeof(struct xgpu_lt_effect), 1);
-	xgpu_vulkan_buffer_write(slot->spheres, 0, effects.spheres, set->count * (uint32_t)sizeof(effects.spheres[0]), 1);
-	effects_build(slot, box_count);
+	if (effects_gpu_prep() && effects_prep_make())
+	{
+		const uint64_t *sorted = effects_sort(set->count);
+		uint32_t *order_out = slot->order_buf.mapped;
+		uint32_t index;
+
+		memcpy(slot->raw_quads.mapped, effects.frame_quads, set->count * sizeof(struct xgpu_lt_effect));
+		for (index = 0; index < set->count; index++)
+			order_out[index] = (uint32_t)sorted[index];
+		box_count = (set->count + EFFECTS_CLUSTER - 1u) / EFFECTS_CLUSTER;
+		effects_build(slot, set->count, box_count, 1);
+	}
+	else
+	{
+		box_count = effects_cluster(set->count, slot->inputs.mapped);
+		xgpu_vulkan_buffer_write(slot->quads, 0, effects.ordered,
+			set->count * (uint32_t)sizeof(struct xgpu_lt_effect), 1);
+		xgpu_vulkan_buffer_write(slot->spheres, 0, effects.spheres,
+			set->count * (uint32_t)sizeof(effects.spheres[0]), 1);
+		effects_build(slot, set->count, box_count, 0);
+	}
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_EFFECTS, effects.atlas);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_EFFECTS, slot->quads);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_EFFECTS + 1, slot->spheres);

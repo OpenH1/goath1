@@ -45,6 +45,7 @@ and the buffers of them in turn */
 #define VISIBILITY_BUFFERS 3
 #define PT_BLOOM_MIPS 5
 #define PT_BLOOM_SLOT_BASE (LT2_IMAGE_OWN_EFFECTS + 2)
+#define LT2_WEATHER_HALF_SLOT (LT2_IMAGE_OWN_VOLUME + 4)
 #define LT2_BLASTS_BYTES (16u + XGPU_WORLD_RT_BLASTS * (uint32_t)sizeof(struct xgpu_world_rt_blast))
 
 /* a test as lt2_visibility_rays.comp reads it: the eye and the rectangle's
@@ -87,6 +88,10 @@ static struct
 	uint32_t blast_count;
 	struct xgpu_vulkan_buffer *blasts_buffer;
 	int blasts_enabled, blasts_said;
+	/* half-res volumetric weather Pillar 2 scratch (RGBA16F, slot LT2_WEATHER_HALF_SLOT) */
+	struct xgpu_vulkan_image *weather_half;
+	unsigned weather_half_seen;
+	int weather_half_enabled, weather_half_said;
 } visibility;
 
 void xgpu_vulkan_lt2_blasts_set(const void *data, uint32_t count)
@@ -117,6 +122,11 @@ void xgpu_vulkan_lt2_blasts_shutdown(void)
 	{
 		xgpu_vulkan_lt2_buffer_free(visibility.blasts_buffer);
 		visibility.blasts_buffer = NULL;
+	}
+	if (visibility.weather_half)
+	{
+		xgpu_vulkan_lt2_image_free(visibility.weather_half);
+		visibility.weather_half = NULL;
 	}
 	visibility.blast_count = 0;
 }
@@ -227,6 +237,8 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 	int flare_written = LT2_IMAGE_OWN_EFFECTS + 1;
 	int pt_mode = xgpu_vulkan_pt_on();
 	int weather_on = xgpu_vulkan_lt2_weather_kind() != 0;
+	int weather_half_ready = 0;
+	uint32_t vp_w, vp_h, weather_half_w = 0u, weather_half_h = 0u;
 	int blasts_on = 0, blasts_ready = 0, blasts_ok = 0;
 	int sun_ok = 0, bloom_ok = 0, weather_ok = 0, ok = 0, k;
 
@@ -269,6 +281,27 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 	rect[3] = corners[3] < rect[1] ? rect[1] : corners[3] > (int32_t)desc->height ? (int32_t)desc->height : corners[3];
 	if (rect[2] <= rect[0] || rect[3] <= rect[1])
 		return 0;
+	vp_w = (uint32_t)(rect[2] - rect[0]);
+	vp_h = (uint32_t)(rect[3] - rect[1]);
+
+	/* Half-res Pillar 2 volumetric precipitation (default ON above 720p; HALO_LT2_WEATHER_HALF_RES=0 disables). */
+	if (weather_on)
+	{
+		if (xgpu_vulkan_lt2_settings_fresh(&visibility.weather_half_seen))
+		{
+			const char *env = getenv("HALO_LT2_WEATHER_HALF_RES");
+			visibility.weather_half_enabled = (!env || env[0] != '0') ? 1 : -1;
+		}
+		if (visibility.weather_half_enabled > 0 && (uint64_t)vp_w * vp_h > 1280u * 720u && vp_w >= 2u && vp_h >= 2u)
+		{
+			weather_half_w = (vp_w + 1u) / 2u;
+			weather_half_h = (vp_h + 1u) / 2u;
+			visibility.weather_half = xgpu_vulkan_lt2_image(visibility.weather_half,
+				XGPU_VULKAN_FORMAT_RGBA16F, weather_half_w, weather_half_h);
+			if (visibility.weather_half)
+				weather_half_ready = 1;
+		}
+	}
 
 	/* Prepare 5-mip bloom pyramid images if bloom is enabled (PT mode). */
 	if (pt_mode && visibility.bloom_enabled > 0)
@@ -331,9 +364,11 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 	}
 
 	xgpu_vulkan_pass_owner("LT2");
-	/* Bind target, blasts buffer (slot 0, free in sun_flare), and all 5 bloom mips up front
-	 * so the entire post-process runs in one LT2 descriptor set & compute section. */
+	/* Bind target, blasts buffer (slot 0, free in sun_flare), half-res weather scratch, and all 5 bloom mips
+	 * up front so the entire post-process runs in one LT2 descriptor set & compute section. */
 	xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 1, target);
+	if (weather_half_ready)
+		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_WEATHER_HALF_SLOT, visibility.weather_half);
 	if (blasts_ready)
 		xgpu_vulkan_lt2_set_buffer(&visibility.kept, LT2_BUFFER_FRAME, visibility.blasts_buffer);
 	if (bloom_ok)
@@ -342,24 +377,61 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 			xgpu_vulkan_lt2_set_image(&visibility.kept, PT_BLOOM_SLOT_BASE + k, visibility.bloom_mips[k]);
 	}
 	/* Unified RT weather precipitation, splashes/sparkle, and Spartan visor droplets:
-	 * runs right BEFORE bloom at native output resolution for both PT and Hybrid LT2. */
+	 * runs right BEFORE bloom for both PT and Hybrid LT2. Above 720p (unless HALO_LT2_WEATHER_HALF_RES=0),
+	 * Pillar 2 volumetric rain/snow runs at half-res into LT2_WEATHER_HALF_SLOT and is depth-aware
+	 * bilateral upsampled at native res alongside crisp native Pillar 3 glints/splashes & Pillar 4 visor beads. */
 	if (weather_on)
 	{
 		struct
 		{
 			int32_t corners[4];
 			int32_t inputs_rect[4];
+			uint32_t params[4];
 		} precip_own;
 		uint32_t precip_groups[3];
-		int precip_written = LT2_IMAGE_OWN_EFFECTS + 1;
 
 		memcpy(precip_own.corners, rect, sizeof(rect));
 		memcpy(precip_own.inputs_rect, visibility.kept.full_rectangle, sizeof(precip_own.inputs_rect));
-		precip_groups[0] = (uint32_t)(rect[2] - rect[0] + 7) / 8u;
-		precip_groups[1] = (uint32_t)(rect[3] - rect[1] + 7) / 8u;
-		precip_groups[2] = 1u;
-		weather_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_weather_precip.comp", precip_groups,
-			&precip_own, sizeof(precip_own), &precip_written, 1);
+		memset(precip_own.params, 0, sizeof(precip_own.params));
+
+		if (weather_half_ready)
+		{
+			int half_written = LT2_WEATHER_HALF_SLOT;
+			int target_written = LT2_IMAGE_OWN_EFFECTS + 1;
+			int half_ok;
+
+			precip_own.params[0] = 1u;
+			precip_own.params[1] = weather_half_w;
+			precip_own.params[2] = weather_half_h;
+			precip_groups[0] = (weather_half_w + 7u) / 8u;
+			precip_groups[1] = (weather_half_h + 7u) / 8u;
+			precip_groups[2] = 1u;
+			half_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_weather_precip.comp", precip_groups,
+				&precip_own, sizeof(precip_own), &half_written, 1);
+			if (half_ok)
+			{
+				precip_groups[0] = (vp_w + 7u) / 8u;
+				precip_groups[1] = (vp_h + 7u) / 8u;
+				precip_groups[2] = 1u;
+				weather_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_weather_precip_upsample.comp",
+					precip_groups, &precip_own, sizeof(precip_own), &target_written, 1);
+			}
+			if (!weather_ok)
+				weather_half_ready = 0;
+		}
+		if (!weather_half_ready)
+		{
+			int precip_written = LT2_IMAGE_OWN_EFFECTS + 1;
+
+			precip_own.params[0] = 0u;
+			precip_own.params[1] = 0u;
+			precip_own.params[2] = 0u;
+			precip_groups[0] = (vp_w + 7u) / 8u;
+			precip_groups[1] = (vp_h + 7u) / 8u;
+			precip_groups[2] = 1u;
+			weather_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_weather_precip.comp", precip_groups,
+				&precip_own, sizeof(precip_own), &precip_written, 1);
+		}
 		if (weather_ok)
 			ok = 1;
 	}
@@ -466,6 +538,7 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 	}
 	xgpu_vulkan_lt2_section_end();
 	xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 1, NULL);
+	xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_WEATHER_HALF_SLOT, NULL);
 	if (blasts_ready)
 		xgpu_vulkan_lt2_set_buffer(&visibility.kept, LT2_BUFFER_FRAME, NULL);
 	for (k = 0; k < PT_BLOOM_MIPS; k++)
@@ -485,6 +558,12 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 			visibility.bloom_said = 1;
 			host_logf(HOST_LOG_INFO, "vulkan: lt2: native-res linear-HDR optical emissive bloom pyramid active (%d mips)",
 				PT_BLOOM_MIPS);
+		}
+		if (weather_ok && weather_half_ready && !visibility.weather_half_said)
+		{
+			visibility.weather_half_said = 1;
+			host_logf(HOST_LOG_INFO, "vulkan: lt2: half-resolution depth-aware bilateral volumetric weather active "
+				"(%ux%u -> %ux%u)", weather_half_w, weather_half_h, vp_w, vp_h);
 		}
 		if (blasts_ok && !visibility.blasts_said)
 		{

@@ -89,6 +89,8 @@ static struct
 	/* unified per-frame volumetric spotlight beams buffer (LT2_BUFFER_FRAME, up to 64 beams) */
 	struct xgpu_vulkan_buffer *beams;
 	int spots_on;
+	/* HALO_LT2_VOLUME_SCALE override (0 auto, 1 force full-res, 2 force half-res) */
+	int vol_scale;
 	/* the sun's image made this frame */
 	int sun_now;
 	int said;
@@ -98,6 +100,7 @@ static void volume_settings(void)
 {
 	const char *lit = getenv("HALO_LT2_VOLUME_LIT"), *g = getenv("HALO_LT2_VOLUME_G");
 	const char *sun = getenv("HALO_LT2_VOLUME_SUN"), *spots = getenv("HALO_PT_VOLUME_SPOTS");
+	const char *vscale = getenv("HALO_LT2_VOLUME_SCALE");
 
 	static unsigned seen;
 
@@ -111,6 +114,9 @@ static void volume_settings(void)
 		volume.lit = -1.0f;
 	volume.sun_on = !(sun && sun[0] == '0');
 	volume.spots_on = !(spots && spots[0] == '0');
+	volume.vol_scale = (vscale && *vscale) ? atoi(vscale) : 0;
+	if (volume.vol_scale != 1 && volume.vol_scale != 2)
+		volume.vol_scale = 0;
 	volume.g = g ? (float)atof(g) : VOLUME_G;
 	if (!(volume.g >= 0.0f && volume.g <= 1.0f / 3.0f))
 		volume.g = VOLUME_G;
@@ -258,9 +264,18 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 		}
 	}
 
-	/* Pure PT runs at scale 1 (full 4K); trace sun-in-fog / volumetric beams at half-res
-	when > 1080p (matching the original hybrid scale-2 budget) and bilateral-upsample in read. */
-	vol_scale = (frame->scale == 1 && (uint64_t)frame->width * frame->height > 1920u * 1080u) ? 2 : 1;
+	/* Pure PT runs at scale 1 (full render res); trace sun-in-fog / volumetric beams at half-res
+	when > 720p (1920x1080 and up) and bilateral-upsample in read (lt2_light_read.glsl).
+	HALO_LT2_VOLUME_SCALE=1 forces full-res for A/B comparison. */
+	if (frame->scale == 1)
+	{
+		if (volume.vol_scale == 1 || volume.vol_scale == 2)
+			vol_scale = volume.vol_scale;
+		else
+			vol_scale = ((uint64_t)frame->width * frame->height > 1280u * 720u) ? 2 : 1;
+	}
+	else
+		vol_scale = 1;
 	vol_w = (frame->width + (uint32_t)vol_scale - 1u) / (uint32_t)vol_scale;
 	vol_h = (frame->height + (uint32_t)vol_scale - 1u) / (uint32_t)vol_scale;
 	rx0 = frame->rectangle[0] / vol_scale;
@@ -355,6 +370,7 @@ void xgpu_vulkan_lt2_volume_prepare(void)
 {
 	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_grid.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_weather_precip_upsample.comp");
 }
 
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_volume_sun(void)

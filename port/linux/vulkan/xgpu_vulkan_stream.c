@@ -1030,6 +1030,8 @@ static void coalesced_draw_flush(void)
 	xgpu_vulkan_draw(&coalesced.draw);
 }
 
+static void glass_batch_flush(void);
+
 /* flush any pending coalesced draw before uploading to the ring so a ring-wrap
 submission can never split a pending draw from its submission's ring ranges */
 static void *stream_upload(uint32_t size, uint32_t alignment, struct xgpu_vulkan_range *range)
@@ -1463,6 +1465,7 @@ static void stream_target_create(void *context, const struct xgpu_stream_target_
 	(void)context;
 	if (!record->target || record->target > 0xffff)
 		return;
+	glass_batch_flush();
 	target_forget(record->target);
 	if (record->target >= stream.target_count)
 	{
@@ -1502,6 +1505,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_stream_target(uint32_t number)
 {
 	struct stream_target *target = target_get(number);
 
+	glass_batch_flush();
 	coalesced_draw_flush();
 	target_resolve(target);
 	return target ? target->image : NULL;
@@ -1512,6 +1516,7 @@ unsigned char *xgpu_vulkan_stream_read(uint32_t number, uint32_t *width, uint32_
 	struct stream_target *target = target_get(number);
 	unsigned char *pixels;
 
+	glass_batch_flush();
 	coalesced_draw_flush();
 	if (!target || target->depth)
 		return NULL;
@@ -1653,6 +1658,7 @@ void xgpu_vulkan_stream_vr_changed(void)
 static void stream_target_delete(void *context, uint32_t target)
 {
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	stream.bound_mode = -1;
 	target_forget(target);
@@ -1666,6 +1672,7 @@ static void stream_target_multisample(void *context, const struct xgpu_stream_ta
 	(void)context;
 	if (!target || target->samples == samples)
 		return;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	stream.bound_mode = -1;
 	/* (its pixels resolved first; the new attachment's are cleared: the
@@ -1681,6 +1688,7 @@ static void stream_target_multisample(void *context, const struct xgpu_stream_ta
 static void stream_target_resolve(void *context, uint32_t number)
 {
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	/* (debug.pass_times: display.anti_aliasing's MSAA, its resolve where
 	it is no part of the pass before it) */
@@ -1855,8 +1863,11 @@ static void stream_set_targets(void *context, const struct xgpu_stream_set_targe
 		(record->views == -2 ? 1 : record->base) == stream.base && record->hud_group == stream.hud_group;
 
 	(void)context;
-	if (!same)
+	if (!same || stream.preparing)
+	{
+		glass_batch_flush();
 		coalesced_draw_flush();
+	}
 	/* (M3: another window's colour, not the composed one's view; the
 	composed view's own again, its composed and owned given back: a draw
 	into another target between its draws (a transparent's copy of the
@@ -1937,6 +1948,7 @@ static void stream_clear(void *context, const struct xgpu_stream_clear *record)
 	/* (none in the pre-pass) */
 	if (prepass.active)
 		return;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	/* (the first-person weapon's marks cleared: its pixels the world's) */
 	if (parts & XGPU_VULKAN_CLEAR_STENCIL)
@@ -2011,6 +2023,7 @@ static void stream_clear_target(void *context, const struct xgpu_stream_clear_ta
 	(void)context;
 	if (!target || prepass.active)
 		return;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	target->written++;
 	/* (not while preparing, as stream_clear) */
@@ -2031,6 +2044,7 @@ static int stream_read_target(void *context, const struct xgpu_stream_read_targe
 	struct stream_target *target = target_get(record->target);
 
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	if (!target || target->depth || !record->pixels || (uint64_t)target->width * target->height * 4 > record->size)
 		return 0;
@@ -2063,6 +2077,7 @@ static int stream_read_target_halves(void *context, uint32_t number, uint32_t wi
 	struct stream_target *target = target_get(number);
 
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	*halves = NULL;
 	if (!target || target->depth || target->width != width || target->height != height)
@@ -2099,6 +2114,7 @@ static struct host_render_later_pixels *stream_read_target_later(void *context, 
 	int format;
 
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	if (!target || target->depth || target->width != width || target->height != height ||
 		!(later = calloc(1, sizeof(*later))))
@@ -2537,6 +2553,7 @@ static void stream_vertex_lighting(void *context, const struct xgpu_stream_verte
 static void stream_pipeline_define(void *context, const struct xgpu_stream_pipeline_define *record)
 {
 	(void)context;
+	glass_batch_flush();
 	/* (a number defined again is another pipeline) */
 	if (record->id && record->id < XGPU_STREAM_PIPELINES)
 	{
@@ -3573,6 +3590,7 @@ static void stream_mirror_write(void *context, const struct xgpu_stream_mirror_w
 	(void)context;
 	if ((uint64_t)record->offset + record->size > MIRROR_SEGMENT_SIZE)
 		return;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	xgpu_vulkan_buffer_write(segment_buffer((int32_t)record->segment), record->offset, host_pointer(record->data),
 		record->size, record->unused != 0);
@@ -4736,6 +4754,7 @@ fog constants and the fog pass's colours, fog_pass_take) */
 static void stream_fog(void *context, const struct xgpu_stream_fog *record)
 {
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	xgpu_vulkan_lt_fog_record(record->plane, record->atmospheric, record->planar, record->colours,
 		record->classic);
@@ -5118,6 +5137,7 @@ static void draw_input(const struct draw_input *input)
 	else; with the pass off, nothing) */
 	if (sky.category == SKY_LIGHT_CATEGORY)
 	{
+		glass_batch_flush();
 		decal_run_end();
 		sky_capture(input);
 		return;
@@ -5136,6 +5156,7 @@ static void draw_input(const struct draw_input *input)
 		int model = MATERIAL_TAGGED() && (MATERIAL_KIND() == MATERIAL_KIND_MODEL ||
 			MATERIAL_KIND() == MATERIAL_KIND_FIRST_PERSON);
 
+		glass_batch_flush();
 		decal_run_end();
 
 		/* (where the draw puts the picture: the light pass's camera's, at
@@ -5175,7 +5196,10 @@ static void draw_input(const struct draw_input *input)
 	/* (the decals' categories ended without a category of their own after
 	them: the compose again at their pixels, before this draw) */
 	if (decal.pending && !decal_categories(sky.category))
+	{
+		glass_batch_flush();
 		decal_compose_again();
+	}
 	/* (M3: a structure pass the compose lit, left out; M7: and not
 	prepared, its pipeline nor its twin — except diffuse texture passes
 	during preparation, which prepare MATERIAL_KIND_STRUCTURE's material_draw
@@ -5218,6 +5242,7 @@ static void draw_input(const struct draw_input *input)
 	ms). Waited for only where frames are fixed: a replay's, exact) */
 	if (compose_model())
 	{
+		glass_batch_flush();
 		decal_run_end();
 		if (masking_left_out(walked))
 			return;
@@ -5235,6 +5260,8 @@ static void draw_input(const struct draw_input *input)
 	decal_run_end();
 	compose_unlit();
 	draw_walk(input);
+	if (sky.category == SKY_CATEGORY || sky.category == SKY_LIGHT_CATEGORY)
+		glass_batch_flush();
 	sky_capture(input);
 }
 
@@ -5543,6 +5570,617 @@ static void glass_trace(const struct draw_input *input)
 	targets_bind();
 }
 
+/* ---------- batched single-pass frosted-glass & Covenant shield reflections
+
+Consecutive alpha-sort-safe XGPU_RT_REFLECTION_GLASS or blended
+XGPU_RT_REFLECTION_MODEL (Covenant shield / visor) draws that share the same
+kind, target, depth test, and either have non-overlapping screen bounds or
+belong to the same multi-part glass/shield object are queued here (up to
+GLASS_BATCH_MAX, gated by HALO_GLASS_BATCH, default 1). On flush:
+  Phase 1: bind (glass.layer, depth) ONCE, clear once if needed, record all N
+           glass_layer_draw() calls in ONE render pass;
+  Phase 2: run ONE LT2 reflection dispatch over the union batch_rect[4];
+  Phase 3: rebind (color, depth) ONCE, bind glass_set, record all N forward
+           draw_pipeline() calls in ONE render pass, then restore stream state. */
+#define GLASS_BATCH_MAX 64u
+#define GLASS_BATCH_ARENA_LIMIT (16u << 20)
+
+struct glass_batch_entry
+{
+	uint32_t pipeline_id;
+	const struct xgpu_stream_pipeline_define *definition;
+	struct xgpu_vulkan_pipeline_description pipeline;
+	struct xgpu_vulkan_dynamic_state dynamic;
+	struct xgpu_stream_draw_uniforms uniforms;
+	uint32_t uniforms_serial;
+	float constants[2 * XGPU_STREAM_PREVIOUS_CONSTANTS][4];
+	uint8_t has_previous_constants;
+	struct host_render_texture_stage stages[XGPU_STREAM_TEXTURE_STAGES];
+	uint8_t border[XGPU_STREAM_TEXTURE_STAGES];
+	struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES];
+	uint32_t textures_serial;
+	struct xgpu_vulkan_attribute attributes[16];
+	uint16_t strides[16];
+	uint32_t present;
+	struct vertex_source sources[16];
+	uint32_t stream_data_offset[16];
+	uint8_t stream_has_data[16];
+	float values[16][4];
+	uint16_t integers;
+	uint32_t primitive, count;
+	uint8_t has_indices;
+	uint32_t indices_offset;
+	struct xgpu_vulkan_range index_range;
+	int32_t vertex_offset;
+	int32_t rectangle[4];
+};
+
+struct glass_batch_saved
+{
+	uint32_t pipeline_id;
+	const struct xgpu_stream_pipeline_define *definition;
+	struct xgpu_vulkan_pipeline_description pipeline;
+	struct xgpu_vulkan_dynamic_state dynamic;
+	struct xgpu_stream_draw_uniforms uniforms;
+	uint32_t uniforms_serial;
+	int uniforms_set, uniforms_dirty;
+	uint32_t uniforms_dirty_mask;
+	float constants[2 * XGPU_STREAM_PREVIOUS_CONSTANTS][4];
+	struct host_render_texture_stage stages[XGPU_STREAM_TEXTURE_STAGES];
+	uint8_t border[XGPU_STREAM_TEXTURE_STAGES];
+	struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES];
+	unsigned int textures_dirty;
+	int feedback_bound;
+	uint32_t textures_serial;
+	uint32_t color, depth, samples, views, base;
+	int hud_group;
+	uint32_t sky_category;
+	int motion_objects;
+};
+
+static struct
+{
+	struct glass_batch_entry *entries;
+	struct glass_batch_saved *saved;
+	unsigned char *arena;
+	uint32_t arena_used, arena_capacity;
+	uint32_t count;
+	uint32_t kind;
+	uint32_t color_id, depth_id, samples, views, base;
+	int hud_group;
+	struct xgpu_vulkan_image *color_image, *depth_image;
+	uint8_t depth_test, depth_function;
+	uint32_t category;
+	int motion_objects;
+	int32_t rect[4];
+} glass_batch;
+
+static int glass_batch_enabled(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		const char *env = getenv("HALO_GLASS_BATCH");
+
+		enabled = !env || !*env || strcmp(env, "0") != 0;
+	}
+	return enabled;
+}
+
+static int glass_batch_arena_push(const void *data, uint32_t bytes, uint32_t *offset_out)
+{
+	uint32_t aligned = (glass_batch.arena_used + 15u) & ~15u;
+	uint32_t needed;
+
+	if (!bytes)
+	{
+		*offset_out = aligned;
+		return 1;
+	}
+	if (bytes > GLASS_BATCH_ARENA_LIMIT || aligned > GLASS_BATCH_ARENA_LIMIT - bytes)
+		return 0;
+	needed = aligned + bytes;
+	if (needed > glass_batch.arena_capacity)
+	{
+		uint32_t cap = glass_batch.arena_capacity ? glass_batch.arena_capacity : 65536u;
+		unsigned char *grown;
+
+		while (cap < needed)
+		{
+			if (cap >= GLASS_BATCH_ARENA_LIMIT)
+			{
+				cap = GLASS_BATCH_ARENA_LIMIT;
+				break;
+			}
+			cap *= 2u;
+		}
+		if (cap < needed)
+			return 0;
+		grown = realloc(glass_batch.arena, cap);
+		if (!grown)
+			return 0;
+		glass_batch.arena = grown;
+		glass_batch.arena_capacity = cap;
+	}
+	memcpy(glass_batch.arena + aligned, data, bytes);
+	glass_batch.arena_used = needed;
+	*offset_out = aligned;
+	return 1;
+}
+
+static void glass_batch_apply(const struct glass_batch_entry *entry, const struct glass_batch_entry *prev)
+{
+	size_t const_bytes = entry->has_previous_constants ? sizeof(stream.constants) :
+		(size_t)XGPU_STREAM_PREVIOUS_CONSTANTS * sizeof(stream.constants[0]);
+
+	stream.pipeline_id = entry->pipeline_id;
+	stream.definition = entry->definition;
+	stream.pipeline = entry->pipeline;
+	if (!prev || memcmp(&stream.dynamic, &entry->dynamic, sizeof(stream.dynamic)) != 0)
+	{
+		stream.dynamic = entry->dynamic;
+		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_BLEND | UNIFORMS_DIRTY_VR | UNIFORMS_DIRTY_DEPTH_BIAS;
+		stream.uniforms_dirty = 1;
+		stream.effect_valid = 0;
+		stream.uniforms_effect = 0;
+	}
+	if (!prev || stream.uniforms_serial != entry->uniforms_serial ||
+		memcmp(&stream.uniforms, &entry->uniforms, sizeof(stream.uniforms)) != 0)
+	{
+		stream.uniforms = entry->uniforms;
+		stream.uniforms_serial = entry->uniforms_serial;
+		stream.uniforms_set = 1;
+		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_BASE | UNIFORMS_DIRTY_MATERIAL | UNIFORMS_DIRTY_DEPTH_BIAS;
+		stream.uniforms_dirty = 1;
+	}
+	if (!prev || prev->has_previous_constants != entry->has_previous_constants ||
+		memcmp(stream.constants, entry->constants, const_bytes) != 0)
+	{
+		memcpy(stream.constants, entry->constants, const_bytes);
+		stream.constants_changed[0] = stream.constants_changed[1] = stream.constants_changed[2] = ~(uint64_t)0;
+		stream.constants_both_uploaded = 0;
+		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_LIGHTS;
+		stream.uniforms_dirty = 1;
+		stream.effect_valid = 0;
+	}
+	if (!prev || memcmp(stream.stages, entry->stages, sizeof(stream.stages)) != 0 ||
+		memcmp(stream.border, entry->border, sizeof(stream.border)) != 0)
+	{
+		memcpy(stream.stages, entry->stages, sizeof(stream.stages));
+		memcpy(stream.border, entry->border, sizeof(stream.border));
+		memcpy(stream.textures, entry->textures, sizeof(stream.textures));
+		stream.textures_dirty = 0;
+		stream.feedback_bound = 0;
+		stream.textures_serial = entry->textures_serial;
+		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_SAMPLERS;
+		stream.uniforms_dirty = 1;
+	}
+}
+
+static void glass_batch_make_input(struct glass_batch_entry *entry, struct draw_input *input)
+{
+	uint32_t s;
+
+	memset(input, 0, sizeof(*input));
+	for (s = 0; s < 16; s++)
+	{
+		if (entry->stream_has_data[s])
+			entry->sources[s].data = glass_batch.arena + entry->stream_data_offset[s];
+	}
+	input->attributes = entry->attributes;
+	input->strides = entry->strides;
+	input->present = entry->present;
+	input->sources = entry->sources;
+	input->values = (const float (*)[4])entry->values;
+	input->integers = entry->integers;
+	input->primitive = entry->primitive;
+	input->count = entry->count;
+	input->indices = entry->has_indices ? (const uint16_t *)(glass_batch.arena + entry->indices_offset) : NULL;
+	input->index_range = entry->index_range;
+	input->vertex_offset = entry->vertex_offset;
+}
+
+static void glass_batch_flush(void)
+{
+	uint32_t count = glass_batch.count;
+	uint32_t kind = glass_batch.kind;
+	struct xgpu_vulkan_image *color = glass_batch.color_image;
+	struct xgpu_vulkan_image *depth_image = glass_batch.depth_image;
+	struct xgpu_vulkan_image *light = NULL;
+	const struct xgpu_vulkan_image_description *size;
+	struct glass_batch_saved *saved = glass_batch.saved;
+	static const float zero[4];
+	int32_t whole[1][4], batch_rect[4];
+	int keeps_clean, any_layer = 0;
+	uint32_t i;
+
+	if (!count)
+		return;
+	glass_batch.count = 0;
+	memcpy(batch_rect, glass_batch.rect, sizeof(batch_rect));
+
+	/* Snapshot live stream state (may already hold the next non-glass draw's state)
+	so replaying the batch never clobbers subsequent draws. */
+	saved->pipeline_id = stream.pipeline_id;
+	saved->definition = stream.definition;
+	saved->pipeline = stream.pipeline;
+	saved->dynamic = stream.dynamic;
+	saved->uniforms = stream.uniforms;
+	saved->uniforms_serial = stream.uniforms_serial;
+	saved->uniforms_set = stream.uniforms_set;
+	saved->uniforms_dirty = stream.uniforms_dirty;
+	saved->uniforms_dirty_mask = stream.uniforms_dirty_mask;
+	memcpy(saved->constants, stream.constants, sizeof(saved->constants));
+	memcpy(saved->stages, stream.stages, sizeof(saved->stages));
+	memcpy(saved->border, stream.border, sizeof(saved->border));
+	memcpy(saved->textures, stream.textures, sizeof(saved->textures));
+	saved->textures_dirty = stream.textures_dirty;
+	saved->feedback_bound = stream.feedback_bound;
+	saved->textures_serial = stream.textures_serial;
+	saved->color = stream.color;
+	saved->depth = stream.depth;
+	saved->samples = stream.samples;
+	saved->views = stream.views;
+	saved->base = stream.base;
+	saved->hud_group = stream.hud_group;
+	saved->sky_category = sky.category;
+	saved->motion_objects = motion.objects;
+
+	stream.color = glass_batch.color_id;
+	stream.depth = glass_batch.depth_id;
+	stream.samples = glass_batch.samples;
+	stream.views = glass_batch.views;
+	stream.base = glass_batch.base;
+	stream.hud_group = glass_batch.hud_group;
+	sky.category = glass_batch.category;
+	motion.objects = glass_batch.motion_objects;
+
+	size = xgpu_vulkan_image_description(color);
+	whole[0][0] = whole[0][1] = 0;
+	whole[0][2] = (int32_t)size->width;
+	whole[0][3] = (int32_t)size->height;
+	keeps_clean = glass.layer && xgpu_vulkan_image_storage(glass.layer);
+
+	xgpu_vulkan_lt_glass_set(NULL);
+
+	/* Phase 1: bind (glass.layer, depth) ONCE, clear once if needed, record all N
+	glass_layer_draw() calls in ONE single render pass. */
+	if (glass.layer && batch_rect[2] > batch_rect[0] && batch_rect[3] > batch_rect[1])
+	{
+		coalesced_draw_flush();
+		stream.bound_mode = 3;
+		stream.bound_color = glass.layer;
+		stream.bound_depth = depth_image;
+		stream.bound_base = 0;
+		stream.bound_views = 1;
+		xgpu_vulkan_set_target_views(glass.layer, depth_image, 0, 1);
+		if (!keeps_clean || !glass.clean || glass.clean_serial != xgpu_vulkan_serial())
+			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS,
+				zero, 1.0f, 0);
+		glass.clean = 0;
+		for (i = 0; i < count; i++)
+		{
+			struct draw_input input;
+
+			glass_batch_apply(&glass_batch.entries[i], i ? &glass_batch.entries[i - 1] : NULL);
+			glass_batch_make_input(&glass_batch.entries[i], &input);
+			if (glass_layer_draw(&input))
+				any_layer = 1;
+		}
+		coalesced_draw_flush();
+
+		/* Phase 2: ONE single LT2 reflection dispatch over the union batch_rect[4]. */
+		if (any_layer)
+		{
+			int can_in_place = kind == XGPU_RT_REFLECTION_GLASS &&
+				size->samples <= 1 && size->depth_or_layers <= 1 && xgpu_vulkan_image_storage(color);
+			struct xgpu_vulkan_image *screen = can_in_place ? color :
+				(kind == XGPU_RT_REFLECTION_GLASS && size->samples <= 1 && size->depth_or_layers <= 1 ?
+					traced_screen(size) : NULL);
+
+			if (screen && kind == XGPU_RT_REFLECTION_GLASS)
+			{
+				if (!can_in_place)
+					xgpu_vulkan_image_copy_rectangle(color, 0, screen, batch_rect);
+				light = xgpu_vulkan_lt2_reflect_glass_own(glass.layer, batch_rect, screen);
+				if (light && !can_in_place)
+					xgpu_vulkan_image_copy_rectangle(screen, 0, color, batch_rect);
+			}
+			else
+			{
+				light = xgpu_vulkan_lt2_reflect_glass(glass.layer, batch_rect, 1);
+			}
+		}
+		glass.clean = light && keeps_clean;
+		glass.clean_serial = xgpu_vulkan_serial();
+	}
+
+	/* Phase 3: rebind (color, depth) ONCE, bind glass_set, record all N forward
+	draw_pipeline() calls in ONE single render pass. */
+	xgpu_vulkan_lt_glass_set(light ? light : glass_fallback(kind));
+	stream.bound_mode = -1;
+	targets_bind();
+	for (i = 0; i < count; i++)
+	{
+		struct draw_input input;
+
+		glass_batch_apply(&glass_batch.entries[i], i ? &glass_batch.entries[i - 1] : NULL);
+		glass_batch_make_input(&glass_batch.entries[i], &input);
+		(void)draw_pipeline(&input, 0);
+	}
+	coalesced_draw_flush();
+
+	/* Restore stream's exact pre-flush state so subsequent draws never see stale state. */
+	stream.pipeline_id = saved->pipeline_id;
+	stream.definition = saved->definition;
+	stream.pipeline = saved->pipeline;
+	stream.dynamic = saved->dynamic;
+	stream.uniforms = saved->uniforms;
+	stream.uniforms_serial = saved->uniforms_serial;
+	stream.uniforms_set = saved->uniforms_set;
+	stream.uniforms_dirty = 1;
+	stream.uniforms_dirty_mask = UNIFORMS_DIRTY_ALL;
+	memcpy(stream.constants, saved->constants, sizeof(stream.constants));
+	stream.constants_changed[0] = stream.constants_changed[1] = stream.constants_changed[2] = ~(uint64_t)0;
+	stream.constants_both_uploaded = 0;
+	stream.effect_valid = 0;
+	stream.uniforms_effect = 0;
+	memcpy(stream.stages, saved->stages, sizeof(stream.stages));
+	memcpy(stream.border, saved->border, sizeof(stream.border));
+	memcpy(stream.textures, saved->textures, sizeof(stream.textures));
+	stream.feedback_bound = saved->feedback_bound;
+	stream.textures_dirty = stream.textures_serial != saved->textures_serial ? TEXTURES_ALL : saved->textures_dirty;
+	stream.textures_serial = saved->textures_serial;
+	stream.color = saved->color;
+	stream.depth = saved->depth;
+	stream.samples = saved->samples;
+	stream.views = saved->views;
+	stream.base = saved->base;
+	stream.hud_group = saved->hud_group;
+	sky.category = saved->sky_category;
+	motion.objects = saved->motion_objects;
+	if (saved->color != glass_batch.color_id || saved->depth != glass_batch.depth_id ||
+		saved->samples != glass_batch.samples || saved->views != glass_batch.views ||
+		saved->base != glass_batch.base || saved->hud_group != glass_batch.hud_group)
+		stream.bound_mode = -1;
+	glass_batch.arena_used = 0;
+}
+
+static int glass_batch_can_append(uint32_t kind, struct xgpu_vulkan_image *color,
+	struct xgpu_vulkan_image *depth_image, const int32_t rectangle[4])
+{
+	uint32_t i;
+
+	if (glass_batch.count >= GLASS_BATCH_MAX || glass_batch.kind != kind)
+		return 0;
+	if (glass_batch.color_id != stream.color || glass_batch.depth_id != stream.depth ||
+		glass_batch.color_image != color || glass_batch.depth_image != depth_image ||
+		glass_batch.samples != stream.samples || glass_batch.views != stream.views ||
+		glass_batch.base != stream.base || glass_batch.hud_group != stream.hud_group ||
+		glass_batch.category != sky.category || glass_batch.motion_objects != motion.objects)
+		return 0;
+	if (glass_batch.depth_test != stream.definition->key.depth_test ||
+		glass_batch.depth_function != stream.definition->key.depth_function)
+		return 0;
+	for (i = 0; i < glass_batch.count; i++)
+	{
+		const struct glass_batch_entry *prev = &glass_batch.entries[i];
+		int overlaps = rectangle[0] < prev->rectangle[2] && prev->rectangle[0] < rectangle[2] &&
+			rectangle[1] < prev->rectangle[3] && prev->rectangle[1] < rectangle[3];
+
+		if (!overlaps)
+			continue;
+		/* Overlapping bounds: only batch if both draws belong to the same multi-part
+		glass/shield object (never merge two distinct overlapping translucent panes). */
+		if (stream.uniforms.world_ao[2] > 0.5f && stream.uniforms.world_ao[2] == prev->uniforms.world_ao[2])
+			continue;
+		if (stream.pipeline_id == prev->pipeline_id &&
+			!memcmp(stream.dynamic.scissor, prev->dynamic.scissor, sizeof(stream.dynamic.scissor)) &&
+			!memcmp(&stream.uniforms, &prev->uniforms, sizeof(stream.uniforms)))
+			continue;
+		if (kind == XGPU_RT_REFLECTION_MODEL && stream.pipeline_id == prev->pipeline_id &&
+			!memcmp(stream.dynamic.scissor, prev->dynamic.scissor, sizeof(stream.dynamic.scissor)) &&
+			!memcmp(stream.uniforms.material, prev->uniforms.material, sizeof(stream.uniforms.material)) &&
+			!memcmp(stream.constants[0], prev->constants[0], 4 * sizeof(stream.constants[0])))
+			continue;
+		return 0;
+	}
+	return 1;
+}
+
+static int glass_batch_enqueue(const struct draw_input *input)
+{
+	struct stream_target *depth;
+	struct xgpu_vulkan_image *color;
+	const struct xgpu_vulkan_image_description *size;
+	const struct xgpu_stream_pipeline_key *key;
+	struct glass_batch_entry *entry;
+	int32_t rectangle[4];
+	uint32_t kind, saved_arena, s;
+	int axis;
+
+	if (!glass_batch_enabled() || stream.preparing || !glass_draw() ||
+		!stream.pipeline_id || stream.pipeline_id >= XGPU_STREAM_PIPELINES || !stream.definition || !input->count)
+		return 0;
+	key = &stream.definition->key;
+	kind = XGPU_RT_REFLECTION_OF(key->pixel.texture_modes);
+	if (kind != XGPU_RT_REFLECTION_GLASS && kind != XGPU_RT_REFLECTION_MODEL)
+		return 0;
+	/* Never batch draws that modify depth or stencil (Phase 1 disables depth/stencil writes). */
+	if (key->depth_test && key->depth_write)
+		return 0;
+	if (key->stencil_test && key->stencil_write_mask &&
+		(key->stencil_fail != XGPU_STENCIL_KEEP || key->stencil_depth_fail != XGPU_STENCIL_KEEP ||
+		key->stencil_pass != XGPU_STENCIL_KEEP))
+		return 0;
+	/* Never batch draws that sample a render target (e.g. feedback copy of color). */
+	for (s = 0; s < XGPU_STREAM_TEXTURE_STAGES; s++)
+	{
+		if (stream.stages[s].stage.source == _source_target)
+			return 0;
+	}
+	color = target_image(stream.color);
+	depth = target_get(stream.depth);
+	if (!color || !depth || !depth->image || depth->multisampled || stream.samples > 1 || stream.views > 1 ||
+		!xgpu_vulkan_lt2_reflect_glass_ready())
+		return 0;
+	size = xgpu_vulkan_image_description(color);
+	for (axis = 0; axis < 2; axis++)
+	{
+		int32_t extent = (int32_t)(axis ? size->height : size->width);
+
+		rectangle[axis] = glass.corners[axis] < 0 ? 0 : glass.corners[axis] > extent ? extent : glass.corners[axis];
+		rectangle[axis + 2] = glass.corners[axis + 2] < rectangle[axis] ? rectangle[axis] :
+			glass.corners[axis + 2] > extent ? extent : glass.corners[axis + 2];
+	}
+	if (stream.dynamic.scissor[2] > 0 && stream.dynamic.scissor[3] > 0)
+	{
+		int32_t bound[4];
+
+		bound[0] = stream.dynamic.scissor[0];
+		bound[1] = stream.dynamic.scissor[1];
+		bound[2] = stream.dynamic.scissor[0] + stream.dynamic.scissor[2];
+		bound[3] = stream.dynamic.scissor[1] + stream.dynamic.scissor[3];
+		for (axis = 0; axis < 2; axis++)
+		{
+			if (bound[axis] > rectangle[axis])
+				rectangle[axis] = bound[axis];
+			if (bound[axis + 2] < rectangle[axis + 2])
+				rectangle[axis + 2] = bound[axis + 2];
+		}
+	}
+	if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
+		return 0;
+	if (!glass_batch.entries)
+	{
+		glass_batch.entries = calloc(GLASS_BATCH_MAX, sizeof(*glass_batch.entries));
+		glass_batch.saved = calloc(1, sizeof(*glass_batch.saved));
+		if (!glass_batch.entries || !glass_batch.saved)
+		{
+			free(glass_batch.entries);
+			free(glass_batch.saved);
+			glass_batch.entries = NULL;
+			glass_batch.saved = NULL;
+			return 0;
+		}
+	}
+	if (glass_batch.count && !glass_batch_can_append(kind, color, depth->image, rectangle))
+		glass_batch_flush();
+	if (!glass.layer || xgpu_vulkan_image_description(glass.layer)->width != size->width ||
+		xgpu_vulkan_image_description(glass.layer)->height != size->height)
+	{
+		glass.layer = glass_layer_image(glass.layer, size->width, size->height);
+		glass.clean = 0;
+	}
+	if (!glass.layer)
+		return 0;
+
+	/* Resolve textures now (before Phase 1's render pass) so mid-pass uploads never split Phase 1. */
+	textures_bind();
+	if (stream.feedback_bound)
+		return 0;
+
+	saved_arena = glass_batch.arena_used;
+	entry = &glass_batch.entries[glass_batch.count];
+	entry->pipeline_id = stream.pipeline_id;
+	entry->definition = stream.definition;
+	entry->pipeline = stream.pipeline;
+	entry->dynamic = stream.dynamic;
+	entry->uniforms = stream.uniforms;
+	entry->uniforms_serial = stream.uniforms_serial;
+	entry->has_previous_constants = (uint8_t)(motion.on != 0);
+	memcpy(entry->constants, stream.constants, entry->has_previous_constants ? sizeof(stream.constants) :
+		(size_t)XGPU_STREAM_PREVIOUS_CONSTANTS * sizeof(stream.constants[0]));
+	memcpy(entry->stages, stream.stages, sizeof(entry->stages));
+	memcpy(entry->border, stream.border, sizeof(entry->border));
+	memcpy(entry->textures, stream.textures, sizeof(entry->textures));
+	entry->textures_serial = stream.textures_serial;
+	memcpy(entry->attributes, input->attributes, sizeof(entry->attributes));
+	memcpy(entry->strides, input->strides, sizeof(entry->strides));
+	entry->present = input->present;
+	memcpy(entry->values, input->values, sizeof(entry->values));
+	entry->integers = input->integers;
+	entry->primitive = input->primitive;
+	entry->count = input->count;
+	entry->index_range = input->index_range;
+	entry->vertex_offset = input->vertex_offset;
+	entry->has_indices = 0;
+	entry->indices_offset = 0;
+	if (input->indices)
+	{
+		uint64_t index_bytes = (uint64_t)input->count * sizeof(uint16_t);
+
+		if (index_bytes > GLASS_BATCH_ARENA_LIMIT ||
+			!glass_batch_arena_push(input->indices, (uint32_t)index_bytes, &entry->indices_offset))
+		{
+			glass_batch.arena_used = saved_arena;
+			if (glass_batch.count)
+			{
+				glass_batch_flush();
+				return glass_batch_enqueue(input);
+			}
+			return 0;
+		}
+		entry->has_indices = 1;
+	}
+	for (s = 0; s < 16; s++)
+	{
+		entry->sources[s] = input->sources[s];
+		entry->stream_has_data[s] = 0;
+		entry->stream_data_offset[s] = 0;
+		if ((input->present & (1u << s)) && !input->sources[s].segment &&
+			input->sources[s].data && input->sources[s].bytes)
+		{
+			if (!glass_batch_arena_push(input->sources[s].data, input->sources[s].bytes, &entry->stream_data_offset[s]))
+			{
+				glass_batch.arena_used = saved_arena;
+				if (glass_batch.count)
+				{
+					glass_batch_flush();
+					return glass_batch_enqueue(input);
+				}
+				return 0;
+			}
+			entry->stream_has_data[s] = 1;
+			entry->sources[s].data = NULL;
+			entry->sources[s].uploaded = 0;
+		}
+	}
+	memcpy(entry->rectangle, rectangle, sizeof(entry->rectangle));
+
+	if (!glass_batch.count)
+	{
+		glass_batch.kind = kind;
+		glass_batch.color_id = stream.color;
+		glass_batch.depth_id = stream.depth;
+		glass_batch.samples = stream.samples;
+		glass_batch.views = stream.views;
+		glass_batch.base = stream.base;
+		glass_batch.hud_group = stream.hud_group;
+		glass_batch.color_image = color;
+		glass_batch.depth_image = depth->image;
+		glass_batch.depth_test = key->depth_test;
+		glass_batch.depth_function = key->depth_function;
+		glass_batch.category = sky.category;
+		glass_batch.motion_objects = motion.objects;
+		memcpy(glass_batch.rect, rectangle, sizeof(glass_batch.rect));
+	}
+	else
+	{
+		if (rectangle[0] < glass_batch.rect[0])
+			glass_batch.rect[0] = rectangle[0];
+		if (rectangle[1] < glass_batch.rect[1])
+			glass_batch.rect[1] = rectangle[1];
+		if (rectangle[2] > glass_batch.rect[2])
+			glass_batch.rect[2] = rectangle[2];
+		if (rectangle[3] > glass_batch.rect[3])
+			glass_batch.rect[3] = rectangle[3];
+	}
+	glass_batch.count++;
+	return 1;
+}
+
 /* the traced glass (the struct traced above), as the view's queued
 transparents begin: the glass over what the view has drawn, in the
 window's colour, before the transparents in front of it are drawn over it */
@@ -5552,6 +6190,8 @@ static void traced_glass(void)
 	const struct xgpu_vulkan_image_description *size;
 	int32_t rectangle[4];
 	int axis;
+
+	glass_batch_flush();
 
 	if (stream.preparing || !xgpu_vulkan_lt_mode() || !stream.capabilities.ray_queries || stream.samples > 1 ||
 		stream.views > 1 || !xgpu_vulkan_lt2_reflect_glass_ready() || !xgpu_vulkan_rt_glass_count())
@@ -5854,6 +6494,7 @@ static int decal_draw(const struct draw_input *input)
 	depth = target_get(stream.depth);
 	if (!color || color->image != decal.color || !depth || !depth->image || stream.samples > 1 || stream.views > 1)
 		return 0;
+	glass_batch_flush();
 	if (!decal.cleared)
 	{
 		static const float zero[4];
@@ -6164,12 +6805,16 @@ static void draw_walk(const struct draw_input *input)
 	{
 		if (!compose_prepare(input))
 		{
+			if (glass_batch_enqueue(input))
+				return;
+			glass_batch_flush();
 			glass_trace(input);
 			draw_pipeline(input, 0);
 		}
 		prepass_twin_prepare(input);
 		return;
 	}
+	glass_batch_flush();
 	/* (a map prepared: the world's pipeline made as the others, and its
 	twin; its stand-in only where its shaders cannot be made; with the light
 	pass, a model's material and colourless ones too: compose_prepare) */
@@ -6566,6 +7211,7 @@ static void stream_dynamic_lights_upload(void *context, const struct xgpu_stream
 	const void *cells = host_pointer(record->cells);
 
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	lights_restart();
 	if (!cells || record->size != DYNAMIC_LIGHTS_CELLS_SIZE)
@@ -6579,6 +7225,7 @@ static void stream_dynamic_lights_change(void *context, const struct xgpu_stream
 	const void *cells = record->size ? host_pointer(record->cells) : NULL;
 
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	lights_restart();
 	if (record->size && !cells)
@@ -6592,6 +7239,7 @@ static void stream_dynamic_lights_world(void *context, const struct xgpu_stream_
 	const void *texels = host_pointer(record->texels);
 
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	lights_restart();
 	if (!texels || !record->count || record->count > XGPU_STREAM_DYNAMIC_LIGHTS_WORLD_TEXELS)
@@ -6767,6 +7415,7 @@ static void stream_dynamic_lights_halos(void *context, const struct xgpu_stream_
 	uint64_t before;
 
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	if (!color || !depth || color->depth || !depth->depth || record->count <= 0 ||
 		(layers != 1 && layers != 2 && layers != 4) || color->layers != layers || depth->layers != layers ||
@@ -7150,6 +7799,7 @@ int xgpu_vulkan_shadows_window(const struct xgpu_stream_rt_shadows *record,
 static void stream_rt_bounce(void *context, const struct xgpu_stream_rt_bounce *record)
 {
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	if (stream.preparing || !stream.capabilities.ray_queries)
 		return;
@@ -7168,6 +7818,7 @@ static void stream_rt_shadows(void *context, const struct xgpu_stream_rt_shadows
 	struct xgpu_vulkan_image *copy;
 
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	if (!stream.capabilities.ray_queries)
 		return;
@@ -7364,6 +8015,7 @@ static void stream_contact_shadows(void *context, const struct xgpu_stream_rt_sh
 	struct xgpu_vulkan_image *copy;
 
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	if (stream.preparing)
 	{
@@ -7499,6 +8151,7 @@ static void stream_anti_alias(void *context, const struct xgpu_stream_anti_alias
 	struct xgpu_vulkan_image *was;
 
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	if (!target || target->depth)
 		return;
@@ -7533,6 +8186,7 @@ static void stream_panini(void *context, const struct xgpu_stream_panini *record
 	struct xgpu_vulkan_image *into, *was;
 
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	if (!target || target->depth || target->layers > 1)
 		return;
@@ -7567,6 +8221,7 @@ for the occlusion set the draws that light by it bind. */
 static void stream_world_ao_cascades(void *context, const struct xgpu_stream_world_ao_cascades *record)
 {
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	xgpu_vulkan_world_ao_cascades(record->x, record->y, record->z, record->width, record->height, record->depth,
 		record->width && record->size ? host_pointer(record->data) : NULL);
@@ -7575,6 +8230,7 @@ static void stream_world_ao_cascades(void *context, const struct xgpu_stream_wor
 static void stream_world_ao_field(void *context, const struct xgpu_stream_world_ao_field *record)
 {
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	xgpu_vulkan_world_ao_field(record->part, record->width, record->height, record->depth, record->z_first,
 		record->z_count, record->width && record->size ? host_pointer(record->data) : NULL);
@@ -7583,6 +8239,7 @@ static void stream_world_ao_field(void *context, const struct xgpu_stream_world_
 static void stream_world_ao_window(void *context, const struct xgpu_stream_world_ao_window *record)
 {
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	xgpu_vulkan_world_ao_window(record->active ? &record->block : NULL);
 }
@@ -7590,6 +8247,7 @@ static void stream_world_ao_window(void *context, const struct xgpu_stream_world
 static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_ao_mesh *record)
 {
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	lights_restart();
 	if (record->kind == XGPU_WORLD_AO_MESH_RELEASE)
@@ -7636,6 +8294,7 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 static void stream_world_ao_instances(void *context, const struct xgpu_stream_world_ao_instances *record)
 {
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	lights_restart();
 	xgpu_vulkan_rt_instances(record->size ? host_pointer(record->data) : NULL, record->count);
@@ -7831,6 +8490,7 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 	struct xgpu_temporal_pass upscale;
 
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	/* (display.render_scale's stretch: no motion's) */
 	memcpy(&upscale, &record->pass, sizeof(upscale));
@@ -9203,6 +9863,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 	struct stream_target *target = target_get(record->target);
 
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	stream.bound_mode = -1;
 	lights_restart();
@@ -9543,6 +10204,8 @@ static void stream_pass_times(void *context, uint32_t frames)
 static void stream_category(void *context, uint32_t category)
 {
 	(void)context;
+	if (category != sky.category || category == TRACED_GLASS_CATEGORY)
+		glass_batch_flush();
 	coalesced_draw_flush();
 	/* (the decals' categories ended: compose once after all decal layers, skipping
 	XGPU_STREAM_CATEGORY_NONE between decal layers; flush before traced_glass so glass
@@ -9621,6 +10284,7 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 	float hdr[4];
 
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	if (!target || target->depth || target->format != XGPU_VULKAN_FORMAT_RGBA16F || target->layers > 1)
 		return;
@@ -9696,6 +10360,7 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 static void stream_visibility_begin(void *context)
 {
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	xgpu_vulkan_visibility_begin();
 	stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_VISIBILITY;
@@ -9705,6 +10370,7 @@ static void stream_visibility_begin(void *context)
 static void stream_visibility_end(void *context, const struct xgpu_stream_visibility_end *record)
 {
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	/* (the count written for the game is of its pixels: divided by the
 	samples one of them is) */
@@ -9729,6 +10395,7 @@ static void stream_visibility_rays(void *context, const struct xgpu_stream_visib
 	int64_t counter;
 
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	if (stream.preparing)
 		return;
@@ -9747,6 +10414,7 @@ static void stream_visibility_rays(void *context, const struct xgpu_stream_visib
 static void stream_dev_command(void *context, const char *text, uint32_t bytes)
 {
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	xgpu_vulkan_dev_command(text, bytes);
 }
@@ -9755,6 +10423,7 @@ static void stream_dev_command(void *context, const char *text, uint32_t bytes)
 static void stream_lt_material_names(void *context, const struct xgpu_stream_lt_material_names *record)
 {
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	xgpu_vulkan_lt2_materials_names(record, record->size ? host_pointer(record->data) : NULL);
 }
@@ -9763,6 +10432,7 @@ static void stream_lt_material_names(void *context, const struct xgpu_stream_lt_
 static void stream_lt_effects(void *context, const struct xgpu_stream_lt_effects *record)
 {
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	xgpu_vulkan_lt2_effects_capture(record, host_pointer(record->data));
 }
@@ -9777,6 +10447,7 @@ static uint32_t stream_bake_hold(void *context, int screen)
 static void stream_present(void *context, uint32_t back_buffer)
 {
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	stream.back_buffer = host_render_stream_loading_holds() ? 0 : back_buffer;
 }
@@ -9787,6 +10458,7 @@ static void stream_frame_end(void *context)
 	int present_window = !host_render_stream_loading_holds();
 
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	/* (lt2's visibility tests of the frame traced, before its counts are
 	read) */
@@ -9897,6 +10569,7 @@ static void stream_frame_end(void *context)
 static void stream_open(void *context, void *ring, uint32_t ring_size, volatile uint32_t *visibility)
 {
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	stream.bound_mode = -1;
 	stream.ring = ring;
@@ -9907,6 +10580,7 @@ static void stream_open(void *context, void *ring, uint32_t ring_size, volatile 
 static uint64_t stream_fence(void *context)
 {
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	return xgpu_vulkan_fence();
 }
@@ -9914,6 +10588,7 @@ static uint64_t stream_fence(void *context)
 static void stream_wait(void *context, uint64_t fence)
 {
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	xgpu_vulkan_wait(fence);
 }
@@ -10009,6 +10684,7 @@ static void stream_prepare(void *context)
 	const char *detail = getenv("HALO_LOAD_TRACE_DETAIL");
 
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	stream.trace_pipeline_descriptions = host_load_trace_enabled() && detail && *detail && strcmp(detail, "0");
 	/* (called only from the preparation's waits for its compilers and lt2's
@@ -10031,6 +10707,7 @@ static uint32_t stream_prepared(void *context)
 	double started = host_load_trace_clock(CLOCK_MONOTONIC), finished;
 
 	(void)context;
+	glass_batch_flush();
 	coalesced_draw_flush();
 	xgpu_vulkan_preparation_service(NULL);
 	/* the effects' thicknesses its draws asked for (baked meanwhile, beside
