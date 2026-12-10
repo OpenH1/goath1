@@ -2009,11 +2009,15 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	}
 	if (pt.wf_stripe_pixels < stripe_pixels || pt.wf_stripe_rays < max_rays || pt.wf_model_hits < max_models)
 	{
+		/* Wave B.B FP16/Unorm16 SoA wavefront payloads: 96 B/ray total vs 192 B/ray prior (-50%):
+		 *   rays 32 B SoA, hits_bsp 24 B SoA (-50% vs 48 B AoS),
+		 *   hits_model 32 B SoA (-66.7% vs 96 B AoS, to_world reconstructed from SCENE_INSTANCE_TRANSFORM),
+		 *   results 8 B FP16 SoA (-50% vs 16 B FP32 SoA). */
 		struct xgpu_vulkan_buffer *pm = xgpu_vulkan_lt2_buffer(stripe_pixels * 4u);
 		struct xgpu_vulkan_buffer *ry = xgpu_vulkan_lt2_buffer(max_rays * 32u);
-		struct xgpu_vulkan_buffer *hb = xgpu_vulkan_lt2_buffer(max_rays * 48u);
-		struct xgpu_vulkan_buffer *hm = xgpu_vulkan_lt2_buffer(max_models * 96u);
-		struct xgpu_vulkan_buffer *rs = xgpu_vulkan_lt2_buffer(max_rays * 16u);
+		struct xgpu_vulkan_buffer *hb = xgpu_vulkan_lt2_buffer(max_rays * 24u);
+		struct xgpu_vulkan_buffer *hm = xgpu_vulkan_lt2_buffer(max_models * 32u);
+		struct xgpu_vulkan_buffer *rs = xgpu_vulkan_lt2_buffer(max_rays * 8u);
 
 		if (!pm || !ry || !hb || !hm || !rs)
 		{
@@ -2346,9 +2350,11 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	}
 	if (!pt.wavefront_logged)
 	{
-		host_logf(HOST_LOG_INFO, "vulkan: PT wavefront pipeline active (ReSTIR DI + %u-row L2 stripes, %s%s%s)",
-			stripe_h, rr ? "RR" : "local resolve", use_secondary ? ", secondary guided" : "",
-			use_sharc ? ", SHaRC" : "");
+		uint64_t wf_bytes = (uint64_t)pt.wf_stripe_pixels * 4u + (uint64_t)pt.wf_stripe_rays * (32u + 24u + 8u) +
+			(uint64_t)pt.wf_model_hits * 32u;
+		host_logf(HOST_LOG_INFO, "vulkan: PT wavefront pipeline active (ReSTIR DI + %u-row L2 stripes, %.1f MiB FP16 SoA queues, 8-bucket Compute-SER, %s%s%s)",
+			stripe_h, (double)wf_bytes / (1024.0 * 1024.0), rr ? "RR" : "local resolve",
+			use_secondary ? ", secondary guided" : "", use_sharc ? ", SHaRC" : "");
 		pt.wavefront_logged = 1;
 	}
 	return 1;

@@ -37,52 +37,30 @@ void main()
     if (task >= total_hits)
         return;
 
-    uint at = task * 24u;
-    uint ray_idx = lt2_buffers[WF_BUF_HITS_MODEL].words[at + 0u];
+    uint ray_idx, primitive, instance, sbt, custom, geom;
+    float hit_t;
+    vec2 bary;
+    vec3 through;
+    wf_hit_model_read(task, ray_idx, hit_t, primitive, instance, sbt, custom, geom, bary, through);
     if (ray_idx >= own.wf.z)
         return;
-    float hit_t = uintBitsToFloat(lt2_buffers[WF_BUF_HITS_MODEL].words[at + 1u]);
-    uint primitive = lt2_buffers[WF_BUF_HITS_MODEL].words[at + 2u];
-    uint sbt = lt2_buffers[WF_BUF_HITS_MODEL].words[at + 3u];
-    uint instance = lt2_buffers[WF_BUF_HITS_MODEL].words[at + 4u];
-    uint cgf = lt2_buffers[WF_BUF_HITS_MODEL].words[at + 5u];
-    vec2 bary = vec2(
-        uintBitsToFloat(lt2_buffers[WF_BUF_HITS_MODEL].words[at + 6u]),
-        uintBitsToFloat(lt2_buffers[WF_BUF_HITS_MODEL].words[at + 7u]));
-    vec2 th_rg = unpackHalf2x16(lt2_buffers[WF_BUF_HITS_MODEL].words[at + 8u]);
-    vec2 th_b = unpackHalf2x16(lt2_buffers[WF_BUF_HITS_MODEL].words[at + 9u]);
-    vec3 through = vec3(th_rg, th_b.x);
-    uint h = lt2_buffers[WF_BUF_HITS_MODEL].words[at + 11u];
 
     Committed c;
     c.t = hit_t;
-    c.custom = int(cgf & 0x00FFFFFFu);
-    c.geometry = int((cgf >> 24u) & 1u);
+    c.custom = int(custom);
+    c.geometry = int(geom);
     c.sbt = sbt;
     c.primitive = primitive;
     c.instance = instance;
     c.barycentrics = bary;
-    c.to_world = mat4x3(
-        uintBitsToFloat(uvec3(lt2_buffers[WF_BUF_HITS_MODEL].words[at + 12u],
-                              lt2_buffers[WF_BUF_HITS_MODEL].words[at + 13u],
-                              lt2_buffers[WF_BUF_HITS_MODEL].words[at + 14u])),
-        uintBitsToFloat(uvec3(lt2_buffers[WF_BUF_HITS_MODEL].words[at + 15u],
-                              lt2_buffers[WF_BUF_HITS_MODEL].words[at + 16u],
-                              lt2_buffers[WF_BUF_HITS_MODEL].words[at + 17u])),
-        uintBitsToFloat(uvec3(lt2_buffers[WF_BUF_HITS_MODEL].words[at + 18u],
-                              lt2_buffers[WF_BUF_HITS_MODEL].words[at + 19u],
-                              lt2_buffers[WF_BUF_HITS_MODEL].words[at + 20u])),
-        uintBitsToFloat(uvec3(lt2_buffers[WF_BUF_HITS_MODEL].words[at + 21u],
-                              lt2_buffers[WF_BUF_HITS_MODEL].words[at + 22u],
-                              lt2_buffers[WF_BUF_HITS_MODEL].words[at + 23u])));
-
-    bool specular_path = (cgf & (1u << 25u)) != 0u;
-    bool delta = (cgf & (1u << 26u)) != 0u;
+    c.to_world = wf_instance_to_world(instance);
 
     vec3 ray_origin, dir, weight;
     vec2 cone;
-    uint packed_flags, ray_seed;
-    wf_ray_read(ray_idx, ray_origin, packed_flags, dir, ray_seed, weight, cone);
+    uint packed_flags, h;
+    wf_ray_read(ray_idx, ray_origin, packed_flags, dir, h, weight, cone);
+    bool specular_path = (packed_flags & (1u << 28u)) != 0u;
+    bool delta = (packed_flags & (1u << 29u)) != 0u;
     wf_ray_mask = wf_path_mask_fp((packed_flags & (1u << 31u)) != 0u);
 
     uint material;

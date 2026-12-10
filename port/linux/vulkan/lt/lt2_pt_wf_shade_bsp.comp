@@ -30,40 +30,27 @@ void main()
     if (task >= total_hits)
         return;
 
-    uint at = task * 12u;
-    uint ray_idx = lt2_buffers[WF_BUF_HITS_BSP].words[at + 0u];
+    uint ray_idx, prim, instance;
+    float hit_t;
+    vec2 bary;
+    vec3 through;
+    wf_hit_bsp_read(task, ray_idx, hit_t, prim, bary, through, instance);
     if (ray_idx >= own.wf.z)
         return;
-    float hit_t = uintBitsToFloat(lt2_buffers[WF_BUF_HITS_BSP].words[at + 1u]);
-    uint primitive = lt2_buffers[WF_BUF_HITS_BSP].words[at + 2u];
-    uint sbt = lt2_buffers[WF_BUF_HITS_BSP].words[at + 3u];
-    uint instance = lt2_buffers[WF_BUF_HITS_BSP].words[at + 4u];
-    uint cgf = lt2_buffers[WF_BUF_HITS_BSP].words[at + 5u];
-    vec2 bary = vec2(
-        uintBitsToFloat(lt2_buffers[WF_BUF_HITS_BSP].words[at + 6u]),
-        uintBitsToFloat(lt2_buffers[WF_BUF_HITS_BSP].words[at + 7u]));
-    vec2 th_rg = unpackHalf2x16(lt2_buffers[WF_BUF_HITS_BSP].words[at + 8u]);
-    vec2 th_b = unpackHalf2x16(lt2_buffers[WF_BUF_HITS_BSP].words[at + 9u]);
-    vec3 through = vec3(th_rg, th_b.x);
-    uint h = lt2_buffers[WF_BUF_HITS_BSP].words[at + 11u];
-
-    uint custom = cgf & 0x00FFFFFFu;
-    uint geometry = (cgf >> 24u) & 1u;
-    bool specular_path = (cgf & (1u << 25u)) != 0u;
-    bool delta = (cgf & (1u << 26u)) != 0u;
 
     vec3 ray_origin, dir, weight;
     vec2 cone;
-    uint packed_flags, ray_seed;
-    wf_ray_read(ray_idx, ray_origin, packed_flags, dir, ray_seed, weight, cone);
+    uint packed_flags, h;
+    wf_ray_read(ray_idx, ray_origin, packed_flags, dir, h, weight, cone);
+    bool specular_path = (packed_flags & (1u << 28u)) != 0u;
+    bool delta = (packed_flags & (1u << 29u)) != 0u;
     wf_ray_mask = wf_path_mask_fp((packed_flags & (1u << 31u)) != 0u);
 
-    // Static BSP surface reconstruction (identity to_world, no skinning).
-    uint mesh = sbt & (HIT_MESHES - 1u);
+    // Static BSP surface reconstruction (identity to_world, custom == 0, no skinning).
+    uint mesh = table.words[LT2_BAKE_HEADER + 1u] & (HIT_MESHES - 1u);
     uint record = mesh << 2, attributes = table.words[record + 1u];
     if (attributes == 0u)
         return;
-    uint prim = primitive + (geometry == 1u ? table.words[record + 3u] : 0u);
     uint corners = table.words[record] + prim * 3u;
     uint material_word = table.words[table.words[record + 2u] + (prim >> 1)];
     uint material = (material_word >> ((prim & 1u) << 4)) & 0xFFFFu;
@@ -117,7 +104,7 @@ void main()
     v.v = -dir;
     v.n = dot(n, v.v) <= 0.0 ? v.face : n;
     v.diffuse = max(m.diffuse, vec3(0.0));
-    v.owner = custom;
+    v.owner = 0u;
     v.instance = instance;
     v.cone = vec2(wide, 0.0);
     v.triangle = prim;

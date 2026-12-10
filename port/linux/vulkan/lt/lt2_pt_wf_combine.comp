@@ -45,15 +45,12 @@ void main()
         uint idx = first_ray + k;
         if (idx >= stride)
             break;
-        vec3 rgb = uintBitsToFloat(uvec3(
-            lt2_buffers[WF_BUF_RESULTS].words[0u * stride + idx],
-            lt2_buffers[WF_BUF_RESULTS].words[1u * stride + idx],
-            lt2_buffers[WF_BUF_RESULTS].words[2u * stride + idx]));
-        uint rw = lt2_buffers[WF_BUF_RESULTS].words[3u * stride + idx];
-        bool is_spec = (rw & 0x80000000u) != 0u;
-        uint dist_bits = rw & 0x7FFFFFFFu;
-        if (dist_bits != 0u && hit_distance == 0.0)
-            hit_distance = uintBitsToFloat(dist_bits);
+        vec3 rgb;
+        bool is_spec;
+        float ray_dist;
+        wf_result_read(idx, rgb, is_spec, ray_dist);
+        if (ray_dist > 0.0 && hit_distance == 0.0)
+            hit_distance = ray_dist;
         if (!any(isnan(rgb)) && !any(isinf(rgb)))
         {
             if (is_spec)

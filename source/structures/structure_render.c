@@ -900,7 +900,9 @@ void structure_render_lightmaps(
 {
 	profile_enter(render_structure_lightmaps_section);
 
-	if (structure_render_globals.environment_geometry_valid)
+	/* port: after world_ao_prepass_end, compose owns opaque lighting and
+	drops lightmap draws (pre-pass draws still run here) */
+	if (!halo_world_rt_compose_owned() && structure_render_globals.environment_geometry_valid)
 	{
 		short saved_lightmap_mode = rasterizer_globals.lightmap_mode;
 
@@ -950,7 +952,10 @@ void structure_render_diffuse_texture(
 {
 	profile_enter(render_structure_diffuse_textures_section);
 
-	if (structure_render_globals.environment_geometry_valid)
+	/* port: skip classic diffuse texture pass when compose owns opaque
+	lighting, while always running the pre-pass structure_render_materials */
+	if ((!halo_world_rt_compose_owned() || structure_render_material_pass) &&
+		structure_render_globals.environment_geometry_valid)
 	{
 		rasterizer_environment_diffuse_textures_begin();
 
@@ -974,7 +979,8 @@ void structure_render_diffuse_texture(
 void structure_render_specular_lightmaps(
 	void)
 {
-	if (structure_render_globals.environment_geometry_valid)
+	/* port: compose owns opaque specular lighting */
+	if (!halo_world_rt_compose_owned() && structure_render_globals.environment_geometry_valid)
 	{
 		short saved_lightmap_mode = rasterizer_globals.lightmap_mode;
 
@@ -1006,7 +1012,8 @@ void structure_render_specular_lightmaps(
 void structure_render_reflection_lightmap_masks(
 	void)
 {
-	if (structure_render_globals.environment_geometry_valid)
+	/* port: compose owns opaque reflection masking */
+	if (!halo_world_rt_compose_owned() && structure_render_globals.environment_geometry_valid)
 	{
 		rasterizer_environment_reflection_lightmap_masks_begin();
 
@@ -1052,7 +1059,9 @@ void structure_render_reflections(
 {
 	profile_enter(render_structure_reflections_section);
 
-	if (structure_render_globals.environment_geometry_valid)
+	/* port: compose owns opaque structure reflections (mirrors stay intact
+	in structure_render_reflection_mirrors) */
+	if (!halo_world_rt_compose_owned() && structure_render_globals.environment_geometry_valid)
 	{
 		rasterizer_environment_reflections_begin();
 
@@ -1104,7 +1113,10 @@ void structure_render_fog(
 {
 	profile_enter(render_structure_fog_section);
 
-	if (structure_render_globals.environment_geometry_valid)
+	/* port: compose applies fog from xgpu_backend_fog (including
+	atmosphere-dominant eye share in planar[2]); classic structure fog pass
+	would be dropped by fog_pass_take on the host */
+	if (!halo_world_rt_compose_owned() && structure_render_globals.environment_geometry_valid)
 	{
 		rasterizer_environment_fog_begin();
 

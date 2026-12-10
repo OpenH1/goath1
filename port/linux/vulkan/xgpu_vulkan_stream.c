@@ -723,6 +723,7 @@ static struct
 	passes' twins with inputs, as occluders, none; its material draws) */
 	uint32_t (*counted)[4];
 } material = { .check = -1, .masking_drawn = -1 };
+static int fog_screen_depth_cleared;
 
 /* Forward glass's own reflections (xgpu.h's XGPU_RT_REFLECTION_GLASS), with
 the ray-traced lighting: a glass draw's reflection is its own mirror ray's,
@@ -1798,6 +1799,9 @@ static void stream_clear(void *context, const struct xgpu_stream_clear *record)
 	{
 		struct stream_target *depth = target_get(stream.depth), *color = target_get(stream.color);
 		uint32_t index;
+
+		if (material.owned)
+			fog_screen_depth_cleared = 1;
 
 		depth->depth_writes++;
 		depth->depth_upsample_scale = 0.0f;
@@ -4498,10 +4502,24 @@ static uint32_t fog_screen_colour(const float *c)
 	return packed;
 }
 
+static int pt_fast_path_on(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		const char *fast = getenv("HALO_PT_FAST_PATH");
+
+		enabled = !(fast && *fast && atoi(fast) == 0);
+	}
+	return enabled;
+}
+
 /* the draw's part of the fog screen taken (in a view the material pass
 owns); TRUE where it is its layers' draw, then left out: the compose applies
 them. Its depth ramp's draws are drawn as before (alpha and depth alone,
-which the layers' draw no longer reads) */
+which the layers' draw no longer reads) except in PT fast-path mode where
+redundant alpha-only ramp rasterization is dropped once the ramp is read */
 static int fog_screen_take(void)
 {
 	const struct xgpu_stream_pipeline_define *definition = stream.definition;
@@ -4523,6 +4541,9 @@ static int fog_screen_take(void)
 			taking->ramp[2] = stream.uniforms.ps_c0[0][3];
 			fog_screen.ramp_seen = 1;
 		}
+		if (xgpu_vulkan_pt_on() && pt_fast_path_on() &&
+			(!definition->key.depth_write || !fog_screen_depth_cleared))
+			return 1;
 		return 0;
 	}
 	if (!fog_screen_layers_draw(definition))
@@ -4581,6 +4602,7 @@ static void fog_screen_give(void)
 	xgpu_vulkan_rt_fog_screen_maps(fog_screen.stages, (uint32_t)taking->layers);
 	xgpu_vulkan_lt_fog_screen(taking);
 	memset(&fog_screen, 0, sizeof(fog_screen));
+	fog_screen_depth_cleared = 0;
 }
 
 /* (M7) the light pass's material draws in their twins' place: the light

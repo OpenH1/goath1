@@ -9787,6 +9787,50 @@ static BOOL compose_lights(void)
 	return !asked && xgpu_backend_capabilities.ray_queries && lt_lights_pass_on();
 }
 
+static int pt_fast_path_on(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		const char *fast = getenv("HALO_PT_FAST_PATH");
+		const char *send = getenv("HALO_LT_SEND_COMPOSED");
+
+		enabled = !(fast && *fast && atoi(fast) == 0) && !(send && atoi(send) == 1);
+	}
+	return enabled;
+}
+
+int halo_world_rt_compose_owned(void)
+{
+	struct render_target_entry *color;
+
+	if (!pt_fast_path_on() || !device.gl_ready || preparation.active || journal_recording || journal_playing ||
+		xgpu_manifest_recording() || device.immediate_active || sky_planet_active || world_ao.prepass ||
+		!world_rt_material_pass_on() || !compose_lights())
+		return 0;
+	color = render_target_get(device.render_target);
+	if (!color)
+		return 0;
+	return xgpu_backend_compose_leaves_out(color->target.number) ? 1 : 0;
+}
+
+int halo_world_rt_prepass_lightmap_skips(void const *shader, short permutation)
+{
+	struct render_target_entry *color;
+	long shader_index;
+
+	if (!shader || !pt_fast_path_on() || !device.gl_ready || preparation.active || journal_recording ||
+		journal_playing || xgpu_manifest_recording() || device.immediate_active || sky_planet_active ||
+		!world_ao.prepass || !world_rt_material_pass_on() || !compose_lights())
+		return 0;
+	color = render_target_get(device.render_target);
+	if (!color || !xgpu_backend_compose_walk_leaves_out(color->target.number))
+		return 0;
+	shader_index = world_rt_material_shader(shader);
+	return world_rt_material_named(shader_index, permutation, 0) != 0 ? 1 : 0;
+}
+
 int halo_world_ao_prepass_begin(void)
 {
 	struct render_target_entry *target;

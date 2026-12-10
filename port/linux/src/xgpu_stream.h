@@ -2006,8 +2006,11 @@ with the ray-traced lighting on before the window's draws, for the light
 pass's medium (port/linux/vulkan/lt/fog.glsl): the planar fog's plane (n,
 d: n . x = d on it); the atmospheric fog's start and opaque distance, its
 maximum density (clamped to [0, 1], 0 none) and the planar fog's maximum
-depth; the planar fog's maximum distance and maximum density (clamped, 0
-none); the atmospheric and planar fogs' colours (the tags', 0 to 1).
+depth; the planar fog's maximum distance, maximum density (clamped, 0
+none), and atmosphere-dominant eye-share flag in planar[2] (1.0f clear,
+2.0f dominant; 0.0f in older streams that still deliver eye share via
+the structure fog pass); the atmospheric and planar fogs' colours (the
+tags', 0 to 1).
 classic: the share of the fog the renderer draws at Classic's brightness
 on this level, not lit (port/linux/game/lt_fog_levels.c: 1 - its lit
 share). Added in 31 without raising the version, in a pad word: a stream

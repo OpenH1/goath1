@@ -582,14 +582,19 @@ void wf_ray_read(uint ray_idx, out vec3 origin, out uint packed_flags, out vec3 
     cone = vec2(cx, w_bc.y);
 }
 
-// ---------- WF_BUF_RESULTS (4 uints = 16 B per ray, SoA layout)
-void wf_result_write(uint ray_idx, vec3 rgb, uint flags_dist)
+// ---------- WF_BUF_RESULTS (2 uints = 8 B per ray, FP16 SoA layout; -50% vs 16 B FP32)
+// Word 0 (0*s + idx): packHalf2x16(rgb.rg)
+// Word 1 (1*s + idx): low 16 = half(rgb.b), bits 16..30 = positive half(hit_dist), bit 31 = is_spec
+void wf_result_write(uint ray_idx, vec3 rgb, bool is_spec, float hit_dist)
 {
+    vec3 c = (any(isnan(rgb)) || any(isinf(rgb))) ? vec3(0.0) : clamp(rgb, vec3(-65000.0), vec3(65000.0));
     uint s = own.wf.z;
-    lt2_buffers[WF_BUF_RESULTS].words[0u * s + ray_idx] = floatBitsToUint(rgb.x);
-    lt2_buffers[WF_BUF_RESULTS].words[1u * s + ray_idx] = floatBitsToUint(rgb.y);
-    lt2_buffers[WF_BUF_RESULTS].words[2u * s + ray_idx] = floatBitsToUint(rgb.z);
-    lt2_buffers[WF_BUF_RESULTS].words[3u * s + ray_idx] = flags_dist;
+    uint b_lo = packHalf2x16(vec2(c.b, 0.0)) & 0xFFFFu;
+    uint d_hi = (hit_dist > 0.0 && !isnan(hit_dist) && !isinf(hit_dist))
+        ? (packHalf2x16(vec2(0.0, clamp(hit_dist, 0.0, 65000.0))) & 0x7FFF0000u)
+        : 0u;
+    lt2_buffers[WF_BUF_RESULTS].words[0u * s + ray_idx] = packHalf2x16(c.rg);
+    lt2_buffers[WF_BUF_RESULTS].words[1u * s + ray_idx] = b_lo | d_hi | (is_spec ? 0x80000000u : 0u);
 }
 
 void wf_result_add(uint ray_idx, vec3 rgb)
@@ -597,14 +602,127 @@ void wf_result_add(uint ray_idx, vec3 rgb)
     if (any(isnan(rgb)) || any(isinf(rgb)))
         return;
     uint s = own.wf.z;
-    vec3 cur = uintBitsToFloat(uvec3(
-        lt2_buffers[WF_BUF_RESULTS].words[0u * s + ray_idx],
-        lt2_buffers[WF_BUF_RESULTS].words[1u * s + ray_idx],
-        lt2_buffers[WF_BUF_RESULTS].words[2u * s + ray_idx]));
-    vec3 sum = cur + rgb;
-    lt2_buffers[WF_BUF_RESULTS].words[0u * s + ray_idx] = floatBitsToUint(sum.x);
-    lt2_buffers[WF_BUF_RESULTS].words[1u * s + ray_idx] = floatBitsToUint(sum.y);
-    lt2_buffers[WF_BUF_RESULTS].words[2u * s + ray_idx] = floatBitsToUint(sum.z);
+    uint w0 = lt2_buffers[WF_BUF_RESULTS].words[0u * s + ray_idx];
+    uint w1 = lt2_buffers[WF_BUF_RESULTS].words[1u * s + ray_idx];
+    vec2 cur_rg = unpackHalf2x16(w0);
+    float cur_b = unpackHalf2x16(w1 & 0xFFFFu).x;
+    vec3 sum = clamp(vec3(cur_rg, cur_b) + rgb, vec3(-65000.0), vec3(65000.0));
+    lt2_buffers[WF_BUF_RESULTS].words[0u * s + ray_idx] = packHalf2x16(sum.rg);
+    lt2_buffers[WF_BUF_RESULTS].words[1u * s + ray_idx] =
+        (w1 & 0xFFFF0000u) | (packHalf2x16(vec2(sum.b, 0.0)) & 0xFFFFu);
+}
+
+void wf_result_read(uint ray_idx, out vec3 rgb, out bool is_spec, out float hit_dist)
+{
+    uint s = own.wf.z;
+    uint w0 = lt2_buffers[WF_BUF_RESULTS].words[0u * s + ray_idx];
+    uint w1 = lt2_buffers[WF_BUF_RESULTS].words[1u * s + ray_idx];
+    is_spec = (w1 & 0x80000000u) != 0u;
+    vec2 rg = unpackHalf2x16(w0);
+    vec2 bd = unpackHalf2x16(w1 & 0x7FFFFFFFu);
+    rgb = vec3(rg, bd.x);
+    hit_dist = (w1 & 0x7FFF0000u) != 0u ? bd.y : 0.0;
+}
+
+// ---------- WF_BUF_HITS_BSP (6 uints = 24 B per hit, FP16/Unorm16 SoA layout; -50% vs 48 B AoS)
+// Word 0 (0*s + idx): ray_idx (24 bits)
+// Word 1 (1*s + idx): hit_t (full FP32)
+// Word 2 (2*s + idx): prim (full uint32, geometry offset already applied)
+// Word 3 (3*s + idx): packUnorm2x16(bary)
+// Word 4 (4*s + idx): packHalf2x16(through.rg)
+// Word 5 (5*s + idx): low 16 = half(through.b), high 16 = instance_id (< SCENE_INSTANCES_MOST)
+void wf_hit_bsp_write(uint hit_idx, uint ray_idx, float hit_t, uint prim, vec2 bary,
+    vec3 through, uint instance)
+{
+    vec3 th = clamp(through, vec3(0.0), vec3(65000.0));
+    uint s = own.wf.z;
+    lt2_buffers[WF_BUF_HITS_BSP].words[0u * s + hit_idx] = ray_idx;
+    lt2_buffers[WF_BUF_HITS_BSP].words[1u * s + hit_idx] = floatBitsToUint(hit_t);
+    lt2_buffers[WF_BUF_HITS_BSP].words[2u * s + hit_idx] = prim;
+    lt2_buffers[WF_BUF_HITS_BSP].words[3u * s + hit_idx] = packUnorm2x16(clamp(bary, vec2(0.0), vec2(1.0)));
+    lt2_buffers[WF_BUF_HITS_BSP].words[4u * s + hit_idx] = packHalf2x16(th.rg);
+    lt2_buffers[WF_BUF_HITS_BSP].words[5u * s + hit_idx] =
+        (packHalf2x16(vec2(th.b, 0.0)) & 0xFFFFu) | ((instance & 0xFFFFu) << 16u);
+}
+
+void wf_hit_bsp_read(uint hit_idx, out uint ray_idx, out float hit_t, out uint prim, out vec2 bary,
+    out vec3 through, out uint instance)
+{
+    uint s = own.wf.z;
+    ray_idx = lt2_buffers[WF_BUF_HITS_BSP].words[0u * s + hit_idx];
+    hit_t = uintBitsToFloat(lt2_buffers[WF_BUF_HITS_BSP].words[1u * s + hit_idx]);
+    prim = lt2_buffers[WF_BUF_HITS_BSP].words[2u * s + hit_idx];
+    bary = unpackUnorm2x16(lt2_buffers[WF_BUF_HITS_BSP].words[3u * s + hit_idx]);
+    vec2 th_rg = unpackHalf2x16(lt2_buffers[WF_BUF_HITS_BSP].words[4u * s + hit_idx]);
+    uint w5 = lt2_buffers[WF_BUF_HITS_BSP].words[5u * s + hit_idx];
+    through = vec3(th_rg, unpackHalf2x16(w5 & 0xFFFFu).x);
+    instance = w5 >> 16u;
+}
+
+// ---------- WF_BUF_HITS_MODEL (8 uints = 32 B per hit, FP16/Unorm16 SoA layout; -66.7% vs 96 B AoS)
+// Drops the 48 B mat4x3 to_world payload; shade_model reconstructs it from SCENE_INSTANCE_TRANSFORM.
+// Word 0 (0*s + idx): ray_idx (24 bits)
+// Word 1 (1*s + idx): hit_t (full FP32)
+// Word 2 (2*s + idx): primitive (full uint32)
+// Word 3 (3*s + idx): low 16 = instance_id (< SCENE_INSTANCES_MOST), high 16 = mesh (sbt & (HIT_MESHES - 1))
+// Word 4 (4*s + idx): bits 0..23 = custom (owner), bit 24 = geometry
+// Word 5 (5*s + idx): packUnorm2x16(bary)
+// Word 6 (6*s + idx): packHalf2x16(through.rg)
+// Word 7 (7*s + idx): low 16 = half(through.b)
+void wf_hit_model_write(uint hit_idx, uint ray_idx, float hit_t, uint primitive, uint instance,
+    uint sbt, uint custom, uint geom, vec2 bary, vec3 through)
+{
+    vec3 th = clamp(through, vec3(0.0), vec3(65000.0));
+    uint s = own.wf.w;
+    lt2_buffers[WF_BUF_HITS_MODEL].words[0u * s + hit_idx] = ray_idx;
+    lt2_buffers[WF_BUF_HITS_MODEL].words[1u * s + hit_idx] = floatBitsToUint(hit_t);
+    lt2_buffers[WF_BUF_HITS_MODEL].words[2u * s + hit_idx] = primitive;
+    lt2_buffers[WF_BUF_HITS_MODEL].words[3u * s + hit_idx] =
+        (instance & 0xFFFFu) | ((sbt & (HIT_MESHES - 1u)) << 16u);
+    lt2_buffers[WF_BUF_HITS_MODEL].words[4u * s + hit_idx] =
+        (custom & 0x00FFFFFFu) | ((geom & 1u) << 24u);
+    lt2_buffers[WF_BUF_HITS_MODEL].words[5u * s + hit_idx] = packUnorm2x16(clamp(bary, vec2(0.0), vec2(1.0)));
+    lt2_buffers[WF_BUF_HITS_MODEL].words[6u * s + hit_idx] = packHalf2x16(th.rg);
+    lt2_buffers[WF_BUF_HITS_MODEL].words[7u * s + hit_idx] = packHalf2x16(vec2(th.b, 0.0)) & 0xFFFFu;
+}
+
+void wf_hit_model_read(uint hit_idx, out uint ray_idx, out float hit_t, out uint primitive, out uint instance,
+    out uint sbt, out uint custom, out uint geom, out vec2 bary, out vec3 through)
+{
+    uint s = own.wf.w;
+    ray_idx = lt2_buffers[WF_BUF_HITS_MODEL].words[0u * s + hit_idx];
+    hit_t = uintBitsToFloat(lt2_buffers[WF_BUF_HITS_MODEL].words[1u * s + hit_idx]);
+    primitive = lt2_buffers[WF_BUF_HITS_MODEL].words[2u * s + hit_idx];
+    uint inst_mesh = lt2_buffers[WF_BUF_HITS_MODEL].words[3u * s + hit_idx];
+    instance = inst_mesh & 0xFFFFu;
+    sbt = inst_mesh >> 16u;
+    uint cg = lt2_buffers[WF_BUF_HITS_MODEL].words[4u * s + hit_idx];
+    custom = cg & 0x00FFFFFFu;
+    geom = (cg >> 24u) & 1u;
+    bary = unpackUnorm2x16(lt2_buffers[WF_BUF_HITS_MODEL].words[5u * s + hit_idx]);
+    vec2 th_rg = unpackHalf2x16(lt2_buffers[WF_BUF_HITS_MODEL].words[6u * s + hit_idx]);
+    uint w7 = lt2_buffers[WF_BUF_HITS_MODEL].words[7u * s + hit_idx];
+    through = vec3(th_rg, unpackHalf2x16(w7 & 0xFFFFu).x);
+}
+
+// ---------- Compute-SER: 8-bucket coherent secondary ray classification & material hit bucket counts
+//   Bucket 0: crisp specular / mirror glossy (delta || roughness < 0.15)
+//   Bucket 1: medium / rough glossy (glossy && roughness >= 0.15)
+//   Buckets 2..7: 6 cube-face dominant-axis diffuse cones (+X, -X, +Y, -Y, +Z, -Z)
+#define WF_RAY_BUCKETS       8u
+#define WF_BSP_MAT_BUCKETS   8u
+#define WF_MODEL_MAT_BUCKETS 4u
+
+uint wf_ray_bucket(bool glossy, bool delta, float roughness, vec3 dir)
+{
+    if (glossy)
+        return (delta || roughness < 0.15) ? 0u : 1u;
+    vec3 ad = abs(dir);
+    if (ad.x >= ad.y && ad.x >= ad.z)
+        return dir.x >= 0.0 ? 2u : 3u;
+    if (ad.y >= ad.z)
+        return dir.y >= 0.0 ? 4u : 5u;
+    return dir.z >= 0.0 ? 6u : 7u;
 }
 
 // ---------- ray footprint & alpha/glass visibility queries
@@ -755,6 +873,18 @@ vec3 wf_transmission(vec3 origin, vec3 d, float t_max, vec2 cone)
 
 #include "scene_records.glsl"
 #define WF_EMITTER_OBJECT 0x80000000u
+
+// Reconstruct an instance's row-major 3x4 object-to-world transform from SCENE_INSTANCE_TRANSFORM
+// (exact match to lt2_vis_to_world() in lt2_vis.glsl).
+mat4x3 wf_instance_to_world(uint instance)
+{
+    uint at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+        min(instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS + SCENE_INSTANCE_TRANSFORM;
+    vec4 r0 = uintBitsToFloat(uvec4(table.words[at + 0u], table.words[at + 1u], table.words[at + 2u], table.words[at + 3u]));
+    vec4 r1 = uintBitsToFloat(uvec4(table.words[at + 4u], table.words[at + 5u], table.words[at + 6u], table.words[at + 7u]));
+    vec4 r2 = uintBitsToFloat(uvec4(table.words[at + 8u], table.words[at + 9u], table.words[at + 10u], table.words[at + 11u]));
+    return mat4x3(vec3(r0.x, r1.x, r2.x), vec3(r0.y, r1.y, r2.y), vec3(r0.z, r1.z, r2.z), vec3(r0.w, r1.w, r2.w));
+}
 
 bool wf_path_skip(uint custom, uint instance, uvec3 skip, uint emitter)
 {

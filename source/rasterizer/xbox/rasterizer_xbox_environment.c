@@ -771,6 +771,15 @@ void _rasterizer_environment_lightmap_draw(
 			"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_environment.c",
 			348,
 			vertex_buffer);
+		/* port: during the world_ao pre-pass walk, tagged BSP lightmap draws
+		are replaced by structure_render_materials and dropped by
+		compose_left_out; skip their D3D8/shader setup early while keeping
+		untagged shaders' pre-pass twins intact */
+		if (rasterizer_debug_options.drawing_mode == _rasterizer_drawing_mode_normal &&
+			halo_world_rt_prepass_lightmap_skips(shader, bitmap_index))
+		{
+			return;
+		}
 		shader_environment = (struct shader_environment_definition *)
 			shader_get_and_verify_type((struct shader *)shader, _shader_type_environment);
 		rasterizer_set_vertex_shader_permutation(

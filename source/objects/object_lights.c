@@ -2596,6 +2596,13 @@ void lights_render_diffuse(
 	short cluster_indices[MAXIMUM_CLUSTERS_PER_LIGHT];
 	short light_index;
 
+	/* port: when the ray-traced compose owns opaque lighting, dynamic lights
+	are already evaluated by the light pass from lights_preprocess_scene;
+	classic diffuse light rasterization onto BSP would be dropped by
+	compose_left_out/compose_skips */
+	if (halo_world_rt_compose_owned())
+		return;
+
 	rasterizer_environment_diffuse_lights_begin();
 	if (should_render_lights())
 	{
@@ -2659,6 +2666,13 @@ void lights_render_specular(
 {
 	short cluster_indices[MAXIMUM_CLUSTERS_PER_LIGHT];
 	short light_index;
+
+	/* port: when the ray-traced compose owns opaque lighting, dynamic light
+	specular is already evaluated by the light pass from
+	lights_preprocess_scene; classic specular light rasterization onto BSP
+	would be dropped by compose_left_out/compose_skips */
+	if (halo_world_rt_compose_owned())
+		return;
 
 	rasterizer_environment_specular_lights_begin();
 	if (should_render_lights())

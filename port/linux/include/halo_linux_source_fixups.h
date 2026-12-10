@@ -701,4 +701,18 @@ rename(2), on Windows MoveFileEx's replace), both Xbox paths; FALSE if it
 could not (port/linux/src/xbox_files.c) */
 int platform_replace_file(const char *from, const char *to);
 
+/* whether the ray-traced lighting's compose pass owns the current view's
+opaque lighting (after world_ao_prepass_end, with HALO_PT_FAST_PATH != 0,
+not during map preparation / journal / manifest / HALO_LT_MATERIAL_CHECK /
+HALO_LT_SEND_COMPOSED), so redundant classic opaque structure and dynamic
+light passes can be skipped before encoding D3D8 calls
+(port/linux/src/d3d8_device.c) */
+int halo_world_rt_compose_owned(void);
+/* whether a tagged BSP lightmap draw during the world_ao pre-pass walk will
+be dropped by compose_left_out (its material draw supplies the pre-pass
+inputs instead), so the lightmap draw's D3D8/shader setup can be skipped
+early while keeping untagged shaders' twins intact
+(port/linux/src/d3d8_device.c) */
+int halo_world_rt_prepass_lightmap_skips(void const *shader, short permutation);
+
 #endif

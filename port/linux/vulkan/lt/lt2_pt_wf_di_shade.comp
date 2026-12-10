@@ -22,10 +22,10 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-// Coherent 4-bucket per-workgroup ray compaction: groups glossy reflections together and
-// partitions diffuse hemisphere rays by direction octant so wf_trace gets coherent BVH warps.
-shared uint s_bucket_count[4];
-shared uint s_bucket_base[4];
+// Compute-SER: 8-bucket per-workgroup ray compaction (crisp glossy, rough glossy, 6 cube-face
+// diffuse cones) so wf_trace gets coherent BVH traversal warps.
+shared uint s_bucket_count[WF_RAY_BUCKETS];
+shared uint s_bucket_base[WF_RAY_BUCKETS];
 
 // Zero-lag 8x8 workgroup-local spatial reuse for crowded dynamic combat light tail reservoirs.
 shared uint s_dyn_any;
@@ -43,7 +43,7 @@ void main()
 
     uint ray_count = 0u;
     uint samples = 0u;
-    uint ray_bucket = 3u;
+    uint ray_bucket = WF_RAY_BUCKETS - 1u;
     bool is_fp_pixel = false;
     vec3 origin = vec3(0.0);
     uvec4 r0 = uvec4(0u), r1 = uvec4(0u), r2 = uvec4(0u);
@@ -67,7 +67,7 @@ void main()
         return;
 
     uint lid = gl_LocalInvocationIndex;
-    if (lid < 4u)
+    if (lid < WF_RAY_BUCKETS)
         s_bucket_count[lid] = 0u;
     if (lid == 0u)
         s_dyn_any = 0u;
@@ -584,7 +584,7 @@ void main()
                 {
                     r0 = packed_r;
                     r0_w1 = packed_w1;
-                    ray_bucket = glossy ? 0u : (ray.z >= 0.0 ? (ray.x >= 0.0 ? 1u : 2u) : 3u);
+                    ray_bucket = wf_ray_bucket(glossy, delta, v.roughness, ray);
                 }
                 else if (ray_count == 1u) { r1 = packed_r; r1_w1 = packed_w1; }
                 else { r2 = packed_r; r2_w1 = packed_w1; }
@@ -593,10 +593,11 @@ void main()
         }
     }
 
-    // Coherent 4-bucket workgroup compaction via subgroup reduction before LDS atomics
-    // (<=4 LDS atomics on Wave64, <=8 on Wave32; s_bucket_count[0..3] was zeroed above).
+    // Compute-SER: Coherent 8-bucket workgroup compaction via subgroup reduction before LDS atomics
+    // (<=8 LDS atomics on Wave64, <=16 on Wave32; s_bucket_count[0..7] was zeroed above).
     uint local_off = 0u;
-    for (uint b = 0u; b < 4u; ++b)
+#ifdef GL_KHR_shader_subgroup_arithmetic
+    for (uint b = 0u; b < WF_RAY_BUCKETS; ++b)
     {
         uint c = (ray_count > 0u && ray_bucket == b) ? ray_count : 0u;
         uint sg_sum = subgroupAdd(c);
@@ -608,17 +609,24 @@ void main()
         if (ray_count > 0u && ray_bucket == b)
             local_off = sg_base + sg_off;
     }
+#else
+    if (ray_count > 0u)
+        local_off = atomicAdd(s_bucket_count[ray_bucket], ray_count);
+#endif
     barrier();
 
     if (lid == 0u)
     {
-        uint c0 = s_bucket_count[0], c1 = s_bucket_count[1], c2 = s_bucket_count[2], c3 = s_bucket_count[3];
-        uint total = c0 + c1 + c2 + c3;
+        uint total = 0u;
+        for (uint b = 0u; b < WF_RAY_BUCKETS; ++b)
+            total += s_bucket_count[b];
         uint wg_base = total > 0u ? atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[3], total) : 0u;
-        s_bucket_base[0] = wg_base;
-        s_bucket_base[1] = wg_base + c0;
-        s_bucket_base[2] = wg_base + c0 + c1;
-        s_bucket_base[3] = wg_base + c0 + c1 + c2;
+        uint run = wg_base;
+        for (uint b = 0u; b < WF_RAY_BUCKETS; ++b)
+        {
+            s_bucket_base[b] = run;
+            run += s_bucket_count[b];
+        }
     }
     barrier();
 
