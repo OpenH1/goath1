@@ -274,14 +274,14 @@ void main()
     // 8 stratified corner-inset visibility probes so cells straddling walls or doorways
     // still accurately score visible corridor lamps and suppress occluded off-room emitters.
     vec3 probes[8];
-    probes[0] = mix(cmin, cmax, vec3(0.20, 0.20, 0.20));
-    probes[1] = mix(cmin, cmax, vec3(0.80, 0.20, 0.20));
-    probes[2] = mix(cmin, cmax, vec3(0.20, 0.80, 0.20));
-    probes[3] = mix(cmin, cmax, vec3(0.80, 0.80, 0.20));
-    probes[4] = mix(cmin, cmax, vec3(0.20, 0.20, 0.80));
-    probes[5] = mix(cmin, cmax, vec3(0.80, 0.20, 0.80));
-    probes[6] = mix(cmin, cmax, vec3(0.20, 0.80, 0.80));
-    probes[7] = mix(cmin, cmax, vec3(0.80, 0.80, 0.80));
+    probes[0] = mix(cmin, cmax, vec3(0.10, 0.10, 0.10));
+    probes[1] = mix(cmin, cmax, vec3(0.90, 0.10, 0.10));
+    probes[2] = mix(cmin, cmax, vec3(0.10, 0.90, 0.10));
+    probes[3] = mix(cmin, cmax, vec3(0.90, 0.90, 0.10));
+    probes[4] = mix(cmin, cmax, vec3(0.10, 0.10, 0.90));
+    probes[5] = mix(cmin, cmax, vec3(0.90, 0.10, 0.90));
+    probes[6] = mix(cmin, cmax, vec3(0.10, 0.90, 0.90));
+    probes[7] = mix(cmin, cmax, vec3(0.90, 0.90, 0.90));
 
     uint top_k[WF_LAMP_GRID_NEAR];
     float top_w[WF_LAMP_GRID_NEAR];

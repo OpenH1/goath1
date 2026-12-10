@@ -2099,7 +2099,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		const uint32_t c0_slice_cells = (32u * 32u * 16u) / c0_slices;
 		const uint32_t c1_slices = 8u;
 		const uint32_t c1_slice_cells = (64u * 64u * 32u) / c1_slices;
-		const float c0_cell = 1.5f;
+		const float c0_cell = 2.5f;
 		const float *eye = frame->pass->camera[0];
 		uint32_t g0[3] = { 1u, 1u, 1u };
 		uint32_t g_c0[3] = { c0_slice_cells / 64u, 1u, 1u };
@@ -2128,7 +2128,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		}
 		need_c0_start = pt.lamp_grid_c0_building ?
 			(frame->cut || d2 >= 256.0f) :
-			(!pt.lamp_grid_c0_valid || frame->cut || d2 >= 9.0f);
+			(!pt.lamp_grid_c0_valid || frame->cut || d2 >= 25.0f);
 		if (need_c0_start)
 		{
 			float c0_center[3], c0_min[3];

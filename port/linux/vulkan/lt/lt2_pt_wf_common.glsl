@@ -43,8 +43,8 @@
 #define WF_LAMP_GRID_C0_X       32u
 #define WF_LAMP_GRID_C0_Y       32u
 #define WF_LAMP_GRID_C0_Z       16u
-#define WF_LAMP_GRID_C0_CELL    1.5
-#define WF_LAMP_GRID_C0_INV     (1.0 / 1.5)
+#define WF_LAMP_GRID_C0_CELL    2.5
+#define WF_LAMP_GRID_C0_INV     (1.0 / 2.5)
 #define WF_LAMP_GRID_C0_BASE    (WF_LAMP_GRID_HEADER + WF_LAMP_GRID_X * WF_LAMP_GRID_Y * WF_LAMP_GRID_Z * WF_LAMP_GRID_NEAR)
 
 // ---------- shared constants (matching lt2_bake.glsl / lt2_path_hit.glsl / material.glsl)
@@ -1463,7 +1463,7 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
     bool near = false;
     if ((own.seed.w & WF_FLAG_LAMP_GRID) != 0u)
     {
-        near = wf_grid_near_list(v.p, count, near_at);
+        near = wf_grid_near_list(v.p + v.face * 0.65, count, near_at);
         use_grid_near = near;
     }
     if (!near && (own.seed.w & WF_FLAG_LAMP_GRID) == 0u)

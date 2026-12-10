@@ -599,7 +599,7 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
     {
         vec3 c0_min = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[12u], lt2_buffers[GRID_BUF].words[13u],
             lt2_buffers[GRID_BUF].words[14u]));
-        ivec3 c0 = ivec3(floor((p - c0_min) * (1.0 / 1.5)));
+        ivec3 c0 = ivec3(floor((p - c0_min) * (1.0 / 2.5)));
         if (c0.x >= 0 && c0.x < 32 && c0.y >= 0 && c0.y < 32 && c0.z >= 0 && c0.z < 16)
         {
             uint cell0 = uint(c0.x) + uint(c0.y) * 32u + uint(c0.z) * 1024u;
