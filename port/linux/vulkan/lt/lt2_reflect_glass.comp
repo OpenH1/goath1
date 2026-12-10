@@ -101,7 +101,7 @@ void glass_store_pixel(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, float met)
         own.block.z != 0 ? 0.5 + 0.5 * met : met));
 }
 
-vec3 glass_trace_ray(vec3 p, vec3 l, int side, out float met)
+vec3 glass_trace_ray(vec3 p, vec3 l, int side, float block_alpha, out float met)
 {
     float width = float(own.rectangle.z - own.rectangle.x);
     float px_ang = lt2_pixel_angle(width);
@@ -115,15 +115,17 @@ vec3 glass_trace_ray(vec3 p, vec3 l, int side, out float met)
     vec3 n = dot(m, m) > 1.0e-8 ? normalize(m) : -v;
     // Exclude LT2_PATH_MASK_PLAYER so the viewer's own 3P skinned body behind the camera never
     // flickers in and out on frosted glass reflections.
+    lt2_reflect_alpha = block_alpha;
+    vec2 refl_cone = vec2(wide, px_ang * float(side) + 2.0 * block_alpha);
     vec3 radiance = lt2_reflect_ray(p + n * lt2_ray_lift(wide), l, LT2_MASK_REFLECTIONS_GLASS,
-        vec2(wide, px_ang * float(side)), pass.lane[LT2_LANE_REFLECT].z, met);
+        refl_cone, pass.lane[LT2_LANE_REFLECT].z, met);
     if (any(isnan(radiance)) || any(isinf(radiance)))
         return vec3(0.0);
     radiance = max(radiance, vec3(0.0));
     // Clamp unfiltered glass reflection radiance to prevent single-pixel emissive edge fireflies.
     float rad_lum = lt2_luminance(radiance);
-    if (rad_lum > 6.0)
-        radiance *= 6.0 / rad_lum;
+    if (rad_lum > 3.0)
+        radiance *= 3.0 / rad_lum;
     return radiance;
 }
 
@@ -153,7 +155,7 @@ void main()
         }
         vec3 l = lt2_unfold(unpackSnorm2x16(words.w));
         float met;
-        vec3 radiance = glass_trace_ray(p, l, 1, met);
+        vec3 radiance = glass_trace_ray(p, l, 1, 0.0, met);
         glass_store_pixel(pixel, p, l, radiance, met);
         return;
     }
@@ -163,10 +165,12 @@ void main()
         return;
     ivec2 last = min(first + side, own.rectangle.zw);
 
-    // Pick the first valid glass pixel in the block so we trace 1 reflection ray per side x side block.
-    bool found = false;
-    vec3 rep_p = vec3(0.0), rep_l = vec3(0.0, 0.0, 1.0);
-    for (int y = first.y; y < last.y && !found; ++y)
+    // Average p and l across all valid glass pixels in the side x side block (like lt2_reflect_water.comp)
+    // and derive lt2_reflect_alpha from the reflection-vector spread so frosted/bumped glass widens its
+    // filter cone cleanly instead of aliasing on a single corner pixel.
+    vec3 point = vec3(0.0), along = vec3(0.0);
+    float count = 0.0;
+    for (int y = first.y; y < last.y; ++y)
     {
         for (int x = first.x; x < last.x; ++x)
         {
@@ -176,13 +180,13 @@ void main()
             vec3 p_px = uintBitsToFloat(w.xyz);
             if (any(isnan(p_px)) || any(isinf(p_px)))
                 continue;
-            rep_p = p_px;
-            rep_l = lt2_unfold(unpackSnorm2x16(w.w));
-            found = true;
-            break;
+            vec3 l_px = lt2_unfold(unpackSnorm2x16(w.w));
+            point += p_px;
+            along += l_px;
+            count += 1.0;
         }
     }
-    if (!found)
+    if (count <= 0.0)
     {
         for (int y = first.y; y < last.y; ++y)
         {
@@ -201,8 +205,16 @@ void main()
         return;
     }
 
+    vec3 rep_p = point / count;
+    float along_len = length(along);
+    vec3 rep_l = along_len > 1.0e-6 ? (along / along_len) : vec3(0.0, 0.0, 1.0);
+    float resultant = along_len / count;
+    float r = clamp(resultant, 0.0, 0.9999);
+    float kappa = r * (3.0 - r * r) / (1.0 - r * r);
+    float block_alpha = count > 1.0 ? clamp(sqrt(1.0 / (2.0 * max(kappa, 1.0e-3))), 0.0, 0.28) : 0.0;
+
     float met;
-    vec3 radiance = glass_trace_ray(rep_p, rep_l, side, met);
+    vec3 radiance = glass_trace_ray(rep_p, rep_l, side, block_alpha, met);
 
     // Clear all block texels in glass.layer and write the reflection result only to valid glass pixels,
     // computing each pixel's own exact Fresnel and border fade from its own normal (zero bleed onto non-glass).

@@ -178,9 +178,7 @@ void main()
             float dq = uintBitsToFloat(sq.y);
             if (!(dq > 0.0) || isnan(dq) || isinf(dq))
                 continue;
-            if (lt2_first_person(sq.z) != center_fp)
-                continue;
-            if (center_fp && sq.z != v.owner)
+            if (sq.z != v.owner)
                 continue;
 
             vec3 nq = lt2_unfold(unpackSnorm4x8(sq.w >> 16u).xy);
@@ -326,9 +324,10 @@ void main()
         {
             if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
             {
-                sel_W = min(sel_W, 4.0);
-                if (sel_W * sel_p_hat > 4.0)
-                    sel_W = 4.0 / sel_p_hat;
+                float spec_cap = center_fp ? 1.8 : 3.0;
+                sel_W = min(sel_W, spec_cap);
+                if (sel_W * sel_p_hat > spec_cap)
+                    sel_W = spec_cap / sel_p_hat;
             }
 
             bool is_sky = sel_pos.w < 0.0;
@@ -353,7 +352,7 @@ void main()
                 {
                     wi = to_v * inversesqrt(dv2);
                     ray_dir = to_o / dist_o;
-                    t_max = max(dist_o - 0.04, 0.002);
+                    t_max = max(dist_o - min(0.015, 0.02 * dist_o), 0.002);
                 }
             }
 
@@ -376,7 +375,7 @@ void main()
                     float cos_v = max(dot(v.n, wi), 0.0);
                     spec_rad = vec3(sel_L) * pt_specular(vs, wi) * cos_v * sel_W;
                     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
-                        spec_rad = wf_gi_clamp_radiance(spec_rad, center_fp ? 2.0 : 5.0);
+                        spec_rad = wf_gi_clamp_radiance(spec_rad, center_fp ? 1.8 : 3.0);
                     hit_dist = is_sky ? 65000.0 : clamp(length(sel_pos.xyz - v.p), 0.0, 65000.0);
                 }
                 else if (picked_neighbor)
@@ -396,7 +395,7 @@ void main()
                     float cos_v = max(dot(v.n, wi), 0.0);
                     spec_rad = vec3(sel_L) * pt_specular(vs, wi) * cos_v * sel_W;
                     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
-                        spec_rad = wf_gi_clamp_radiance(spec_rad, center_fp ? 2.0 : 5.0);
+                        spec_rad = wf_gi_clamp_radiance(spec_rad, center_fp ? 1.8 : 3.0);
                 }
             }
             else
@@ -441,7 +440,7 @@ void main()
         f16vec3 c_ns = wf_to_f16_nrm(c_ns_f);
         f16vec3 c_L = wf_to_f16_rad(c_L_f);
 
-        vec3 c_wi;
+        vec3 c_wi = vec3(0.0);
         float c_p_hat = (c_W > 0.0 && c_pos.w != 0.0) ? wf_gi_target(v.p, v.n, v.face, c_pos, vec3(c_ns), vec3(c_L), c_wi) : 0.0;
         if (!(c_p_hat > 0.0))
             c_W = 0.0;
@@ -464,7 +463,7 @@ void main()
         uint    n_sM[GI_SPATIAL_TAPS];
         uint    M_nbr = 0u;
 
-        float plane_tol = max(0.04 * depth0, 0.03);
+        float plane_tol = clamp(0.025 * depth0, 0.03, 0.75);
 
         for (int i = 0; i < GI_SPATIAL_TAPS; ++i)
         {
@@ -489,9 +488,7 @@ void main()
             float dq = uintBitsToFloat(sq.y);
             if (!(dq > 0.0) || isnan(dq) || isinf(dq))
                 continue;
-            if (lt2_first_person(sq.z) != center_fp)
-                continue;
-            if (center_fp && sq.z != v.owner)
+            if (sq.z != v.owner)
                 continue;
 
             vec3 nq = lt2_unfold(unpackSnorm4x8(sq.w >> 16u).xy);
@@ -653,7 +650,7 @@ void main()
                 {
                     wi = to_v * inversesqrt(dv2);
                     ray_dir = to_o / dist_o;
-                    t_max = max(dist_o - 0.04, 0.002);
+                    t_max = max(dist_o - min(0.015, 0.02 * dist_o), 0.002);
                 }
             }
 
@@ -679,16 +676,54 @@ void main()
                         gi_irrad = wf_gi_clamp_radiance(gi_irrad, 5.0);
                     }
                 }
+                else if (picked_neighbor)
+                {
+                    // Occluded neighbor sample: reject without leaking across walls, falling back smoothly to own reservoir.
+                    sel_pos = c_pos;
+                    sel_L = c_L;
+                    sel_ns = c_ns;
+                    sel_W = c_W * 0.5;
+                    sel_M = min(c_M, 4u);
+                    if (sel_W > 0.0 && c_pos.w != 0.0)
+                    {
+                        if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+                        {
+                            sel_W = min(sel_W, 4.5);
+                            if (c_p_hat > 0.0 && sel_W * c_p_hat > 5.0)
+                                sel_W = 5.0 / c_p_hat;
+                        }
+                        if (dot(v.face, c_wi) > 0.0 && dot(v.n, c_wi) > 0.0)
+                        {
+                            float cos_c = max(dot(v.n, c_wi), 0.0);
+                            gi_raw = vec3(c_L) * cos_c * sel_W;
+                            gi_irrad = gi_raw * pt_diffuse_share(v, c_wi);
+                            if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+                            {
+                                gi_raw = wf_gi_clamp_radiance(gi_raw, 5.0);
+                                gi_irrad = wf_gi_clamp_radiance(gi_irrad, 5.0);
+                            }
+                        }
+                    }
+                }
                 else
                 {
-                    sel_W = 0.0;
-                    sel_M = 0u;
+                    // Own temporal sample failed revalidation: decay weight smoothly instead of hard-blinking to black.
+                    sel_W *= 0.25;
+                    sel_M = min(sel_M, 2u);
+                    float cos_v = max(dot(v.n, wi), 0.0);
+                    gi_raw = vec3(sel_L) * cos_v * sel_W;
+                    gi_irrad = gi_raw * pt_diffuse_share(v, wi);
+                    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+                    {
+                        gi_raw = wf_gi_clamp_radiance(gi_raw, 5.0);
+                        gi_irrad = wf_gi_clamp_radiance(gi_irrad, 5.0);
+                    }
                 }
             }
             else
             {
-                sel_W = 0.0;
-                sel_M = 0u;
+                sel_W *= 0.25;
+                sel_M = min(sel_M, 2u);
             }
         }
         if (isnan(sel_W) || isinf(sel_W) || !(sel_W > 0.0))
@@ -716,7 +751,7 @@ void main()
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(max(diffuse, vec3(0.0)), final_d.a));
 
         // Energy-conserving ultra-rough matte specular fold: approximate indirect specular on
-        // dielectric surfaces with roughness >= 0.78 as Karis split-sum directional albedo * GI.
+        // dielectric surfaces with roughness >= 0.86 as Karis split-sum directional albedo * GI.
         if (!spec_elig && any(greaterThan(gi_raw, vec3(0.0))))
         {
             bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
@@ -732,6 +767,11 @@ void main()
                 if (any(isnan(spec_out)) || any(isinf(spec_out)))
                     spec_out = max(final_s.rgb, vec3(0.0));
                 imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(max(spec_out, vec3(0.0)), final_s.a));
+                if ((own.seed.w & WF_FLAG_RR_GUIDES) != 0u && sel_pos.w != 0.0)
+                {
+                    float fold_dist = sel_pos.w < 0.0 ? 65000.0 : clamp(length(sel_pos.xyz - v.p), 0.0, 65000.0);
+                    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(fold_dist, 0.0, 0.0, 0.0));
+                }
             }
         }
     }

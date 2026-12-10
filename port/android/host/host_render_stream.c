@@ -2013,9 +2013,25 @@ static void fence_account(const struct fence_entry *entry)
 			render.targets[frame % 8].frame == frame && render.targets[frame % 8].free)
 		{
 			int64_t wait = (int64_t)(render.gpu_done - render.handed[frame % 8].time);
+			int64_t lead;
 
-			frame_pacing_lead_add(&render.leads, frame_pacing_variable_lead(render.targets[frame % 8].free,
-				render.handed[frame % 8].input, wait));
+			if (render.variable_last)
+			{
+				/* Avoid injecting raw 1-frame GPU prediction error (G_{k-2} - G_{k-1})
+				into render.leads: track actual CPU work (handed - input) plus a
+				modest 0.5 ms margin so GPU frame-time swings never drive lead
+				negative and force display_wait() to oversleep. */
+				int64_t cpu_work = render.handed[frame % 8].time > render.handed[frame % 8].input ?
+					(int64_t)(render.handed[frame % 8].time - render.handed[frame % 8].input) : 0;
+
+				lead = cpu_work + 500000ll;
+			}
+			else
+			{
+				lead = frame_pacing_variable_lead(render.targets[frame % 8].free,
+					render.handed[frame % 8].input, wait);
+			}
+			frame_pacing_lead_add(&render.leads, lead);
 			/* (the log's line each second: host_render_stream_submit writes it) */
 			frame_pacing_wait_add(&render.waits, wait);
 			if (!render.waits_since)
@@ -2503,8 +2519,14 @@ uint64_t host_render_stream_frame_clock(void)
 
 void host_render_stream_variable_latency(int least)
 {
+	int next = least ? 1 : 0;
+
 	pthread_mutex_lock(&render.lock);
-	render.variable_last = least ? 1 : 0;
+	if (render.variable_last != next)
+	{
+		render.variable_last = next;
+		memset(&render.leads, 0, sizeof(render.leads));
+	}
 	pthread_mutex_unlock(&render.lock);
 }
 
@@ -2772,7 +2794,8 @@ static void display_wait(uint64_t *start)
 		render.targets[next % 8].frame = next;
 		render.targets[next % 8].target = 0;
 		render.targets[next % 8].free = gpu_free;
-		start_time = frame_pacing_lead(&render.leads, render.variable_last, &lead) ?
+		start_time = (render.variable_last ? frame_pacing_lead_recent(&render.leads, 4, &lead) :
+			frame_pacing_lead(&render.leads, 0, &lead)) ?
 			frame_pacing_variable_start_time(gpu_free, lead +
 			(int64_t)(extra < FRAME_PACING_WAIT_MAXIMUM_NS ? extra : FRAME_PACING_WAIT_MAXIMUM_NS)) : 0;
 		/* (no longer than the longest wait for the display: a GPU that
@@ -2965,9 +2988,12 @@ void host_render_stream_submit(uint32_t flags)
 	{
 		/* (a display that queues the frames: those this thread has taken
 		off, so that its own wait for the display, an image or a present,
-		holds the game's next frame too) */
+		holds the game's next frame too; for VRR, gate on retired_frames
+		updated immediately by the timeline watcher thread instead of
+		taken_off_frames which lags until RENDER finishes decoding) */
 		if ((flags & XGPU_STREAM_SUBMIT_FRAME) && ring->frames_submitted -
-			(render.frames_ahead ? render.taken_off_frames : render.retired_frames) >
+			(render.frames_ahead && render.display_paced != HOST_RENDER_DISPLAY_VARIABLE ?
+			render.taken_off_frames : render.retired_frames) >
 			(render.frames_ahead && render.frames_ahead <= ring->frames_in_flight ? render.frames_ahead - 1 :
 			ring->frames_in_flight))
 			guest_wait(&start);

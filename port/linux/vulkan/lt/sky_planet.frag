@@ -736,45 +736,12 @@ void main()
 
         if (is_disc)
         {
-            // Halo sky models can use wrapped/negative UVs (e.g. [-1,0] or [1,2]) with REPEAT sampling
+            // Halo sky models can use wrapped/negative UVs (e.g. [-1,0] or [1,2]) with REPEAT sampling.
+            // Use stable model-UV-locked coordinates (with constant model-space aspect folded into
+            // disc_rad by sky_planets.c) so camera pan/roll/zoom never warps or drifts the planet.
             vec2 uv_disc = fract(uv0);
-            vec2 p_uv = (uv_disc - disc_c) / disc_rad;
-
-            // Measure exact on-screen UV Jacobian so stretched sky quads or oval bitmaps
-            // (e.g. Basis moon on bloodgulch) always project to a 100% true-round circle on screen.
-            float det = duv_dx.x * duv_dy.y - duv_dx.y * duv_dy.x;
-            if (abs(det) > 1.0e-10)
-            {
-                vec2 S_u = vec2( duv_dy.y, -duv_dx.y) / det;
-                vec2 S_v = vec2(-duv_dy.x,  duv_dx.x) / det;
-                vec2 A_u = S_u * disc_ru;
-                vec2 A_v = S_v * disc_rv;
-
-                // Inscribed true-circle radius in screen pixels (smaller singular value of [A_u, A_v])
-                float a2 = dot(A_u, A_u);
-                float b2 = dot(A_v, A_v);
-                float ab = dot(A_u, A_v);
-                float tr = a2 + b2;
-                float disc_sv = sqrt(max((a2 - b2) * (a2 - b2) + 4.0 * ab * ab, 0.0));
-                float sigma_min = sqrt(max(0.5 * (tr - disc_sv), 1.0e-8));
-                float sigma_max = sqrt(max(0.5 * (tr + disc_sv), 1.0e-8));
-                float R_eff = max(sigma_min, sigma_max * 0.40);
-
-                // Orthonormal (+U, +V)-aligned screen basis preserves bitmap sun_dir & band_angle
-                vec2 e1 = A_u / sqrt(max(a2, 1.0e-8));
-                vec2 v_perp = A_v - e1 * dot(A_v, e1);
-                float vp2 = dot(v_perp, v_perp);
-                vec2 e2 = (vp2 > 1.0e-8) ? (v_perp / sqrt(vp2)) : vec2(-e1.y, e1.x);
-
-                vec2 delta_px = A_u * p_uv.x + A_v * p_uv.y;
-                p_disc = vec2(dot(delta_px, e1), dot(delta_px, e2)) / R_eff;
-                disc_px_step = 1.0 / max(R_eff, 1.0);
-            }
-            else
-            {
-                p_disc = p_uv;
-                disc_px_step = max(length(duv_dx), length(duv_dy)) / min(disc_ru, disc_rv);
-            }
+            p_disc = (uv_disc - disc_c) / disc_rad;
+            disc_px_step = clamp(max(length(duv_dx / disc_rad), length(duv_dy / disc_rad)), 0.0005, 0.05);
 
             float r2 = dot(p_disc, p_disc);
             r = sqrt(max(r2, 1.0e-8));
@@ -783,8 +750,8 @@ void main()
             float quad_edge = min(min(uv_disc.x, 1.0 - uv_disc.x), min(uv_disc.y, 1.0 - uv_disc.y));
             edge_fade = smoothstep(0.0, 0.06, quad_edge);
 
-            // Remap texture sample onto the true-round disc so crescent lighting & palette stay aligned
-            vec2 uv_sample = clamp(disc_c + p_disc * disc_rad, vec2(0.001), vec2(0.999));
+            // Sample stage0 directly at model-locked uv_disc so palette & lighting stay anchored
+            vec2 uv_sample = clamp(uv_disc, vec2(0.001), vec2(0.999));
             orig_smooth = sample_cubic(stage0, uv_sample);
         }
         else

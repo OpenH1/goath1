@@ -268,14 +268,16 @@ vec3 wf_primary_origin(vec3 p, vec3 face, uint owner)
 {
     float coord_max = max(max(abs(p.x), abs(p.y)),
         max(abs(p.z), max(abs(pass.camera[0].x), max(abs(pass.camera[0].y), abs(pass.camera[0].z)))));
-    float face_bias = owner == 0u
-        ? clamp(max(0.0004, 3.0e-6 * coord_max), 0.0004, 0.0008)
-        : wf_lift(p);
     vec3 to_cam = pass.camera[0].xyz - p;
     float d2 = dot(to_cam, to_cam);
+    float dist = d2 > 1.0e-12 ? sqrt(d2) : 0.0;
+    float face_bias = owner == 0u
+        ? clamp(max(0.0006, 2.5e-5 * dist + 3.0e-6 * coord_max), 0.0006, 0.015)
+        : (lt2_first_person(owner)
+            ? wf_lift(p)
+            : clamp(max(0.0012, 3.0e-6 * coord_max), 0.0012, 0.0025));
     if (d2 > 1.0e-12)
     {
-        float dist = sqrt(d2);
         vec3 view = to_cam / dist;
         float grazing = smoothstep(0.08, 0.02, dot(face, view));
         if (grazing > 0.0)
@@ -443,35 +445,61 @@ vec3 wf_spec_env_albedo(vec3 f0, vec3 f90, float roughness, float nv)
 }
 
 // Ultra-rough matte dielectric specular fold: never folds on first-person weapons, metals,
-// or glossy surfaces (roughness < 0.78 or F0 > 0.15).
+// or glossy surfaces (roughness < 0.86 or F0 > 0.15).
 bool wf_is_rough_spec_fold(PtVertex v, bool glossy_surface, bool pure_mirror, bool first_person)
 {
     if ((own.seed.w & WF_FLAG_ROUGH_SPEC_FOLD) == 0u || first_person || !glossy_surface || pure_mirror)
         return false;
     float f0_max = max(v.f0.r, max(v.f0.g, v.f0.b));
-    return v.roughness >= 0.78 && f0_max <= 0.15;
+    return v.roughness >= 0.86 && f0_max <= 0.15;
 }
 
 #ifdef LT2_MATERIAL_GLSL
 float pt_roughness(uint material, float roughness, bool authored)
 {
+    bool is_model = false;
+    bool has_refl = false;
     float cube_r = 0.0;
     if (material < LT2_MATERIALS_MOST)
     {
         uint at = HIT_EVALS + material * 32u;
-        uint cube = table.words[at + 8u];
-        if ((table.words[at + 1u] & 15u) == EVAL_CLASS_MODEL && cube > 0u && cube < HIT_TEXTURES)
-            cube_r = uintBitsToFloat(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[cube]);
+        if ((table.words[at + 1u] & 15u) == EVAL_CLASS_MODEL)
+        {
+            is_model = true;
+            has_refl = max(uintBitsToFloat(table.words[at + 24u]), uintBitsToFloat(table.words[at + 25u])) > 0.0;
+            uint cube = table.words[at + 8u];
+            if (cube > 0u && cube < HIT_TEXTURES)
+                cube_r = uintBitsToFloat(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[cube]);
+        }
     }
+    float curated = lt2_material_value(material, LT2_MATERIAL_ROUGHNESS, -1.0);
     if (authored)
     {
         float base_r = cube_r > 0.0 ? clamp(cube_r * 0.50, 0.06, 0.24) : 0.12;
         float r_orm = min(roughness * 2.0, 1.0);
         roughness = clamp(sqrt(base_r * base_r + r_orm * r_orm * 0.55), 0.06, 0.95);
+        if (curated >= 0.0)
+            return clamp(curated + (roughness - 0.42) * 0.45, max(curated * 0.72, 0.06), 0.95);
+        return clamp(roughness, 0.0, 1.0);
     }
-    else if (roughness == 0.0 && cube_r > 0.0)
+    if (is_model && roughness > 0.002 && roughness < 0.998)
+    {
+        if (curated >= 0.0)
+        {
+            if (has_refl)
+            {
+                float delta = roughness - 0.28;
+                float scale = mix(1.0, 0.45, smoothstep(0.45, 0.80, curated));
+                return clamp(curated + delta * scale, max(curated * 0.78, 0.08), 0.92);
+            }
+            float delta = roughness - 0.76;
+            return clamp(curated + delta, max(curated * 0.82, 0.08), 0.96);
+        }
+        return clamp(roughness, 0.0, 1.0);
+    }
+    if (roughness == 0.0 && cube_r > 0.0)
         roughness = cube_r;
-    return clamp(lt2_material_roughness(material, roughness), 0.0, 1.0);
+    return clamp(curated >= 0.0 ? curated : roughness, 0.0, 1.0);
 }
 
 // Two-sided alpha-tested shader_model surfaces (Halo foliage/leaves: tree_leafy_leaves,
@@ -528,7 +556,8 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
         v.triangle = LT2_BAKE_NO_TRIANGLE;
         material = key - 1u;
     }
-    lt2_pt_guide_reflectance(material, guide, lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb, v.f0, v.f90);
+    vec4 spec_tex = lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel);
+    lt2_pt_guide_reflectance(material, guide, spec_tex, v.f0, v.f90);
     v.roughness = pt_roughness(material, float((guide.z >> 16) & 255u) / 255.0, (guide.z & 0xc000u) == 0xc000u);
     // Preserve authentic Covenant metallic hues (Ghost, Banshee, Wraith, Covenant hulls) whose
     // Halo CE color came from a strongly chromatic reflection cubemap rather than base_map.
@@ -588,7 +617,7 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
         if (n_var > 0.002)
         {
             float alpha2 = v.roughness * v.roughness;
-            float add_a2 = clamp(n_var * 0.25, 0.0, 0.16);
+            float add_a2 = clamp(n_var * 0.25, 0.0, lt2_first_person(v.owner) ? 0.03 : 0.16);
             v.roughness = sqrt(clamp(alpha2 + add_a2, 0.0, 1.0));
         }
     }
@@ -1755,7 +1784,11 @@ float pt_lamp_target(PtVertex v, vec3 f, vec3 y, uint lamp)
     vec3 response = v.diffuse * pt_diffuse_share(v, l);
     uint kind = wf_lamp_word(LT2_BAKE_LAMPS_AT + lamp * 16u + 3u) & 255u;
     if (!pt_mirror(v) || kind == LT2_BAKE_LAMP_STILL)
-        response += pt_specular(v, l);
+    {
+        PtVertex vs = v;
+        vs.roughness = max(v.roughness, 0.25);
+        response += pt_specular(vs, l);
+    }
     return wf_luminance(f * response);
 }
 
@@ -1879,7 +1912,12 @@ bool wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weig
         // smoothly fade NEE emitter specular over [0.08, 0.30] so reflections never double-count.
         float emitter_spec = (primary && m.emitter != 0u) ? smoothstep(0.08, 0.30, v.roughness) : 1.0;
         if (emitter_spec > 0.0)
-            dynamic_s = e * pt_specular(v, to / d) * emitter_spec;
+        {
+            PtVertex vs = v;
+            if (!primary)
+                vs.roughness = max(v.roughness, 0.25);
+            dynamic_s = e * pt_specular(vs, to / d) * emitter_spec;
+        }
     }
     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
     {
@@ -1979,7 +2017,7 @@ float wf_changing_light_est(PtVertex v, PtVertex vs, bool glossy_est, uint row)
     return wf_luminance(e0 * max(resp, vec3(0.05)));
 }
 
-void wf_direct_suns(PtVertex v, vec3 origin, inout uint h, inout vec3 diffuse, inout vec3 specular)
+void wf_direct_suns(PtVertex v, vec3 origin, bool primary, inout uint h, inout vec3 diffuse, inout vec3 specular)
 {
     float cam_dist = length(pass.camera[0].xyz - v.p);
     // Clean face-aligned shadow-ray bias on world/terrain surfaces so grazing cliffs & hills
@@ -1993,18 +2031,28 @@ void wf_direct_suns(PtVertex v, vec3 origin, inout uint h, inout vec3 diffuse, i
         Lt2Light sun = lt2_sun(s);
         vec3 sun_axis = normalize(sun.axis.xyz);
         vec3 l_raw = lt2_sun_direction(s, wf_random_pair(h));
-        float face_sun = dot(v.face, sun_axis);
         // Reduce stochastic sun angular-disk jitter at extreme grazing angles so static terrain
         // and cliff edges stay temporally rock-solid instead of dipping below the horizon plane.
-        float disk_w = smoothstep(0.02, 0.18, face_sun);
-        vec3 l = (face_sun > 0.0 && disk_w < 1.0) ? normalize(mix(sun_axis, l_raw, disk_w)) : l_raw;
+        float grazing_sun = min(dot(v.face, sun_axis), dot(v.n, sun_axis));
+        float disk_w = smoothstep(0.02, 0.22, grazing_sun);
+        vec3 l = disk_w < 1.0 ? normalize(mix(sun_axis, l_raw, disk_w)) : l_raw;
         float nl = dot(v.n, l);
         float fl = dot(v.face, l);
         if (nl > 0.0 && fl > 0.0)
         {
             vec3 e = sun.colour.rgb * nl * wf_visible(sun_origin, l, lt2_sun_reach(sun), v.cone);
             diffuse += e * pt_diffuse_share(v, l);
-            specular += e * pt_specular(v, l);
+            PtVertex vs = v;
+            if (!primary)
+                vs.roughness = max(v.roughness, 0.25);
+            vec3 sun_spec = e * pt_specular(vs, l);
+            if (!primary)
+            {
+                float ss_lum = wf_luminance(sun_spec);
+                if (ss_lum > 4.0)
+                    sun_spec *= 4.0 / ss_lum;
+            }
+            specular += sun_spec;
         }
         else if (v.foliage && nl < 0.0 && fl < 0.0)
         {
@@ -2030,7 +2078,7 @@ void wf_direct_suns_and_changing_det(PtVertex v, vec3 origin, inout uint h,
     dyn_det = uvec3(0xffffffffu);
     dyn_cell = 0xffffffffu;
 
-    wf_direct_suns(v, origin, h, diffuse, specular);
+    wf_direct_suns(v, origin, true, h, diffuse, specular);
     uvec2 range = lt2_lights_at(v.p);
     if (range.y == 0u)
         return;
@@ -2232,7 +2280,7 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
             wf_eval_changing_light(v, origin, dyn_row, dyn_W, true, true, h, diffuse, specular, weapon_light);
         return;
     }
-    wf_direct_suns(v, origin, h, diffuse, specular);
+    wf_direct_suns(v, origin, false, h, diffuse, specular);
     uvec3 range_ex = lt2_lights_at_ex(v.p);
     uvec2 range = range_ex.xy;
     if (range.y == 0u)
@@ -2375,7 +2423,11 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
             float lamp_spec = (glossy_b2 && kind != LT2_BAKE_LAMP_STILL && v.roughness < 0.08)
                 ? smoothstep(0.0, 0.08, v.roughness) : 1.0;
             if (lamp_spec > 0.0)
-                specular = e * pt_specular(v, l) * lamp_spec;
+            {
+                PtVertex vs = v;
+                vs.roughness = max(v.roughness, 0.25);
+                specular = e * pt_specular(vs, l) * lamp_spec;
+            }
         }
         if (any(isnan(diffuse)) || any(isinf(diffuse)))
             diffuse = vec3(0.0);

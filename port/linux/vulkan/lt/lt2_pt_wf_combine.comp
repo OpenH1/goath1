@@ -92,7 +92,7 @@ void main()
         float bd_lum = wf_luminance(bd);
         if (bd_lum > 4.0)
             bd *= 4.0 / bd_lum;
-        float bs_cap = first_person ? 0.8 : (primary_s.a < 0.08 ? 16.0 : 5.0);
+        float bs_cap = first_person ? 2.8 : (primary_s.a == 0.0 ? 16.0 : (primary_s.a < 0.08 ? 4.0 : 5.0));
         float bs_lum = wf_luminance(bs);
         if (bs_lum > bs_cap)
             bs *= bs_cap / bs_lum;
@@ -420,8 +420,8 @@ void main()
         if (s_init_p_hat > 0.0)
         {
             float p_src = wf_spec_vndf_pdf_pi(sv, s_init_wi);
-            if (p_src > 1.0e-5)
-                s_init_W = 1.0 / p_src;
+            if (p_src >= 0.02)
+                s_init_W = min(1.0 / p_src, 6.0);
         }
     }
     uint s_M0 = s_has_init ? 1u : 0u;
@@ -578,8 +578,9 @@ void main()
 
     if (s_out_W > 0.0 && s_out_p_hat > 0.0 && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
     {
-        if (s_out_W * s_out_p_hat > 12.0)
-            s_out_W = 12.0 / s_out_p_hat;
+        s_out_W = min(s_out_W, 4.0);
+        if (s_out_W * s_out_p_hat > 4.0)
+            s_out_W = 4.0 / s_out_p_hat;
     }
     if (isnan(s_out_W) || isinf(s_out_W) || !(s_out_W > 0.0))
         s_out_W = 0.0;

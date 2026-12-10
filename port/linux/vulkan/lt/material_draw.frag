@@ -609,7 +609,28 @@ void main()
             }
             else
             {
-                roughness = model_roughness(HIT_EVALS + (index - 1u) * 32u);
+                float base_mr = model_roughness(HIT_EVALS + (index - 1u) * 32u);
+                if (MATERIAL_PT)
+                {
+                    // Per-pixel roughness contrast for relief models (weapons, armor, vehicles):
+                    // bare metal (b2.r high) stays crisp around 0.28 while painted/matte parts and
+                    // relief cavities scale rougher, with subtle micro-grit from the detail map.
+                    float d_luma = dot(max(b1.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+                    float grit = clamp((0.5 - d_luma) * 0.24, -0.08, 0.08);
+                    if (base_mr < 0.5)
+                    {
+                        float metal_m = smoothstep(0.10, 0.85, b2.r);
+                        roughness = clamp(mix(0.64, 0.28, metal_m) + (1.0 - cavity) * 0.30 + grit, 0.14, 0.88);
+                    }
+                    else
+                    {
+                        roughness = clamp(0.76 + (1.0 - cavity) * 0.18 + grit, 0.58, 0.96);
+                    }
+                }
+                else
+                {
+                    roughness = base_mr;
+                }
             }
             guides = guide_words(shaded, true, roughness, -1.0);
             if (index < GUIDES_MATERIAL_AUTHORED)
@@ -657,17 +678,23 @@ void main()
         draw.ps_final_c0, model_fog(), classic, fogged);
     if (MATERIAL_PT && has_orm)
         material_pt_apply_orm(orm_tex, m);
+    float spec_mask = m.mask;
     if (has_relief)
     {
         m.diffuse *= cavity;
         m.specular *= mix(1.0, cavity, 0.65);
         m.grazing *= mix(1.0, cavity, 0.65);
+        float d_luma = dot(max(b1.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+        spec_mask *= mix(1.0, cavity, 0.70) * clamp(0.84 + 0.32 * d_luma, 0.72, 1.16);
         if (pom_depth >= 0.015)
         {
             m.specular = max(m.specular, vec3(0.028 * cavity));
             m.grazing = max(m.grazing, vec3(0.35 * cavity));
         }
     }
+    if (MATERIAL_PT && has_orm)
+        spec_mask = clamp(max(spec_mask, clamp(orm_tex.b * 2.0, 0.0, 1.0)) *
+            mix(1.0, clamp(orm_tex.r, 0.0, 1.0), 0.50), 0.0, 1.0);
     // (the specular albedo the draw's own v1, classic's exactly: its vertex program's lerp(parallel, perpendicular,
     // N.V) of the shader's tints and brightnesses by the object's reflection tint (object_lights.c's
     // build_distant_lights: the ground's diffuse texel and the lightmap's under the object, averaged over its
@@ -675,7 +702,7 @@ void main()
     // reflection it multiplies is classic's cube term (the anchor, lt2_reflect_pixel.glsl), so the tint is classic's
     // stand-in for the light no more than classic's own is)
     diffuse_albedo = vec4(m.diffuse, 1.0);
-    specular_albedo = vec4(m.specular, m.mask);
+    specular_albedo = vec4(m.specular, clamp(spec_mask, 0.0, 1.0));
     emission = vec4(m.emission, 1.0);
     if ((flags & MATERIAL_FLAG_INPUTS) != 0u)
         pt_material_guide(index, m.specular, m.grazing);

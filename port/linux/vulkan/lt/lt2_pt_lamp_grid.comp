@@ -27,7 +27,8 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 shared vec3 s_min[64];
 shared vec3 s_max[64];
 
-// Fast opaque-structure visibility check between a cell sample point and a lamp position.
+// Structure visibility check between a cell sample point and a lamp position,
+// passing through transparent fixture covers/glass and open alpha-cutout grates.
 bool lamp_grid_ray_clear(vec3 p, vec3 target)
 {
     vec3 delta = target - p;
@@ -37,10 +38,12 @@ bool lamp_grid_ray_clear(vec3 p, vec3 target)
     vec3 dir = delta / dist;
     rayQueryEXT q;
     LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene,
-        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+        gl_RayFlagsTerminateOnFirstHitEXT,
         0x01u, p + dir * 0.02, 0.0, dir, max(dist - 0.08, 0.01)))
     {
-        rayQueryConfirmIntersectionEXT(q);
+        uint glass;
+        if (wf_blocks(q, dir, glass))
+            rayQueryConfirmIntersectionEXT(q);
     }
     return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
 }
@@ -307,6 +310,7 @@ void main()
     }
     uint top_min_slot = 0u;
     float top_min_w = 0.0;
+    float fix_min_w = 0.0;
     uint fix_count = 0u;
 
     uint far_k[WF_GRID_CANDS];
@@ -327,7 +331,8 @@ void main()
         float raw = lamp_cell_bound(k, cmin, cmax, dist, is_fix);
         if (!(raw > 0.0))
             continue;
-        if (dist < 20.0 && raw > top_min_w && local_tested < 512u)
+        float need_w = (!is_fix || fix_count < WF_GRID_MAX_FIXTURES) ? top_min_w : fix_min_w;
+        if (dist < 20.0 && raw > need_w && local_tested < 2048u)
         {
             local_tested++;
             vec3 target = lamp_grid_target(k);
@@ -351,14 +356,19 @@ void main()
                     top_fix[top_min_slot] = is_fix;
                     top_min_w = top_w[0];
                     top_min_slot = 0u;
-                    for (uint i = 1u; i < WF_LAMP_GRID_NEAR; ++i)
+                    fix_min_w = 1.0e30;
+                    for (uint i = 0u; i < WF_LAMP_GRID_NEAR; ++i)
                     {
                         if (top_w[i] < top_min_w)
                         {
                             top_min_w = top_w[i];
                             top_min_slot = i;
                         }
+                        if (top_fix[i] && top_w[i] < fix_min_w)
+                            fix_min_w = top_w[i];
                     }
+                    if (fix_count < WF_GRID_MAX_FIXTURES)
+                        fix_min_w = 0.0;
                 }
             }
             else
@@ -381,13 +391,16 @@ void main()
                     top_w[fix_slot] = score;
                     top_min_w = top_w[0];
                     top_min_slot = 0u;
-                    for (uint i = 1u; i < WF_LAMP_GRID_NEAR; ++i)
+                    fix_min_w = 1.0e30;
+                    for (uint i = 0u; i < WF_LAMP_GRID_NEAR; ++i)
                     {
                         if (top_w[i] < top_min_w)
                         {
                             top_min_w = top_w[i];
                             top_min_slot = i;
                         }
+                        if (top_fix[i] && top_w[i] < fix_min_w)
+                            fix_min_w = top_w[i];
                     }
                 }
             }

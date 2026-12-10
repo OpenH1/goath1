@@ -3,9 +3,13 @@ XGPU_VULKAN_ACOUSTIC.C
 
 GPU-accelerated Vulkan RT acoustic probe baker (lt/lt2_acoustic_bake.comp):
 builds a temporary PREFER_FAST_TRACE collision BLAS (skipping ACOUSTIC_OPEN
-triangles) + 1-instance TLAS and dispatches batches of 2048 probes through
+triangles) + 1-instance TLAS and dispatches small batches of probes through
 host_render_stream_call() so vk.queue stays exclusively on the render thread
 and *stop_flag aborts promptly between batches.
+
+The compute shader module, descriptor set layout, pipeline layout, and compute
+pipeline are compiled once on the calling acoustic worker thread (never on the
+render thread) and cached persistently by VkDevice until Vulkan shutdown.
 
 Returns 1 when all spots are traced on the GPU, or 0 whenever
 HALO_ACOUSTIC_GPU_BAKE=0, ray queries are unavailable, any Vulkan call fails,
@@ -19,13 +23,17 @@ or *stop_flag is raised, so the caller falls back cleanly to CPU baking.
 #include "../include/acoustic_gpu.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
-#define ACOUSTIC_GPU_BATCH 2048u
+/* Keep batches small (~1-2 ms on GPU) so acoustic_batch_cb yields the render
+thread between frames and never stalls presentation. */
+#define ACOUSTIC_GPU_BATCH 64u
 #define ACOUSTIC_GPU_OPEN_MATERIAL 5u
 /* Above every Vulkan device's minAccelerationStructureScratchOffsetAlignment (<= 256). */
 #define ACOUSTIC_SCRATCH_ALIGN 512u
@@ -126,9 +134,11 @@ struct acoustic_vk_ctx
 	struct acoustic_buf status_buf;
 	VkAccelerationStructureKHR blas;
 	VkAccelerationStructureKHR tlas;
+	/* Persistently cached pipeline objects (borrowed from acoustic_pipe; never destroyed per bake) */
 	VkDescriptorSetLayout desc_layout;
 	VkPipelineLayout pipe_layout;
 	VkPipeline pipeline;
+	int pipeline_built;
 	VkDescriptorPool desc_pool;
 	VkDescriptorSet desc_set;
 
@@ -137,6 +147,240 @@ struct acoustic_vk_ctx
 	uint32_t batch_count;
 	int step_ok;
 };
+
+/* Persistent compute pipeline cache keyed by VkDevice: built once on the calling
+acoustic worker thread so the render thread never spends ~150 ms in shader/pipeline
+compilation on BSP switches. */
+static struct
+{
+	pthread_mutex_t lock;
+	VkDevice device;
+	PFN_vkDestroyDescriptorSetLayout destroy_desc_layout;
+	PFN_vkDestroyPipelineLayout destroy_pipe_layout;
+	PFN_vkDestroyPipeline destroy_pipeline;
+	VkDescriptorSetLayout desc_layout;
+	VkPipelineLayout pipe_layout;
+	VkPipeline pipeline;
+	int stopping;
+} acoustic_pipe = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+static void acoustic_pipe_destroy_locked(void)
+{
+	if (acoustic_pipe.device)
+	{
+		if (acoustic_pipe.pipeline && acoustic_pipe.destroy_pipeline)
+			acoustic_pipe.destroy_pipeline(acoustic_pipe.device, acoustic_pipe.pipeline, NULL);
+		if (acoustic_pipe.pipe_layout && acoustic_pipe.destroy_pipe_layout)
+			acoustic_pipe.destroy_pipe_layout(acoustic_pipe.device, acoustic_pipe.pipe_layout, NULL);
+		if (acoustic_pipe.desc_layout && acoustic_pipe.destroy_desc_layout)
+			acoustic_pipe.destroy_desc_layout(acoustic_pipe.device, acoustic_pipe.desc_layout, NULL);
+	}
+	acoustic_pipe.device = VK_NULL_HANDLE;
+	acoustic_pipe.destroy_desc_layout = NULL;
+	acoustic_pipe.destroy_pipe_layout = NULL;
+	acoustic_pipe.destroy_pipeline = NULL;
+	acoustic_pipe.desc_layout = VK_NULL_HANDLE;
+	acoustic_pipe.pipe_layout = VK_NULL_HANDLE;
+	acoustic_pipe.pipeline = VK_NULL_HANDLE;
+}
+
+void xgpu_vulkan_acoustic_shutdown(void)
+{
+	pthread_mutex_lock(&acoustic_pipe.lock);
+	acoustic_pipe.stopping = 1;
+	acoustic_pipe_destroy_locked();
+	pthread_mutex_unlock(&acoustic_pipe.lock);
+}
+
+/* Runs on the calling acoustic worker thread (never the render thread):
+vkCreateShaderModule / vkCreateDescriptorSetLayout / vkCreatePipelineLayout /
+vkCreateComputePipelines are thread-safe Vulkan device calls and touch no queue
+or command buffer. */
+static int acoustic_pipe_ensure(const struct xgpu_vulkan_fsr_device *dev,
+	VkDescriptorSetLayout *out_dsl, VkPipelineLayout *out_pl, VkPipeline *out_pipe, int *out_built)
+{
+	PFN_vkCreateShaderModule create_shader;
+	PFN_vkDestroyShaderModule destroy_shader;
+	PFN_vkCreateDescriptorSetLayout create_dsl;
+	PFN_vkDestroyDescriptorSetLayout destroy_dsl;
+	PFN_vkCreatePipelineLayout create_pl;
+	PFN_vkDestroyPipelineLayout destroy_pl;
+	PFN_vkCreateComputePipelines create_pipes;
+	PFN_vkDestroyPipeline destroy_pipe;
+	const uint32_t *words = NULL;
+	size_t word_count = 0;
+	uint32_t *file_words = NULL;
+	const char *shader_dir;
+	VkShaderModuleCreateInfo sm_info;
+	VkShaderModule module = VK_NULL_HANDLE;
+	VkDescriptorSetLayoutBinding bindings[5];
+	VkDescriptorSetLayoutCreateInfo dsl_info;
+	VkPushConstantRange push_range;
+	VkPipelineLayoutCreateInfo pl_info;
+	VkComputePipelineCreateInfo cp_info;
+	VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+	VkPipelineLayout pl = VK_NULL_HANDLE;
+	VkPipeline pipe = VK_NULL_HANDLE;
+	uint32_t i;
+
+	*out_dsl = VK_NULL_HANDLE;
+	*out_pl = VK_NULL_HANDLE;
+	*out_pipe = VK_NULL_HANDLE;
+	*out_built = 0;
+	if (!dev->device || !dev->get_device_proc_addr)
+		return 0;
+
+	pthread_mutex_lock(&acoustic_pipe.lock);
+	if (acoustic_pipe.stopping)
+	{
+		pthread_mutex_unlock(&acoustic_pipe.lock);
+		return 0;
+	}
+	if (acoustic_pipe.device == dev->device && acoustic_pipe.pipeline != VK_NULL_HANDLE)
+	{
+		*out_dsl = acoustic_pipe.desc_layout;
+		*out_pl = acoustic_pipe.pipe_layout;
+		*out_pipe = acoustic_pipe.pipeline;
+		pthread_mutex_unlock(&acoustic_pipe.lock);
+		return 1;
+	}
+	if (acoustic_pipe.device && acoustic_pipe.device != dev->device)
+	{
+		/* Previous device was replaced without shutdown; drop stale handles. */
+		acoustic_pipe.device = VK_NULL_HANDLE;
+		acoustic_pipe.desc_layout = VK_NULL_HANDLE;
+		acoustic_pipe.pipe_layout = VK_NULL_HANDLE;
+		acoustic_pipe.pipeline = VK_NULL_HANDLE;
+	}
+
+	create_shader = (PFN_vkCreateShaderModule)dev->get_device_proc_addr(dev->device, "vkCreateShaderModule");
+	destroy_shader = (PFN_vkDestroyShaderModule)dev->get_device_proc_addr(dev->device, "vkDestroyShaderModule");
+	create_dsl = (PFN_vkCreateDescriptorSetLayout)dev->get_device_proc_addr(dev->device, "vkCreateDescriptorSetLayout");
+	destroy_dsl = (PFN_vkDestroyDescriptorSetLayout)dev->get_device_proc_addr(dev->device, "vkDestroyDescriptorSetLayout");
+	create_pl = (PFN_vkCreatePipelineLayout)dev->get_device_proc_addr(dev->device, "vkCreatePipelineLayout");
+	destroy_pl = (PFN_vkDestroyPipelineLayout)dev->get_device_proc_addr(dev->device, "vkDestroyPipelineLayout");
+	create_pipes = (PFN_vkCreateComputePipelines)dev->get_device_proc_addr(dev->device, "vkCreateComputePipelines");
+	destroy_pipe = (PFN_vkDestroyPipeline)dev->get_device_proc_addr(dev->device, "vkDestroyPipeline");
+	if (!create_shader || !destroy_shader || !create_dsl || !destroy_dsl ||
+		!create_pl || !destroy_pl || !create_pipes || !destroy_pipe)
+	{
+		pthread_mutex_unlock(&acoustic_pipe.lock);
+		return 0;
+	}
+
+	shader_dir = getenv("HALO_LT_SHADER_DIR");
+	if (shader_dir && *shader_dir)
+	{
+		char path[1100];
+		FILE *file;
+		long size;
+
+		snprintf(path, sizeof(path), "%s/lt2_acoustic_bake.comp.spv", shader_dir);
+		file = fopen(path, "rb");
+		if (file && !fseek(file, 0, SEEK_END) && (size = ftell(file)) >= 20 && !(size & 3) &&
+			!fseek(file, 0, SEEK_SET) && (file_words = (uint32_t *)malloc((size_t)size)) != NULL &&
+			fread(file_words, 1, (size_t)size, file) == (size_t)size && file_words[0] == 0x07230203u)
+		{
+			words = file_words;
+			word_count = (size_t)size / 4u;
+		}
+		else
+		{
+			free(file_words);
+			file_words = NULL;
+		}
+		if (file)
+			fclose(file);
+	}
+	if (!words && !xgpu_vulkan_lt2_kernel_spirv("lt2_acoustic_bake.comp", &words, &word_count))
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: acoustic: lt2_acoustic_bake.comp SPIR-V unavailable");
+		pthread_mutex_unlock(&acoustic_pipe.lock);
+		return 0;
+	}
+
+	memset(&sm_info, 0, sizeof(sm_info));
+	sm_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	sm_info.codeSize = word_count * sizeof(uint32_t);
+	sm_info.pCode = words;
+	if (create_shader(dev->device, &sm_info, NULL, &module) != VK_SUCCESS)
+	{
+		free(file_words);
+		pthread_mutex_unlock(&acoustic_pipe.lock);
+		return 0;
+	}
+	free(file_words);
+
+	/* Descriptor set layout: binding 0 = TLAS, 1 = tri_meta, 2 = spots, 3 = rooms_out, 4 = status_out */
+	memset(bindings, 0, sizeof(bindings));
+	bindings[0].binding = 0;
+	bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+	bindings[0].descriptorCount = 1;
+	bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	for (i = 1; i < 5; i++)
+	{
+		bindings[i].binding = i;
+		bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		bindings[i].descriptorCount = 1;
+		bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	}
+	memset(&dsl_info, 0, sizeof(dsl_info));
+	dsl_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	dsl_info.bindingCount = 5;
+	dsl_info.pBindings = bindings;
+	if (create_dsl(dev->device, &dsl_info, NULL, &dsl) != VK_SUCCESS)
+		goto fail;
+
+	memset(&push_range, 0, sizeof(push_range));
+	push_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	push_range.offset = 0;
+	push_range.size = sizeof(struct acoustic_push);
+	memset(&pl_info, 0, sizeof(pl_info));
+	pl_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	pl_info.setLayoutCount = 1;
+	pl_info.pSetLayouts = &dsl;
+	pl_info.pushConstantRangeCount = 1;
+	pl_info.pPushConstantRanges = &push_range;
+	if (create_pl(dev->device, &pl_info, NULL, &pl) != VK_SUCCESS)
+		goto fail;
+
+	memset(&cp_info, 0, sizeof(cp_info));
+	cp_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+	cp_info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	cp_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	cp_info.stage.module = module;
+	cp_info.stage.pName = "main";
+	cp_info.layout = pl;
+	if (create_pipes(dev->device, dev->cache, 1, &cp_info, NULL, &pipe) != VK_SUCCESS)
+		goto fail;
+
+	destroy_shader(dev->device, module, NULL);
+	acoustic_pipe.device = dev->device;
+	acoustic_pipe.destroy_desc_layout = destroy_dsl;
+	acoustic_pipe.destroy_pipe_layout = destroy_pl;
+	acoustic_pipe.destroy_pipeline = destroy_pipe;
+	acoustic_pipe.desc_layout = dsl;
+	acoustic_pipe.pipe_layout = pl;
+	acoustic_pipe.pipeline = pipe;
+	*out_dsl = dsl;
+	*out_pl = pl;
+	*out_pipe = pipe;
+	*out_built = 1;
+	pthread_mutex_unlock(&acoustic_pipe.lock);
+	return 1;
+
+fail:
+	if (pipe)
+		destroy_pipe(dev->device, pipe, NULL);
+	if (pl)
+		destroy_pl(dev->device, pl, NULL);
+	if (dsl)
+		destroy_dsl(dev->device, dsl, NULL);
+	if (module)
+		destroy_shader(dev->device, module, NULL);
+	pthread_mutex_unlock(&acoustic_pipe.lock);
+	return 0;
+}
 
 static double acoustic_now_ms(void)
 {
@@ -263,19 +507,14 @@ static void acoustic_destroy_all(struct acoustic_vk_ctx *ctx)
 {
 	if (!ctx->device)
 		return;
-	if (ctx->pipeline && ctx->destroy_pipeline)
-		ctx->destroy_pipeline(ctx->device, ctx->pipeline, NULL);
+	/* Pipeline and layouts are cached persistently in acoustic_pipe. */
 	ctx->pipeline = VK_NULL_HANDLE;
-	if (ctx->pipe_layout && ctx->destroy_pipe_layout)
-		ctx->destroy_pipe_layout(ctx->device, ctx->pipe_layout, NULL);
 	ctx->pipe_layout = VK_NULL_HANDLE;
+	ctx->desc_layout = VK_NULL_HANDLE;
 	if (ctx->desc_pool && ctx->destroy_desc_pool)
 		ctx->destroy_desc_pool(ctx->device, ctx->desc_pool, NULL);
 	ctx->desc_pool = VK_NULL_HANDLE;
 	ctx->desc_set = VK_NULL_HANDLE;
-	if (ctx->desc_layout && ctx->destroy_desc_layout)
-		ctx->destroy_desc_layout(ctx->device, ctx->desc_layout, NULL);
-	ctx->desc_layout = VK_NULL_HANDLE;
 	if (ctx->tlas && ctx->destroy_as)
 		ctx->destroy_as(ctx->device, ctx->tlas, NULL);
 	ctx->tlas = VK_NULL_HANDLE;
@@ -349,12 +588,6 @@ static void acoustic_setup_cb(void *argument)
 	struct acoustic_vk_ctx *ctx = (struct acoustic_vk_ctx *)argument;
 	struct xgpu_vulkan_capabilities caps;
 	struct xgpu_vulkan_fsr_device dev;
-	VkShaderModule module;
-	VkDescriptorSetLayoutBinding bindings[5];
-	VkDescriptorSetLayoutCreateInfo dsl_info;
-	VkPushConstantRange push_range;
-	VkPipelineLayoutCreateInfo pl_info;
-	VkComputePipelineCreateInfo cp_info;
 	VkAccelerationStructureGeometryKHR blas_geom, tlas_geom;
 	VkAccelerationStructureBuildGeometryInfoKHR blas_info, tlas_info;
 	VkAccelerationStructureBuildSizesInfoKHR blas_sizes, tlas_sizes;
@@ -385,63 +618,15 @@ static void acoustic_setup_cb(void *argument)
 		return;
 	memset(&dev, 0, sizeof(dev));
 	xgpu_vulkan_lt2_device(&dev);
-	if (!dev.device || !dev.get_device_proc_addr)
+	if (!dev.device || !dev.get_device_proc_addr || dev.device != ctx->device ||
+		!ctx->desc_layout || !ctx->pipe_layout || !ctx->pipeline)
 		return;
-	ctx->device = dev.device;
 	ctx->memory = dev.memory;
 	ctx->cache = dev.cache;
 	if (!acoustic_load_procs(ctx, &dev))
 		return;
-
-	module = xgpu_vulkan_lt2_kernel("lt2_acoustic_bake.comp");
-	if (!module)
-	{
-		host_logf(HOST_LOG_WARN, "vulkan: acoustic: lt2_acoustic_bake.comp module unavailable");
-		return;
-	}
-
-	/* Descriptor set layout: binding 0 = TLAS, 1 = tri_meta, 2 = spots, 3 = rooms_out, 4 = status_out */
-	memset(bindings, 0, sizeof(bindings));
-	bindings[0].binding = 0;
-	bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-	bindings[0].descriptorCount = 1;
-	bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-	for (uint32_t i = 1; i < 5; i++)
-	{
-		bindings[i].binding = i;
-		bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-		bindings[i].descriptorCount = 1;
-		bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-	}
-	memset(&dsl_info, 0, sizeof(dsl_info));
-	dsl_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	dsl_info.bindingCount = 5;
-	dsl_info.pBindings = bindings;
-	if (ctx->create_desc_layout(ctx->device, &dsl_info, NULL, &ctx->desc_layout) != VK_SUCCESS)
-		goto fail;
-
-	memset(&push_range, 0, sizeof(push_range));
-	push_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-	push_range.offset = 0;
-	push_range.size = sizeof(struct acoustic_push);
-	memset(&pl_info, 0, sizeof(pl_info));
-	pl_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-	pl_info.setLayoutCount = 1;
-	pl_info.pSetLayouts = &ctx->desc_layout;
-	pl_info.pushConstantRangeCount = 1;
-	pl_info.pPushConstantRanges = &push_range;
-	if (ctx->create_pipe_layout(ctx->device, &pl_info, NULL, &ctx->pipe_layout) != VK_SUCCESS)
-		goto fail;
-
-	memset(&cp_info, 0, sizeof(cp_info));
-	cp_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-	cp_info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-	cp_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-	cp_info.stage.module = module;
-	cp_info.stage.pName = "main";
-	cp_info.layout = ctx->pipe_layout;
-	if (ctx->create_compute_pipelines(ctx->device, ctx->cache, 1, &cp_info, NULL, &ctx->pipeline) != VK_SUCCESS)
-		goto fail;
+	if (ctx->pipeline_built)
+		xgpu_vulkan_pipeline_cache_grew(1);
 
 	/* Vertex & triangle metadata buffers */
 	vert_bytes = (VkDeviceSize)ctx->solid_count * 9u * sizeof(float);
@@ -727,6 +912,8 @@ int xgpu_vulkan_acoustic_bake(
 	const volatile int *stop_flag)
 {
 	const char *env = getenv("HALO_ACOUSTIC_GPU_BAKE");
+	struct xgpu_vulkan_capabilities caps;
+	struct xgpu_vulkan_fsr_device dev;
 	struct acoustic_vk_ctx ctx;
 	float *verts = NULL;
 	struct acoustic_tri_meta *meta = NULL;
@@ -745,8 +932,25 @@ int xgpu_vulkan_acoustic_bake(
 		return 0;
 	if (!xgpu_vulkan_rt_ready() || xgpu_vulkan_failed(NULL, 0))
 		return 0;
+	memset(&caps, 0, sizeof(caps));
+	xgpu_vulkan_capabilities(&caps);
+	if (!caps.ray_queries)
+		return 0;
+	memset(&dev, 0, sizeof(dev));
+	xgpu_vulkan_lt2_device(&dev);
+	if (!dev.device || !dev.get_device_proc_addr)
+		return 0;
 
 	started_ms = acoustic_now_ms();
+
+	/* Ensure the compute pipeline is compiled & cached on this worker thread
+	before touching the render thread. */
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.device = dev.device;
+	if (!acoustic_pipe_ensure(&dev, &ctx.desc_layout, &ctx.pipe_layout, &ctx.pipeline, &ctx.pipeline_built))
+		return 0;
+	if (stop_flag && __atomic_load_n(stop_flag, __ATOMIC_ACQUIRE))
+		return 0;
 
 	/* Count solid triangles (skip ACOUSTIC_OPEN). */
 	for (i = 0; i < tri_count; i++)
@@ -813,7 +1017,6 @@ int xgpu_vulkan_acoustic_bake(
 		s++;
 	}
 
-	memset(&ctx, 0, sizeof(ctx));
 	ctx.verts = verts;
 	ctx.meta = meta;
 	ctx.solid_count = solid_count;

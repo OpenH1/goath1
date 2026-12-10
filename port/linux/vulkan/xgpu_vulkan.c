@@ -11228,8 +11228,10 @@ static void reflex_mode_update(int force)
 		return;
 	mode = __atomic_load_n(&vk.low_latency, __ATOMIC_ACQUIRE);
 	fg = xgpu_vulkan_framegen_active();
-	/* Enable Reflex whenever display.low_latency is on/auto/VRR or DLSS Frame Generation is active. */
-	enable = (mode != 2u && mode != 4u) || fg;
+	/* Enable Reflex only when DLSS Frame Generation is active, or when
+	display.low_latency is on/auto/VRR and software display pacing
+	(display_wait) is NOT already pacing the game. */
+	enable = fg || ((mode != 2u && mode != 4u) && !vk.paced);
 	if (!force && vk.reflex_mode == enable && vk.reflex_fg == fg)
 		return;
 	memset(&info, 0, sizeof(info));
@@ -11280,7 +11282,7 @@ static void reflex_guest_sim_end(uint64_t frame_id)
 static void reflex_guest_sleep(uint64_t next_frame_id, int do_sleep)
 {
 	VkSwapchainKHR swapchain;
-	int enabled, fg;
+	int enabled;
 	uint64_t sleep_val = 0;
 
 	if (!vk.low_latency2 || !vk.reflex_lock_init || !next_frame_id)
@@ -11288,13 +11290,12 @@ static void reflex_guest_sleep(uint64_t next_frame_id, int do_sleep)
 	pthread_mutex_lock(&vk.reflex_lock);
 	swapchain = vk.reflex_swapchain;
 	enabled = vk.reflex_mode > 0;
-	fg = vk.reflex_fg;
 	if (!swapchain)
 	{
 		pthread_mutex_unlock(&vk.reflex_lock);
 		return;
 	}
-	if ((do_sleep || fg) && enabled && vk.reflex_semaphore)
+	if (do_sleep && enabled && vk.reflex_semaphore)
 		sleep_val = ++vk.reflex_sleep_value;
 	vk.reflex_in_flight++;
 	pthread_mutex_unlock(&vk.reflex_lock);
@@ -12399,7 +12400,11 @@ static int swapchain_make(void)
 	presenting thread while the next frame's generated one is acquired) */
 	vk.framegen_images = xgpu_vulkan_framegen_active();
 	if (vk.framegen_images)
+	{
+		if (info.minImageCount < 4)
+			info.minImageCount = 4;
 		info.minImageCount++;
+	}
 	if (capabilities.maxImageCount && info.minImageCount > capabilities.maxImageCount)
 		info.minImageCount = capabilities.maxImageCount;
 	if (info.minImageCount > 8)
@@ -13138,6 +13143,8 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 	if (trace)
 		host_load_trace("vulkan.present.submit.begin", "");
 	serial = submit(acquired, vk.presentable[index]);
+	if (frame)
+		host_render_stream_frame_ready();
 	vk.reflex_submit_oob = 0;
 	if (trace)
 		host_load_trace("vulkan.present.submit.end", "");
@@ -13157,7 +13164,9 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 		host_load_trace("vulkan.present.return", "result=held image=%d", image != NULL);
 		return serial;
 	}
+	xgpu_vulkan_pacing_display_blocking(1);
 	framegen_presented();
+	xgpu_vulkan_pacing_display_blocking(0);
 	if (trace)
 		host_load_trace("vulkan.queue_present.begin", "");
 	if (fifo)
@@ -13798,11 +13807,16 @@ void xgpu_vulkan_loading_present(struct xgpu_vulkan_image *image)
 frame on (xgpu_vulkan_pacing.c); the swapchain made again for its images */
 static void frame_pacing_update(void)
 {
-	int fifo, paced;
+	int fifo, paced, reflex_fg = 0;
 
 	window_changes();
-	/* (FIFO: vsync's, or the only mode a surface has) */
-	fifo = vk.swapchain ? vk.present_mode == VK_PRESENT_MODE_FIFO_KHR : vk.interval > 0;
+#ifdef VK_NV_low_latency2
+	reflex_fg = xgpu_vulkan_framegen_active() && vk.low_latency2 && vkSetLatencySleepModeNV && vk.swapchain;
+#endif
+	/* (FIFO: vsync's, or the only mode a surface has; when DLSS Frame
+	Generation + Reflex are active, Reflex's vkLatencySleepNV paces the game
+	alone so software display_wait() never double-sleeps beside it) */
+	fifo = !reflex_fg && (vk.swapchain ? vk.present_mode == VK_PRESENT_MODE_FIFO_KHR : vk.interval > 0);
 	paced = xgpu_vulkan_pacing_mode((int)__atomic_load_n(&vk.low_latency, __ATOMIC_ACQUIRE), vk.interval, fifo,
 		vk.frame % 120 ? 0 : host_vulkan_display_period());
 	if ((!paced != !vk.paced || (paced == XGPU_VULKAN_PACING_VARIABLE) != (vk.paced == XGPU_VULKAN_PACING_VARIABLE)) &&
@@ -13845,7 +13859,7 @@ static void frames_ahead_update(int present_window)
 		fifo_ahead = !asked || !*asked ? -1 : atoi(asked) > 0 ? 1 : 0;
 	}
 	ahead = present_window && vk.swapchain && vk.present_mode == VK_PRESENT_MODE_FIFO_KHR ?
-		(fifo_ahead >= 0 ? fifo_ahead : vk.paced ? 1 : 0) : -1;
+		(fifo_ahead >= 0 ? fifo_ahead : (vk.paced || vk.reflex_mode > 0) ? 1 : 0) : -1;
 	if (ahead + 2 == vk.frames_ahead)
 		return;
 	vk.frames_ahead = ahead + 2;

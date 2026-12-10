@@ -196,7 +196,7 @@ void main()
                         // Reject neighbors across parallel wall seams / doorway steps (prevents
                         // light leaking & flickering where two surfaces meet at a corner).
                         vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.z) * uintBitsToFloat(sn.y);
-                        if (abs(dot(pq - v.p, v.face)) > max(0.06, 0.012 * depth0))
+                        if (abs(dot(pq - v.p, v.face)) > max(0.025, 0.006 * depth0))
                             continue;
                         uint gx = lt2_fetch_uint(LT2_IMAGE_GUIDES, q).x;
                         vec3 ng = lt2_unfold(unpackSnorm2x16(gx));
@@ -312,12 +312,17 @@ void main()
                                 vec3 ls = vec3(0.0);
                                 uint kind = wf_lamp_word(LT2_BAKE_LAMPS_AT + chosen_k * 16u + 3u) & 255u;
                                 if (!pt_mirror(v) || kind == LT2_BAKE_LAMP_STILL)
-                                    ls = lamp_e * pt_specular(v, l);
+                                {
+                                    PtVertex vs = v;
+                                    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && kind != LT2_BAKE_LAMP_STILL && v.roughness > 0.0)
+                                        vs.roughness = max(v.roughness, 0.12);
+                                    ls = lamp_e * pt_specular(vs, l);
+                                }
                                 if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
                                 {
                                     float spec_cap = lt2_first_person(v.owner)
-                                        ? clamp(3.5 * chosen_bound, 0.10, 2.2)
-                                        : clamp(8.0 * chosen_bound, 0.10, 6.0);
+                                        ? clamp(2.0 * chosen_bound, 0.08, 1.5)
+                                        : clamp(3.0 * chosen_bound, 0.08, 3.0);
                                     float ls_lum = wf_luminance(ls);
                                     if (ls_lum > spec_cap)
                                         ls *= spec_cap / ls_lum;

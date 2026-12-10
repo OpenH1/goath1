@@ -24,6 +24,8 @@ is active so the menu planet stays untouched.
 #include "bitmaps/bitmap_group_lookup.h"
 #include "cache/texture_cache.h"
 #include "models/model_definitions.h"
+#include "rasterizer/rasterizer_geometry.h"
+#include "rasterizer/rasterizer_model_types.h"
 #include "scenario/scenario_definitions.h"
 #include "scenario/sky_definitions.h"
 #include "shaders/shader_definitions.h"
@@ -141,13 +143,28 @@ struct sky_planet_model_geometry_part
 {
 	unsigned long flags;
 	short shader_index;
-	byte reserved[0x62];
+	char previous_part_index;
+	char next_part_index;
+	short centroid_primary_node_index;
+	short centroid_secondary_node_index;
+	real centroid_primary_node_weight;
+	real centroid_secondary_node_weight;
+	real_point3d centroid;
+	struct tag_block uncompressed_vertices;
+	struct tag_block compressed_vertices;
+	struct tag_block triangles;
+	struct triangle_buffer triangle_buffer;
+	struct vertex_buffer vertex_buffer;
 };
 
 typedef char sky_planet_model_geometry_part_size_assert[
 	sizeof(struct sky_planet_model_geometry_part) == 0x68 ? 1 : -1];
 typedef char sky_planet_model_geometry_part_shader_assert[
 	offsetof(struct sky_planet_model_geometry_part, shader_index) == 0x04 ? 1 : -1];
+typedef char sky_planet_model_geometry_part_tb_assert[
+	offsetof(struct sky_planet_model_geometry_part, triangle_buffer) == 0x44 ? 1 : -1];
+typedef char sky_planet_model_geometry_part_vb_assert[
+	offsetof(struct sky_planet_model_geometry_part, vertex_buffer) == 0x54 ? 1 : -1];
 
 struct sky_planet_shader_model
 {
@@ -521,6 +538,189 @@ static int sky_classify_body(char const *shader_path, char const *bitmap_path)
 static float sky_clampf(float v, float lo, float hi)
 {
 	return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/* Constant model-space UV aspect ratio |dP/du| / |dP/dv| computed once on CPU from the
+   sky model's actual 3D vertices and UVs for `shader_index`, so stretched sky quads
+   (e.g. Blood Gulch Basis moon) project as true-round circles in 3D without per-pixel
+   view-dependent dFdx/dFdy warping or drift. Returns 0.0f if geometry cannot be read. */
+static float sky_model_uv_aspect(
+	struct model const *model,
+	long shader_index,
+	float u_scale,
+	float v_scale)
+{
+	long geom_count;
+	long geom_i;
+	double sum_u = 0.0;
+	double sum_v = 0.0;
+	double sum_w = 0.0;
+	float base_u;
+	float base_v;
+
+	if (!model || !model->geometries.address || model->geometries.count <= 0)
+		return 0.0f;
+
+	base_u = (fabsf(model->base_map_scale.i) > 1.0e-4f) ? model->base_map_scale.i : 1.0f;
+	base_v = (fabsf(model->base_map_scale.j) > 1.0e-4f) ? model->base_map_scale.j : 1.0f;
+	if (fabsf(u_scale) < 1.0e-4f)
+		u_scale = 1.0f;
+	if (fabsf(v_scale) < 1.0e-4f)
+		v_scale = 1.0f;
+
+	geom_count = model->geometries.count;
+	if (geom_count > MAXIMUM_GEOMETRIES_PER_MODEL)
+		geom_count = MAXIMUM_GEOMETRIES_PER_MODEL;
+
+	for (geom_i = 0; geom_i < geom_count; geom_i++)
+	{
+		struct sky_planet_model_geometry const *geom = TAG_BLOCK_GET_ELEMENT(
+			&model->geometries, geom_i, struct sky_planet_model_geometry);
+		long part_count;
+		long part_i;
+
+		if (!geom || !geom->parts.address || geom->parts.count <= 0)
+			continue;
+		part_count = geom->parts.count;
+		if (part_count > MAXIMUM_PARTS_PER_MODEL_GEOMETRY)
+			part_count = MAXIMUM_PARTS_PER_MODEL_GEOMETRY;
+
+		for (part_i = 0; part_i < part_count; part_i++)
+		{
+			struct sky_planet_model_geometry_part const *part = TAG_BLOCK_GET_ELEMENT(
+				&geom->parts, part_i, struct sky_planet_model_geometry_part);
+			struct vertex_buffer const *vb;
+			struct triangle_buffer const *tb;
+			BYTE *vertices = NULL;
+			BYTE *indices = NULL;
+			unsigned short const *list;
+			long index_count;
+			long step;
+			long idx;
+			int is_compressed;
+
+			if (!part || (long)part->shader_index != shader_index)
+				continue;
+			vb = &part->vertex_buffer;
+			tb = &part->triangle_buffer;
+			if (!vb->hardware_format || vb->count <= 0 || !tb->hardware_format || tb->count <= 0)
+				continue;
+			if (vb->type == _rasterizer_vertex_type_model_compressed)
+				is_compressed = 1;
+			else if (vb->type == _rasterizer_vertex_type_model_uncompressed)
+				is_compressed = 0;
+			else
+				continue;
+			if (tb->type == _triangle_buffer_type_precompiled_strip)
+			{
+				index_count = tb->count + 2;
+				step = 1;
+			}
+			else if (tb->type == _triangle_buffer_type_triangles)
+			{
+				index_count = tb->count * 3;
+				step = 3;
+			}
+			else
+			{
+				continue;
+			}
+
+			IDirect3DVertexBuffer8_Lock((IDirect3DVertexBuffer8 *)vb->hardware_format, 0, 0, &vertices, D3DLOCK_READONLY);
+			IDirect3DIndexBuffer8_Lock((IDirect3DIndexBuffer8 *)tb->hardware_format, 0, 0, &indices, D3DLOCK_READONLY);
+			if (!vertices || !indices)
+			{
+				if (vertices)
+					IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)vb->hardware_format);
+				if (indices)
+					IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)tb->hardware_format);
+				continue;
+			}
+
+			list = (unsigned short const *)indices;
+			for (idx = 0; idx + 2 < index_count; idx += step)
+			{
+				unsigned short vi[3];
+				float pos[3][3];
+				float uv[3][2];
+				float e1[3], e2[3];
+				float du1, dv1, du2, dv2, det;
+				float dpdu[3], dpdv[3];
+				float lu, lv, wt;
+				int c;
+
+				vi[0] = list[idx];
+				vi[1] = list[idx + 1];
+				vi[2] = list[idx + 2];
+				if (vi[0] == vi[1] || vi[1] == vi[2] || vi[0] == vi[2] ||
+					(long)vi[0] >= vb->count || (long)vi[1] >= vb->count || (long)vi[2] >= vb->count)
+					continue;
+
+				for (c = 0; c < 3; c++)
+				{
+					if (is_compressed)
+					{
+						struct model_vertex_compressed const *v =
+							((struct model_vertex_compressed const *)vertices) + vi[c];
+
+						pos[c][0] = v->position.x;
+						pos[c][1] = v->position.y;
+						pos[c][2] = v->position.z;
+						uv[c][0] = ((float)v->texcoord.x * (1.0f / 32767.0f)) * base_u * u_scale;
+						uv[c][1] = ((float)v->texcoord.y * (1.0f / 32767.0f)) * base_v * v_scale;
+					}
+					else
+					{
+						struct model_vertex_uncompressed const *v =
+							((struct model_vertex_uncompressed const *)vertices) + vi[c];
+
+						pos[c][0] = v->position.x;
+						pos[c][1] = v->position.y;
+						pos[c][2] = v->position.z;
+						uv[c][0] = v->texcoord.x * u_scale;
+						uv[c][1] = v->texcoord.y * v_scale;
+					}
+				}
+
+				e1[0] = pos[1][0] - pos[0][0];
+				e1[1] = pos[1][1] - pos[0][1];
+				e1[2] = pos[1][2] - pos[0][2];
+				e2[0] = pos[2][0] - pos[0][0];
+				e2[1] = pos[2][1] - pos[0][1];
+				e2[2] = pos[2][2] - pos[0][2];
+				du1 = uv[1][0] - uv[0][0];
+				dv1 = uv[1][1] - uv[0][1];
+				du2 = uv[2][0] - uv[0][0];
+				dv2 = uv[2][1] - uv[0][1];
+				det = du1 * dv2 - du2 * dv1;
+				if (fabsf(det) <= 1.0e-7f)
+					continue;
+
+				dpdu[0] = (e1[0] * dv2 - e2[0] * dv1) / det;
+				dpdu[1] = (e1[1] * dv2 - e2[1] * dv1) / det;
+				dpdu[2] = (e1[2] * dv2 - e2[2] * dv1) / det;
+				dpdv[0] = (e2[0] * du1 - e1[0] * du2) / det;
+				dpdv[1] = (e2[1] * du1 - e1[1] * du2) / det;
+				dpdv[2] = (e2[2] * du1 - e1[2] * du2) / det;
+				lu = sqrtf(dpdu[0] * dpdu[0] + dpdu[1] * dpdu[1] + dpdu[2] * dpdu[2]);
+				lv = sqrtf(dpdv[0] * dpdv[0] + dpdv[1] * dpdv[1] + dpdv[2] * dpdv[2]);
+				if (lu <= 1.0e-6f || lv <= 1.0e-6f)
+					continue;
+
+				wt = fabsf(det);
+				sum_u += (double)wt * (double)lu;
+				sum_v += (double)wt * (double)lv;
+				sum_w += (double)wt;
+			}
+
+			IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)vb->hardware_format);
+			IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)tb->hardware_format);
+		}
+	}
+
+	if (sum_w <= 0.0 || sum_u <= 1.0e-6 || sum_v <= 1.0e-6)
+		return 0.0f;
+	return sky_clampf((float)(sum_u / sum_v), 0.25f, 4.0f);
 }
 
 /* One-time CPU bitmap analysis (< 0.2 ms per planet bitmap):
@@ -1343,6 +1543,8 @@ void sky_planets_tags_loaded(void)
 			char shader_path[SKY_PLANETS_PATH_MAX];
 			char bitmap_path[SKY_PLANETS_PATH_MAX];
 			long stage0_bitmap = NONE;
+			float stage0_u_scale = 1.0f;
+			float stage0_v_scale = 1.0f;
 			int has_stage1_mask = 0;
 			int chicago_alpha_uses_s1 = 1;
 			int body_kind;
@@ -1369,6 +1571,8 @@ void sky_planets_tags_loaded(void)
 				struct sky_planet_shader_model const *sm = (struct sky_planet_shader_model const *)shader;
 
 				stage0_bitmap = sm->base_map.index;
+				stage0_u_scale = sm->map_u_scale;
+				stage0_v_scale = sm->map_v_scale;
 			}
 			else if (shader->base.type == _sky_planet_shader_generic)
 			{
@@ -1380,6 +1584,8 @@ void sky_planets_tags_loaded(void)
 						&st->maps, 0, struct sky_planet_generic_map);
 
 					stage0_bitmap = m0->map.index;
+					stage0_u_scale = m0->map_u_scale;
+					stage0_v_scale = m0->map_v_scale;
 					if (st->maps.count >= 2)
 					{
 						struct sky_planet_generic_map const *m1 = TAG_BLOCK_GET_ELEMENT(
@@ -1400,6 +1606,8 @@ void sky_planets_tags_loaded(void)
 						&st->maps, 0, struct sky_planet_chicago_map);
 
 					stage0_bitmap = m0->map.index;
+					stage0_u_scale = m0->map_u_scale;
+					stage0_v_scale = m0->map_v_scale;
 					chicago_alpha_uses_s1 = (m0->alpha_function != 0) ? 1 : 0;
 					if (st->maps.count >= 2)
 					{
@@ -1504,6 +1712,21 @@ void sky_planets_tags_loaded(void)
 					kind_code |= SKY_PLANET_FLAG_SPACE;
 				if (has_stage1_mask)
 					kind_code |= SKY_PLANET_FLAG_STAGE1_MASK;
+
+				if (!is_sphere)
+				{
+					float geom_aspect = sky_model_uv_aspect(model, shader_i, stage0_u_scale, stage0_v_scale);
+
+					if (geom_aspect > 0.0f)
+					{
+						float world_ru = disc_ru * geom_aspect;
+						float world_rv = disc_rv;
+						float world_r = world_ru < world_rv ? world_ru : world_rv;
+
+						disc_ru = sky_clampf(world_r / geom_aspect, 0.08f, 0.495f);
+						disc_rv = sky_clampf(world_r, 0.08f, 0.495f);
+					}
+				}
 
 				aspect_vu = sky_clampf(disc_rv / (disc_ru > 0.05f ? disc_ru : 0.05f), 0.375f, 2.34375f);
 				aspect_q = (int)((aspect_vu - 0.375f) * 64.0f + 0.5f) + 1;

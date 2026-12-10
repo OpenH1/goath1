@@ -1533,7 +1533,7 @@ int weather_particle_systems_port_state(
 	boolean camera_cluster_indoors = FALSE;
 	boolean bsp_has_weather = FALSE;
 	int visor_active = 0;
-	real wind_x = 0.f, wind_y = 0.f, wind_z = 0.f;
+	real wind_x = 0.f, wind_y = 0.f;
 
 	if (!out)
 		return 0;
@@ -1582,14 +1582,17 @@ int weather_particle_systems_port_state(
 	force_kind = weather_rt_force_kind();
 	if (force_kind != _weather_particle_port_none)
 	{
+		if (camera_in_polyhedron)
+			visor_active = 0;
 		out->kind = force_kind;
 		out->precip_intensity = under_water ? 0.f : (force_kind == _weather_particle_port_rain ? 0.85f : 0.80f);
 		out->surface_intensity = force_kind == _weather_particle_port_rain ? 0.85f : 0.80f;
 		out->fall_speed = force_kind == _weather_particle_port_rain ? 16.0f : 2.5f;
 		out->wind[0] = force_kind == _weather_particle_port_rain ? 1.8f : 1.6f;
 		out->wind[1] = force_kind == _weather_particle_port_rain ? -0.8f : -0.7f;
-		out->wind[2] = 0.f;
-		out->flake_size = force_kind == _weather_particle_port_rain ? 0.025f : 0.055f;
+		/* Encode indoor-camera hint in wind[2] (< -0.5 indoors, >= 0 outdoors) without changing C ABI */
+		out->wind[2] = camera_in_polyhedron ? -1.0f : 1.0f;
+		out->flake_size = force_kind == _weather_particle_port_rain ? 0.025f : 0.013f;
 		if (force_kind == _weather_particle_port_rain)
 		{
 			out->tint[0] = 0.82f;
@@ -1671,7 +1674,6 @@ int weather_particle_systems_port_state(
 		scenario_get_current_from_weather_palette(&render.camera.position, &current, 0, palette_index);
 		wind_x = current.i;
 		wind_y = current.j;
-		wind_z = current.k;
 	}
 
 	/* Extract physical parameters from classified particle types */
@@ -1742,7 +1744,8 @@ int weather_particle_systems_port_state(
 		{
 			speed = friction_weight > 0.f ?
 				PIN(3.2f / (0.6f + 0.35f * (friction_sum / friction_weight)), 1.6f, 3.8f) : 2.5f;
-			out->flake_size = weight_sum > 0.f ? PIN(radius_sum / weight_sum, 0.032f, 0.085f) : 0.055f;
+			out->flake_size = weight_sum > 0.f ?
+				PIN((radius_sum / weight_sum) * 0.25f, 0.008f, 0.022f) : 0.013f;
 		}
 
 		/* Clamp horizontal wind speed to keep streaks/flakes natural; add subtle breeze if zero */
@@ -1786,7 +1789,8 @@ int weather_particle_systems_port_state(
 		out->fall_speed = speed;
 		out->wind[0] = wind_x;
 		out->wind[1] = wind_y;
-		out->wind[2] = PIN(wind_z, -2.0f, 2.0f);
+		/* Encode indoor-camera hint in wind[2] (< -0.5 indoors, >= 0 outdoors) without changing C ABI */
+		out->wind[2] = camera_cluster_indoors ? -1.0f : 1.0f;
 		out->ripple_rate = kind == _weather_particle_port_rain ? (0.65f + 0.75f * intensity) : 0.f;
 		out->flags = visor_active ? _weather_particle_port_flag_visor : 0u;
 	}

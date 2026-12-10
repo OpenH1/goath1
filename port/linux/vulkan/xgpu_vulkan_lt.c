@@ -190,6 +190,22 @@ int xgpu_vulkan_lt2_kernel_words(const char *source, const uint32_t **words, siz
 	return 0;
 }
 
+int xgpu_vulkan_lt2_kernel_spirv(const char *source, const uint32_t **words, size_t *count)
+{
+	int k, radv = lt_rq_proceed_first();
+
+	for (k = 0; lt2_kernels[k].source; k++)
+		if (!strcmp(lt2_kernels[k].source, source))
+		{
+			*words = radv ? lt2_kernels[k].radv : lt2_kernels[k].words;
+			*count = radv ? lt2_kernels[k].radv_count : lt2_kernels[k].count;
+			return 1;
+		}
+	*words = NULL;
+	*count = 0;
+	return 0;
+}
+
 static VkShaderModule lt2_kernel_from(const char *source, int folder)
 {
 	int k;

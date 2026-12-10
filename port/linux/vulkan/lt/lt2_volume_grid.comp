@@ -26,15 +26,18 @@ layout(local_size_x = 8, local_size_y = 8) in;
 // a visibility's change between cells taken as an edge's
 #define VOLUME_EDGE 0.02
 
-// the slices where the 2 x 2 cells from the column (each clamped to the grid) were all lit by lane D this frame and
-// let different light through: a sun's shadow's edge in the air between or across them
-uvec2 lt2_volume_edges(ivec2 column)
+// the slices where the 2 x 2 cells from the column (each clamped to the grid) differ in their carried sun visibility
+// or straddle a stamped/unstamped depth silhouette; also returns column's own carried sun visibility after its last
+// stamped slice (for VOLUME_EDGES.zw so lt2_volume_sun.comp blends unstamped corners identically to compose.frag)
+uvec2 lt2_volume_edges(ivec2 column, out vec3 col_carried_sun)
 {
     uvec2 edges = uvec2(0u);
+    col_carried_sun = vec3(1.0);
     if (own.sun.x <= 0)
         return edges;
     float stamp = float(own.sun.x);
     ivec2 right = ivec2(min(column.x + 1, LT2_VOLUME_W - 1), min(column.y + 1, LT2_VOLUME_H - 1));
+    vec3 ca = vec3(1.0), cb = vec3(1.0), cc = vec3(1.0), cd = vec3(1.0);
     for (int s = 0; s < LT2_VOLUME_D; s++)
     {
         int row = s * LT2_VOLUME_H;
@@ -42,20 +45,23 @@ uvec2 lt2_volume_edges(ivec2 column)
         vec4 b = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(right.x, row + column.y), 0);
         vec4 c = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(column.x, row + right.y), 0);
         vec4 d = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(right.x, row + right.y), 0);
+        if (a.a == stamp)
+            ca = a.rgb;
+        if (b.a == stamp)
+            cb = b.rgb;
+        if (c.a == stamp)
+            cc = c.rgb;
+        if (d.a == stamp)
+            cd = d.rgb;
         int valid = int(a.a == stamp) + int(b.a == stamp) + int(c.a == stamp) + int(d.a == stamp);
-        if (valid == 0)
-            continue;
-        // Mixed stamped/unstamped 2x2 neighbors mark a cliff/base depth silhouette so
-        // lt2_volume_sun.comp traces sharp sun edges right up to rock and wall crests.
-        if (valid < 4)
-        {
-            edges[s >> 5] |= 1u << uint(s & 31);
-            continue;
-        }
-        vec3 low = min(min(a.rgb, b.rgb), min(c.rgb, d.rgb)), high = max(max(a.rgb, b.rgb), max(c.rgb, d.rgb));
-        if (any(greaterThan(high - low, vec3(VOLUME_EDGE))))
+        vec3 low = min(min(ca, cb), min(cc, cd)), high = max(max(ca, cb), max(cc, cd));
+        // Mark edges wherever the 4 carried visibilities differ OR mixed stamped/unstamped
+        // neighbors straddle a cliff/base depth silhouette so lt2_volume_sun.comp traces sharp
+        // sun edges right up to rock and wall crests.
+        if (any(greaterThan(high - low, vec3(VOLUME_EDGE))) || (valid > 0 && valid < 4))
             edges[s >> 5] |= 1u << uint(s & 31);
     }
+    col_carried_sun = ca;
     return edges;
 }
 
@@ -123,7 +129,10 @@ void main()
         }
         return;
     }
-    imageStore(lt2_uint_out[VOLUME_EDGES], column, uvec4(lit ? lt2_volume_edges(column) : uvec2(0u), 0u, 0u));
+    vec3 carried_sun = vec3(1.0);
+    uvec2 col_edges = lit ? lt2_volume_edges(column, carried_sun) : uvec2(0u);
+    imageStore(lt2_uint_out[VOLUME_EDGES], column,
+        uvec4(col_edges, packHalf2x16(carried_sun.rg), packHalf2x16(vec2(carried_sun.b, 0.0))));
     vec2 screen = (vec2(column) + 0.5) / vec2(LT2_VOLUME_W, LT2_VOLUME_H) * 2.0 - 1.0;
     // (one unit along the eye's unjittered axis a unit of z, matching lane D's froxel grid: the point at view distance
     // z is the eye's plus it by z)

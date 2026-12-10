@@ -115,6 +115,8 @@ void xgpu_backend_lt_inputs(const void *inputs, unsigned int bytes, int window, 
 /* (the same: whether the level's first tick has run, xgpu_stream.h's
 LT_LEVEL_STARTED) */
 void xgpu_backend_lt_level_started(int started);
+/* (lt_emitters.c) */
+int lt_emitters_pending_count(void);
 /* (object_lights.c) */
 extern struct data_array *light_data;
 
@@ -1126,7 +1128,7 @@ struct lt_still_bsp_entry
 static struct
 {
 	unsigned int fingerprint, generation;
-	int made, count, next;
+	int made, count, next, burst;
 	/* (each array's room: they grow to the BSP's count, lt_still_room) */
 	long inputs_room, built_room, records_room, fixtures_room, keys_room, objects_room;
 	struct lt_input_light *inputs;
@@ -1331,6 +1333,7 @@ static boolean lt_still_survey(struct lt_inputs const *frame)
 
 		lt_still.generation = hash & 0xffffffu ? hash & 0xffffffu : 1u;
 		lt_still.next = 0;
+		lt_still.burst = 1;
 		lt_still_changes(&came, &went);
 		platform_log("lt lights: the BSP's still lights: %d (%d the game's, %ld fixtures'; %d came, %d went), "
 			"generation %06x", lt_still.count, games, fixtures, came, went, lt_still.generation);
@@ -1338,14 +1341,14 @@ static boolean lt_still_survey(struct lt_inputs const *frame)
 	return TRUE;
 }
 
-/* this frame's share of the survey after count records (no more than
-maximum): the count with it */
-static int lt_still_append(struct lt_inputs const *frame, struct xgpu_stream_lt_light *lights, int count, int maximum)
+/* prepare the BSP's still survey and return how many stream records (header + lights)
+this frame will append (all still lights on Frame 0 burst of a new BSP/generation,
+then LT_STILL_A_FRAME per frame afterwards) */
+static int lt_still_prepare(struct lt_inputs const *frame)
 {
 	unsigned int fingerprint = lt_still_fingerprint(frame);
 	void const *scenario = global_scenario_try_and_get();
 	int bsp_index = global_structure_bsp_index;
-	struct xgpu_stream_lt_light *head;
 	int share;
 
 	if (scenario != lt_still.cache_scenario)
@@ -1356,6 +1359,7 @@ static int lt_still_append(struct lt_inputs const *frame, struct xgpu_stream_lt_
 	if (!lt_still.made || fingerprint != lt_still.fingerprint)
 	{
 		boolean cache_hit = FALSE;
+		int was_made = lt_still.made;
 
 		if (bsp_index >= 0 && bsp_index < LT_STILL_BSP_CACHE)
 		{
@@ -1371,6 +1375,7 @@ static int lt_still_append(struct lt_inputs const *frame, struct xgpu_stream_lt_
 				lt_still.count = entry->count;
 				lt_still.generation = entry->generation;
 				lt_still.next = 0;
+				lt_still.burst = 1;
 				lt_still.made = 1;
 				lt_still.fingerprint = fingerprint;
 				cache_hit = TRUE;
@@ -1380,6 +1385,8 @@ static int lt_still_append(struct lt_inputs const *frame, struct xgpu_stream_lt_
 		{
 			lt_still.made = 1;
 			lt_still.fingerprint = fingerprint;
+			if (!was_made)
+				lt_still.burst = 1;
 			if (lt_still_survey(frame) && bsp_index >= 0 && bsp_index < LT_STILL_BSP_CACHE &&
 				lt_still.generation != 0u)
 			{
@@ -1398,14 +1405,31 @@ static int lt_still_append(struct lt_inputs const *frame, struct xgpu_stream_lt_
 			}
 		}
 	}
+	share = lt_still.count - lt_still.next;
+	if (!lt_still.burst && share > LT_STILL_A_FRAME)
+		share = LT_STILL_A_FRAME;
+	if (share < 0)
+		share = 0;
+	return share + 1;
+}
+
+/* this frame's share of the survey after count records (no more than
+maximum): the count with it */
+static int lt_still_append(struct xgpu_stream_lt_light *lights, int count, int maximum)
+{
+	struct xgpu_stream_lt_light *head;
+	int share;
+
 	if (count >= maximum)
 		return count;
 	head = &lights[count++];
 	share = lt_still.count - lt_still.next;
-	if (share > LT_STILL_A_FRAME)
+	if (!lt_still.burst && share > LT_STILL_A_FRAME)
 		share = LT_STILL_A_FRAME;
 	if (share > maximum - count)
 		share = maximum - count;
+	if (share < 0)
+		share = 0;
 	memset(head, 0, sizeof(*head));
 	head->id[0] = (unsigned int)lt_still.next;
 	head->id[1] = (unsigned int)XGPU_LT_LIGHT_SOURCE_STILL_SET << 24 | lt_still.generation;
@@ -1414,9 +1438,12 @@ static int lt_still_append(struct lt_inputs const *frame, struct xgpu_stream_lt_
 	head->owner = (unsigned int)share;
 	head->gel_slot = -1;
 	head->gel_tag = -1;
-	memcpy(&lights[count], &lt_still.records[lt_still.next], sizeof(lights[0]) * (size_t)share);
+	if (share > 0)
+		memcpy(&lights[count], &lt_still.records[lt_still.next], sizeof(lights[0]) * (size_t)share);
 	count += share;
 	lt_still.next = lt_still.count ? (lt_still.next + share) % lt_still.count : 0;
+	if (lt_still.burst && (!lt_still.count || lt_still.next == 0))
+		lt_still.burst = 0;
 	return count;
 }
 
@@ -3060,10 +3087,24 @@ static void lt_lights_frame_timed(struct halo_dynamic_light const *lights, unsig
 	lamps: not in the dump; the list's room made for each first, as much as
 	it may write) */
 	total = written;
-	if (lt_records_room(total + LT_EMITTERS_A_FRAME + 1))
-		total = lt_emitters_append(lt.lights, total, total + LT_EMITTERS_A_FRAME + 1);
-	if (lt_records_room(total + LT_STILL_A_FRAME + 1))
-		total = lt_still_append(in, lt.lights, total, total + LT_STILL_A_FRAME + 1);
+	{
+		int emitter_need = lt_emitters_pending_count();
+		int emitter_room = emitter_need > LT_EMITTERS_A_FRAME ? emitter_need : LT_EMITTERS_A_FRAME + 1;
+		int still_need;
+		int still_room;
+		int limit = XGPU_STREAM_LT_LIGHTS_MAXIMUM - 16384;
+
+		if (total + emitter_room > limit)
+			emitter_room = limit - total;
+		if (emitter_room > 0 && lt_records_room(total + emitter_room))
+			total = lt_emitters_append(lt.lights, total, total + emitter_room);
+		still_need = lt_still_prepare(in);
+		still_room = still_need > LT_STILL_A_FRAME + 1 ? still_need : LT_STILL_A_FRAME + 1;
+		if (total + still_room > limit)
+			still_room = limit - total;
+		if (still_room > 0 && lt_records_room(total + still_room))
+			total = lt_still_append(lt.lights, total, total + still_room);
+	}
 	total = lt_glows_append(total, in_lights, in->light_count);
 	if (lt_records_room(total + in->lamp_count))
 		total = lt_lights_build_lamps(in, in_lamps, lt.lights, total, total + in->lamp_count);

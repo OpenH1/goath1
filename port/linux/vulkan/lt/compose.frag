@@ -241,8 +241,9 @@ vec3 fogged_linear(ivec2 pixel, uvec4 words, vec3 linear, vec3 air)
 //   there, so the layers' whole coverage N falls on it, R 1), its colour the medium's at the far clip (fog_medium).
 //   With the ray-traced lighting the layers are the medium's (xgpu_vulkan_stream.c's fog_screen_take) and the game
 //   draws none of them: without this, where nothing is drawn the screen was missing
-vec4 fog_undrawn(ivec2 pixel)
+vec4 fog_undrawn(ivec2 pixel, vec3 sky_air, bool pt_mode, bool rr_target, float exposure, out bool clear_applied)
 {
+    clear_applied = false;
     if (textureSize(lt_grid, 0).x < 3 * GRID_WIDTH)
         return vec4(0.0);
     int last = GRID_HEIGHT * GRID_DEPTH;
@@ -254,8 +255,15 @@ vec4 fog_undrawn(ivec2 pixel)
     bool screened = fog_screen_present(screen_ramp) && pass.fog_screen_count.x > 0.5;
     vec4 over = vec4(0.0);
     if (clear)
-        over = vec4(pow(fog_colour(fog.planar.z) * fog_light_ratio(far), vec3(1.0 / 2.2)),
-            1.0);
+    {
+        clear_applied = true;
+        // Apply signed volume_sun correction + sky beams in linear space before gamma so open
+        // canyon sky behind cliffs cancels coarse 24px froxel stairsteps cleanly.
+        vec3 clear_lin = max(fog_colour(fog.planar.z) * fog_light_ratio(far) + sky_air, vec3(0.0));
+        if (pt_mode)
+            clear_lin = pt_shoulder(clear_lin * exposure, rr_target);
+        over = vec4(pow(max(clear_lin, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
+    }
     if (screened)
     {
         vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
@@ -310,18 +318,31 @@ void main()
     if (albedo.a < 0.5 || (words.y & INPUT_PRESENT) == 0u)
     {
         // (no surface of the compose's: the clear's fog and the fog screen over it, blended, fog_undrawn; not again
-        // at the decals' pixels; plus volumetric spotlight beams extending into the sky)
-        vec4 over = pass.sizes.x == 1 ? vec4(0.0) : fog_undrawn(pixel);
+        // at the decals' pixels; plus signed volume_sun correction on clears & spotlight beams in the sky)
+        bool have_sky_read = (pass.sizes.x == 0 && pass.sizes.y == 1);
+        Lt2Read sky_read;
+        vec3 sky_air = vec3(0.0);
+        bool pt_mode = false;
         bool rr_target = false;
-        if (pass.sizes.x == 0 && pass.sizes.y == 1)
+        float sky_exposure = 1.0;
+        if (have_sky_read)
         {
-            Lt2Read sky_read = lt2_read_parameters();
+            sky_read = lt2_read_parameters();
+            pt_mode = (sky_read.flags & LT2_READ_PT) != 0u;
             rr_target = (sky_read.flags & LT2_READ_PT_RR) != 0u;
-            vec3 sky_air = lt2_read_sky_air(sky_read, pixel);
-            if (any(greaterThan(sky_air, vec3(1.0e-5))))
+            sky_exposure = sky_read.exposure;
+            sky_air = lt2_read_sky_air(sky_read, pixel);
+        }
+        bool clear_applied = false;
+        vec4 over = pass.sizes.x == 1 ? vec4(0.0) :
+            fog_undrawn(pixel, sky_air, pt_mode, rr_target, sky_exposure, clear_applied);
+        if (have_sky_read && !clear_applied)
+        {
+            vec3 sky_beams = lt2_read_sky_beams(sky_read, pixel);
+            if (any(greaterThan(sky_beams, vec3(1.0e-5))))
             {
-                vec3 beam = sky_air * sky_read.exposure;
-                if ((sky_read.flags & LT2_READ_PT) != 0u)
+                vec3 beam = sky_beams * sky_exposure;
+                if (pt_mode)
                     beam = pt_shoulder(beam, rr_target);
                 vec3 over_lin = over.a > 0.0 ? pow(max(over.rgb, vec3(0.0)), vec3(2.2)) : vec3(0.0);
                 over.rgb = pow(max(over_lin + beam, vec3(0.0)), vec3(1.0 / 2.2));

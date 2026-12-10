@@ -618,31 +618,45 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
     const uint LAMPS_BUF = LT2_BUFFER_OWN_STILL + 1;
     const uint GRID_BUF = LT2_BUFFER_OWN_MOVERS + 0;
     const uint LAMPS_AT = 196u;
-    const uint C0_BASE = 16u + 64u * 64u * 32u * 32u;
+    const uint VOSE_FLAG = 0x80000000u;
+    const uint C0_BASE_LEGACY = 16u + 64u * 64u * 32u * 32u;
+    const uint C0_BASE_VOSE = 16u + 64u * 64u * 32u * 64u;
     uint count = lt2_buffers[LAMPS_BUF].words[0u];
     if (count == 0u || count > 65535u)
         return vec3(0.0);
     bool from_grid = false;
+    bool is_vose = false;
     uint near_at = 0u, near_len = 0u;
-    if (lt2_buffers[GRID_BUF].words[15u] == count)
+    uint c0_word = lt2_buffers[GRID_BUF].words[15u];
+    if ((c0_word & 0x7FFFFFFFu) == count)
     {
+        bool c0_vose = (c0_word & VOSE_FLAG) != 0u;
+        uint stride0 = c0_vose ? 64u : 32u;
+        uint base0 = c0_vose ? C0_BASE_VOSE : C0_BASE_LEGACY;
         vec3 c0_min = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[12u], lt2_buffers[GRID_BUF].words[13u],
             lt2_buffers[GRID_BUF].words[14u]));
         ivec3 c0 = ivec3(floor((p - c0_min) * (1.0 / 2.5)));
         if (c0.x >= 0 && c0.x < 32 && c0.y >= 0 && c0.y < 32 && c0.z >= 0 && c0.z < 16)
         {
             uint cell0 = uint(c0.x) + uint(c0.y) * 32u + uint(c0.z) * 1024u;
-            uint at0 = C0_BASE + cell0 * 32u;
-            if ((lt2_buffers[GRID_BUF].words[at0 + 31u] >> 16u) == 65535u)
+            uint at0 = base0 + cell0 * stride0;
+            bool valid0 = c0_vose
+                ? ((lt2_buffers[GRID_BUF].words[at0] & 0xFFFFu) != 0xFFFFu)
+                : ((lt2_buffers[GRID_BUF].words[at0 + 31u] >> 16u) == 65535u);
+            if (valid0)
             {
                 near_at = at0;
                 near_len = 32u;
                 from_grid = true;
+                is_vose = c0_vose;
             }
         }
     }
-    if (near_len == 0u && lt2_buffers[GRID_BUF].words[3u] == count)
+    uint c1_word = lt2_buffers[GRID_BUF].words[3u];
+    if (near_len == 0u && (c1_word & 0x7FFFFFFFu) == count)
     {
+        bool c1_vose = (c1_word & VOSE_FLAG) != 0u;
+        uint stride1 = c1_vose ? 64u : 32u;
         vec3 gmin = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[0u], lt2_buffers[GRID_BUF].words[1u],
             lt2_buffers[GRID_BUF].words[2u]));
         vec3 inv_cell = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[4u], lt2_buffers[GRID_BUF].words[5u],
@@ -651,12 +665,16 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
         if (c.x >= 0 && c.x < 64 && c.y >= 0 && c.y < 64 && c.z >= 0 && c.z < 32)
         {
             uint cell = uint(c.x) + uint(c.y) * 64u + uint(c.z) * 4096u;
-            uint at = 16u + cell * 32u;
-            if ((lt2_buffers[GRID_BUF].words[at + 31u] >> 16u) == 65535u)
+            uint at = 16u + cell * stride1;
+            bool valid1 = c1_vose
+                ? ((lt2_buffers[GRID_BUF].words[at] & 0xFFFFu) != 0xFFFFu)
+                : ((lt2_buffers[GRID_BUF].words[at + 31u] >> 16u) == 65535u);
+            if (valid1)
             {
                 near_at = at;
                 near_len = 32u;
                 from_grid = true;
+                is_vose = c1_vose;
             }
         }
     }
@@ -671,33 +689,90 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
     }
     if (near_len == 0u)
         return vec3(0.0);
-    vec3 e = vec3(0.0);
     vec3 origin = p + face * lt2_ray_lift(wide);
     uint below = 0u;
-    int taken = 0;
-    for (uint m = 0u; m < near_len && taken < 8; ++m)
+    vec3 top0_e = vec3(0.0), top0_y = vec3(0.0);
+    vec3 top1_e = vec3(0.0), top1_y = vec3(0.0);
+    float top0_lum = 0.0, top1_lum = 0.0;
+    uint top0_w = 0u, top1_w = 0u;
+    vec3 rest_e = vec3(0.0);
+    int rest_taken = 0;
+    for (uint m = 0u; m < near_len; ++m)
     {
         uint word = from_grid ? lt2_buffers[GRID_BUF].words[near_at + m] : lt2_buffers[LAMPS_BUF].words[near_at + m];
         uint upto = word >> 16u;
         uint k = word & 0xFFFFu;
-        bool valid = upto > below && k < count;
-        below = upto;
+        bool valid;
+        uint cell_w;
+        if (is_vose)
+        {
+            if (k == 0xFFFFu)
+                break;
+            valid = upto > 0u && k < count;
+            cell_w = upto;
+        }
+        else
+        {
+            valid = upto > below && k < count;
+            cell_w = upto > below ? (upto - below) : 0u;
+            below = upto;
+        }
         if (!valid)
             continue;
         vec3 y;
         vec3 lamp_e = lt2_pt_reflect_lamp_e(k, p, face, shaded, y);
-        if (!(lt2_luminance(lamp_e) > 1.0e-4))
+        float lum = lt2_luminance(lamp_e);
+        if (!(lum > 1.0e-4))
             continue;
         indirect_fill += lamp_e;
-        taken++;
-        if (taken <= 2)
+        if (lum > top0_lum)
         {
-            vec3 to = y - origin;
-            float d = length(to);
-            if (d > 0.01 && !lt2_clear(origin, to / d, d - 0.005, shadow_mask, vec2(wide, 0.0)))
-                continue;
+            if (top1_lum > 0.0 && rest_taken < 6 && (!is_vose || top1_w >= 16u))
+            {
+                rest_e += top1_e;
+                rest_taken++;
+            }
+            top1_e = top0_e;
+            top1_y = top0_y;
+            top1_lum = top0_lum;
+            top1_w = top0_w;
+            top0_e = lamp_e;
+            top0_y = y;
+            top0_lum = lum;
+            top0_w = cell_w;
         }
-        e += lamp_e;
+        else if (lum > top1_lum)
+        {
+            if (top1_lum > 0.0 && rest_taken < 6 && (!is_vose || top1_w >= 16u))
+            {
+                rest_e += top1_e;
+                rest_taken++;
+            }
+            top1_e = lamp_e;
+            top1_y = y;
+            top1_lum = lum;
+            top1_w = cell_w;
+        }
+        else if (rest_taken < 6 && (!is_vose || cell_w >= 16u))
+        {
+            rest_e += lamp_e;
+            rest_taken++;
+        }
+    }
+    vec3 e = rest_e;
+    if (top0_lum > 0.0)
+    {
+        vec3 to = top0_y - origin;
+        float d = length(to);
+        if (!(d > 0.01) || lt2_clear(origin, to / d, d - 0.005, shadow_mask, vec2(wide, 0.0)))
+            e += top0_e;
+    }
+    if (top1_lum > 0.0)
+    {
+        vec3 to = top1_y - origin;
+        float d = length(to);
+        if (!(d > 0.01) || lt2_clear(origin, to / d, d - 0.005, shadow_mask, vec2(wide, 0.0)))
+            e += top1_e;
     }
     return e;
 }

@@ -158,8 +158,7 @@ vec3 water_damp_grazing_dir(vec3 p_px, vec3 l_dir, vec3 eye)
     float keep = smoothstep(0.03, 0.24, ndv);
     vec3 n_damped = normalize(mix(n_flat, n_rip, keep));
     vec3 l_damped = reflect(-v, n_damped);
-    if (l_dir.z * n_flat.z > 0.0)
-        l_damped.z = n_flat.z * max(l_damped.z * n_flat.z, 0.008);
+    l_damped.z = n_flat.z * max(l_damped.z * n_flat.z, mix(0.04, 0.008, keep));
     return normalize(l_damped);
 }
 
@@ -275,8 +274,14 @@ void main()
                 max(edge_frac, max(horizon_grazing, shallow_edge));
             float sil_blend = max(edge_far * 0.60, edge_frac * (1.0 - grazing_fade * 0.40) * 0.70);
             if (has_sky && met > 0.5)
-                hit_sky_mix = clamp(max(max(sil_blend, horizon_grazing * (0.38 + 0.45 * edge_frac)),
-                    max(seam_hit * 0.70, foot_damp * 0.75)), 0.0, 0.85);
+            {
+                float max_sky_mix = (horizon_grazing > 0.5 || edge_far > 0.25) ? 1.0 : 0.85;
+                float horizon_blend = max(horizon_grazing * (0.38 + 0.45 * edge_frac),
+                    smoothstep(0.5, 0.95, horizon_grazing));
+                float far_edge_blend = max(sil_blend, smoothstep(0.25, 0.75, edge_far));
+                hit_sky_mix = clamp(max(max(far_edge_blend, horizon_blend),
+                    max(seam_hit * 0.70, foot_damp * 0.75)), 0.0, max_sky_mix);
+            }
             light = vec4(radiance, met);
         }
     }
@@ -304,6 +309,15 @@ void main()
                     vec3 l_px = normalize(mix(l_base_px, l, far_blend));
                     float sky_a = sky_miss ? lt2_reflect_alpha : max(lt2_reflect_alpha, 0.20);
                     float sky_c = sky_miss ? cone_ang : max(cone_ang, 0.12);
+                    if (eye.z >= p_wpx.z)
+                    {
+                        float min_sky_z = max(0.03, sky_a * 0.35);
+                        if (l_px.z < min_sky_z)
+                        {
+                            l_px.z = min_sky_z;
+                            l_px = normalize(l_px);
+                        }
+                    }
                     vec3 px_rad = water_sky_filtered(l_px, sky_a, sky_c);
                     if (sky_miss)
                     {

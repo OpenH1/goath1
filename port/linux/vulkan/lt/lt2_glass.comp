@@ -121,7 +121,13 @@ void main()
                 vec2(wide, angle), pass.lane[LT2_LANE_REFLECT].z, met);
             // (the ray's radiance as traced: the level's reflection scale matches a cube map's art, not light)
             if (!any(isnan(radiance)) && !any(isinf(radiance)))
-                added += through * max(radiance, vec3(0.0)) * strength;
+            {
+                radiance = max(radiance, vec3(0.0));
+                float rad_lum = lt2_luminance(radiance);
+                if (rad_lum > 3.0)
+                    radiance *= 3.0 / rad_lum;
+                added += through * radiance * strength;
+            }
         }
         // (what it reflects does not pass it)
         through *= tint * (1.0 - strength);

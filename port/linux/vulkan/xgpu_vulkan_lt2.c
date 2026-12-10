@@ -1160,6 +1160,7 @@ static int lt2_prepare_batch_finish(int wait)
 void xgpu_vulkan_lt2_kernels_stop(void)
 {
 	xgpu_vulkan_lt2_blasts_shutdown();
+	xgpu_vulkan_acoustic_shutdown();
 	if (!__atomic_load_n(&lt2_prepare_batch.running, __ATOMIC_ACQUIRE))
 		return;
 	__atomic_store_n(&lt2_prepare_batch.stop, 1, __ATOMIC_RELEASE);
@@ -3534,9 +3535,9 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		{
 			writes_reuse[reuse_wc++] = img_spec_res_pos_prev;
 			writes_reuse[reuse_wc++] = img_spec_res_rad_prev;
-			if (fuse_rr_guides)
-				writes_reuse[reuse_wc++] = LT2_IMAGE_PT_RR_DISTANCE;
 		}
+		if (fuse_rr_guides)
+			writes_reuse[reuse_wc++] = LT2_IMAGE_PT_RR_DISTANCE;
 		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_reuse.comp", groups, &wf, sizeof(wf),
 			writes_reuse, reuse_wc))
 		{

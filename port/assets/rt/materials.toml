@@ -116,6 +116,10 @@ glow_light = 75
 emission_scale = 0.3
 reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
 
+["levels/c10/shaders/c10light_inv_10paleblue"]
+glow_light = 42.0
+reason = "c10/b40 inverted pale-blue Forerunner strip fixtures: illuminates b40 hallways alongside overhead white fixtures"
+
 # ---------- the structure's light fixtures (glow_light: lt2_bake_glows_decide).
 # A self-lit structure surface gives off what it draws, x1, as an object's
 # glow does: panels, screens, signs, hot metal. One that is a lamp (a light
@@ -202,9 +206,8 @@ glow_light = 75
 reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/c10/shaders/c10light bright white"]
-pt_use_tag_power = true
 glow_light = 75
-reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+reason = "c10/b40 bright white ceiling light fixtures: light sources at the structure lamps' x75 (tag power crushed b40 BSP 4 hallways 4.3x down to 17.5)"
 
 ["levels/c10/shaders/c10light dim white"]
 pt_use_tag_power = true
@@ -1299,13 +1302,13 @@ reason = "Library elevator platform narrow trim bands (c20): subtle trim relief"
 # -- Weapons (FP & 3P receiver, grip, tube & shroud relief + curated PBR contrast)
 
 ["weapons/assault rifle/fp/shaders/gun"]
-roughness = 0.44
+roughness = 0.28
 reflectance = 0.36
 body = 1
 parallax = 0.006
 relief_bump = 0.65
 relief_ao = 0.35
-reason = "MA5B Assault Rifle brushed tactical gunmetal receiver and barrel shroud: authentic matte-satin military alloy without noisy mirror-chrome sparkle"
+reason = "MA5B Assault Rifle brushed gunmetal steel receiver and barrel shroud: crisp brushed tactical alloy without clay flatness or mirror-chrome sparkle"
 
 ["weapons/assault rifle/fp/shaders/grip"]
 roughness = 0.78
@@ -1358,13 +1361,13 @@ relief_ao = 0.38
 reason = "M90 Shotgun brushed UNSC receiver, ribbed pump forend and heatshield vents: machined metallic sheen with ribbed relief"
 
 ["weapons/sniper rifle/shaders/sniper rifle metal"]
-roughness = 0.45
+roughness = 0.28
 reflectance = 0.36
 body = 1
 parallax = 0.006
-relief_bump = 0.40
+relief_bump = 0.62
 relief_ao = 0.35
-reason = "S2 AM Sniper Rifle matte tactical steel receiver, fluted barrel and scope mount: crisp tactical metal without chrome sparkle"
+reason = "S2 AM Sniper Rifle brushed gunmetal steel receiver, fluted barrel and scope mount: crisp machined metal and relief matching Shotgun"
 
 ["weapons/sniper rifle/shaders/sniper rifle grip"]
 roughness = 0.76

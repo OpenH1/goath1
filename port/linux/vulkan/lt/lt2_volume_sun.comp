@@ -53,28 +53,29 @@ layout(local_size_x = 8, local_size_y = 8) in;
 // the halvings that find a shadow's edge in each half of a slice along the pixel's ray (to a 32nd of the slice)
 #define SUN_HALVINGS 4
 
-// the cells' blend of the first sun's visibility at slice s over stamped corners only (avoids reading stale
-// previous-frame visibilities across cliff/base depth silhouettes)
-bool volume_sun_cells(ivec2 base, vec2 f, int s, float stamp, out vec3 cell_light)
+// First sun's visibility at column col, slice s: stamped value where lit this frame, else the column's
+// carried sun visibility stored by lt2_volume_grid.comp in VOLUME_EDGES.zw (matching LT2_VOLUME_GRID).
+vec3 volume_sun_corner(ivec2 col, int s, float stamp)
+{
+    vec4 v = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(col.x, s * LT2_VOLUME_H + col.y), 0);
+    if (v.a == stamp)
+        return v.rgb;
+    uvec4 e = lt2_fetch_uint(VOLUME_EDGES, col);
+    vec2 rg = unpackHalf2x16(e.z);
+    vec2 b0 = unpackHalf2x16(e.w);
+    return vec3(rg, b0.x);
+}
+
+// Exact 4-corner bilinear blend of the first sun's visibility matching compose.frag:fog_cells
+// (never dropping unstamped corners behind cliffs, so coarse 24x24 px froxel ramps cancel exactly).
+vec3 volume_sun_cells(ivec2 base, vec2 f, int s, float stamp)
 {
     ivec2 high = min(base + 1, ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1));
-    int row = s * LT2_VOLUME_H;
-    vec4 a = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(base.x, row + base.y), 0);
-    vec4 b = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(high.x, row + base.y), 0);
-    vec4 c = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(base.x, row + high.y), 0);
-    vec4 d = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(high.x, row + high.y), 0);
-    float wa = a.a == stamp ? (1.0 - f.x) * (1.0 - f.y) : 0.0;
-    float wb = b.a == stamp ? f.x * (1.0 - f.y) : 0.0;
-    float wc = c.a == stamp ? (1.0 - f.x) * f.y : 0.0;
-    float wd = d.a == stamp ? f.x * f.y : 0.0;
-    float wsum = wa + wb + wc + wd;
-    if (!(wsum > 1.0e-5))
-    {
-        cell_light = vec3(0.0);
-        return false;
-    }
-    cell_light = (a.rgb * wa + b.rgb * wb + c.rgb * wc + d.rgb * wd) / wsum;
-    return true;
+    vec3 a = volume_sun_corner(ivec2(base.x, base.y), s, stamp);
+    vec3 b = volume_sun_corner(ivec2(high.x, base.y), s, stamp);
+    vec3 c = volume_sun_corner(ivec2(base.x, high.y), s, stamp);
+    vec3 d = volume_sun_corner(ivec2(high.x, high.y), s, stamp);
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
 // the first sun's visibility at slice coordinate t along the texel's ray (the eye's plus ray z, z its view distance;
@@ -232,9 +233,11 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen)
                 volume_sun_span(eye, ray, unit, seen, t + 0.5, t + 1.0, middle, end, o, near, far, d, reach);
             start = end;
             start_at = s + 1;
-            vec3 cell_light;
-            if (edge_w > 0.0 && volume_sun_cells(base.xy, f.xy, s, stamp, cell_light))
+            if (edge_w > 0.0)
+            {
+                vec3 cell_light = volume_sun_cells(base.xy, f.xy, s, stamp);
                 difference = relative * (pixel_light - cell_light) * edge_w;
+            }
         }
         before = after;
         after = next;
@@ -710,16 +713,34 @@ void main()
         imageStore(lt2_float_out[VOLUME_SUN], texel, vec4(0.0));
         return;
     }
+    // Evaluate volume_sun() for BOTH surface and sky/undrawn pixels in one warp-coherent pass so
+    // subgroupMin/subgroupMax stay converged across cliff/sky silhouettes and open canyon sky behind
+    // cliffs cancels 24px froxel stairsteps cleanly.
+    float sun_seen = seen;
+    float sky_dist = BEAM_SKY_FAR;
+    if (!surface_present)
+    {
+        float near = max(pass.camera[0].w, 1.0e-4);
+        float far = max(pass.camera[1].w, 2.0 * near);
+        vec2 low = vec2(own.corners.xy), size = max(vec2(own.corners.zw) - low, vec2(1.0));
+        vec2 scr_sky = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+        float sky_ray_len = length(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, scr_sky, 1.0));
+        sun_seen = far * sky_ray_len;
+        sky_dist = max(far, BEAM_SKY_FAR);
+    }
+    vec3 sun_diff = volume_sun(pixel, texel, sun_seen);
+    vec3 beams = beam_count > 0u ? volume_beams(pixel, texel, surface_present ? seen : BEAM_SKY_FAR) : vec3(0.0);
     if (surface_present)
     {
-        imageStore(lt2_float_out[VOLUME_SUN], texel,
-            vec4(volume_sun(pixel, texel, seen) + volume_beams(pixel, texel, seen), seen));
+        imageStore(lt2_float_out[VOLUME_SUN], texel, vec4(sun_diff + beams, seen));
     }
     else
     {
-        // Sky pixel: trace volumetric spotlight beams out to BEAM_SKY_FAR so upward-aimed
-        // canyon spotlights (b40_foglight) extend seamlessly into the night sky.
-        vec3 sky_beams = beam_count > 0u ? volume_beams(pixel, texel, BEAM_SKY_FAR) : vec3(0.0);
-        imageStore(lt2_float_out[VOLUME_SUN], texel, vec4(sky_beams, BEAM_SKY_FAR));
+        // Positive alpha flags sky texels with volumetric spotlight beams; negative alpha marks
+        // sky-sun-only texels so compose.frag applies signed sky_sun to fog_undrawn clears without
+        // haloing drawn skyboxes that do not read LT2_VOLUME_GRID.
+        bool has_beams = any(greaterThan(beams, vec3(1.0e-5)));
+        imageStore(lt2_float_out[VOLUME_SUN], texel,
+            vec4(sun_diff + beams, has_beams ? sky_dist : -sky_dist));
     }
 }

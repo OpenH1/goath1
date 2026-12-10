@@ -105,6 +105,7 @@ static struct
 	short bsp_index;
 	struct lt_emitters_set const *active;
 	int next;
+	int burst;
 	/* per-BSP cache for the current map (up to MAXIMUM_STRUCTURE_BSPS_PER_SCENARIO = 16) */
 	unsigned long cache_checksum;
 	char cache_scenario[128];
@@ -112,7 +113,7 @@ static struct
 	int cache_prewarmed;
 	struct lt_emitters_set cache[MAXIMUM_STRUCTURE_BSPS_PER_SCENARIO];
 	struct lt_emitters_set uncached;
-} lt_emitters = { NULL, NONE, NULL, 0, 0, "", -1, 0 };
+} lt_emitters = { NULL, NONE, NULL, 0, 0, 0, "", -1, 0 };
 
 /* HALO_LT_EMITTERS: 1 (unset) the rule's, 0 none, 2 ("tags") the rule's too,
 3 ("solved") a built-in per-BSP solve where there is one (the check), else
@@ -150,6 +151,7 @@ static void lt_emitters_cache_clear(void)
 	lt_emitters.bsp = NULL;
 	lt_emitters.bsp_index = NONE;
 	lt_emitters.next = 0;
+	lt_emitters.burst = 0;
 	lt_emitters.cache_prewarmed = 0;
 }
 
@@ -554,6 +556,7 @@ static void lt_emitters_update(void)
 		lt_emitters.bsp_index = bsp_index;
 		lt_emitters.active = NULL;
 		lt_emitters.next = 0;
+		lt_emitters.burst = 0;
 		return;
 	}
 	scenario = global_scenario_index != NONE ? tag_get_name(global_scenario_index) : "";
@@ -584,6 +587,7 @@ static void lt_emitters_update(void)
 		lt_emitters_build_set(target, scenario, bsp_index, setting, 0, 1);
 	}
 	lt_emitters.active = target;
+	lt_emitters.burst = 1;
 	platform_log("lt emitters: %d triangles in %d groups, %s%s", target->triangle_count, target->group_count,
 		target->solved ? "solved from the lightmap (the check: HALO_LT_EMITTERS=solved)" :
 		"the shaders' own emission (the one rule)", cached_hit ? " (cached)" : "");
@@ -619,10 +623,20 @@ int lt_emitters_fitted(void)
 	return lt_emitters.active && lt_emitters.active->solved && lt_emitters.active->triangle_count > 0;
 }
 
+int lt_emitters_pending_count(void)
+{
+	lt_emitters_update();
+	if (!lt_emitters.active)
+		return 0;
+	if (!lt_emitters.active->triangle_count)
+		return 1;
+	return lt_emitters.burst ? lt_emitters.active->triangle_count : LT_EMITTERS_A_FRAME;
+}
+
 int lt_emitters_append(struct xgpu_stream_lt_light *lights, int count, int maximum)
 {
 	struct lt_emitters_set const *set;
-	int sent;
+	int sent, limit;
 
 	lt_emitters_update();
 	set = lt_emitters.active;
@@ -640,9 +654,11 @@ int lt_emitters_append(struct xgpu_stream_lt_light *lights, int count, int maxim
 		out->kind = XGPU_LT_LIGHT_EMITTER;
 		out->gel_slot = -1;
 		out->gel_tag = -1;
+		lt_emitters.burst = 0;
 		return count;
 	}
-	for (sent = 0; sent < LT_EMITTERS_A_FRAME && sent < set->triangle_count && count < maximum; sent++)
+	limit = lt_emitters.burst ? set->triangle_count : LT_EMITTERS_A_FRAME;
+	for (sent = 0; sent < limit && sent < set->triangle_count && count < maximum; sent++)
 	{
 		struct xgpu_stream_lt_light *out = &lights[count++];
 		int index = lt_emitters.next;
@@ -666,5 +682,7 @@ int lt_emitters_append(struct xgpu_stream_lt_light *lights, int count, int maxim
 		out->cone_inner = out->cone_outer = -1.0f;
 		out->power_scale = 1.0f;
 	}
+	if (lt_emitters.burst && (sent >= set->triangle_count || lt_emitters.next == 0))
+		lt_emitters.burst = 0;
 	return count;
 }

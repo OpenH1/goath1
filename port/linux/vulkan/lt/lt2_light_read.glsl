@@ -249,14 +249,18 @@ void lt2_read_add(Lt2Read r, Lt2ReadPixel g, ivec2 texel, float w, inout Lt2Read
     if ((r.flags & LT2_READ_AIR) != 0u && w > 0.0)
     {
         vec4 air = texelFetch(lt2_read_air, texel, 0);
-        float apart = abs(air.a - g.distance) / (0.05 * g.distance + 1.0e-4);
+        float tap_dist = air.a < 0.0 ? 1.0e6 : air.a;
+        float apart = abs(tap_dist - g.distance) / (0.05 * g.distance + 1.0e-4);
         float wa = w * exp(-apart * apart);
         a.air += wa * air.rgb;
         a.air_weight += wa;
         if (apart < a.air_apart)
         {
             a.air_apart = apart;
-            a.air_nearest = air.rgb;
+            float ratio = tap_dist / max(g.distance, 1.0e-4);
+            float keep = (air.a == 0.0) ? 0.0 :
+                (ratio > 1.0 ? (1.0 - smoothstep(1.15, 1.8, ratio)) : smoothstep(0.35, 0.90, ratio));
+            a.air_nearest = air.rgb * keep;
         }
     }
     a.weight += w;
@@ -457,39 +461,94 @@ Lt2ReadSum lt2_read_fallback(Lt2Read r, Lt2ReadPixel g, ivec2 base, vec2 f, floa
     return one;
 }
 
-// both halves of lt2's light at the output's pixel (gl_FragCoord's), as the old full light image held them; and air,
-// lane V's sun in the fog at the pixel (what the compose adds to the grid's fog; 0 where it drew none)
-// Read volumetric spotlight beams traced over sky pixels (dist == BEAM_SKY_FAR = 128.0).
+// Read signed sky sun-in-fog correction + volumetric spotlight beams for undrawn sky/clear pixels
+// (abs(s.a) > 100.0 identifies sky texels; signed rgb preserves exact algebraic froxel cancellation).
 vec3 lt2_read_sky_air(Lt2Read r, ivec2 pixel)
 {
     if ((r.flags & LT2_READ_AIR) == 0u)
         return vec3(0.0);
     ivec2 air_size = textureSize(lt2_read_air, 0);
     if (r.scale <= 1 && air_size.x >= r.width)
-        return max(texelFetch(lt2_read_air, pixel, 0).rgb, vec3(0.0));
+    {
+        vec4 s = texelFetch(lt2_read_air, pixel, 0);
+        return abs(s.a) > 100.0 ? s.rgb : vec3(0.0);
+    }
     vec2 screen = lt2_read_to_screen(vec2(pixel) + 0.5, r.full_corners);
     ivec4 air_corners = r.scale <= 1 ? ivec4(r.corners.xy / 2, (r.corners.zw + 1) / 2) : r.corners;
     vec2 at = lt2_read_from_screen(screen, air_corners) - 0.5;
     ivec2 base = ivec2(floor(at));
     vec2 f = clamp(at - vec2(base), vec2(0.0), vec2(1.0));
-    vec3 air_sum = vec3(0.0), air_any = vec3(0.0);
-    float w_sum = 0.0, w_any = 0.0;
+    vec3 air_sum = vec3(0.0);
+    float w_sum = 0.0;
     for (int k = 0; k < 4; ++k)
     {
         ivec2 o = ivec2(k & 1, k >> 1);
         ivec2 tc = clamp(base + o, air_corners.xy, air_corners.zw - 1);
         vec4 s = texelFetch(lt2_read_air, tc, 0);
-        vec2 d = vec2(o) - f;
-        float wb = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y));
-        air_any += wb * max(s.rgb, vec3(0.0));
-        w_any += wb;
-        if (s.a > 100.0)
+        if (abs(s.a) > 100.0)
         {
-            air_sum += wb * max(s.rgb, vec3(0.0));
+            vec2 d = vec2(o) - f;
+            float wb = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y));
+            air_sum += wb * s.rgb;
             w_sum += wb;
         }
     }
-    return w_sum > 1.0e-5 ? air_sum / w_sum : (w_any > 1.0e-5 ? air_any / w_any : vec3(0.0));
+    if (w_sum > 1.0e-5)
+        return air_sum / w_sum;
+    // 3x3 fallback for sky pixels straddling a sharp foreground cliff edge (never copy foreground taps).
+    ivec2 center = clamp(ivec2(floor(at + 0.5)), air_corners.xy, air_corners.zw - 1);
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            ivec2 tc = clamp(center + ivec2(dx, dy), air_corners.xy, air_corners.zw - 1);
+            vec4 s = texelFetch(lt2_read_air, tc, 0);
+            if (abs(s.a) > 100.0)
+            {
+                vec2 d = vec2(tc) - at;
+                float wt = exp(-dot(d, d) * 0.5);
+                air_sum += wt * s.rgb;
+                w_sum += wt;
+            }
+        }
+    }
+    return w_sum > 1.0e-5 ? air_sum / w_sum : vec3(0.0);
+}
+
+// Read positive volumetric spotlight beams over drawn skybox pixels (s.a > 100.0);
+// skips negative-alpha sky-sun-only texels so drawn skyboxes without fog_undrawn clears get no halos.
+vec3 lt2_read_sky_beams(Lt2Read r, ivec2 pixel)
+{
+    if ((r.flags & LT2_READ_AIR) == 0u)
+        return vec3(0.0);
+    ivec2 air_size = textureSize(lt2_read_air, 0);
+    if (r.scale <= 1 && air_size.x >= r.width)
+    {
+        vec4 s = texelFetch(lt2_read_air, pixel, 0);
+        return s.a > 100.0 ? max(s.rgb, vec3(0.0)) : vec3(0.0);
+    }
+    vec2 screen = lt2_read_to_screen(vec2(pixel) + 0.5, r.full_corners);
+    ivec4 air_corners = r.scale <= 1 ? ivec4(r.corners.xy / 2, (r.corners.zw + 1) / 2) : r.corners;
+    vec2 at = lt2_read_from_screen(screen, air_corners) - 0.5;
+    ivec2 base = ivec2(floor(at));
+    vec2 f = clamp(at - vec2(base), vec2(0.0), vec2(1.0));
+    vec3 air_sum = vec3(0.0);
+    float w_sum = 0.0;
+    for (int k = 0; k < 4; ++k)
+    {
+        ivec2 o = ivec2(k & 1, k >> 1);
+        ivec2 tc = clamp(base + o, air_corners.xy, air_corners.zw - 1);
+        vec4 s = texelFetch(lt2_read_air, tc, 0);
+        if (abs(s.a) > 100.0)
+        {
+            vec2 d = vec2(o) - f;
+            float wb = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y));
+            if (s.a > 100.0)
+                air_sum += wb * max(s.rgb, vec3(0.0));
+            w_sum += wb;
+        }
+    }
+    return w_sum > 1.0e-5 ? air_sum / w_sum : vec3(0.0);
 }
 
 void lt2_light_both(Lt2Read r, ivec2 pixel, out vec4 left, out vec4 right, out vec3 air)
@@ -518,25 +577,66 @@ void lt2_light_both(Lt2Read r, ivec2 pixel, out vec4 left, out vec4 right, out v
                     vec2 at = lt2_read_from_screen(screen, air_corners) - 0.5;
                     ivec2 base = ivec2(floor(at));
                     vec2 f = clamp(at - vec2(base), vec2(0.0), vec2(1.0));
-                    vec3 air_sum = vec3(0.0), air_near = vec3(0.0);
-                    float w_sum = 0.0, best_apart = 1.0e30;
+                    vec3 air_sum = vec3(0.0);
+                    float w_sum = 0.0;
                     for (int k = 0; k < 4; ++k)
                     {
                         ivec2 o = ivec2(k & 1, k >> 1);
                         ivec2 tc = clamp(base + o, air_corners.xy, air_corners.zw - 1);
                         vec4 sample_air = texelFetch(lt2_read_air, tc, 0);
-                        float apart = abs(sample_air.a - dist) / (0.05 * dist + 1.0e-4);
+                        if (sample_air.a == 0.0)
+                            continue;
+                        float tap_dist = sample_air.a < 0.0 ? 1.0e6 : sample_air.a;
+                        float apart = abs(tap_dist - dist) / (0.05 * dist + 1.0e-4);
                         vec2 d = vec2(o) - f;
                         float wb = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y)) * exp(-apart * apart);
                         air_sum += wb * sample_air.rgb;
                         w_sum += wb;
-                        if (apart < best_apart)
+                    }
+                    if (w_sum > 1.0e-4)
+                    {
+                        air = air_sum / w_sum;
+                    }
+                    else
+                    {
+                        // Silhouette fallback: search 3x3 half-res neighborhood with depth weighting,
+                        // and attenuate smoothly if all taps lie far behind a foreground cliff
+                        // (tap_dist > dist * 1.8) instead of leaking bright canyon fog onto dark rock.
+                        ivec2 center = clamp(ivec2(floor(at + 0.5)), air_corners.xy, air_corners.zw - 1);
+                        vec3 sum3 = vec3(0.0), best3_air = vec3(0.0);
+                        float w3 = 0.0, best3_apart = 1.0e30, best3_dist = 1.0e6;
+                        for (int dy = -1; dy <= 1; ++dy)
                         {
-                            best_apart = apart;
-                            air_near = sample_air.rgb;
+                            for (int dx = -1; dx <= 1; ++dx)
+                            {
+                                ivec2 tc = clamp(center + ivec2(dx, dy), air_corners.xy, air_corners.zw - 1);
+                                vec4 s = texelFetch(lt2_read_air, tc, 0);
+                                if (s.a == 0.0)
+                                    continue;
+                                float td = s.a < 0.0 ? 1.0e6 : s.a;
+                                float apart = abs(td - dist) / (0.10 * dist + 1.0e-4);
+                                vec2 d = vec2(tc) - at;
+                                float wt = exp(-dot(d, d) * 0.5) * exp(-apart * apart);
+                                sum3 += wt * s.rgb;
+                                w3 += wt;
+                                if (apart < best3_apart)
+                                {
+                                    best3_apart = apart;
+                                    best3_air = s.rgb;
+                                    best3_dist = td;
+                                }
+                            }
+                        }
+                        if (w3 > 1.0e-4)
+                            air = sum3 / w3;
+                        else if (best3_apart < 1.0e20)
+                        {
+                            float ratio = best3_dist / max(dist, 1.0e-4);
+                            float keep = (ratio > 1.0) ? (1.0 - smoothstep(1.15, 1.8, ratio)) :
+                                smoothstep(0.35, 0.90, ratio);
+                            air = best3_air * keep;
                         }
                     }
-                    air = w_sum > 1.0e-6 ? air_sum / w_sum : air_near;
                 }
             }
             else

@@ -21,18 +21,11 @@ vec3 lt2_weather_fall_dir()
     return normalize(vec3(pass.weather_wind.xy, -fall_speed));
 }
 
-// Nearly-vertical roof-occlusion ray direction: clamp horizontal wind tilt to max ~12 deg
-// (tan(12 deg) ~= 0.2126) so low-fall-speed snow/wind never tilts 65 deg through BSP void
-// outside hollow tunnel walls and ceilings.
+// Strictly vertical roof-occlusion ray direction so wind tilt never slips sideways past
+// vaulted ceilings, overhangs, or doorways.
 vec3 lt2_weather_roof_dir()
 {
-    float fall_speed = max(pass.weather_params.w, 1.0);
-    vec2 w_xy = pass.weather_wind.xy;
-    float w_len = length(w_xy);
-    float max_horiz = fall_speed * 0.21255656;
-    if (w_len > max_horiz && w_len > 1.0e-5)
-        w_xy *= max_horiz / w_len;
-    return normalize(vec3(w_xy, -fall_speed));
+    return vec3(0.0, 0.0, -1.0);
 }
 
 float lt2_weather_hash21(vec2 p)
@@ -61,8 +54,10 @@ float lt2_weather_noise2(vec2 p)
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-// 4-tap bilinear PCF roof exposure at world point p along the wind-aligned fall vector.
+// Conservative vertical roof exposure at world point p.
 // Returns 1.0 when p is exposed to the sky, 0.0 when sheltered under a roof/overhang/cave.
+// Gates the 4-tap PCF by the strict center texel height so exposed doorway texels never
+// bilinearly bleed indoors.
 float lt2_weather_roof_pcf(vec3 p, float low_off, float high_off)
 {
     if (pass.weather_params.x < 0.5 || pass.weather_roof.z <= 0.0)
@@ -70,10 +65,7 @@ float lt2_weather_roof_pcf(vec3 p, float low_off, float high_off)
     if (textureSize(lt2_float[LT2_IMAGE_WEATHER_ROOF], 0).x < 64)
         return 0.0;
 
-    vec3 fdir = lt2_weather_roof_dir();
-    float dz = (pass.camera[0].z - p.z) / min(fdir.z, -0.05);
-    vec2 proj_xy = p.xy + fdir.xy * dz;
-    vec2 uv = (proj_xy - pass.weather_roof.xy) * pass.weather_roof.z;
+    vec2 uv = (p.xy - pass.weather_roof.xy) * pass.weather_roof.z;
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0))))
         return 0.0;
 
@@ -96,7 +88,12 @@ float lt2_weather_roof_pcf(vec3 p, float low_off, float high_off)
     float e01 = smoothstep(z01 + low_off, z01 + high_off, p.z);
     float e11 = smoothstep(z11 + low_off, z11 + high_off, p.z);
 
-    return mix(mix(e00, e10, f.x), mix(e01, e11, f.x), f.y) * border_fade;
+    // Strict nearest-center roof check prevents bilinear bleeding of exposed doorway texels indoors.
+    float zc = (f.x < 0.5) ? ((f.y < 0.5) ? z00 : z01) : ((f.y < 0.5) ? z10 : z11);
+    float ec = smoothstep(zc + low_off, zc + high_off, p.z);
+    float pcf = mix(mix(e00, e10, f.x), mix(e01, e11, f.x), f.y);
+
+    return min(pcf, ec) * border_fade;
 }
 
 // Surface sky exposure: p.z >= roof_z - 0.12 is exposed, with a soft eaves transition.
@@ -105,11 +102,33 @@ float lt2_weather_sky_exposure(vec3 p)
     return lt2_weather_roof_pcf(p, -0.28, -0.06);
 }
 
-// Volumetric air sky exposure: slightly stricter clearance (+0.08 wu) so falling rain/snow
-// stops cleanly above ceilings and never bleeds through doorways or thin overhangs.
+// Strict conservative volumetric air sky exposure: uses max-of-4 neighbor roof heights so
+// falling rain/snow NEVER bleeds bilinearly across doorways, archways, balconies, or roofs.
 float lt2_weather_air_exposure(vec3 p)
 {
-    return lt2_weather_roof_pcf(p, -0.02, 0.18);
+    if (pass.weather_params.x < 0.5 || pass.weather_roof.z <= 0.0)
+        return 0.0;
+    if (textureSize(lt2_float[LT2_IMAGE_WEATHER_ROOF], 0).x < 64)
+        return 0.0;
+
+    vec2 uv = (p.xy - pass.weather_roof.xy) * pass.weather_roof.z;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0))))
+        return 0.0;
+
+    float border = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    float border_fade = smoothstep(0.0, 0.035, border);
+
+    vec2 fc = uv * LT2_WEATHER_ROOF_SIZE - 0.5;
+    ivec2 i0 = clamp(ivec2(floor(fc)), ivec2(0), ivec2(255));
+    ivec2 i1 = min(i0 + 1, ivec2(255));
+
+    float z00 = texelFetch(lt2_float[LT2_IMAGE_WEATHER_ROOF], ivec2(i0.x, i0.y), 0).r;
+    float z10 = texelFetch(lt2_float[LT2_IMAGE_WEATHER_ROOF], ivec2(i1.x, i0.y), 0).r;
+    float z01 = texelFetch(lt2_float[LT2_IMAGE_WEATHER_ROOF], ivec2(i0.x, i1.y), 0).r;
+    float z11 = texelFetch(lt2_float[LT2_IMAGE_WEATHER_ROOF], ivec2(i1.x, i1.y), 0).r;
+
+    float z_max = max(max(z00, z10), max(z01, z11));
+    return smoothstep(z_max + 0.04, z_max + 0.24, p.z) * border_fade;
 }
 
 // World-space organic puddle coverage for upward-facing exposed surfaces.

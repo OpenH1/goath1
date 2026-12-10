@@ -250,11 +250,12 @@ void main()
         float swash_phase = pass.time.x * 1.15 + p_shore.x * 0.42 + p_shore.y * 0.31;
         float wave = 0.045 * (0.5 + 0.5 * sin(swash_phase) + 0.25 * sin(swash_phase * 2.1 + 1.4));
         float max_h = 0.22 + shore_var * 0.65 + wave * 0.75;
-        if (dz < -0.04 || dz > max_h)
+        if (dz <= -0.05 || dz > max_h)
             return;
 
+        float lo_fade = smoothstep(-0.05, 0.01, dz);
         float h_fade = 1.0 - smoothstep(0.0, max_h, dz);
-        h_fade = h_fade * h_fade * (3.0 - 2.0 * h_fade);
+        h_fade = h_fade * h_fade * (3.0 - 2.0 * h_fade) * lo_fade;
         float d_fade = 1.0 - smoothstep(0.12, 1.85, hdist);
         float slope_fade = smoothstep(0.35, 0.72, n_geom.z);
         float dist_fade = smoothstep(48.0, 20.0, t_surf);
@@ -285,8 +286,8 @@ void main()
         float illum_scale = clamp(surf_lum * 3.0, 0.12, 1.0);
 
         // Wet porous sand/mud/rock darkens & deepens in saturation as water fills micro-pores.
-        vec3 darkened = col * vec3(0.62, 0.58, 0.52);
-        col = mix(col, darkened, clamp(wetness * 0.72 + puddle * 0.14, 0.0, 0.80));
+        vec3 darkened = col * vec3(0.74, 0.70, 0.65);
+        col = mix(col, darkened, clamp(wetness * 0.55 + puddle * 0.10, 0.0, 0.55));
 
         // Wet water-film Fresnel glint reflecting the sky (Halo ring & clouds) + local dynamic lights.
         // Taper gently at the dz -> 0 waterline where water's own Fresnel reflection takes over.
@@ -466,7 +467,9 @@ void main()
     // Smooth depth fade (0..0.14 wu) across cliff/rock/shoreline intersections eliminates
     // hard binary seams while preserving seamless wet-sand continuity at the beach waterline.
     float depth_fade = deep_open ? 1.0 : smoothstep(0.0, 0.14, water_depth);
-    float submerge_w = depth_fade * center_front_w * (1.0 - front_frac * 0.75);
+    float ndv_water = abs(view_dir.z);
+    float horizon_fade = (1.0 - smoothstep(45.0, 125.0, t_water)) * smoothstep(0.015, 0.085, ndv_water);
+    float submerge_w = depth_fade * center_front_w * (1.0 - front_frac * 0.75) * horizon_fade;
     float wet_w = (deep_open ? 0.0 : smoothstep(-0.05, 0.03, travel_dist)) * center_front_w;
     if (submerge_w <= 1.0e-4 && wet_w <= 1.0e-4)
         return;
@@ -502,15 +505,15 @@ void main()
     }
     float shore_slope = deep_open ? 0.0 : smoothstep(0.35, 0.72, n_geom_w.z);
     float shore_dist = smoothstep(48.0, 20.0, t_water);
-    float wet_submerged = shore_slope * shore_dist * mix(0.72, 0.40, smoothstep(0.06, 0.80, vert_depth)) * wet_w;
-    behind = mix(behind, behind * vec3(0.62, 0.58, 0.52), wet_submerged);
+    float wet_submerged = shore_slope * shore_dist * mix(0.55, 0.30, smoothstep(0.06, 0.80, vert_depth)) * wet_w;
+    behind = mix(behind, behind * vec3(0.74, 0.70, 0.65), wet_submerged);
 
     // 1. Physical Beer-Lambert spectral absorption in coastal/stream water (per Halo world unit,
     // ~3.05 m): red attenuates fastest, green intermediate, blue deepest for natural turquoise->deep blue.
     const vec3 sigma_a = vec3(0.68, 0.19, 0.11);
     vec3 transmittance = exp(-sigma_a * optical_depth);
 
-    // Find brightest narrow directional sun/moon for volume illumination, refracted shadows, and caustics.
+    // Find brightest narrow directional sun/moon for volume illumination, wake foam, and caustics.
     int best_sun = -1;
     float best_lum = 0.0;
     int suns = min(lt2_sun_count(), 8);
@@ -619,9 +622,9 @@ void main()
             p_entry = vec3(p_seabed.xy + horiz_shift, p_water.z);
         }
 
-        // Physically-based Snell-refracted underwater shadows: trace sunlight visibility from the
-        // refracted surface entry point p_entry and compare against the un-bent seabed shadow so
-        // Chief's / vehicles' / cliffs' shadows visibly ripple, bend, and soften with depth & wakes.
+        // Trace Snell-refracted sun visibility from the water surface entry point p_entry to gate
+        // shallow volume in-scattering, wake foam, and underwater caustics while leaving the path
+        // tracer's denoised seabed RT shadow in `behind` untouched.
         float ndotl_sun = max(dot(n_seabed, sun_dir), 0.0);
         float ndotl_refr = max(dot(n_seabed, -refr_in), 0.0);
         if (!deep_open && water_depth > 0.03 && vert_depth < 2.6 && t_water < 34.0 &&
@@ -630,39 +633,6 @@ void main()
             sun_vis_refr = max(lt2_through(p_entry + vec3(0.0, 0.0, 0.015), sun_dir, sun_reach,
                 LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)), vec3(0.0));
             sun_vis_traced = true;
-
-            if (ndotl_sun > 0.01 && vert_depth > 0.03)
-            {
-                vec3 ray_origin = p_seabed + n_geom_w * max(0.03, 0.0015 * t_seabed);
-                vec3 sun_vis_straight = max(lt2_through(ray_origin, sun_dir, sun_reach,
-                    LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)), vec3(0.0));
-
-                float vis_r = clamp(lt2_luminance(sun_vis_refr), 0.0, 1.0);
-                float vis_s = clamp(lt2_luminance(sun_vis_straight), 0.0, 1.0);
-                float depth_soften = smoothstep(0.45, 2.2, vert_depth) * 0.25;
-                float shadow_bend_w = smoothstep(0.03, 0.16, water_depth) *
-                    (1.0 - smoothstep(1.5, 2.6, vert_depth)) * (1.0 - smoothstep(14.0, 34.0, t_water)) *
-                    (1.0 - open_frac) * submerge_w * (1.0 - depth_soften);
-
-                if (abs(vis_r - vis_s) > 0.02 && shadow_bend_w > 0.01)
-                {
-                    vec3 amb_rgb = max(sky_irr * 0.85, vec3(0.06));
-                    vec3 sun_rgb = sun_col * ndotl_sun;
-                    vec3 total_rgb = amb_rgb + sun_rgb;
-                    if (vis_r < vis_s)
-                    {
-                        vec3 lit_to_shad = clamp(amb_rgb / max(total_rgb, vec3(1.0e-4)), vec3(0.24), vec3(1.0));
-                        behind *= mix(vec3(1.0), lit_to_shad, clamp((vis_s - vis_r) * shadow_bend_w, 0.0, 1.0));
-                    }
-                    else if (seabed_lum > 0.008)
-                    {
-                        vec3 shad_to_lit = clamp(total_rgb / max(amb_rgb, vec3(1.0e-4)), vec3(1.0), vec3(2.4));
-                        behind *= mix(vec3(1.0), shad_to_lit, clamp((vis_r - vis_s) * shadow_bend_w, 0.0, 1.0));
-                    }
-                    seabed_lum = lt2_luminance(behind);
-                    seabed_illum = clamp(seabed_lum * 3.0, 0.12, 1.0);
-                }
-            }
         }
         else if (wake_foam > 1.0e-3 && t_water < 38.0)
         {

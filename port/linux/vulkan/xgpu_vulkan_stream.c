@@ -4084,7 +4084,11 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		(((uint32_t)(stream.uniforms.material[0] + 0.5f)) & 0x4000u) != 0u &&
 		sky_planet_ready();
 	/* (display.temporal_aa: a window's objects, into the motion too; those
-	that write it with their variant's shaders, the rest through it) */
+	that write it with their variant's shaders, the rest through it.
+	Sky planets draw in render_sky before motion.objects with depth_write = 0,
+	sharing sky_planet.frag's single color output with sky_capture(), so
+	lt2_motion_resolve.frag reprojects them at far-plane depth identically to
+	the surrounding sky dome.) */
 	motion_drawn = !decal.drawing && draw_motion_drawn();
 	motion_writes = !sky_planet && motion_drawn && motion_writer(stream.definition) && motion_tables();
 	entry = decal.drawing ? decal.drawing : glass.drawing ? glass.drawing : material.check_drawing ? material.check_drawing :
@@ -4166,7 +4170,13 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		XGPU_HDR_SHADER_BLENDS(stream.definition->key.pixel.hdr);
 	pipeline.color_store = pipeline.color_read && entry->interlocked;
 	if (sky_planet)
+	{
 		pipeline.color_read = pipeline.color_store = 0;
+		/* (Never write finite sky-quad depth into the world depth buffer so
+		lt2_motion_resolve.frag always reprojects planets at far-plane sky depth) */
+		if (!sky.capturing)
+			pipeline.depth_write = 0;
+	}
 	/* (a twin in the pre-pass: into its inputs, one sample, nothing blended) */
 	if (prepass.drawing)
 	{

@@ -561,7 +561,7 @@ static struct
 	onto its mount (HALO_LT2_GLOW_BACK) from this far off it, world units
 	(HALO_LT2_GLOW_LIFT): lt2_bake_glow_fixture */
 	float glow_emission, glow_back, glow_lift;
-	uint64_t glows_made;
+	uint64_t glows_made, glow_list_made;
 	int glow_count, glows_measured;
 	/* (of them, the self-illuminated triangles first, then the structure's
 	additive ones: xgpu_vulkan_rt_store_still_glows, measured by
@@ -1168,6 +1168,98 @@ static void lt2_bake_glows_key(uint64_t key[2], uint32_t flags)
 	lt2_bake_glow_code(key, 0);
 }
 
+/* Small in-memory per-BSP LRU cache of measured structure glows so revisiting a
+BSP (e.g. crossing a BSP seam back and forth) restores bake.glows_measured = 1
+synchronously on Frame 0 without disk I/O or a 1-frame GPU readback blackout. */
+#define LT2_GLOWS_MEM_CACHE 8
+
+struct lt2_glows_mem_entry
+{
+	int valid;
+	uint64_t stamp;
+	uint64_t key[2];
+	uint32_t flags;
+	int glow_count, glow_senv, glow_still;
+	float glow_ratio;
+	float (*drawn)[8];
+	int capacity;
+};
+
+static struct lt2_glows_mem_entry glows_mem_cache[LT2_GLOWS_MEM_CACHE];
+static uint64_t glows_mem_stamp;
+
+static int lt2_bake_glows_mem_load(const uint64_t key[2], uint32_t flags)
+{
+	int i;
+
+	if (bake.glow_count <= 0)
+		return 0;
+	for (i = 0; i < LT2_GLOWS_MEM_CACHE; i++)
+	{
+		struct lt2_glows_mem_entry *e = &glows_mem_cache[i];
+
+		if (e->valid && e->flags == flags && e->key[0] == key[0] && e->key[1] == key[1] &&
+			e->glow_count == bake.glow_count && e->glow_senv == bake.glow_senv &&
+			e->glow_still == bake.glow_still && e->drawn)
+		{
+			memcpy(glow_drawn, e->drawn, (size_t)bake.glow_count * sizeof(glow_drawn[0]));
+			bake.glow_ratio = e->glow_ratio;
+			e->stamp = ++glows_mem_stamp;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void lt2_bake_glows_mem_save(const uint64_t key[2], uint32_t flags)
+{
+	int i, slot = 0;
+	uint64_t oldest = UINT64_MAX;
+	struct lt2_glows_mem_entry *e;
+
+	if (bake.glow_count <= 0)
+		return;
+	for (i = 0; i < LT2_GLOWS_MEM_CACHE; i++)
+	{
+		if (glows_mem_cache[i].valid && glows_mem_cache[i].flags == flags &&
+			glows_mem_cache[i].key[0] == key[0] && glows_mem_cache[i].key[1] == key[1])
+		{
+			slot = i;
+			break;
+		}
+		if (!glows_mem_cache[i].valid)
+		{
+			slot = i;
+			oldest = 0;
+		}
+		else if (glows_mem_cache[i].stamp < oldest)
+		{
+			oldest = glows_mem_cache[i].stamp;
+			slot = i;
+		}
+	}
+	e = &glows_mem_cache[slot];
+	if (e->capacity < bake.glow_count)
+	{
+		float (*grown)[8] = realloc(e->drawn, (size_t)bake.glow_count * sizeof(glow_drawn[0]));
+
+		if (!grown)
+			return;
+		e->drawn = grown;
+		e->capacity = bake.glow_count;
+	}
+	memcpy(e->drawn, glow_drawn, (size_t)bake.glow_count * sizeof(glow_drawn[0]));
+	e->key[0] = key[0];
+	e->key[1] = key[1];
+	e->flags = flags;
+	e->glow_count = bake.glow_count;
+	e->glow_senv = bake.glow_senv;
+	e->glow_still = bake.glow_still;
+	e->glow_ratio = isfinite(bake.glow_ratio) && bake.glow_ratio >= 0.0f ? bake.glow_ratio : 0.0f;
+	e->stamp = ++glows_mem_stamp;
+	e->valid = 1;
+}
+
 static int lt2_bake_glows_cache_load(const uint64_t key[2], uint32_t flags)
 {
 	char folder[1024], path[1100];
@@ -1263,6 +1355,89 @@ static void lt2_bake_glows_cache_save(const uint64_t key[2], uint32_t flags)
 		remove(tmp);
 }
 
+/* Synchronous pre-check called from xgpu_vulkan_lt2_bake_begin() BEFORE
+lt2_bake_lamps_make(): populates glow_list for the new BSP and immediately
+restores bake.glows_measured = 1 from the in-memory LRU or disk cache so
+Frame 0 uploads the full glow lamp set with zero 1-frame blackout. On a cold
+first-ever BSP visit, leaves glow_list populated for provisional Frame-0 lamps
+while lt2_bake_glows() runs the GPU measurement on the same frame. */
+static void lt2_bake_glows_try_preload(void)
+{
+	uint32_t cache_flags = bake.sources_only ? 1u : 0u;
+	uint64_t cache_key[2];
+	uint32_t last_mat = 0xFFFFFFFFu, last_at = 0xFFFFFFFFu, last_cnt = 0u;
+	int index;
+
+	if (!bake.made || bake.state == LT2_BAKE_NONE || bake.glows_measured ||
+		bake.glows_made == bake.made || lt2_bake_glow_busy(bake.glow_serial))
+		return;
+	bake.glow_count = xgpu_vulkan_rt_store_glows(glow_list, LT2_BAKE_GLOWS_MOST);
+	if (bake.glow_count > LT2_BAKE_GLOWS_MOST)
+		bake.glow_count = LT2_BAKE_GLOWS_MOST;
+	bake.glow_senv = bake.glow_count;
+	bake.glow_still = xgpu_vulkan_rt_store_still_glows(glow_list + bake.glow_senv, glow_jobs,
+		LT2_BAKE_GLOWS_MOST - bake.glow_senv);
+	if (bake.glow_still > LT2_BAKE_GLOWS_MOST - bake.glow_senv)
+		bake.glow_still = LT2_BAKE_GLOWS_MOST - bake.glow_senv;
+	bake.glow_count += bake.glow_still;
+	bake.glow_list_made = bake.made;
+	if (!bake.glow_count)
+		return;
+	for (index = 0; index < bake.glow_senv; index++)
+	{
+		uint32_t mat;
+
+		memcpy(&mat, &glow_list[index][11], sizeof(mat));
+		if (mat == last_mat)
+			continue;
+		last_mat = mat;
+		if (!xgpu_vulkan_rt_store_material_maps_found(mat))
+			xgpu_vulkan_rt_textures_find_material(mat);
+		if (!xgpu_vulkan_rt_store_material_maps_found(mat))
+			return;
+	}
+	for (index = 0; index < bake.glow_still; index++)
+	{
+		if (glow_jobs[index][2] == last_at && glow_jobs[index][3] == last_cnt)
+			continue;
+		last_at = glow_jobs[index][2];
+		last_cnt = glow_jobs[index][3];
+		if (!xgpu_vulkan_rt_store_glow_maps_found(last_at, last_cnt))
+			xgpu_vulkan_rt_textures_find_glows(last_at, last_cnt);
+		if (!xgpu_vulkan_rt_store_glow_maps_found(last_at, last_cnt))
+			return;
+	}
+	if (!bake.sources_only)
+	{
+		uint32_t pages = 0, loaded = 0;
+
+		xgpu_vulkan_rt_store_lightmaps(&pages, &loaded);
+		if (loaded < pages)
+			return;
+	}
+	lt2_bake_glows_key(cache_key, cache_flags);
+	if (lt2_bake_glows_mem_load(cache_key, cache_flags))
+	{
+		bake.glows_made = bake.made;
+		bake.glows_measured = 1;
+		bake.glow_serial = 0;
+		bake.inputs = 0;
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: loaded %u structure glow measurements from memory cache",
+			(unsigned)bake.glow_count);
+		return;
+	}
+	if (lt2_bake_glows_cache_load(cache_key, cache_flags))
+	{
+		lt2_bake_glows_mem_save(cache_key, cache_flags);
+		bake.glows_made = bake.made;
+		bake.glows_measured = 1;
+		bake.glow_serial = 0;
+		bake.inputs = 0;
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: loaded %u structure glow measurements from disk cache",
+			(unsigned)bake.glow_count);
+	}
+}
+
 static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 {
 	uint32_t *words, *still_words;
@@ -1302,6 +1477,7 @@ static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 			bake.glow_still = LT2_BAKE_GLOWS_MOST - bake.glow_senv;
 		}
 		bake.glow_count += bake.glow_still;
+		bake.glow_list_made = bake.made;
 		/* (none yet: the hit table's materials may not be in it in the
 		lattice's first frames, so looked for again, till the bake's set is
 		taken as whole; in sources_only mode settle after 2 frames / 50 ms) */
@@ -1373,8 +1549,18 @@ static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 			}
 		}
 		lt2_bake_glows_key(cache_key, cache_flags);
+		if (lt2_bake_glows_mem_load(cache_key, cache_flags))
+		{
+			bake.glows_measured = 1;
+			bake.inputs = 0;
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: loaded %u structure glow measurements from memory cache",
+				(unsigned)bake.glow_count);
+			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.list);
+			return;
+		}
 		if (lt2_bake_glows_cache_load(cache_key, cache_flags))
 		{
+			lt2_bake_glows_mem_save(cache_key, cache_flags);
 			bake.glows_measured = 1;
 			bake.inputs = 0;
 			host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: loaded %u structure glow measurements from disk cache",
@@ -1542,9 +1728,12 @@ static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 				(double)bake.glow_emission);
 	}
 	bake.glows_measured = 1;
-	/* Persist measured BSP structure glows for instant repeat loads. */
+	/* Persist measured BSP structure glows in memory LRU and disk cache for instant repeat loads. */
 	if (bake.glow_count > 0)
+	{
+		lt2_bake_glows_mem_save(bake.glow_cache_key, bake.glow_cache_flags);
 		lt2_bake_glows_cache_save(bake.glow_cache_key, bake.glow_cache_flags);
+	}
 	/* (the lamps made again with them, at the next look) */
 	bake.inputs = 0;
 }
@@ -2973,6 +3162,51 @@ static void lt2_bake_lamps_make(void)
 			if (glow_list[index][15] > 0.0f && !glow_lit[index])
 				(void)lt2_bake_triangle(glow_list[index], glow_list[index] + 4, glow_list[index] + 8,
 					glow_list[index] + 12);
+		lit_count = 0;
+	}
+	else if (bake.remaster && bake.glow_list_made == bake.made && bake.glow_senv > 0)
+	{
+		/* Cold first-ever BSP visit before GPU glow readback completes: synthesize
+		immediate provisional Frame-0 glow lamps from glow_list's tag radiance and
+		materials.toml glow_light so Frame 0 never drops structure glows to 0. */
+		for (index = 0; index < bake.glow_senv; index++)
+		{
+			const float *g = glow_list[index];
+			uint32_t mat;
+			float tag_lum, glow_gain, em_scale, prov_lum;
+			int use_tag, k;
+
+			if (!(g[7] > 0.0f))
+				continue;
+			memcpy(&mat, &g[11], sizeof(mat));
+			tag_lum = g[15] > 0.0f ? lt2_bake_luminance(g + 12) : 0.0f;
+			glow_gain = xgpu_vulkan_lt2_material_glow_light(mat);
+			em_scale = xgpu_vulkan_lt2_material_emission_scale(mat);
+			use_tag = tag_lum > 0.0f && bake.sources_only && xgpu_vulkan_lt2_material_pt_uses_tag_power(mat);
+			prov_lum = bake.glow_emission * glow_gain * em_scale * 0.5f;
+			if (!use_tag && glow_gain > 1.0f && prov_lum > tag_lum)
+			{
+				float rad[3];
+
+				if (tag_lum > 0.0f)
+				{
+					float ratio = prov_lum / tag_lum;
+
+					for (k = 0; k < 3; k++)
+						rad[k] = g[12 + k] * ratio;
+				}
+				else
+				{
+					rad[0] = rad[1] = rad[2] = prov_lum;
+				}
+				(void)lt2_bake_triangle(g, g + 4, g + 8, rad);
+				lt2_bake_glow_fixture(g, rad);
+			}
+			else if (g[15] > 0.0f && tag_lum > 0.0f)
+			{
+				(void)lt2_bake_triangle(g, g + 4, g + 8, g + 12);
+			}
+		}
 		lit_count = 0;
 	}
 	else
@@ -4448,6 +4682,9 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 		bake.steady += delta;
 		bake.waited_frames++;
 	}
+	/* Try loading cached structure glow measurements (memory LRU or disk) before
+	building the Frame-0 lamp table so BSP switches never suffer a 1-frame blackout. */
+	lt2_bake_glows_try_preload();
 	/* (the lamps made again where what they come from changed; the bake
 	again only where they did: a set sent again the same is the same) */
 	inputs = lt2_bake_inputs() ^ bake.made;

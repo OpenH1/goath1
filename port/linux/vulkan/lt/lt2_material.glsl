@@ -112,9 +112,11 @@ void lt2_pt_reflectance(float reflectance, vec3 specular, vec3 grazing, vec3 env
     }
 }
 
-void lt2_pt_guide_reflectance(uint material, uvec4 guide, vec3 specular, out vec3 f0, out vec3 f90)
+void lt2_pt_guide_reflectance(uint material, uvec4 guide, vec4 specular_tex, out vec3 f0, out vec3 f90)
 {
+    vec3 specular = specular_tex.rgb;
     vec3 grazing = lt2_pt_default_grazing(specular), mask = vec3(-1.0);
+    bool is_model_guide = false;
     if ((guide.z & 0x8000u) != 0u)
     {
         vec3 gamma = vec3(uvec3(guide.y, guide.y >> 10u, guide.y >> 20u) & 1023u) / 1023.0;
@@ -124,9 +126,27 @@ void lt2_pt_guide_reflectance(uint material, uvec4 guide, vec3 specular, out vec
             grazing = (guide.y & (1u << 31u)) != 0u ? mask : vec3(0.0);
         }
         else
+        {
+            is_model_guide = true;
             grazing = gamma * gamma;
+        }
     }
-    lt2_pt_reflectance(lt2_material_reflectance(material), specular, grazing, mask, f0, f90);
+    float reflectance = lt2_material_reflectance(material);
+    lt2_pt_reflectance(reflectance, specular, grazing, mask, f0, f90);
+    // Curated conductor models: modulate F0 between dielectric painted/matte areas (0.04) and
+    // bare brushed metal (reflectance) using Halo's per-pixel multipurpose mask + relief cavity AO
+    // stored in specular_albedo.a (models without a multipurpose map bind Halo's white default = 1.0).
+    if (is_model_guide && reflectance >= LT2_REFLECT_CONDUCTOR)
+    {
+        float model_mask = clamp(specular_tex.a, 0.0, 1.0);
+        f0 = mix(vec3(0.04), vec3(clamp(reflectance, 0.0, 1.0)), model_mask);
+        f90 = lt2_pt_default_grazing(f0);
+    }
+}
+
+void lt2_pt_guide_reflectance(uint material, uvec4 guide, vec3 specular, out vec3 f0, out vec3 f90)
+{
+    lt2_pt_guide_reflectance(material, guide, vec4(specular, 1.0), f0, f90);
 }
 
 float lt2_material_body(uint material)

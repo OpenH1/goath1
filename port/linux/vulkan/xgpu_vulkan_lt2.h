@@ -365,6 +365,9 @@ HALO_LT_SHADER_DIR's .spv, as the old pass's kernels) */
 /* a kernel's SPIR-V as built in (FALSE: none of that name; HALO_LT_SHADER_DIR's
 files are the caller's to read): what lane C's bake keys its disk cache by */
 int xgpu_vulkan_lt2_kernel_words(const char *source, const uint32_t **words, size_t *count);
+/* thread-safe read-only SPIR-V lookup for the current device (RADV vs plain):
+for worker-thread pipeline creation without touching render-thread tables */
+int xgpu_vulkan_lt2_kernel_spirv(const char *source, const uint32_t **words, size_t *count);
 VkShaderModule xgpu_vulkan_lt2_kernel(const char *source);
 /* ... the build's own, whatever HALO_LT_SHADER_DIR or a reload names (the
 one kept where a file's will not make a pipeline) */
@@ -742,6 +745,8 @@ XGPU_WORLD_AO_MESH_BLASTS): up to XGPU_WORLD_RT_BLASTS active blasts */
 void xgpu_vulkan_lt2_blasts_set(const void *data, uint32_t count);
 uint32_t xgpu_vulkan_lt2_blasts_get(struct xgpu_world_rt_blast *out);
 void xgpu_vulkan_lt2_blasts_shutdown(void);
+/* destroy the persistently cached acoustic bake compute pipeline (xgpu_vulkan_acoustic.c) */
+void xgpu_vulkan_acoustic_shutdown(void);
 /* the traced glass (lt/lt2_glass.comp): the structure's breakable panes and
 their fragments (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_GLASS), drawn into
 screen (a copy of the window's colour, its format, a storage image) over

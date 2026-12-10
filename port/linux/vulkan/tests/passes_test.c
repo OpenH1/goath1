@@ -76,6 +76,7 @@ int xgpu_vulkan_lt_mode(void)
 generation, xgpu_vulkan_lt*.c's and the stream's: none here) */
 int host_kernel_times;
 void host_render_stream_frame_generated(void) {}
+void host_render_stream_frame_ready(void) {}
 int xgpu_vulkan_exposure_meter(struct xgpu_vulkan_image *view, struct xgpu_vulkan_image *depth,
 	const int32_t rectangle[4], VkBuffer uniforms, VkDeviceSize offset)
 {

@@ -190,8 +190,15 @@ static struct light_source_object const light_source_objects[] =
 		{ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 1.0f },
 	{ 'vehi', "vehicles\\ghost\\ghost_mp", "running lights", _light_source_steady, 0, { 0.00f, 1.00f, 1.00f }, 2.5f,
 		{ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 1.0f },
-	{ 'vehi', "vehicles\\wraith\\wraith", "hover thrusters", _light_source_steady, NONE, { 0.30f, 0.60f, 0.60f }, 3.5f,
-		{ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 1.5f },
+	/* Wraith hover thruster nozzles: vivid cyan-blue glow nudged outward from the armored skirt */
+	{ 'vehi', "vehicles\\wraith\\wraith", "hover thrusters", _light_source_steady, NONE,
+		{ 0.20f, 0.78f, 1.00f }, 9.5f, { 0.35f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 4.0f, 1.45f, TRUE },
+	/* Wraith forward under-skirt hover ground wash (offset outside armored prow, safely above snow) */
+	{ 'vehi', "vehicles\\wraith\\wraith", NULL, _light_source_steady, NONE,
+		{ 0.18f, 0.74f, 1.00f }, 10.5f, { 1.35f, 0.0f, 0.15f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 4.5f, 1.10f, TRUE },
+	/* Wraith rear plasma mortar & dorsal engine core glow */
+	{ 'vehi', "vehicles\\wraith\\wraith", NULL, _light_source_steady, NONE,
+		{ 0.35f, 0.88f, 1.00f }, 9.0f, { -1.35f, 0.0f, 0.85f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 4.0f, 1.20f, TRUE },
 	{ 'vehi', "vehicles\\c_dropship\\c_dropship", "hover thrusters", _light_source_steady, NONE,
 		{ 0.30f, 0.60f, 0.60f }, 9.0f, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 1.5f, 1.20f, TRUE },
 	/* Pelican troop-bay ceiling strip interior light (rear bay center, soft cool-white) */
@@ -787,7 +794,8 @@ static void light_sources_objects(
 			emitters) */
 			if (!entry->always_emit && lt_lights_object_glows(iterator.index))
 				continue;
-			if (TEST_FLAG(_object_mask_unit, object->object.type) && !(object->object.body_vitality > 0.0f))
+			if (TEST_FLAG(_object_mask_unit, object->object.type) &&
+				(TEST_FLAG(object->object.damage_flags, _object_dead_bit) || !(object->object.body_vitality > 0.0f)))
 				continue;
 			if (entry->kind == _light_source_stream)
 			{
