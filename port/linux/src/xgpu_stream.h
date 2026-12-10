@@ -2353,6 +2353,30 @@ struct xgpu_world_rt_weather
 	float ripple_rate;
 	uint32_t flags;
 };
+/* (_BLASTS, id 0): live procedural 3D volumetric explosions, fireballs, plasma
+bursts, fuel rods, wraith mortars, needler supercombines and refractive
+shockwaves (struct xgpu_world_rt_blast, count of them, at most
+XGPU_WORLD_RT_BLASTS) */
+#define XGPU_WORLD_AO_MESH_BLASTS 15u
+#define XGPU_WORLD_RT_BLASTS 16u
+enum
+{
+	XGPU_WORLD_RT_BLAST_FIRE = 0u,
+	XGPU_WORLD_RT_BLAST_PLASMA = 1u,
+	XGPU_WORLD_RT_BLAST_FUEL_ROD = 2u,
+	XGPU_WORLD_RT_BLAST_WRAITH = 3u,
+	XGPU_WORLD_RT_BLAST_NEEDLER = 4u,
+	XGPU_WORLD_RT_BLAST_VEHICLE = 5u,
+};
+struct xgpu_world_rt_blast
+{
+	float pos[3];
+	float age;
+	float radius;
+	float duration;
+	uint32_t kind;
+	uint32_t seed;
+};
 /* (an instance's: its nodes can never move, from its tags: the structure,
 or scenery, sound scenery or a light fixture attached to nothing, with no
 animation graph, in no device group, not named by the scripts
@@ -2739,6 +2763,7 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material_eval, 128);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material_frame, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_pose, 16 + 64 * 48);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_glow, XGPU_WORLD_RT_GLOW_WORDS * 4u);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_blast, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance_move, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_ao_instances, 16);

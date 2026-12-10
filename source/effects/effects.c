@@ -2111,6 +2111,21 @@ static void effect_generate_part(
 					struct location water_loc;
 					real reach;
 					real water_depth;
+					char const *effect_name = effect->definition_index != NONE ?
+						tag_get_name(effect->definition_index) : NULL;
+					char const *damage_name = tag_get_name(damage.definition_index);
+
+					/* port: AOE detonations emit a live procedural 3D volumetric
+					explosion & refractive shockwave on land, air, and water
+					(world_rt_game.c; render-only) */
+					halo_world_rt_blast(
+						world_point->x,
+						world_point->y,
+						world_point->z,
+						damage_def->cutoff_radius,
+						damage_def->damage.damage_upper_bound,
+						effect_name,
+						damage_name);
 
 					water_loc = damage.location;
 					if (water_loc.cluster_index == NONE)

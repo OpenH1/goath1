@@ -1185,6 +1185,26 @@ void halo_world_rt_weather(struct world_rt_weather const *weather)
 		xgpu_backend_world_rt_weather(weather);
 }
 
+_Static_assert(sizeof(struct world_rt_blast) == sizeof(struct xgpu_world_rt_blast) &&
+	offsetof(struct world_rt_blast, kind) == offsetof(struct xgpu_world_rt_blast, kind) &&
+	offsetof(struct world_rt_blast, seed) == offsetof(struct xgpu_world_rt_blast, seed) &&
+	WORLD_RT_BLASTS == XGPU_WORLD_RT_BLASTS &&
+	WORLD_RT_BLAST_FIRE == XGPU_WORLD_RT_BLAST_FIRE &&
+	WORLD_RT_BLAST_PLASMA == XGPU_WORLD_RT_BLAST_PLASMA &&
+	WORLD_RT_BLAST_FUEL_ROD == XGPU_WORLD_RT_BLAST_FUEL_ROD &&
+	WORLD_RT_BLAST_WRAITH == XGPU_WORLD_RT_BLAST_WRAITH &&
+	WORLD_RT_BLAST_NEEDLER == XGPU_WORLD_RT_BLAST_NEEDLER &&
+	WORLD_RT_BLAST_VEHICLE == XGPU_WORLD_RT_BLAST_VEHICLE,
+	"the renderer's volumetric blasts");
+
+extern void xgpu_backend_world_rt_blasts(const void *blasts, unsigned int count);
+
+void halo_world_rt_blasts(struct world_rt_blast const *blasts, unsigned int count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_blasts(blasts, count);
+}
+
 void halo_world_ao_mesh_release(unsigned long id)
 {
 	if (xgpu_backend_capabilities.ray_queries)

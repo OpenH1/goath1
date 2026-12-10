@@ -731,6 +731,11 @@ void xgpu_vulkan_lt2_reflect_water_wakes_shutdown(void);
 /* unified RT weather state (xgpu_stream.h's XGPU_WORLD_AO_MESH_WEATHER): NULL resets to none */
 void xgpu_vulkan_lt2_weather_set(const struct xgpu_world_rt_weather *weather);
 int xgpu_vulkan_lt2_weather_kind(void);
+/* procedural 3D volumetric explosions & refractive shockwaves (xgpu_stream.h's
+XGPU_WORLD_AO_MESH_BLASTS): up to XGPU_WORLD_RT_BLASTS active blasts */
+void xgpu_vulkan_lt2_blasts_set(const void *data, uint32_t count);
+uint32_t xgpu_vulkan_lt2_blasts_get(struct xgpu_world_rt_blast *out);
+void xgpu_vulkan_lt2_blasts_shutdown(void);
 /* the traced glass (lt/lt2_glass.comp): the structure's breakable panes and
 their fragments (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_GLASS), drawn into
 screen (a copy of the window's colour, its format, a storage image) over

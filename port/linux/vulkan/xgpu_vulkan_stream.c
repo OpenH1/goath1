@@ -7619,12 +7619,15 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 		xgpu_vulkan_lt2_reflect_water_wakes(record->size ? host_pointer(record->data) : NULL, record->count);
 	else if (record->kind == XGPU_WORLD_AO_MESH_WEATHER)
 		xgpu_vulkan_lt2_weather_set(record->size ? host_pointer(record->data) : NULL);
+	else if (record->kind == XGPU_WORLD_AO_MESH_BLASTS)
+		xgpu_vulkan_lt2_blasts_set(record->size ? host_pointer(record->data) : NULL, record->count);
 	else
 	{
 		if (record->id == 0 && record->count == 0)
 		{
 			xgpu_vulkan_lt2_reflect_water_wakes(NULL, 0);
 			xgpu_vulkan_lt2_weather_set(NULL);
+			xgpu_vulkan_lt2_blasts_set(NULL, 0);
 		}
 		xgpu_vulkan_rt_mesh(record->id, record->count, record->size ? host_pointer(record->data) : NULL);
 	}
@@ -7842,8 +7845,9 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 	{
 		if (!stream.preparing && target && !target->depth && !target->multisampled)
 		{
-			/* Fallback for SDR (when stream_tone_map did not run): apply PT sun flare / RT weather once. */
-			if ((xgpu_vulkan_pt_on() || (xgpu_vulkan_lt2_on() && xgpu_vulkan_lt2_weather_kind() != 0)) &&
+			/* Fallback for SDR (when stream_tone_map did not run): apply PT sun flare / RT weather / blasts once. */
+			if ((xgpu_vulkan_pt_on() || (xgpu_vulkan_lt2_on() &&
+				(xgpu_vulkan_lt2_weather_kind() != 0 || xgpu_vulkan_lt2_blasts_get(NULL) > 0u))) &&
 				stream.samples <= 1 && stream.views <= 1)
 			{
 				const struct xgpu_vulkan_image_description *desc = xgpu_vulkan_image_description(target->image);
@@ -9655,10 +9659,11 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 	target->written++;
 	if (color_image == target->multisampled)
 		target->unresolved = 1;
-	/* Pure-PT procedural HDR optical sun corona/bloom & unified RT weather precipitation:
+	/* Pure-PT procedural HDR optical sun corona/bloom, unified RT weather precipitation, & volumetric blasts:
 	 * composited at native output resolution in linear HDR right before tone mapping so
 	 * highlights roll off cleanly on both HDR and SDR displays without temporal DLSS smearing. */
-	if ((xgpu_vulkan_pt_on() || (xgpu_vulkan_lt2_on() && xgpu_vulkan_lt2_weather_kind() != 0)) &&
+	if ((xgpu_vulkan_pt_on() || (xgpu_vulkan_lt2_on() &&
+		(xgpu_vulkan_lt2_weather_kind() != 0 || xgpu_vulkan_lt2_blasts_get(NULL) > 0u))) &&
 		color_image == target->image && stream.samples <= 1 && stream.views <= 1)
 	{
 		if (xgpu_vulkan_image_storage(color_image))

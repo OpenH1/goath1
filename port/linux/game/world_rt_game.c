@@ -4115,3 +4115,404 @@ int world_rt_source_weather(struct world_rt_weather *weather)
 	weather->flags = (state.flags & _weather_particle_port_flag_visor) ? WORLD_RT_WEATHER_FLAG_VISOR : 0u;
 	return 1;
 }
+
+/* ---------- procedural 3D volumetric explosions & refractive shockwaves */
+
+#define BLAST_RANGE_SQ (180.0f * 180.0f)
+#define BLAST_DEDUP_DIST_SQ (0.65f * 0.65f)
+#define BLAST_DEDUP_AGE 0.08f
+
+static struct world_rt_blast rt_blasts[WORLD_RT_BLASTS];
+static unsigned int rt_blast_count;
+static int rt_blast_initialized;
+static int rt_blast_time_valid;
+static double rt_blast_last_time;
+static long rt_blast_last_identifier = -1;
+static unsigned int rt_blast_seed_seq = 1u;
+
+static int rt_blast_test_parsed;
+static int rt_blast_test_mode = -1;
+static float rt_blast_test_age = 0.18f;
+static unsigned int rt_blast_test_loop;
+
+static int blast_ascii_lower(int c)
+{
+	if (c >= 'A' && c <= 'Z')
+		return c + ('a' - 'A');
+	return c;
+}
+
+static int blast_stristr(char const *haystack, char const *needle)
+{
+	char const *h;
+	char const *n;
+	char const *p;
+
+	if (!haystack || !needle || !*needle)
+		return 0;
+	for (h = haystack; *h; h++)
+	{
+		p = h;
+		n = needle;
+		while (*p && *n && blast_ascii_lower((unsigned char)*p) == blast_ascii_lower((unsigned char)*n))
+		{
+			p++;
+			n++;
+		}
+		if (!*n)
+			return 1;
+	}
+	return 0;
+}
+
+static int blast_streqi(char const *a, char const *b)
+{
+	if (!a || !b)
+		return 0;
+	while (*a && *b)
+	{
+		if (blast_ascii_lower((unsigned char)*a) != blast_ascii_lower((unsigned char)*b))
+			return 0;
+		a++;
+		b++;
+	}
+	return *a == '\0' && *b == '\0';
+}
+
+static unsigned int blast_classify(char const *effect_name, char const *damage_name, float cutoff_radius)
+{
+	if (blast_stristr(effect_name, "needler") || blast_stristr(damage_name, "needler") ||
+		blast_stristr(effect_name, "super_detonation") || blast_stristr(damage_name, "super_detonation"))
+		return WORLD_RT_BLAST_NEEDLER;
+	if (blast_stristr(effect_name, "fuel_rod") || blast_stristr(damage_name, "fuel_rod") ||
+		blast_stristr(effect_name, "fuel rod") || blast_stristr(damage_name, "fuel rod") ||
+		blast_stristr(effect_name, "hunter") || blast_stristr(damage_name, "hunter") ||
+		blast_stristr(effect_name, "plasma_cannon") || blast_stristr(damage_name, "plasma_cannon"))
+		return WORLD_RT_BLAST_FUEL_ROD;
+	if (blast_stristr(effect_name, "wraith") || blast_stristr(damage_name, "wraith") ||
+		blast_stristr(effect_name, "mortar") || blast_stristr(damage_name, "mortar"))
+		return WORLD_RT_BLAST_WRAITH;
+	if (blast_stristr(effect_name, "plasma") || blast_stristr(damage_name, "plasma"))
+		return WORLD_RT_BLAST_PLASMA;
+	if (blast_stristr(effect_name, "destruction") || blast_stristr(damage_name, "destruction") ||
+		cutoff_radius >= 4.5f)
+		return WORLD_RT_BLAST_VEHICLE;
+	return WORLD_RT_BLAST_FIRE;
+}
+
+static void blast_params_for(unsigned int kind, float cutoff_radius, float damage_upper,
+	float *out_radius, float *out_duration)
+{
+	float r;
+	float dur;
+
+	r = 0.55f + 0.42f * cutoff_radius;
+	if (damage_upper > 120.0f)
+		r *= 1.08f;
+
+	switch (kind)
+	{
+		case WORLD_RT_BLAST_VEHICLE:
+			r *= 1.25f;
+			if (r < 1.35f) r = 1.35f;
+			if (r > 4.20f) r = 4.20f;
+			dur = 2.15f + 0.22f * r;
+			if (dur < 2.25f) dur = 2.25f;
+			if (dur > 3.20f) dur = 3.20f;
+			break;
+		case WORLD_RT_BLAST_WRAITH:
+			r *= 1.10f;
+			if (r < 1.05f) r = 1.05f;
+			if (r > 3.40f) r = 3.40f;
+			dur = 1.45f + 0.18f * r;
+			if (dur < 1.45f) dur = 1.45f;
+			if (dur > 2.30f) dur = 2.30f;
+			break;
+		case WORLD_RT_BLAST_NEEDLER:
+			r *= 0.80f;
+			if (r < 0.60f) r = 0.60f;
+			if (r > 1.65f) r = 1.65f;
+			dur = 0.85f + 0.12f * r;
+			if (dur < 0.85f) dur = 0.85f;
+			if (dur > 1.30f) dur = 1.30f;
+			break;
+		case WORLD_RT_BLAST_PLASMA:
+			r *= 0.92f;
+			if (r < 0.70f) r = 0.70f;
+			if (r > 2.40f) r = 2.40f;
+			dur = 1.05f + 0.14f * r;
+			if (dur < 1.05f) dur = 1.05f;
+			if (dur > 1.70f) dur = 1.70f;
+			break;
+		case WORLD_RT_BLAST_FUEL_ROD:
+			r *= 0.95f;
+			if (r < 0.75f) r = 0.75f;
+			if (r > 2.60f) r = 2.60f;
+			dur = 1.20f + 0.15f * r;
+			if (dur < 1.15f) dur = 1.15f;
+			if (dur > 1.85f) dur = 1.85f;
+			break;
+		default:
+			if (r < 0.75f) r = 0.75f;
+			if (r > 3.20f) r = 3.20f;
+			dur = 1.35f + 0.16f * r;
+			if (dur < 1.35f) dur = 1.35f;
+			if (dur > 2.25f) dur = 2.25f;
+			break;
+	}
+	*out_radius = r;
+	*out_duration = dur;
+}
+
+void world_rt_source_blasts_reset(void)
+{
+	memset(rt_blasts, 0, sizeof(rt_blasts));
+	rt_blast_count = 0;
+	rt_blast_initialized = 1;
+	rt_blast_time_valid = 0;
+	rt_blast_last_time = 0.0;
+	rt_blast_last_identifier = -1;
+	rt_blast_test_age = 0.18f;
+	rt_blast_test_loop = 0u;
+}
+
+void halo_world_rt_blast(float x, float y, float z, float cutoff_radius, float damage_upper,
+	char const *effect_name, char const *damage_name)
+{
+	float cam_dx, cam_dy, cam_dz;
+	float radius, duration;
+	unsigned int kind;
+	unsigned int i, target;
+	unsigned int seed;
+
+	if (!rt_blast_initialized || !rt_blast_time_valid || !global_structure_bsp_get())
+		return;
+	if (!(cutoff_radius > 0.35f))
+		return;
+
+	cam_dx = x - render.camera.position.x;
+	cam_dy = y - render.camera.position.y;
+	cam_dz = z - render.camera.position.z;
+	if (cam_dx * cam_dx + cam_dy * cam_dy + cam_dz * cam_dz > BLAST_RANGE_SQ)
+		return;
+
+	kind = blast_classify(effect_name, damage_name, cutoff_radius);
+	blast_params_for(kind, cutoff_radius, damage_upper, &radius, &duration);
+
+	/* Deduplicate multi-part damage events from the same detonation: keep the
+	larger radius/duration and upgrade generic FIRE to a specific kind */
+	for (i = 0; i < rt_blast_count; i++)
+	{
+		float dx, dy, dz;
+
+		if (rt_blasts[i].age >= BLAST_DEDUP_AGE)
+			continue;
+		dx = x - rt_blasts[i].pos[0];
+		dy = y - rt_blasts[i].pos[1];
+		dz = z - rt_blasts[i].pos[2];
+		if (dx * dx + dy * dy + dz * dz >= BLAST_DEDUP_DIST_SQ)
+			continue;
+
+		if (radius > rt_blasts[i].radius)
+			rt_blasts[i].radius = radius;
+		if (duration > rt_blasts[i].duration)
+			rt_blasts[i].duration = duration;
+		if (rt_blasts[i].kind == WORLD_RT_BLAST_FIRE && kind != WORLD_RT_BLAST_FIRE)
+			rt_blasts[i].kind = kind;
+		if (rt_blasts[i].age > 0.008f)
+			rt_blasts[i].age = 0.008f;
+		return;
+	}
+
+	if (rt_blast_count < WORLD_RT_BLASTS)
+	{
+		target = rt_blast_count++;
+	}
+	else
+	{
+		float oldest_frac = -1.0f;
+
+		target = 0;
+		for (i = 0; i < rt_blast_count; i++)
+		{
+			float frac = rt_blasts[i].duration > 1.0e-3f ?
+				(rt_blasts[i].age / rt_blasts[i].duration) : 1.0f;
+
+			if (frac > oldest_frac)
+			{
+				oldest_frac = frac;
+				target = i;
+			}
+		}
+	}
+
+	seed = (rt_blast_seed_seq++) * 2654435761u;
+	seed ^= (unsigned int)((int)(x * 16.0f)) * 2246822519u;
+	seed ^= (unsigned int)((int)(y * 16.0f)) * 3266489917u;
+	seed ^= (unsigned int)((int)(z * 16.0f)) * 668265263u;
+	if (!seed)
+		seed = 1u;
+
+	rt_blasts[target].pos[0] = x;
+	rt_blasts[target].pos[1] = y;
+	rt_blasts[target].pos[2] = z;
+	rt_blasts[target].age = 0.008f;
+	rt_blasts[target].radius = radius;
+	rt_blasts[target].duration = duration;
+	rt_blasts[target].kind = kind;
+	rt_blasts[target].seed = seed;
+}
+
+static void blast_parse_test_env(void)
+{
+	char const *env;
+
+	if (rt_blast_test_parsed)
+		return;
+	rt_blast_test_parsed = 1;
+	env = getenv("HALO_TEST_BLAST");
+	if (!env || !*env || (env[0] == '0' && env[1] == '\0'))
+	{
+		rt_blast_test_mode = -1;
+		return;
+	}
+	if (blast_streqi(env, "plasma"))
+		rt_blast_test_mode = (int)WORLD_RT_BLAST_PLASMA;
+	else if (blast_streqi(env, "fuel_rod") || blast_streqi(env, "fuelrod"))
+		rt_blast_test_mode = (int)WORLD_RT_BLAST_FUEL_ROD;
+	else if (blast_streqi(env, "wraith") || blast_streqi(env, "mortar"))
+		rt_blast_test_mode = (int)WORLD_RT_BLAST_WRAITH;
+	else if (blast_streqi(env, "needler"))
+		rt_blast_test_mode = (int)WORLD_RT_BLAST_NEEDLER;
+	else if (blast_streqi(env, "vehicle"))
+		rt_blast_test_mode = (int)WORLD_RT_BLAST_VEHICLE;
+	else if (blast_streqi(env, "cycle") || blast_streqi(env, "all"))
+		rt_blast_test_mode = 6;
+	else
+		rt_blast_test_mode = (int)WORLD_RT_BLAST_FIRE;
+}
+
+unsigned int world_rt_source_blasts(struct world_rt_blast *blasts, unsigned int maximum)
+{
+	double now;
+	float dt;
+	long cur_identifier;
+	unsigned int i, out_count, copy_count;
+
+	if (!rt_blast_initialized)
+		world_rt_source_blasts_reset();
+	if (!global_structure_bsp_get() || !object_header_data || !object_header_data->valid)
+	{
+		if (rt_blast_count)
+			world_rt_source_blasts_reset();
+		return 0;
+	}
+
+	cur_identifier = (long)(unsigned short)object_header_data->next_identifier;
+	if (rt_blast_last_identifier >= 0 && cur_identifier < rt_blast_last_identifier)
+		world_rt_source_blasts_reset();
+	rt_blast_last_identifier = cur_identifier;
+
+	now = world_rt_source_game_time();
+	if (!rt_blast_time_valid)
+	{
+		rt_blast_last_time = now;
+		rt_blast_time_valid = 1;
+		dt = 0.0f;
+	}
+	else if (now < rt_blast_last_time - 0.5 || now > rt_blast_last_time + 5.0)
+	{
+		world_rt_source_blasts_reset();
+		rt_blast_last_time = now;
+		rt_blast_time_valid = 1;
+		rt_blast_last_identifier = cur_identifier;
+		dt = 0.0f;
+	}
+	else
+	{
+		dt = (float)(now - rt_blast_last_time);
+		if (dt < 0.0f)
+			dt = 0.0f;
+		if (dt > 0.1f)
+			dt = 0.1f;
+		rt_blast_last_time = now;
+	}
+
+	out_count = 0;
+	for (i = 0; i < rt_blast_count; i++)
+	{
+		rt_blasts[i].age += dt;
+		if (rt_blasts[i].age < rt_blasts[i].duration)
+		{
+			if (out_count != i)
+				rt_blasts[out_count] = rt_blasts[i];
+			out_count++;
+		}
+	}
+	rt_blast_count = out_count;
+
+	copy_count = rt_blast_count;
+	if (copy_count > maximum)
+		copy_count = maximum;
+	if (blasts && copy_count)
+		memcpy(blasts, rt_blasts, copy_count * sizeof(blasts[0]));
+
+	/* Optional deterministic debug test trigger (HALO_TEST_BLAST): zero effect when unset */
+	blast_parse_test_env();
+	if (rt_blast_test_mode >= 0 && blasts && maximum > 0)
+	{
+		unsigned int test_kind;
+		float test_dur, test_rad;
+		float fx, fy, fz, flen;
+		unsigned int slot;
+
+		test_kind = (rt_blast_test_mode == 6) ? (rt_blast_test_loop % 6u) : (unsigned int)rt_blast_test_mode;
+		test_rad = (test_kind == WORLD_RT_BLAST_VEHICLE) ? 2.65f :
+			(test_kind == WORLD_RT_BLAST_NEEDLER) ? 1.25f : 1.85f;
+		test_dur = (test_kind == WORLD_RT_BLAST_VEHICLE) ? 2.50f :
+			(test_kind == WORLD_RT_BLAST_NEEDLER) ? 1.15f : 1.75f;
+		rt_blast_test_age += dt;
+		if (rt_blast_test_age >= test_dur)
+		{
+			rt_blast_test_age = 0.02f;
+			rt_blast_test_loop++;
+			if (rt_blast_test_mode == 6)
+			{
+				test_kind = rt_blast_test_loop % 6u;
+				test_rad = (test_kind == WORLD_RT_BLAST_VEHICLE) ? 2.65f :
+					(test_kind == WORLD_RT_BLAST_NEEDLER) ? 1.25f : 1.85f;
+				test_dur = (test_kind == WORLD_RT_BLAST_VEHICLE) ? 2.50f :
+					(test_kind == WORLD_RT_BLAST_NEEDLER) ? 1.15f : 1.75f;
+			}
+		}
+
+		fx = render.camera.forward.i;
+		fy = render.camera.forward.j;
+		fz = render.camera.forward.k;
+		flen = sqrtf(fx * fx + fy * fy + fz * fz);
+		if (flen > 1.0e-4f)
+		{
+			fx /= flen;
+			fy /= flen;
+			fz /= flen;
+		}
+		else
+		{
+			fx = 1.0f;
+			fy = 0.0f;
+			fz = 0.0f;
+		}
+
+		slot = copy_count < maximum ? copy_count++ : (maximum - 1u);
+		blasts[slot].pos[0] = render.camera.position.x + fx * 6.0f;
+		blasts[slot].pos[1] = render.camera.position.y + fy * 6.0f;
+		blasts[slot].pos[2] = render.camera.position.z + fz * 6.0f;
+		blasts[slot].age = rt_blast_test_age;
+		blasts[slot].radius = test_rad;
+		blasts[slot].duration = test_dur;
+		blasts[slot].kind = test_kind;
+		blasts[slot].seed = 0x517cc1b7u + rt_blast_test_loop * 193u;
+	}
+
+	return copy_count;
+}

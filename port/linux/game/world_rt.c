@@ -371,6 +371,7 @@ this map, world_rt_material_of) */
 	unsigned long texture_evictions;
 	unsigned int sent_water_wake_count;
 	int sent_weather;
+	unsigned int sent_blast_count;
 	/* persistent stable-slot TLAS remapping (tombstones preserve slot indices
 	across spawns and despawns so Vulkan can refit instead of rebuilding) */
 	struct world_ao_instance *stable_instances;
@@ -3725,6 +3726,16 @@ void world_rt_frame(unsigned long frame)
 			world_rt.sent_weather = 0;
 		}
 	}
+	{
+		struct world_rt_blast blasts[WORLD_RT_BLASTS];
+		unsigned int blast_count = world_rt_source_blasts(blasts, WORLD_RT_BLASTS);
+
+		if (blast_count > 0 || world_rt.sent_blast_count > 0)
+		{
+			halo_world_rt_blasts(blast_count ? blasts : NULL, blast_count);
+			world_rt.sent_blast_count = blast_count;
+		}
+	}
 #endif
 	/* (measuring) */
 	if (world_rt.counts_wanted > 0)
@@ -3847,6 +3858,12 @@ void world_rt_map_unloaded(void)
 	{
 		halo_world_rt_weather(NULL);
 		world_rt.sent_weather = 0;
+	}
+	world_rt_source_blasts_reset();
+	if (world_rt.sent_blast_count > 0)
+	{
+		halo_world_rt_blasts(NULL, 0);
+		world_rt.sent_blast_count = 0;
 	}
 #endif
 }

@@ -1008,6 +1008,7 @@ static int lt2_prepare_batch_finish(int wait)
 
 void xgpu_vulkan_lt2_kernels_stop(void)
 {
+	xgpu_vulkan_lt2_blasts_shutdown();
 	if (!__atomic_load_n(&lt2_prepare_batch.running, __ATOMIC_ACQUIRE))
 		return;
 	__atomic_store_n(&lt2_prepare_batch.stop, 1, __ATOMIC_RELEASE);

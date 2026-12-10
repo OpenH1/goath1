@@ -663,6 +663,34 @@ struct world_rt_weather
 };
 void halo_world_rt_weather(struct world_rt_weather const *weather);
 int world_rt_source_weather(struct world_rt_weather *weather);
+/* procedural 3D volumetric explosions, fireballs, plasma bursts, fuel rods,
+wraith mortars, needler supercombines and refractive shockwaves
+(xgpu_stream.h's XGPU_WORLD_AO_MESH_BLASTS, struct xgpu_world_rt_blast):
+up to WORLD_RT_BLASTS active volumetric blasts per frame */
+#define WORLD_RT_BLASTS 16u
+enum
+{
+	WORLD_RT_BLAST_FIRE = 0u,
+	WORLD_RT_BLAST_PLASMA = 1u,
+	WORLD_RT_BLAST_FUEL_ROD = 2u,
+	WORLD_RT_BLAST_WRAITH = 3u,
+	WORLD_RT_BLAST_NEEDLER = 4u,
+	WORLD_RT_BLAST_VEHICLE = 5u,
+};
+struct world_rt_blast
+{
+	float pos[3];
+	float age;
+	float radius;
+	float duration;
+	unsigned int kind;
+	unsigned int seed;
+};
+void halo_world_rt_blasts(struct world_rt_blast const *blasts, unsigned int count);
+unsigned int world_rt_source_blasts(struct world_rt_blast *blasts, unsigned int maximum);
+void world_rt_source_blasts_reset(void);
+void halo_world_rt_blast(float x, float y, float z, float cutoff_radius, float damage_upper,
+	char const *effect_name, char const *damage_name);
 /* a definition's nodes (at most WORLD_RT_NODES), its bounding sphere in
 its model's space (centre, radius) and whether it is an item (a weapon,
 equipment or garbage); 0 if it has none */

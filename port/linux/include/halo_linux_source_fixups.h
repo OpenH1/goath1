@@ -718,5 +718,10 @@ int halo_world_rt_prepass_lightmap_skips(void const *shader, short permutation);
 ring buffer for projectile splashes and explosions near/in water
 (port/linux/game/world_rt_game.c); render-only, no-op when RT wakes are off */
 void halo_world_rt_water_impact(float x, float y, float z, float strength, float radius);
+/* injects a procedural 3D volumetric explosion / shockwave into the live RT
+blasts ring buffer for AOE detonations on land, air, and water
+(port/linux/game/world_rt_game.c); render-only */
+void halo_world_rt_blast(float x, float y, float z, float cutoff_radius, float damage_upper,
+	char const *effect_name, char const *damage_name);
 
 #endif
