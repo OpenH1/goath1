@@ -3114,7 +3114,8 @@ static int uniforms_update(const struct stream_pipeline *entry)
 				(stream.definition->key.blend || XGPU_HDR_SHADER_BLENDS(stream.definition->key.pixel.hdr)) ?
 				xgpu_reversed_depth_bias(1, -2.0f) : 0.0f)) : 0.0f;
 
-	if (is_sky_draw && stream.uniforms.material[0] >= 0.5f)
+	if (is_sky_draw && stream.uniforms.material[0] >= 16384.0f &&
+		(((uint32_t)(stream.uniforms.material[0] + 0.5f)) & 0x4000u) != 0u)
 	{
 		struct xgpu_vulkan_image *color_img = target_image(stream.color);
 		int linear_out = color_img &&
@@ -3778,10 +3779,13 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		(void)draw_pipeline(input, apart);
 		motion.prepare_variant = 0;
 	}
-	/* (F8 #8: 4K procedural atmospheric sky planets & moons on both screen & sky_capture) */
+	/* (F8 #8: 4K procedural atmospheric sky planets, moons & Halo ring on both screen & sky_capture;
+	require SKY_PLANET_FLAG_MAGIC bit 14 so world_rt material indices never hijack ordinary sky meshes) */
 	sky_planet = (sky.category == SKY_CATEGORY || sky.category == SKY_LIGHT_CATEGORY) &&
 		!material.drawing && !material.check_drawing && !prepass.drawing && !decal.drawing && !glass.drawing &&
-		stream.uniforms.material[0] >= 0.5f && sky_planet_ready();
+		stream.uniforms.material[0] >= 16384.0f &&
+		(((uint32_t)(stream.uniforms.material[0] + 0.5f)) & 0x4000u) != 0u &&
+		sky_planet_ready();
 	/* (display.temporal_aa: a window's objects, into the motion too; those
 	that write it with their variant's shaders, the rest through it) */
 	motion_drawn = !decal.drawing && draw_motion_drawn();

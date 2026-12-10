@@ -90,6 +90,8 @@ enum
 
 	SKY_PLANET_FLAG_SPACE = 16,
 	SKY_PLANET_FLAG_STAGE1_MASK = 32,
+	/* Sentinel bit so world_rt material indices in material[0] can never trigger sky_planet.frag */
+	SKY_PLANET_FLAG_MAGIC = 16384,
 
 	/* galaxy_sky.c / sky_layers.h SKY_LAYER_PLANET */
 	SKY_PLANET_MENU_LAYER_INDEX = 3,
@@ -1244,6 +1246,7 @@ void sky_planets_tags_unloaded(void)
 
 void sky_planets_tags_loaded(void)
 {
+	char const *sp_env = getenv("HALO_SKY_PLANETS");
 	struct scenario const *scenario = NULL;
 	long tag_i;
 	long sky_i;
@@ -1252,6 +1255,8 @@ void sky_planets_tags_loaded(void)
 	size_t summary_len = 0;
 
 	sky_planets_tags_unloaded();
+	if (sp_env && sp_env[0] == '0')
+		return;
 	if (!global_tag_instances || global_tag_count <= 0)
 		return;
 
@@ -1426,7 +1431,7 @@ void sky_planets_tags_loaded(void)
 					&ring_mean_lum,
 					&ring_seed);
 
-				kind_code = SKY_PLANET_CODE_HALO_RING;
+				kind_code = SKY_PLANET_CODE_HALO_RING | SKY_PLANET_FLAG_MAGIC;
 				if (is_space)
 					kind_code |= SKY_PLANET_FLAG_SPACE;
 				if (has_stage1_mask)
@@ -1458,9 +1463,9 @@ void sky_planets_tags_loaded(void)
 					&band_angle);
 
 				if (body_kind == SKY_PLANET_KIND_GAS_GIANT)
-					kind_code = is_sphere ? SKY_PLANET_CODE_GAS_SPHERE : SKY_PLANET_CODE_GAS_DISC;
+					kind_code = (is_sphere ? SKY_PLANET_CODE_GAS_SPHERE : SKY_PLANET_CODE_GAS_DISC) | SKY_PLANET_FLAG_MAGIC;
 				else
-					kind_code = is_sphere ? SKY_PLANET_CODE_MOON_SPHERE : SKY_PLANET_CODE_MOON_DISC;
+					kind_code = (is_sphere ? SKY_PLANET_CODE_MOON_SPHERE : SKY_PLANET_CODE_MOON_DISC) | SKY_PLANET_FLAG_MAGIC;
 
 				if (is_space)
 					kind_code |= SKY_PLANET_FLAG_SPACE;

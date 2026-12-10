@@ -1792,7 +1792,7 @@ void _rasterizer_model_draw(
 				combiners (a model's, below), its draw its material's as a
 				model's is (named whatever the setting, so that a map's
 				preparation's record carries it: d3d8_device.c) */
-				if (!rasterizer_active_camouflage_model_pass)
+				if (!rasterizer_active_camouflage_model_pass && !local_sky_flag)
 				{
 					halo_world_rt_material_draw(shader, shader_permutation_index, TRUE, NULL,
 						TEST_FLAG(local_parameters->geometry_flags, _rasterizer_geometry_first_person_bit) ? 2 : 1);
@@ -1805,7 +1805,7 @@ void _rasterizer_model_draw(
 					triangle_count,
 					vertex_buffer,
 					dynamic_vertex_buffer_index);
-				if (!rasterizer_active_camouflage_model_pass)
+				if (!rasterizer_active_camouflage_model_pass && !local_sky_flag)
 					halo_world_rt_material_draw(NULL, 0, FALSE, NULL, 0); /* port: (drawn) */
 			}
 			else
@@ -2465,7 +2465,7 @@ void _rasterizer_model_draw(
 				drawn under render_world_ao_prepass; ~/dev/rt2-material-
 				pass.md, M2), named whatever the setting (a map's
 				preparation's record carries it: d3d8_device.c) */
-				if (!rasterizer_active_camouflage_model_pass)
+				if (!rasterizer_active_camouflage_model_pass && !local_sky_flag)
 				{
 					halo_world_rt_material_draw(shader, shader_permutation_index, FALSE, NULL,
 						TEST_FLAG(local_parameters->geometry_flags, _rasterizer_geometry_first_person_bit) ? 2 : 1);
@@ -2567,7 +2567,7 @@ void _rasterizer_model_draw(
 				halo_hdr_draw_kind(HALO_HDR_KIND_NONE); /* port: (drawn) */
 				world_ao_cards(FALSE); /* port: (drawn) */
 				halo_rt_reflection(HALO_RT_REFLECTION_NONE); /* port: (drawn) */
-				if (!rasterizer_active_camouflage_model_pass)
+				if (!rasterizer_active_camouflage_model_pass && !local_sky_flag)
 					halo_world_rt_material_draw(NULL, 0, FALSE, NULL, 0); /* port: (drawn) */
 			}
 

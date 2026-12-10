@@ -5621,7 +5621,6 @@ void halo_sky_planet_draw(const float params[8])
 		{
 			memcpy(draw_material, params, sizeof(draw_material));
 			sky_planet_active = TRUE;
-			draw_uniforms_serial = 0;
 		}
 	}
 	else if (sky_planet_active)
@@ -5629,7 +5628,6 @@ void halo_sky_planet_draw(const float params[8])
 		sky_planet_active = FALSE;
 		memset(draw_material, 0, sizeof(draw_material));
 		draw_material_take();
-		draw_uniforms_serial = 0;
 	}
 }
 /* state_hash.uniform_moved as the states' inputs were last read */
