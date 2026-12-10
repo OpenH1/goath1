@@ -138,9 +138,13 @@ struct lt2_air_own
 };
 /* the first sun's visibility's history (lt/lt2_lights_air.comp's
 AIR_SUN_NOW, _BEFORE): this frame's written, the frame before's read, the
-two images in turn */
+two images in turn; and the froxels' still lighting history (AIR_HIST_NOW,
+_BEFORE): 2 WIDTH x (HEIGHT DEPTH) RGBA16F, e0 + stamp at x, e1 + lamps at
+x + WIDTH */
 #define LT2_AIR_SUN_NOW (LT2_IMAGE_OWN_LIGHTS + 3)
 #define LT2_AIR_SUN_BEFORE (LT2_IMAGE_OWN_LIGHTS + 4)
+#define LT2_AIR_HIST_NOW (LT2_IMAGE_OWN_LIGHTS + 5)
+#define LT2_AIR_HIST_BEFORE (LT2_IMAGE_OWN_LIGHTS + 6)
 struct lt2_air_mark_own
 {
 	float mode[4];
@@ -205,13 +209,13 @@ static struct lt2_lights lt2_lights;
 static struct
 {
 	int made, log_read, log;
-	struct xgpu_vulkan_image *lights, *grid, *air, *air_sun[2];
+	struct xgpu_vulkan_image *lights, *grid, *air, *air_sun[2], *air_hist[2];
 	uint32_t air_frames;
 	/* the stamp the air's kernel wrote the first sun's visibility with
 	this frame (lt/lt2_lights_air.comp's AIR_SUN_NOW: its a); 0 none */
 	uint32_t air_stamp;
 	struct xgpu_vulkan_buffer *air_buffer;
-	int air_read, air_on, air_said;
+	int air_read, air_on, air_said, air_temporal;
 	struct xgpu_vulkan_lt2_light *still;
 	int still_count, still_capacity, cookie;
 	/* the window's object lamps as lt2 takes them (lamps_capacity of room) */
@@ -649,6 +653,8 @@ static const unsigned char *lt2d_texel(const unsigned char *cells, int index)
 static int lt2d_gel_found(void *context, uint32_t texture)
 {
 	(void)context;
+	if (!xgpu_vulkan_rt_gel_found(texture))
+		xgpu_vulkan_rt_textures_find_gel(texture);
 	return xgpu_vulkan_rt_gel_found(texture);
 }
 
@@ -969,13 +975,14 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 	struct lt2_air_own own;
 	struct xgpu_vulkan_image *was;
 	uint32_t groups[3];
-	int written[2], fresh;
+	int written[3], fresh, wcount;
 	static unsigned air_seen;
 
 	lt2d.air_stamp = 0;
 	if (xgpu_vulkan_lt2_settings_fresh(&air_seen))
 	{
 		const char *given = getenv("HALO_LT2_AIR");
+		const char *temporal = getenv("HALO_LT2_AIR_TEMPORAL");
 		int on = !given || atoi(given) != 0;
 
 		/* (said as it changes: off, the transparents keep the game's
@@ -984,6 +991,7 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 			lt2d.air_said = 0;
 		lt2d.air_read = 1;
 		lt2d.air_on = on;
+		lt2d.air_temporal = !temporal || atoi(temporal) != 0;
 	}
 	if (!lt2d.air_on)
 	{
@@ -999,6 +1007,16 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 		{
 			xgpu_vulkan_lt2_image_free(lt2d.air);
 			lt2d.air = NULL;
+		}
+		if (lt2d.air_hist[0])
+		{
+			xgpu_vulkan_lt2_image_free(lt2d.air_hist[0]);
+			lt2d.air_hist[0] = NULL;
+		}
+		if (lt2d.air_hist[1])
+		{
+			xgpu_vulkan_lt2_image_free(lt2d.air_hist[1]);
+			lt2d.air_hist[1] = NULL;
 		}
 		return;
 	}
@@ -1040,6 +1058,18 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 			xgpu_vulkan_lt2_set_image(frame, LT2_AIR_SUN_NOW, lt2d.air_sun[now]);
 			xgpu_vulkan_lt2_set_image(frame, LT2_AIR_SUN_BEFORE, lt2d.air_sun[now ^ 1]);
 		}
+		if (lt2d.air_temporal)
+		{
+			lt2d.air_hist[now] = xgpu_vulkan_lt2_image(lt2d.air_hist[now], XGPU_VULKAN_FORMAT_RGBA16F,
+				2 * XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_HEIGHT * XGPU_LT_GRID_DEPTH);
+			lt2d.air_hist[now ^ 1] = xgpu_vulkan_lt2_image(lt2d.air_hist[now ^ 1], XGPU_VULKAN_FORMAT_RGBA16F,
+				2 * XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_HEIGHT * XGPU_LT_GRID_DEPTH);
+			if (lt2d.air_hist[0] && lt2d.air_hist[1])
+			{
+				xgpu_vulkan_lt2_set_image(frame, LT2_AIR_HIST_NOW, lt2d.air_hist[now]);
+				xgpu_vulkan_lt2_set_image(frame, LT2_AIR_HIST_BEFORE, lt2d.air_hist[now ^ 1]);
+			}
+		}
 	}
 
 	memset(&mark, 0, sizeof(mark));
@@ -1080,10 +1110,14 @@ static void lt2d_air(struct xgpu_vulkan_lt2_frame *frame)
 			own.air[1] |= 2u;
 		}
 	}
+	if (lt2d.air_temporal && lt2d.air_sun[0] && lt2d.air_sun[1] && lt2d.air_hist[0] && lt2d.air_hist[1])
+		own.air[1] |= 4u;
 	xgpu_vulkan_lt2_sky_tag_mean(own.sky);
 	written[1] = LT2_AIR_SUN_NOW;
+	written[2] = LT2_AIR_HIST_NOW;
+	wcount = (own.air[1] & 4u) ? 3 : 2;
 	if (!xgpu_vulkan_lt2_dispatch_indirect(frame, LT2_AIR_KERNEL, LT2_BUFFER_OWN_LIGHTS, 0, &own, sizeof(own), written,
-		2))
+		wcount))
 	{
 		xgpu_vulkan_lt_grid_set(NULL);
 		return;

@@ -27,6 +27,14 @@ layout(local_size_x = 8, local_size_y = 8) in;
 shared uint s_bucket_count[4];
 shared uint s_bucket_base[4];
 
+// Zero-lag 8x8 workgroup-local spatial reuse for crowded dynamic combat light tail reservoirs.
+shared uint s_dyn_any;
+shared uvec2 s_dyn_res[64];
+shared vec4 s_dyn_pos[64];
+shared uint s_dyn_nrm[64];
+shared uvec3 s_dyn_det[64];
+shared uint s_dyn_cell[64];
+
 void main()
 {
     ivec2 pixel = ivec2(int(gl_GlobalInvocationID.x) + pass.rectangle.x,
@@ -58,12 +66,28 @@ void main()
     if (default_light)
         return;
 
+    uint lid = gl_LocalInvocationIndex;
+    if (lid < 4u)
+        s_bucket_count[lid] = 0u;
+    if (lid == 0u)
+        s_dyn_any = 0u;
+    s_dyn_cell[lid] = 0xffffffffu;
+    barrier();
+
+    ivec2 offset = ivec2(pass.size.x, 0);
+    bool present = false;
+    PtVertex v;
+    uvec4 words = uvec4(0u), guide = uvec4(0u);
+    vec3 diffuse = vec3(0.0), specular = vec3(0.0);
+    vec2 weapon_light = vec2(0.0);
+    uint h = 0u;
+    float depth0 = 0.0;
+    uint dyn_row = 0xffffffffu, dyn_cell = 0xffffffffu;
+    float dyn_W = 0.0, dyn_t = 0.0;
+    uvec3 dyn_det = uvec3(0xffffffffu);
+
     if (in_stripe)
     {
-
-        ivec2 offset = ivec2(pass.size.x, 0);
-        PtVertex v;
-        uvec4 words, guide;
         if (!wf_primary_vertex_ex(pixel, false, v, words, guide))
         {
             imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
@@ -72,17 +96,18 @@ void main()
         }
         else
         {
+            present = true;
+            depth0 = uintBitsToFloat(words.z);
             wf_ray_mask = wf_path_mask(v.owner);
             origin = wf_primary_origin(v.p, v.face, v.owner);
-            vec3 diffuse = vec3(0.0), specular = vec3(0.0);
-            uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x53504154u)).x;
+            h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x53504154u)).x;
 
             uint count = wf_lamp_word(0u);
             if (count > 0u)
             {
                 uvec4 res0 = lt2_fetch_uint(WF_IMG_DI_RES_CURR, pixel);
                 uvec4 surf0 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
-                float depth0 = uintBitsToFloat(surf0.y);
+                depth0 = uintBitsToFloat(surf0.y);
                 uint M0 = res0.w & 0xFFFFu;
                 float W0 = uintBitsToFloat(res0.z);
                 bool own_verified_clear = (res0.w & 0x40000000u) != 0u;
@@ -278,143 +303,226 @@ void main()
                 }
             }
 
-            vec2 weapon_light = vec2(0.0);
-            wf_direct_suns_and_changing(v, origin, h, true, diffuse, specular, weapon_light);
-
-            if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
-            if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);
-
-            bool rr = (own.seed.w & WF_FLAG_RR) != 0u;
-            bool weapon_history = !rr && lt2_first_person(v.owner) && (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
-            float d_alpha = weapon_history ? pt_change_pack(weapon_light) : 0.0;
-            float s_alpha = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? v.roughness : 1.0;
-
-            imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(max(diffuse, vec3(0.0)), d_alpha));
-            imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset, vec4(max(specular, vec3(0.0)), s_alpha));
-
-            // Fused bounce ray generation using the PtVertex v and origin already in registers.
-            samples = clamp(own.seed.z, 1u, 3u);
-            bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
-            bool first_person = lt2_first_person(v.owner);
-            is_fp_pixel = first_person;
-            if ((own.seed.w & WF_FLAG_AUTO_SPP) != 0u && glossy_surface)
+            wf_direct_suns_and_changing_det(v, origin, h, diffuse, specular, weapon_light,
+                dyn_row, dyn_W, dyn_t, dyn_det, dyn_cell);
+            if (dyn_cell != 0xffffffffu)
             {
-                if (first_person)
-                    samples = 3u;
-                else if (v.roughness > 0.0 && v.roughness < 0.62)
-                {
-                    vec3 fresnel = pt_fresnel(v, dot(v.n, v.v));
-                    if (max(fresnel.r, max(fresnel.g, fresnel.b)) >= 0.2)
-                        samples = 2u;
-                }
-            }
-
-            if (own.seed.y > 0u)
-            {
-                uint primary_paths = (own.seed.w & WF_FLAG_AUTO_SPP) != 0u ? samples : 1u;
-                float f = max(v.f0.r, max(v.f0.g, v.f0.b));
-                float base_chance = !glossy_surface ? 0.0 :
-                    all(equal(min(v.f0, v.f90), vec3(1.0))) ? 1.0 : clamp(f, 0.15, 0.85);
-                uint pixel_bits = (uint(pixel.x) & 0x3FFFu) | ((uint(pixel.y) & 0x3FFFu) << 14u) |
-                    (first_person ? (1u << 31u) : 0u);
-                bool had_glossy = false;
-
-                for (uint i = 0u; i < samples; ++i)
-                {
-                    uint rh = pcg4d(uvec4(uvec2(pixel), own.seed.x, i)).x;
-                    float chance = base_chance;
-                    bool glossy = wf_random(rh) < chance;
-                    if (primary_paths > 1u && chance > 0.0 && chance < 1.0)
-                    {
-                        uint specular_paths = clamp(uint(float(primary_paths) * chance + 0.5), 1u, primary_paths - 1u);
-                        chance = float(specular_paths) / float(primary_paths);
-                        glossy = i < specular_paths;
-                    }
-                    bool delta = glossy && pt_mirror(v);
-                    vec3 ray;
-                    vec3 weight = vec3(1.0);
-                    bool valid = true;
-                    if (glossy)
-                    {
-                        float alpha = max(v.roughness * v.roughness, 0.001);
-                        vec2 u_spec = wf_random_pair(rh);
-                        vec3 hv = delta ? v.n : pt_visible_normal(v.v, v.n, alpha, u_spec);
-                        ray = reflect(-v.v, hv);
-                        vec3 shade_n = v.n;
-                        if (dot(v.face, ray) <= 0.0 || dot(shade_n, ray) <= 0.0)
-                        {
-                            // Bumped-normal reflection pointed below the geometric triangle: fall
-                            // back to reflecting around v.face so bumped metal bevels don't drop
-                            // bounce energy into black cracks.
-                            shade_n = v.face;
-                            hv = delta ? v.face : pt_visible_normal(v.v, v.face, alpha, u_spec);
-                            ray = reflect(-v.v, hv);
-                            if (dot(v.face, ray) <= 0.0)
-                            {
-                                hv = v.face;
-                                ray = reflect(-v.v, v.face);
-                            }
-                            float face_r = dot(v.face, ray);
-                            if (face_r < 0.08)
-                                ray = normalize(ray + v.face * (0.08 - face_r));
-                        }
-                        float nv = max(dot(shade_n, v.v), 1.0e-4), nl = max(dot(shade_n, ray), 1.0e-4);
-                        float sv = pt_smith(nv, alpha * alpha), sl = pt_smith(nl, alpha * alpha);
-                        float ratio = nl * (nv + sv) / max(nl * sv + nv * sl, 1.0e-9);
-                        weight = pt_fresnel(v, max(dot(v.v, hv), 0.0)) * (ratio / chance);
-                    }
-                    else
-                    {
-                        bool transmit = v.foliage && samples == 1u && wf_random(rh) < 0.35;
-                        vec3 hemi_n = transmit ? -v.n : v.n;
-                        ray = wf_cosine(hemi_n, wf_random_pair(rh));
-                        if (transmit)
-                        {
-                            origin = v.p - v.face * wf_lift(v.p);
-                            weight = v.diffuse * pt_diffuse_share(v, -ray) / (1.0 - chance);
-                        }
-                        else
-                            weight = v.diffuse * pt_diffuse_share(v, ray) / (1.0 - chance);
-                        if (dot(transmit ? -v.face : v.face, ray) <= 0.0)
-                            valid = false;
-                    }
-                    if (!valid || (glossy && dot(v.face, ray) <= 0.0) || all(lessThanEqual(weight, vec3(0.0))) ||
-                        any(isnan(weight)) || any(isinf(weight)))
-                        continue;
-
-                    bool first_glossy = glossy && !had_glossy;
-                    if (glossy)
-                        had_glossy = true;
-
-                    vec3 w_clamped = clamp(weight, vec3(0.0), vec3(65504.0));
-                    float cy_clamped = clamp(glossy ? v.roughness * v.roughness : wf_cone_spread(1.0 / LT2_BAKE_PI),
-                        0.0, 65504.0);
-                    uint p_flags = pixel_bits |
-                        (glossy ? (1u << 28u) : 0u) |
-                        (delta ? (1u << 29u) : 0u) |
-                        (first_glossy ? (1u << 30u) : 0u);
-                    uvec4 packed_r = uvec4(p_flags, packSnorm2x16(wf_oct_encode(ray)), rh, packHalf2x16(w_clamped.rg));
-                    uint packed_w1 = packHalf2x16(vec2(w_clamped.b, cy_clamped));
-                    if (ray_count == 0u)
-                    {
-                        r0 = packed_r;
-                        r0_w1 = packed_w1;
-                        ray_bucket = glossy ? 0u : (ray.z >= 0.0 ? (ray.x >= 0.0 ? 1u : 2u) : 3u);
-                    }
-                    else if (ray_count == 1u) { r1 = packed_r; r1_w1 = packed_w1; }
-                    else { r2 = packed_r; r2_w1 = packed_w1; }
-                    ray_count++;
-                }
+                s_dyn_res[lid] = uvec2(dyn_row, floatBitsToUint(dyn_W));
+                s_dyn_pos[lid] = vec4(v.p, uintBitsToFloat(v.owner));
+                s_dyn_nrm[lid] = packSnorm2x16(wf_oct_encode(v.face));
+                s_dyn_det[lid] = dyn_det;
+                s_dyn_cell[lid] = dyn_cell;
+                if (dyn_row != 0xffffffffu && dyn_W > 0.0)
+                    atomicOr(s_dyn_any, 1u);
             }
         }
     }
 
-    // Coherent 4-bucket workgroup compaction (uniform barriers across all 64 lanes).
-    uint lid = gl_LocalInvocationIndex;
-    if (lid < 4u)
-        s_bucket_count[lid] = 0u;
+    // Strictly uniform barrier before reading 8x8 tile dynamic tail reservoirs.
     barrier();
 
+    if (in_stripe && present)
+    {
+        if (s_dyn_any != 0u && dyn_cell != 0xffffffffu)
+        {
+            float w_sum = (dyn_row != 0xffffffffu && dyn_W > 0.0 && dyn_t > 0.0) ? (dyn_t * dyn_W) : 0.0;
+            uint chosen_row = dyn_row;
+            float chosen_t = dyn_t;
+            float Z = 1.0;
+
+            bool glossy_est = v.roughness < 0.50 && any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
+            PtVertex vs = v;
+            vs.roughness = max(v.roughness, 0.20);
+
+            ivec2 local_xy = ivec2(gl_LocalInvocationID.xy);
+            for (int ti = 0; ti < 3; ++ti)
+            {
+                ivec2 nxy = ivec2(int(wf_next(h) & 7u), int(wf_next(h) & 7u));
+                if (all(equal(nxy, local_xy)))
+                    nxy.x = (nxy.x + 1) & 7;
+                uint nlid = uint(nxy.y * 8 + nxy.x);
+                if (s_dyn_cell[nlid] != dyn_cell)
+                    continue;
+                if (!all(equal(s_dyn_det[nlid], dyn_det)))
+                    continue;
+                vec4 np = s_dyn_pos[nlid];
+                if (floatBitsToUint(np.w) != v.owner)
+                    continue;
+                vec3 nface = lt2_unfold(unpackSnorm2x16(s_dyn_nrm[nlid]));
+                if (!(dot(v.face, nface) > 0.90))
+                    continue;
+                if (abs(dot(np.xyz - v.p, v.face)) > max(0.08, 0.015 * depth0))
+                    continue;
+
+                Z += 1.0;
+                uvec2 nres = s_dyn_res[nlid];
+                uint nrow = nres.x;
+                float nW = uintBitsToFloat(nres.y);
+                if (nrow == 0xffffffffu || !(nW > 0.0) || isinf(nW) || isnan(nW))
+                    continue;
+
+                float tn = wf_changing_light_est(v, vs, glossy_est, nrow);
+                if (!(tn > 0.0))
+                    continue;
+                float wn = tn * nW;
+                if (wn > 0.0 && !isinf(wn))
+                {
+                    w_sum += wn;
+                    if (wf_random(h) * w_sum < wn)
+                    {
+                        chosen_row = nrow;
+                        chosen_t = tn;
+                    }
+                }
+            }
+
+            if (chosen_row != 0xffffffffu && chosen_t > 0.0 && w_sum > 0.0)
+            {
+                float W_final = w_sum / (chosen_t * Z);
+                if (W_final > 0.0 && !isinf(W_final) && !isnan(W_final))
+                {
+                    float tail_floor = max(0.0015, 0.008 * wf_luminance(diffuse));
+                    float p_rr = clamp((W_final * chosen_t) / tail_floor, 0.05, 1.0);
+                    if (p_rr >= 1.0 || wf_random(h) < p_rr)
+                    {
+                        W_final /= p_rr;
+                        wf_eval_changing_light(v, origin, chosen_row, W_final, true, true, h,
+                            diffuse, specular, weapon_light);
+                    }
+                }
+            }
+        }
+
+        if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
+        if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);
+
+        bool rr = (own.seed.w & WF_FLAG_RR) != 0u;
+        bool weapon_history = !rr && lt2_first_person(v.owner) && (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
+        float d_alpha = weapon_history ? pt_change_pack(weapon_light) : 0.0;
+        float s_alpha = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? v.roughness : 1.0;
+
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(max(diffuse, vec3(0.0)), d_alpha));
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset, vec4(max(specular, vec3(0.0)), s_alpha));
+
+        // Fused bounce ray generation using the PtVertex v and origin already in registers.
+        samples = clamp(own.seed.z, 1u, 3u);
+        bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
+        bool first_person = lt2_first_person(v.owner);
+        is_fp_pixel = first_person;
+        if ((own.seed.w & WF_FLAG_AUTO_SPP) != 0u && glossy_surface)
+        {
+            if (first_person)
+                samples = 3u;
+            else if (v.roughness > 0.0 && v.roughness < 0.62)
+            {
+                vec3 fresnel = pt_fresnel(v, dot(v.n, v.v));
+                if (max(fresnel.r, max(fresnel.g, fresnel.b)) >= 0.2)
+                    samples = 2u;
+            }
+        }
+
+        if (own.seed.y > 0u)
+        {
+            uint primary_paths = (own.seed.w & WF_FLAG_AUTO_SPP) != 0u ? samples : 1u;
+            float f = max(v.f0.r, max(v.f0.g, v.f0.b));
+            float base_chance = !glossy_surface ? 0.0 :
+                all(equal(min(v.f0, v.f90), vec3(1.0))) ? 1.0 : clamp(f, 0.15, 0.85);
+            uint pixel_bits = (uint(pixel.x) & 0x3FFFu) | ((uint(pixel.y) & 0x3FFFu) << 14u) |
+                (first_person ? (1u << 31u) : 0u);
+            bool had_glossy = false;
+
+            for (uint i = 0u; i < samples; ++i)
+            {
+                uint rh = pcg4d(uvec4(uvec2(pixel), own.seed.x, i)).x;
+                float chance = base_chance;
+                bool glossy = wf_random(rh) < chance;
+                if (primary_paths > 1u && chance > 0.0 && chance < 1.0)
+                {
+                    uint specular_paths = clamp(uint(float(primary_paths) * chance + 0.5), 1u, primary_paths - 1u);
+                    chance = float(specular_paths) / float(primary_paths);
+                    glossy = i < specular_paths;
+                }
+                bool delta = glossy && pt_mirror(v);
+                vec3 ray;
+                vec3 weight = vec3(1.0);
+                bool valid = true;
+                if (glossy)
+                {
+                    float alpha = max(v.roughness * v.roughness, 0.001);
+                    vec2 u_spec = wf_random_pair(rh);
+                    vec3 hv = delta ? v.n : pt_visible_normal(v.v, v.n, alpha, u_spec);
+                    ray = reflect(-v.v, hv);
+                    vec3 shade_n = v.n;
+                    if (dot(v.face, ray) <= 0.0 || dot(shade_n, ray) <= 0.0)
+                    {
+                        // Bumped-normal reflection pointed below the geometric triangle: fall
+                        // back to reflecting around v.face so bumped metal bevels don't drop
+                        // bounce energy into black cracks.
+                        shade_n = v.face;
+                        hv = delta ? v.face : pt_visible_normal(v.v, v.face, alpha, u_spec);
+                        ray = reflect(-v.v, hv);
+                        if (dot(v.face, ray) <= 0.0)
+                        {
+                            hv = v.face;
+                            ray = reflect(-v.v, v.face);
+                        }
+                        float face_r = dot(v.face, ray);
+                        if (face_r < 0.08)
+                            ray = normalize(ray + v.face * (0.08 - face_r));
+                    }
+                    float nv = max(dot(shade_n, v.v), 1.0e-4), nl = max(dot(shade_n, ray), 1.0e-4);
+                    float sv = pt_smith(nv, alpha * alpha), sl = pt_smith(nl, alpha * alpha);
+                    float ratio = nl * (nv + sv) / max(nl * sv + nv * sl, 1.0e-9);
+                    weight = pt_fresnel(v, max(dot(v.v, hv), 0.0)) * (ratio / chance);
+                }
+                else
+                {
+                    bool transmit = v.foliage && samples == 1u && wf_random(rh) < 0.35;
+                    vec3 hemi_n = transmit ? -v.n : v.n;
+                    ray = wf_cosine(hemi_n, wf_random_pair(rh));
+                    if (transmit)
+                    {
+                        origin = v.p - v.face * wf_lift(v.p);
+                        weight = v.diffuse * pt_diffuse_share(v, -ray) / (1.0 - chance);
+                    }
+                    else
+                        weight = v.diffuse * pt_diffuse_share(v, ray) / (1.0 - chance);
+                    if (dot(transmit ? -v.face : v.face, ray) <= 0.0)
+                        valid = false;
+                }
+                if (!valid || (glossy && dot(v.face, ray) <= 0.0) || all(lessThanEqual(weight, vec3(0.0))) ||
+                    any(isnan(weight)) || any(isinf(weight)))
+                    continue;
+
+                bool first_glossy = glossy && !had_glossy;
+                if (glossy)
+                    had_glossy = true;
+
+                vec3 w_clamped = clamp(weight, vec3(0.0), vec3(65504.0));
+                float glossy_cy = max(v.roughness * v.roughness, 2.0 / max(float(pass.size.y), 1.0));
+                float cy_clamped = clamp(glossy ? glossy_cy : wf_cone_spread(1.0 / LT2_BAKE_PI),
+                    0.0, 65504.0);
+                uint p_flags = pixel_bits |
+                    (glossy ? (1u << 28u) : 0u) |
+                    (delta ? (1u << 29u) : 0u) |
+                    (first_glossy ? (1u << 30u) : 0u);
+                uvec4 packed_r = uvec4(p_flags, packSnorm2x16(wf_oct_encode(ray)), rh, packHalf2x16(w_clamped.rg));
+                uint packed_w1 = packHalf2x16(vec2(w_clamped.b, cy_clamped));
+                if (ray_count == 0u)
+                {
+                    r0 = packed_r;
+                    r0_w1 = packed_w1;
+                    ray_bucket = glossy ? 0u : (ray.z >= 0.0 ? (ray.x >= 0.0 ? 1u : 2u) : 3u);
+                }
+                else if (ray_count == 1u) { r1 = packed_r; r1_w1 = packed_w1; }
+                else { r2 = packed_r; r2_w1 = packed_w1; }
+                ray_count++;
+            }
+        }
+    }
+
+    // Coherent 4-bucket workgroup compaction (uniform barriers across all 64 lanes;
+    // s_bucket_count[0..3] was already zeroed before the first barrier above).
     uint local_off = 0u;
     if (ray_count > 0u)
         local_off = atomicAdd(s_bucket_count[ray_bucket], ray_count);

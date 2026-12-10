@@ -816,7 +816,8 @@ static const struct config_setting config_settings[] =
 		"their size on the Xbox's 480 lines, at any resolution; \"native\" by their\n"
 		"size on the display's, so that more detail is kept at a distance at high\n"
 		"resolutions; \"highest\" draws the models \"native\" does, each at its most\n"
-		"detailed level; \"auto\" is \"native\" in VR and \"stock\" on a display." GRAPHICS_CHOOSES },
+		"detailed level; \"auto\" is \"native\" in VR and \"stock\" on a display.\n"
+		"Commented out, display.graphics and display.ray_tracing choose it." },
 	{ "display.safe_graphics_offer", _config_string, "\"off\"", "HALO_SAFE_GRAPHICS_OFFER", _environment_value,
 		_platform_desktop,
 		"After the graphics device was lost (a GPU driver crash, safe_graphics.c):\n"
@@ -5460,6 +5461,7 @@ static const struct
 	{ "display.ambient_occlusion", "\"ray_traced\"" },
 	{ "display.rt_reflections", "true" },
 	{ "display.rt_bounce", "true" },
+	{ "display.model_detail", "\"highest\"" },
 };
 
 #define NUMBER_OF_CONFIG_RAY_TRACING (sizeof(config_ray_tracing) / sizeof(config_ray_tracing[0]))

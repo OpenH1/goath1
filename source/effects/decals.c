@@ -245,7 +245,12 @@ symbols in this file:
 enum
 {
 	NUMBER_OF_DECAL_LAYERS = 5,
+#ifdef HALO_PORT_MAXIMUM_DECALS_PER_MAP
+	/* port: raised from the Xbox's 2048 (halo_port_capacity.h) */
+	MAXIMUM_DECALS_PER_MAP = HALO_PORT_MAXIMUM_DECALS_PER_MAP,
+#else
 	MAXIMUM_DECALS_PER_MAP = 2048,
+#endif
 	MAXIMUM_DECAL_VERTICES = 1024,
 	MAXIMUM_DECAL_SURFACE_QUEUE_SIZE = 1024
 };
@@ -1812,10 +1817,11 @@ void decal_new_from_collision(
 
 		{
 			struct decal_projection projection;
-			long surface_queue[MAXIMUM_DECAL_SURFACE_QUEUE_SIZE];
-			long deviant_surface_list[MAXIMUM_DECAL_SURFACE_QUEUE_SIZE];
-			long deviant_surface_bunch[MAXIMUM_DECAL_SURFACE_QUEUE_SIZE];
-			struct decal_render_vertex render_vertices[MAXIMUM_DECAL_VERTICES];
+			/* port: static so these large scratch arrays stay off the ILP32 guest stack */
+			static long surface_queue[MAXIMUM_DECAL_SURFACE_QUEUE_SIZE];
+			static long deviant_surface_list[MAXIMUM_DECAL_SURFACE_QUEUE_SIZE];
+			static long deviant_surface_bunch[MAXIMUM_DECAL_SURFACE_QUEUE_SIZE];
+			static struct decal_render_vertex render_vertices[MAXIMUM_DECAL_VERTICES];
 			short surface_queue_write_index;
 			real_rectangle3d normal_bounds;
 
@@ -2493,12 +2499,13 @@ static long decal_insert(
 			new_decal->flags = FLAG(_decal_locked_bit);
 			decal_globals->locked_count++;
 
-			if (decal_globals->locked_count > 512)
+			/* port: scale locked-decal unlock thresholds proportionally with MAXIMUM_DECALS_PER_MAP */
+			if (decal_globals->locked_count > MAXIMUM_DECALS_PER_MAP / 4)
 			{
 				short restart_count = 0;
 
 				data_iterator_new(&iterator, global_decal_data);
-				while (decal_globals->locked_count > 256)
+				while (decal_globals->locked_count > MAXIMUM_DECALS_PER_MAP / 8)
 				{
 					struct decal_datum *decal = data_iterator_next(&iterator);
 

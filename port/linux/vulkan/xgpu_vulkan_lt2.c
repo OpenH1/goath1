@@ -220,38 +220,11 @@ static struct
 	int feedback_scale;
 	struct xgpu_vulkan_image *feedback_samples, *feedback_tiles;
 	enum pt_secondary_mode secondary_mode;
-	int secondary_candidates, native_width;
+	int secondary_candidates, secondary_force, native_width;
 	uint32_t native_pixels;
 	struct xgpu_vulkan_buffer *native_queue;
 	struct xgpu_vulkan_buffer *secondary_read, *secondary_write;
 } pt;
-
-static void pt_wf_free(void)
-{
-	int k;
-
-	for (k = 0; k < 2; k++)
-	{
-		xgpu_vulkan_lt2_image_free(pt.di_res[k]);
-		xgpu_vulkan_lt2_image_free(pt.di_surf[k]);
-		pt.di_res[k] = pt.di_surf[k] = NULL;
-	}
-	xgpu_vulkan_lt2_buffer_free(pt.wf_counts);
-	xgpu_vulkan_lt2_buffer_free(pt.wf_pixel_map);
-	xgpu_vulkan_lt2_buffer_free(pt.wf_rays);
-	xgpu_vulkan_lt2_buffer_free(pt.wf_hits_bsp);
-	xgpu_vulkan_lt2_buffer_free(pt.wf_hits_model);
-	xgpu_vulkan_lt2_buffer_free(pt.wf_results);
-	xgpu_vulkan_lt2_buffer_free(pt.sharc);
-	xgpu_vulkan_lt2_buffer_free(pt.lamp_grid);
-	pt.wf_counts = pt.wf_pixel_map = pt.wf_rays = pt.wf_hits_bsp = pt.wf_hits_model = pt.wf_results = pt.sharc =
-		pt.lamp_grid = NULL;
-	pt.wf_stripe_pixels = pt.wf_stripe_rays = pt.wf_model_hits = 0;
-	pt.di_valid = pt.sharc_valid = pt.lamp_grid_valid = pt.lamp_grid_slice = 0;
-	pt.lamp_grid_c0_valid = pt.lamp_grid_c0_building = pt.lamp_grid_c0_slice = 0;
-	pt.lamp_grid_c0_center[0] = pt.lamp_grid_c0_center[1] = pt.lamp_grid_c0_center[2] = 0.0f;
-	pt.lamp_grid_generation = 0;
-}
 
 static int pt_count(const char *name, int fallback, int low, int high)
 {
@@ -285,9 +258,11 @@ int xgpu_vulkan_pt_on(void)
 		pt.logged_width = 0;
 		pt.reference = reference && !strcmp(reference, "1");
 		pt.secondary_mode = PT_SECONDARY_OFF;
+		pt.secondary_force = 0;
 		if (pt.enabled && !pt.reference && secondary)
 		{
 			if (!strcmp(secondary, "1")) pt.secondary_mode = PT_SECONDARY_GUIDED;
+			else if (!strcmp(secondary, "force")) { pt.secondary_mode = PT_SECONDARY_GUIDED; pt.secondary_force = 1; }
 			else if (!strcmp(secondary, "control")) pt.secondary_mode = PT_SECONDARY_CONTROL;
 			else if (!strcmp(secondary, "budget")) pt.secondary_mode = PT_SECONDARY_BUDGET;
 		}
@@ -330,7 +305,31 @@ int xgpu_vulkan_pt_on(void)
 		pt.wavefront_logged = 0;
 		pt.di_valid = pt.sharc_valid = 0;
 		if (!pt.wavefront)
-			pt_wf_free();
+		{
+			int k;
+
+			for (k = 0; k < 2; k++)
+			{
+				xgpu_vulkan_lt2_image_free(pt.di_res[k]);
+				xgpu_vulkan_lt2_image_free(pt.di_surf[k]);
+				pt.di_res[k] = pt.di_surf[k] = NULL;
+			}
+			xgpu_vulkan_lt2_buffer_free(pt.wf_counts);
+			xgpu_vulkan_lt2_buffer_free(pt.wf_pixel_map);
+			xgpu_vulkan_lt2_buffer_free(pt.wf_rays);
+			xgpu_vulkan_lt2_buffer_free(pt.wf_hits_bsp);
+			xgpu_vulkan_lt2_buffer_free(pt.wf_hits_model);
+			xgpu_vulkan_lt2_buffer_free(pt.wf_results);
+			xgpu_vulkan_lt2_buffer_free(pt.sharc);
+			xgpu_vulkan_lt2_buffer_free(pt.lamp_grid);
+			pt.wf_counts = pt.wf_pixel_map = pt.wf_rays = pt.wf_hits_bsp = pt.wf_hits_model = pt.wf_results =
+				pt.sharc = pt.lamp_grid = NULL;
+			pt.wf_stripe_pixels = pt.wf_stripe_rays = pt.wf_model_hits = 0;
+			pt.di_valid = pt.sharc_valid = pt.lamp_grid_valid = pt.lamp_grid_slice = 0;
+			pt.lamp_grid_c0_valid = pt.lamp_grid_c0_building = pt.lamp_grid_c0_slice = 0;
+			pt.lamp_grid_c0_center[0] = pt.lamp_grid_c0_center[1] = pt.lamp_grid_c0_center[2] = 0.0f;
+			pt.lamp_grid_generation = 0;
+		}
 		if (pt.enabled && !pt.samples)
 			host_logf(HOST_LOG_INFO, "vulkan: source-lit path tracing enabled, automatic 1/2/3 samples, %d bounce(s), playable%s",
 				pt.bounces, pt.wavefront ? " (wavefront + ReSTIR DI)" : "");
@@ -1987,28 +1986,6 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		pt.wf_stripe_rays = max_rays;
 		pt.wf_model_hits = max_models;
 	}
-	if (pt.secondary_mode && !frame->pass->corners[0] && !frame->pass->corners[1] &&
-		frame->pass->corners[2] == (int32_t)frame->full_width && frame->pass->corners[3] == (int32_t)frame->full_height)
-	{
-		sec_budget = pt.secondary_mode == PT_SECONDARY_BUDGET;
-		sec_history = pt_feedback_continues(frame, number, generation);
-		if (!sec_budget)
-		{
-			if (!pt.secondary_read)
-				pt.secondary_read = xgpu_vulkan_lt2_buffer(PT_SECONDARY_BYTES);
-			if (!pt.secondary_write)
-				pt.secondary_write = xgpu_vulkan_lt2_buffer(PT_SECONDARY_BYTES);
-			if (pt.secondary_read && pt.secondary_write)
-			{
-				xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_PT_SECONDARY_READ, pt.secondary_read);
-				xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_PT_SECONDARY_WRITE, pt.secondary_write);
-				if (lt2_fill(frame, LT2_BUFFER_PT_SECONDARY_WRITE, 0, PT_SECONDARY_BYTES, 0, "PT secondary table clear"))
-					use_secondary = 1;
-			}
-		}
-		else
-			use_secondary = 1;
-	}
 	if (pt.sharc_on)
 	{
 		if (!pt.sharc)
@@ -2025,6 +2002,39 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	{
 		xgpu_vulkan_lt2_set_buffer(frame, slot_lamp_grid, pt.lamp_grid);
 		use_lamp_grid = 1;
+	}
+	{
+		int bypass_secondary = use_lamp_grid && use_sharc && pt.secondary_mode == PT_SECONDARY_GUIDED &&
+			!pt.secondary_force;
+
+		if (bypass_secondary)
+		{
+			xgpu_vulkan_lt2_buffer_free(pt.secondary_read);
+			xgpu_vulkan_lt2_buffer_free(pt.secondary_write);
+			pt.secondary_read = pt.secondary_write = NULL;
+		}
+		else if (pt.secondary_mode && !frame->pass->corners[0] && !frame->pass->corners[1] &&
+			frame->pass->corners[2] == (int32_t)frame->full_width && frame->pass->corners[3] == (int32_t)frame->full_height)
+		{
+			sec_budget = pt.secondary_mode == PT_SECONDARY_BUDGET;
+			sec_history = pt_feedback_continues(frame, number, generation);
+			if (!sec_budget)
+			{
+				if (!pt.secondary_read)
+					pt.secondary_read = xgpu_vulkan_lt2_buffer(PT_SECONDARY_BYTES);
+				if (!pt.secondary_write)
+					pt.secondary_write = xgpu_vulkan_lt2_buffer(PT_SECONDARY_BYTES);
+				if (pt.secondary_read && pt.secondary_write)
+				{
+					xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_PT_SECONDARY_READ, pt.secondary_read);
+					xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_PT_SECONDARY_WRITE, pt.secondary_write);
+					if (lt2_fill(frame, LT2_BUFFER_PT_SECONDARY_WRITE, 0, PT_SECONDARY_BYTES, 0, "PT secondary table clear"))
+						use_secondary = 1;
+				}
+			}
+			else
+				use_secondary = 1;
+		}
 	}
 	if (rr && frame->scale == 1)
 	{
@@ -2085,8 +2095,6 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	writes_trace[2] = LT2_WRITES_BUFFER(slot_hits_model);
 	writes_trace[3] = LT2_WRITES_BUFFER(slot_results);
 	writes_shade_bsp[0] = LT2_WRITES_BUFFER(slot_results);
-	writes_shade_bsp[1] = LT2_WRITES_BUFFER(slot_sharc);
-	writes_shade_bsp[2] = LT2_WRITES_BUFFER(LT2_BUFFER_PT_SECONDARY_WRITE);
 	writes_shade_model[0] = LT2_WRITES_BUFFER(slot_results);
 	writes_shade_model[1] = LT2_WRITES_BUFFER(slot_sharc);
 	writes_combine[0] = LT2_IMAGE_FINAL;

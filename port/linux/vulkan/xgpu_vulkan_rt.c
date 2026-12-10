@@ -332,6 +332,9 @@ struct rt_mesh
 	0 not yet found, RT_NO_RANKS where they cannot be had) */
 	uint32_t (*emitter_materials)[2];
 	uint32_t emitter_material_count, emitter_ranks;
+	/* canonical 128-bit content hash (count, vertices, indices, normalized
+	materials, positions, UVs): invariant to load-order mesh and material IDs */
+	uint64_t content_hash[2];
 };
 
 /* a skinned object (its key's): its mesh, its structure (refit from the
@@ -533,7 +536,7 @@ static struct
 	VkImageView cube_views[RT_TEXTURE_SLOTS];
 	struct xgpu_vulkan_image *cube_stand_in;
 	struct xgpu_vulkan_image *stand_in;
-	VkSampler sampler;
+	VkSampler sampler, gel_sampler;
 	VkDescriptorSetLayout hit_layout;
 	VkDescriptorPool hit_pool;
 	VkDescriptorSet hit_sets[RT_HIT_SETS];
@@ -709,6 +712,7 @@ static struct
 static void rt_skinned_release(uint32_t index);
 static struct rt_skinned *rt_skinned_find(uint32_t key);
 static void rt_omm_free(struct rt_mesh *mesh);
+static void rt_store_hash_words(uint64_t hash[2], const uint32_t *words, uint32_t count);
 static void rt_emitters_gpu_again(void);
 static void rt_store_forget(void);
 static int rt_skinned_mesh_keep(struct rt_mesh *mesh, const float *positions, const uint32_t *skin,
@@ -1568,6 +1572,40 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 	mesh->count = triangle_count;
 	mesh->vertex_count = vertex_count;
 	mesh->opaque_count = header->opaque_count;
+	{
+		static uint16_t ordinal[XGPU_WORLD_RT_MATERIALS];
+		static uint16_t touched[XGPU_WORLD_RT_MATERIALS];
+		uint32_t touched_count = 0;
+
+		mesh->content_hash[0] = 0xcbf29ce484222325ull;
+		mesh->content_hash[1] = 0x84222325cbf29ce4ull;
+		rt_store_hash_words(mesh->content_hash, &triangle_count, 1u);
+		rt_store_hash_words(mesh->content_hash, &vertex_count, 1u);
+		rt_store_hash_words(mesh->content_hash, indices, triangle_count * 3u);
+		for (index = 0; index < triangle_count; index++)
+		{
+			uint16_t m = triangle_materials[index];
+			uint32_t ord;
+
+			if (!ordinal[m])
+			{
+				ordinal[m] = (uint16_t)(touched_count + 1u);
+				touched[touched_count++] = m;
+			}
+			ord = (uint32_t)(ordinal[m] - 1u);
+			rt_store_hash_words(mesh->content_hash, &ord, 1u);
+		}
+		for (index = 0; index < touched_count; index++)
+			ordinal[touched[index]] = 0;
+		rt_store_hash_words(mesh->content_hash, (const uint32_t *)positions, vertex_count * 3u);
+		for (index = 0; index < vertex_count; index++)
+		{
+			uint32_t uv_words[2];
+
+			memcpy(uv_words, attributes[index].uv, sizeof(uv_words));
+			rt_store_hash_words(mesh->content_hash, uv_words, 2u);
+		}
+	}
 	/* its data and record in the hit table */
 	attributes_at = corners_at + triangle_count * 3u;
 	materials_at = attributes_at + vertex_count * 6u;
@@ -1848,7 +1886,7 @@ static int rt_stand_in_make(void)
 	struct xgpu_vulkan_image_description description;
 	struct xgpu_vulkan_sampler_description sampler;
 
-	if (rt.stand_in && rt.cube_stand_in && rt.sampler)
+	if (rt.stand_in && rt.cube_stand_in && rt.sampler && rt.gel_sampler)
 		return 1;
 	if (!rt.stand_in)
 	{
@@ -1879,29 +1917,47 @@ static int rt_stand_in_make(void)
 	}
 	if (!rt.sampler)
 	{
+		const char *env = getenv("HALO_RT_ANISOTROPY");
+		int aniso = 16;
+
+		if (env && *env)
+		{
+			char *end = NULL;
+			long parsed = strtol(env, &end, 10);
+
+			if (end != env && !*end)
+				aniso = parsed < 1 ? 1 : parsed > 16 ? 16 : (int)parsed;
+		}
+		memset(&sampler, 0, sizeof(sampler));
+		sampler.minify = sampler.magnify = XGPU_VULKAN_FILTER_LINEAR;
+		sampler.mip = XGPU_VULKAN_MIP_LINEAR;
+		sampler.address[0] = sampler.address[1] = sampler.address[2] = XGPU_VULKAN_ADDRESS_WRAP;
+		sampler.anisotropy = (uint8_t)aniso;
+		rt.sampler = xgpu_vulkan_sampler(&sampler);
+	}
+	if (!rt.gel_sampler)
+	{
 		memset(&sampler, 0, sizeof(sampler));
 		sampler.minify = sampler.magnify = XGPU_VULKAN_FILTER_LINEAR;
 		sampler.mip = XGPU_VULKAN_MIP_LINEAR;
 		sampler.address[0] = sampler.address[1] = sampler.address[2] = XGPU_VULKAN_ADDRESS_WRAP;
 		sampler.anisotropy = 1;
-		rt.sampler = xgpu_vulkan_sampler(&sampler);
+		rt.gel_sampler = xgpu_vulkan_sampler(&sampler);
 	}
 	/* (every slot without an image of its own names the stand-in, and
 	every slot the sampler) */
 	rt.textures_all_version = rt.hit_version + 1u;
 	rt.hit_version++;
-	return rt.sampler != VK_NULL_HANDLE;
+	return rt.sampler != VK_NULL_HANDLE && rt.gel_sampler != VK_NULL_HANDLE;
 }
 
 /* the textures' slots' images found for this submission (each frame: so
 the texture cache keeps them, and one made again is seen), at most
 RT_TEXTURES_FOUND new ones; a slot whose view changed changes the hit
 sets' version */
-/* (xgpu_vulkan_rt_loading's: the scene settled now, the materials'
-alpha maps found all at once, which its micromaps wait for; the other
-slots as in play, RT_TEXTURES_FOUND a frame) */
+/* (xgpu_vulkan_rt_loading's: the scene settled now, every already-received
+texture slot found at once without the per-frame cap) */
 static int rt_settling;
-static unsigned char rt_settle_alpha[RT_TEXTURE_SLOTS];
 
 /* a slot's image found now (its views, the stand-in where it has none) */
 static void rt_texture_find(uint32_t slot)
@@ -1957,8 +2013,8 @@ static void rt_textures_find(void)
 	{
 		if (rt.textures[slot].source == XGPU_STREAM_SOURCE_NONE)
 			continue;
-		/* (under the loading screen every alpha map: rt_settle) */
-		if (!rt.texture_views[slot] && !(rt_settling && rt_settle_alpha[slot]))
+		/* (under the loading screen every already-received slot: rt_settle) */
+		if (!rt.texture_views[slot] && !rt_settling)
 		{
 			if (found >= RT_TEXTURES_FOUND)
 				continue;
@@ -1990,6 +2046,40 @@ void xgpu_vulkan_rt_textures_find_glows(uint32_t at, uint32_t count)
 				rt.textures[glow.slots[k]].source != XGPU_STREAM_SOURCE_NONE && !rt.texture_views[glow.slots[k]])
 				rt_texture_find(glow.slots[k]);
 	}
+}
+
+void xgpu_vulkan_rt_textures_find_material(uint32_t material)
+{
+	uint32_t map;
+
+	if (!rt.ready || !rt.hit_layout || material >= XGPU_WORLD_RT_MATERIALS || !rt_stand_in_make())
+		return;
+	for (map = 0; map < XGPU_WORLD_RT_EVAL_MAPS; map++)
+	{
+		uint32_t slot = rt.eval_slots[material][map];
+
+		if (slot && slot < RT_TEXTURE_SLOTS &&
+			rt.textures[slot].source != XGPU_STREAM_SOURCE_NONE && !rt.texture_views[slot])
+			rt_texture_find(slot);
+	}
+}
+
+void xgpu_vulkan_rt_textures_find_gel(uint32_t slot)
+{
+	if (!rt.ready || !rt.hit_layout || !slot || slot >= XGPU_WORLD_RT_TEXTURES || !rt_stand_in_make())
+		return;
+	if (rt.textures[slot].source != XGPU_STREAM_SOURCE_NONE && !rt.cube_views[slot])
+		rt_texture_find(slot);
+}
+
+const struct xgpu_stream_texture_stage *xgpu_vulkan_rt_texture_stage(uint32_t slot)
+{
+	if (!rt.ready || !slot || slot >= XGPU_WORLD_RT_TEXTURES ||
+		rt.textures[slot].source == XGPU_STREAM_SOURCE_NONE)
+		return NULL;
+	if (rt.stand_in && rt.texture_views[slot] == xgpu_vulkan_image_view(rt.stand_in) && !rt.cube_views[slot])
+		return NULL;
+	return &rt.textures[slot];
 }
 
 void xgpu_vulkan_rt_textures_again(void)
@@ -2738,7 +2828,14 @@ int xgpu_vulkan_rt_store_info(uint32_t *mesh, uint32_t *triangles, uint64_t hash
 		words[5] &= XGPU_WORLD_RT_VERTEX_BITANGENT_NEGATIVE;
 		rt_store_hash_words(hash, words, 6u);
 	}
-	rt_store_hash_words(hash, rt.hit_words + rt.hit_words[RT_STORE_HEADER], count);
+	{
+		uint32_t table_at = rt.hit_words[RT_STORE_HEADER];
+
+		if (table_at)
+			rt_store_hash_words(hash, rt.hit_words + table_at, count);
+		else
+			rt_store_hash_words(hash, &table_at, 1u);
+	}
 	rt_store_hash_words(hash, rt.hit_words + RT_STORE_HEADER + 2u, 2u);
 	for (t = 0; t < count; t++)
 	{
@@ -2817,11 +2914,20 @@ xgpu_vulkan_rt_store_glow_maps_found for the glows' draws): each slot its evalua
 looked for, else the measure reads none of it */
 int xgpu_vulkan_rt_store_material_maps_found(uint32_t material)
 {
-	uint32_t map, slot;
+	uint32_t map, limit = XGPU_WORLD_RT_EVAL_MAPS, slot;
 
 	if (!rt.ready || material >= XGPU_WORLD_RT_MATERIALS)
 		return 0;
-	for (map = 0; map < XGPU_WORLD_RT_EVAL_MAPS; map++)
+	if (rt.hit_words)
+	{
+		uint32_t cls = rt.hit_words[RT_HIT_EVAL + material * 32u + 1u] & XGPU_WORLD_RT_EVAL_CLASS_MASK;
+
+		if (cls == XGPU_WORLD_RT_EVAL_CLASS_MODEL)
+			limit = 3u;
+		else if (cls == XGPU_WORLD_RT_EVAL_CLASS_ENVIRONMENT)
+			limit = 6u;
+	}
+	for (map = 0; map < limit; map++)
 	{
 		slot = rt.eval_slots[material][map];
 		if (slot && slot < RT_TEXTURE_SLOTS &&
@@ -4687,6 +4793,178 @@ void xgpu_vulkan_rt_store_object_glows_baked(const uint32_t *objects, int count)
 	qsort(rt_glows_baked, rt_glows_baked_count, sizeof(uint32_t), rt_glow_u32_order);
 }
 
+static void rt_store_hash_u64(uint64_t hash[2], uint64_t value)
+{
+	uint32_t words[2] = { (uint32_t)value, (uint32_t)(value >> 32) };
+
+	rt_store_hash_words(hash, words, 2u);
+}
+
+/* Hash all canonical fields of an additive xgpu_world_rt_glow record, excluding
+runtime instance, material, and raw slot IDs, and mixing each map's texture
+content hash. */
+static void rt_store_hash_glow_canonical(uint64_t hash[2], const struct xgpu_world_rt_glow *glow,
+	uint64_t (*slot_hash)(uint32_t))
+{
+	uint32_t head[54], xform[32], k;
+
+	head[0] = glow->combiner_count;
+	head[1] = glow->final_abcd;
+	head[2] = glow->final_efg;
+	head[3] = glow->map_count;
+	head[4] = glow->map_flags;
+	memcpy(&head[5], &glow->fade, sizeof(uint32_t));
+	memcpy(&head[6], glow->rgb_inputs, sizeof(glow->rgb_inputs));
+	memcpy(&head[14], glow->rgb_outputs, sizeof(glow->rgb_outputs));
+	memcpy(&head[22], glow->alpha_inputs, sizeof(glow->alpha_inputs));
+	memcpy(&head[30], glow->alpha_outputs, sizeof(glow->alpha_outputs));
+	memcpy(&head[38], glow->c0, sizeof(glow->c0));
+	memcpy(&head[46], glow->c1, sizeof(glow->c1));
+	rt_store_hash_words(hash, head, 54u);
+	memcpy(xform, glow->transforms, sizeof(xform));
+	rt_store_hash_words(hash, xform, 32u);
+	for (k = 0; k < glow->map_count && k < 4u; k++)
+		rt_store_hash_u64(hash, slot_hash ? slot_hash(glow->slots[k]) : 0ull);
+}
+
+void xgpu_vulkan_rt_store_material_glow_hash(uint32_t material, uint64_t hash[2], uint64_t (*slot_hash)(uint32_t));
+void xgpu_vulkan_rt_store_material_glow_hash(uint32_t material, uint64_t hash[2], uint64_t (*slot_hash)(uint32_t))
+{
+	uint32_t map, frame_at;
+
+	if (!rt.ready || !rt.hit_words || material >= XGPU_WORLD_RT_MATERIALS)
+		return;
+	for (map = 0; map < 6u; map++)
+		rt_store_hash_u64(hash, slot_hash ? slot_hash(rt.eval_slots[material][map]) : 0ull);
+	frame_at = RT_HIT_EVAL_FRAME + rt.eval_frame * XGPU_WORLD_RT_MATERIALS * 8u + material * 8u;
+	if (frame_at + 7u < rt.hit_capacity)
+	{
+		if ((rt.hit_words[frame_at + 6u] >> 24) == 0xFFu)
+			rt_store_hash_words(hash, rt.hit_words + frame_at + 6u, 2u);
+		else
+			rt_store_hash_words(hash, rt.hit_words + frame_at + 3u, 3u);
+	}
+}
+
+void xgpu_vulkan_rt_store_glow_draw_hash(uint32_t mesh_id, uint32_t triangle, uint32_t glows_at, uint32_t glow_count,
+	uint32_t material, uint64_t hash[2], uint64_t (*slot_hash)(uint32_t));
+void xgpu_vulkan_rt_store_glow_draw_hash(uint32_t mesh_id, uint32_t triangle, uint32_t glows_at, uint32_t glow_count,
+	uint32_t material, uint64_t hash[2], uint64_t (*slot_hash)(uint32_t))
+{
+	uint32_t g, found = 0;
+
+	if (!rt.ready || !rt.hit_words)
+		return;
+	if (mesh_id < XGPU_STREAM_WORLD_AO_MESHES && rt.meshes[mesh_id])
+	{
+		rt_store_hash_u64(hash, rt.meshes[mesh_id]->content_hash[0]);
+		rt_store_hash_u64(hash, rt.meshes[mesh_id]->content_hash[1]);
+	}
+	rt_store_hash_words(hash, &triangle, 1u);
+	if (glow_count > 64u)
+		glow_count = 64u;
+	for (g = 0; g < glow_count; g++)
+	{
+		uint32_t at = glows_at + g * XGPU_WORLD_RT_GLOW_WORDS;
+
+		if (at + XGPU_WORLD_RT_GLOW_WORDS > rt.hit_capacity)
+			break;
+		if (rt.hit_words[at + 1u] == material)
+		{
+			struct xgpu_world_rt_glow glow;
+
+			memcpy(&glow, rt.hit_words + at, sizeof(glow));
+			rt_store_hash_glow_canonical(hash, &glow, slot_hash);
+			found = 1;
+			break;
+		}
+	}
+	rt_store_hash_words(hash, &found, 1u);
+}
+
+int xgpu_vulkan_rt_store_object_glow_key(uint32_t mesh_id, uint32_t material, uint32_t built_id, uint32_t glows_at,
+	uint32_t glow_count, const uint64_t shader_hash[2], uint64_t (*slot_hash)(uint32_t), uint64_t app_key[2]);
+int xgpu_vulkan_rt_store_object_glow_key(uint32_t mesh_id, uint32_t material, uint32_t built_id, uint32_t glows_at,
+	uint32_t glow_count, const uint64_t shader_hash[2], uint64_t (*slot_hash)(uint32_t), uint64_t app_key[2])
+{
+	uint32_t kind = glows_at != 0xFFFFFFFFu ? 1u : 0u;
+	const struct rt_mesh *mesh;
+
+	app_key[0] = 0xcbf29ce484222325ull;
+	app_key[1] = 0x84222325cbf29ce4ull;
+	if (!rt.ready || !rt.hit_words || mesh_id >= XGPU_STREAM_WORLD_AO_MESHES || !(mesh = rt.meshes[mesh_id]) ||
+		!mesh->indexed || material >= XGPU_WORLD_RT_MATERIALS)
+		return 0;
+	rt_store_hash_u64(app_key, shader_hash[0]);
+	rt_store_hash_u64(app_key, shader_hash[1]);
+	rt_store_hash_words(app_key, &kind, 1u);
+	rt_store_hash_u64(app_key, mesh->content_hash[0]);
+	rt_store_hash_u64(app_key, mesh->content_hash[1]);
+	if (!kind)
+	{
+		const uint32_t *words = rt.hit_words + RT_HIT_MATERIAL + material * 16u;
+		uint32_t colours[2] = { 0u, 0xFFFFFFFFu };
+		uint32_t map, instances_at = rt.current >= 0 ? rt.instances_at : 0u;
+
+		rt_store_hash_words(app_key, words + 2u, 2u);
+		rt_store_hash_words(app_key, words + 5u, 2u);
+		rt_store_hash_words(app_key, words + 15u, 1u);
+		words = rt.hit_words + RT_HIT_EVAL + material * 32u;
+		/* (skip word 0: load-order index, and words 2..9: raw texture slot IDs) */
+		rt_store_hash_words(app_key, words + 1u, 1u);
+		rt_store_hash_words(app_key, words + 10u, 22u);
+		for (map = 0; map < 3u; map++)
+			rt_store_hash_u64(app_key, slot_hash ? slot_hash(rt.eval_slots[material][map]) : 0ull);
+		if (instances_at && built_id < XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM &&
+			instances_at + 2u * built_id + 1u < rt.hit_capacity)
+		{
+			uint32_t first = rt.hit_words[instances_at + 2u * built_id];
+			uint32_t cnt = rt.hit_words[instances_at + 2u * built_id + 1u];
+			uint32_t k;
+
+			for (k = 0; k < cnt; k++)
+			{
+				uint32_t entry = instances_at + 2u * XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM + 3u * (first + k);
+
+				if (entry + 2u >= rt.hit_capacity)
+					break;
+				if (rt.hit_words[entry] == material)
+				{
+					colours[0] = rt.hit_words[entry + 1u];
+					colours[1] = rt.hit_words[entry + 2u];
+					break;
+				}
+			}
+		}
+		rt_store_hash_words(app_key, colours, 2u);
+	}
+	else
+	{
+		uint32_t g, found = 0;
+
+		if (glow_count > 64u)
+			glow_count = 64u;
+		for (g = 0; g < glow_count; g++)
+		{
+			uint32_t at = glows_at + g * XGPU_WORLD_RT_GLOW_WORDS;
+
+			if (at + XGPU_WORLD_RT_GLOW_WORDS > rt.hit_capacity)
+				break;
+			if (rt.hit_words[at + 1u] == material)
+			{
+				struct xgpu_world_rt_glow glow;
+
+				memcpy(&glow, rt.hit_words + at, sizeof(glow));
+				rt_store_hash_glow_canonical(app_key, &glow, slot_hash);
+				found = 1;
+				break;
+			}
+		}
+		rt_store_hash_words(app_key, &found, 1u);
+	}
+	return 1;
+}
+
 
 /* the emitters' list's slots' words this frame (xgpu_vulkan_rt_emitter_slots_at's,
 rt.emitter_slot_count of them, RT_EMITTER_SLOT_WORDS each) */
@@ -4926,7 +5204,7 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 		return VK_NULL_HANDLE;
 	stand_in = xgpu_vulkan_image_view(rt.stand_in);
 	cube_stand_in = xgpu_vulkan_image_view(rt.cube_stand_in);
-	if (!stand_in || !cube_stand_in || !rt.sampler)
+	if (!stand_in || !cube_stand_in || !rt.sampler || !rt.gel_sampler)
 		return VK_NULL_HANDLE;
 	if (rt.hit_current >= 0 && rt.hit_set_versions[rt.hit_current] == rt.hit_version)
 	{
@@ -4981,7 +5259,7 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 	/* (the gels the lights project: lt/lt2_lights.glsl's lt2_gel_cubes) */
 	for (slot = 0; slot < XGPU_VULKAN_RT_GELS; slot++)
 	{
-		gels[slot].sampler = rt.sampler;
+		gels[slot].sampler = rt.gel_sampler;
 		gels[slot].imageView = slot && rt.cube_views[slot] ? rt.cube_views[slot] : cube_stand_in;
 		gels[slot].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 	}
@@ -8389,12 +8667,6 @@ static void rt_settle(void)
 
 	if (!rt.ready)
 		return;
-	memset(rt_settle_alpha, 0, sizeof(rt_settle_alpha));
-	for (rounds = 0; rounds < XGPU_WORLD_RT_MATERIALS; rounds++)
-		if (rt.materials_kept[rounds].alpha_map)
-			rt_settle_alpha[rt.materials_kept[rounds].alpha_map < RT_TEXTURE_SLOTS ?
-				rt.materials_kept[rounds].alpha_map : RT_TEXTURE_SLOTS - 1] = 1;
-	rounds = 0;
 	rt_settling = 1;
 	for (;;)
 	{

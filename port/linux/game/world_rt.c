@@ -159,6 +159,9 @@ struct world_rt_slot
 	/* a material's lightmap page, and whether its size went to the renderer
 	(world_rt_lightmap_sizes) */
 	int lightmap, size_sent;
+	/* a glow or self-illuminated/model eval map: loaded blocking once at
+	load time so off-camera emitters never starve glow measurements */
+	unsigned char eager:1, tried:1;
 };
 /* (a map's slot whose texture was found loaded is found again only after
 the texture cache lets a texture go: world_rt_textures_frame) */
@@ -789,9 +792,17 @@ static void world_rt_textures_frame(void)
 
 		if (slot->gone || (!slot->image && slot->sent && slot->header && !evicted))
 			continue;
-		header = slot->image ? NULL : slot->cube ? world_rt_source_cube_texture(&slot->map) :
-			slot->alpha && !slot->header ? world_rt_source_texture_now(&slot->map) :
-			world_rt_source_texture(&slot->map);
+		if (slot->image)
+			header = NULL;
+		else if (slot->cube)
+			header = world_rt_source_cube_texture(&slot->map);
+		else if ((slot->alpha || slot->eager) && !slot->header && !slot->tried)
+		{
+			slot->tried = 1;
+			header = world_rt_source_texture_now(&slot->map);
+		}
+		else
+			header = world_rt_source_texture(&slot->map);
 		serial = slot->image ? world_rt_source_image(slot->image) : 0;
 		if (slot->sent && header == slot->header && serial == slot->serial)
 			continue;
@@ -916,8 +927,18 @@ static void world_rt_material_eval_made(long index, struct world_rt_source_mater
 	/* (the cube map's, XGPU_WORLD_RT_EVAL_MAP_CUBE: a cube's slot, as a
 	gel's) */
 	for (map = 0; map < WORLD_RT_EVAL_MAPS; map++)
-		eval.record.slots[map] = eval.maps[map].bitmap == -1 ? 0 : map == 6 ? world_rt_gel_slot(eval.maps[map].bitmap) :
+	{
+		unsigned int slot = eval.maps[map].bitmap == -1 ? 0 : map == 6 ? world_rt_gel_slot(eval.maps[map].bitmap) :
 			world_rt_slot(&eval.maps[map], 0);
+
+		eval.record.slots[map] = slot;
+		if (slot && world_rt.slots)
+		{
+			if (((eval.record.class_bits & 15u) == 2u /* XGPU_WORLD_RT_EVAL_CLASS_MODEL */ && map < 3) ||
+				((eval.record.class_bits & (1u << 12) /* XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION */) && map < 6))
+				world_rt.slots[slot].eager = 1;
+		}
+	}
 	world_rt.evals[world_rt.eval_count++] = eval.record;
 	world_rt.eval_shaders[index] = source->shader;
 	lt2_material_named(index, source->shader);
@@ -1580,7 +1601,11 @@ static void world_rt_structure_glows_make(short bsp_index)
 		out->mesh = id;
 		out->glow.material = (unsigned int)found;
 		for (map = 0; map < 4; map++)
+		{
 			out->glow.slots[map] = maps[map].bitmap != -1 ? world_rt_slot(&maps[map], 0) : 0;
+			if (out->glow.slots[map] && world_rt.slots)
+				world_rt.slots[out->glow.slots[map]].eager = 1;
+		}
 		triangles += part.triangle_count;
 		made_count++;
 	}
@@ -1945,7 +1970,11 @@ static void world_rt_definition_glows(long definition, struct world_rt_definitio
 			grown->material = found;
 			grown->shader = source->shader;
 			for (map = 0; map < 4; map++)
+			{
 				grown->slots[map] = maps[map].bitmap != -1 ? world_rt_slot(&maps[map], 0) : 0;
+				if (grown->slots[map] && world_rt.slots)
+					world_rt.slots[grown->slots[map]].eager = 1;
+			}
 		}
 	}
 	if (entry->glow_count > 0)

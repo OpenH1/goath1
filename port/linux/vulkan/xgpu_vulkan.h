@@ -1134,6 +1134,18 @@ int xgpu_vulkan_rt_store_glow_maps_found(uint32_t at, uint32_t count);
 /* (lt2's glows) the glows' maps of count records from the hit table's word
 at not looked for yet found now, past rt_textures_find's spreading */
 void xgpu_vulkan_rt_textures_find_glows(uint32_t at, uint32_t count);
+/* (lt2's glows) an evaluated material's non-empty map slots not looked for yet
+found now, past rt_textures_find's spreading */
+void xgpu_vulkan_rt_textures_find_material(uint32_t material);
+/* (lt2's still lights) a gel slot's cube map found now, past rt_textures_find's
+spreading */
+void xgpu_vulkan_rt_textures_find_gel(uint32_t slot);
+/* Stable 64-bit content hash of a texture stage (metadata + mip-0 texels;
+0 if empty/unreadable) and of a ray-traced texture slot (0 if empty/stand-in). */
+struct xgpu_stream_texture_stage;
+uint64_t xgpu_vulkan_textures_content_hash(const struct xgpu_stream_texture_stage *stage);
+const struct xgpu_stream_texture_stage *xgpu_vulkan_rt_texture_stage(uint32_t slot);
+uint64_t xgpu_vulkan_rt_texture_slot_hash(uint32_t slot);
 /* (xgpu_vulkan_stream.c's, for xgpu_vulkan_rt.c) the skinning's compute
 shader (xgpu_spirv.h's xgpu_spirv_rt_skin: its words, which the caller
 frees; 0 none), of XGPU_VULKAN_RT_SKIN_GROUP invocations a group */

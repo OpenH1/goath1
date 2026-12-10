@@ -197,44 +197,7 @@ void main()
             // reflect the real 3D Halo ring, clouds, and planet without aliasing, falling back to
             // lt2_sky_tag(dir) for undrawn lower-hemisphere rays.
             if (first_glossy)
-            {
-                vec3 captured = vec3(0.0);
-                bool have_cap = false;
-                if (textureSize(lt2_float[LT2_IMAGE_SKY_MIP], 0).x >= 256)
-                {
-                    float lod = delta ? 0.0 : clamp(log2(max(cone.y * 96.0, 1.0)), 0.0, 3.0);
-                    captured = max(textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_MIP], lt2_linear),
-                        sky_square(normalize(dir)), lod).rgb, vec3(0.0));
-                    have_cap = true;
-                }
-                else if (textureSize(lt2_float[LT2_IMAGE_SKY], 0).x == 2 * SKY_SIZE)
-                {
-                    vec2 sq = sky_square(normalize(dir)) * float(SKY_SIZE) - 0.5;
-                    ivec2 si = ivec2(floor(sq));
-                    vec2 sf = sq - vec2(si);
-                    ivec2 stop = ivec2(SKY_SIZE - 1);
-                    vec3 sa = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(si, ivec2(0), stop), 0).rgb;
-                    vec3 sb = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(si + ivec2(1, 0), ivec2(0), stop), 0).rgb;
-                    vec3 sc = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(si + ivec2(0, 1), ivec2(0), stop), 0).rgb;
-                    vec3 sd = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(si + ivec2(1, 1), ivec2(0), stop), 0).rgb;
-                    captured = max(mix(mix(sa, sb, sf.x), mix(sc, sd, sf.x), sf.y), vec3(0.0));
-                    have_cap = true;
-                }
-                if (have_cap)
-                {
-                    float cap_lum = wf_luminance(captured);
-                    if (cap_lum > 1.0e-4)
-                    {
-                        // Gently cap peak sun-disk hotspots so analytic sun NEE is not double-counted,
-                        // while preserving crisp bright Halo ring and cloud contrast.
-                        float tag_lum = max(wf_luminance(sky_col), 0.15);
-                        float max_cap = max(tag_lum * 3.5, 2.2);
-                        if (cap_lum > max_cap)
-                            captured *= max_cap / cap_lum;
-                        sky_col = captured;
-                    }
-                }
-            }
+                sky_col = wf_sample_captured_sky(dir, delta, cone.y, sky_col);
             rgb += weight * h_through * sky_col;
             wf_result_write(task, rgb, res_w);
         }

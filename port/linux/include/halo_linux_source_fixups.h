@@ -366,6 +366,9 @@ float halo_model_detail_scale(int level);
 /* whether display.model_detail is "stock" (port/linux/src/d3d8_gl.c), for
 each permutation's level (port/linux/game/model_detail.c) */
 int halo_model_detail_stock(void);
+/* distance scale for grass/pebble detail objects (port/linux/src/d3d8_device.c):
+2.5 on desktop with enhanced graphics or ray-traced lighting, 1.0 otherwise */
+float halo_detail_object_fade_scale(void);
 /* a meter's value as drawn on the object it is drawn on: a weapon's meter
 that shows its charge shows its heat when that is more, the plasma pistol's
 gauge (port/linux/game/weapon_gauge.c) */

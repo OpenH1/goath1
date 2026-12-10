@@ -1289,11 +1289,14 @@ static void object_render_state_refresh(
 
 	if (TEST_FLAG(object_get(object_index)->object.flags, _object_static_lighting_recompute_bit))
 	{
-		if (level_of_detail_pixels > OBJECT_RENDER_STATE_LARGE_PIXELS)
+		/* port: scale 480p lighting refresh cutoffs to display resolution (display.model_detail) */
+		real scaled_pixels = level_of_detail_pixels * halo_model_detail_scale(FALSE);
+
+		if (scaled_pixels > OBJECT_RENDER_STATE_LARGE_PIXELS)
 		{
 			refresh = refresh_age > 0;
 		}
-		else if (level_of_detail_pixels > OBJECT_RENDER_STATE_SMALL_PIXELS)
+		else if (scaled_pixels > OBJECT_RENDER_STATE_SMALL_PIXELS)
 		{
 			refresh = refresh_age > OBJECT_RENDER_STATE_LARGE_INTERVAL;
 		}
@@ -1509,6 +1512,8 @@ static void render_object(
 		{
 			/* port: its size in pixels once, for its lighting and its shadow */
 			real level_of_detail_pixels = object_get_level_of_detail_pixels(data->object_index);
+			/* port: scale 480p shadow pixel cutoff & fade to display resolution (display.model_detail) */
+			real shadow_pixels = level_of_detail_pixels * halo_model_detail_scale(FALSE);
 			real shadow_darkness;
 
 			data->lighting = object_get_cached_render_lighting(
@@ -1517,11 +1522,11 @@ static void render_object(
 
 			shadow_darkness = 1.f - real_rgb_color_brightness(&data->lighting->shadow_color);
 
-			if (level_of_detail_pixels > OBJECT_SHADOW_MINIMUM_PIXELS &&
+			if (shadow_pixels > OBJECT_SHADOW_MINIMUM_PIXELS &&
 				shadow_darkness > OBJECT_SHADOW_MINIMUM_DARKNESS)
 			{
 				real size_fraction =
-					(level_of_detail_pixels - OBJECT_SHADOW_MINIMUM_PIXELS) * 0.06666667f;
+					(shadow_pixels - OBJECT_SHADOW_MINIMUM_PIXELS) * 0.06666667f;
 				real darkness_fraction =
 					(shadow_darkness - OBJECT_SHADOW_MINIMUM_DARKNESS) * 9.0909081f;
 
@@ -1674,13 +1679,15 @@ static void render_object_rt_shadows(
 				object->object.first_child_object_index != NONE))
 		{
 			real level_of_detail_pixels = object_get_level_of_detail_pixels(object_index);
+			/* port: scale 480p shadow pixel cutoff & fade to display resolution (display.model_detail) */
+			real shadow_pixels = level_of_detail_pixels * halo_model_detail_scale(FALSE);
 			struct render_lighting *lighting = object_get_cached_render_lighting(object_index, level_of_detail_pixels);
 			real shadow_darkness = 1.f - real_rgb_color_brightness(&lighting->shadow_color);
 
-			if (level_of_detail_pixels > OBJECT_SHADOW_MINIMUM_PIXELS &&
+			if (shadow_pixels > OBJECT_SHADOW_MINIMUM_PIXELS &&
 				shadow_darkness > OBJECT_SHADOW_MINIMUM_DARKNESS)
 			{
-				real size_fraction = (level_of_detail_pixels - OBJECT_SHADOW_MINIMUM_PIXELS) * 0.06666667f;
+				real size_fraction = (shadow_pixels - OBJECT_SHADOW_MINIMUM_PIXELS) * 0.06666667f;
 				real darkness_fraction = (shadow_darkness - OBJECT_SHADOW_MINIMUM_DARKNESS) * 9.0909081f;
 				real strength;
 				real_point3d center;

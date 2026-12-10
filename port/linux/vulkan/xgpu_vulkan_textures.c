@@ -132,6 +132,9 @@ struct entry
 	uint32_t thickness_generation, thickness_failed;
 	/* the bake on its way (its owner this entry), NULL none */
 	struct xgpu_vulkan_thickness_job *thickness_job;
+	/* stable 64-bit content hash (metadata + mip-0 texels) cached for content_hash_gen */
+	uint64_t content_hash;
+	uint32_t content_hash_gen;
 };
 
 static struct
@@ -668,6 +671,8 @@ static struct entry *xbox_entry_find(const struct xgpu_stream_texture_stage *sta
 		/* (a palette that keeps changing: the stalest copy is read again) */
 		oldest->palette_hash = hash;
 		oldest->generation = 0;
+		oldest->content_hash = 0;
+		oldest->content_hash_gen = 0;
 		/* (its thickness was the other palette's: the generation read again
 		may be the one it was baked at) */
 		thickness_forget(oldest);
@@ -807,6 +812,8 @@ static struct entry *xbox_entry_current(const struct xgpu_stream_texture_stage *
 		entry->generation = host_memory_watch_generation(entry->address, entry->size);
 		if (!entry->generation)
 			entry->generation = 1;
+		entry->content_hash = 0;
+		entry->content_hash_gen = 0;
 		if (host_render_record_active)
 			host_render_record_note(entry->address, entry->size);
 		xbox_texture_upload(entry, palette);
@@ -1084,6 +1091,8 @@ static struct xgpu_vulkan_image *image_get(const struct xgpu_stream_texture_stag
 			return NULL;
 	}
 	entry->format_word = stage->resource_size;
+	entry->content_hash = 0;
+	entry->content_hash_gen = 0;
 	if (stage->resource_format == XGPU_STREAM_IMAGE_TEXELS)
 	{
 		const unsigned char *source = host_pointer(texels.texels);
@@ -1167,6 +1176,196 @@ struct xgpu_vulkan_image *xgpu_vulkan_textures_header(uint32_t header)
 	stage.resource_format = words[3];
 	stage.resource_size = words[4];
 	return xbox_texture_get(&stage);
+}
+
+static uint64_t texture_fnv1a(uint64_t hash, const void *bytes, size_t size)
+{
+	const unsigned char *at = bytes;
+	size_t k;
+
+	for (k = 0; k < size; k++)
+		hash = (hash ^ at[k]) * 0x100000001b3ull;
+	return hash;
+}
+
+uint64_t xgpu_vulkan_textures_content_hash(const struct xgpu_stream_texture_stage *stage)
+{
+	uint64_t hash = 0xcbf29ce484222325ull;
+
+	if (!stage || stage->source == XGPU_STREAM_SOURCE_NONE)
+		return 0;
+	if (stage->source == XGPU_STREAM_SOURCE_IMAGE)
+	{
+		struct entry **bucket = &cache.buckets[bucket_index(stage->resource, 0, 1)];
+		struct entry *entry = NULL;
+		uint32_t meta[5];
+		uint64_t bytes;
+
+		if (stage->resource_format == XGPU_GALAXY_IMAGE_FORMAT)
+		{
+			meta[0] = 3u;
+			meta[1] = stage->width;
+			meta[2] = stage->height;
+			meta[3] = stage->levels;
+			meta[4] = stage->resource_size;
+			hash = texture_fnv1a(hash, meta, sizeof(meta));
+			return hash ? hash : 1ull;
+		}
+		for (entry = *bucket; entry; entry = entry->next)
+		{
+			if (entry->kind == _entry_image && entry->data == stage->resource)
+				break;
+		}
+		if (entry && entry->content_hash && entry->format_word == stage->resource_size &&
+			entry->content_hash_gen == stage->resource_size)
+			return entry->content_hash;
+		bytes = xgpu_stream_image_bytes(stage);
+		if (!stage->data || !bytes)
+			return 0;
+		meta[0] = (uint32_t)_entry_image + 1u;
+		meta[1] = stage->width;
+		meta[2] = stage->height;
+		meta[3] = stage->levels;
+		meta[4] = stage->resource_format;
+		hash = texture_fnv1a(hash, meta, sizeof(meta));
+		if (stage->resource_format == XGPU_STREAM_IMAGE_TEXELS)
+		{
+			struct xgpu_stream_image_texels texels;
+			struct xgpu_texture_description desc;
+			const void *header_ptr = host_pointer(stage->data);
+			unsigned long mip0_offset, mip0_bytes;
+
+			if (!header_ptr || !readable(stage->data, sizeof(texels)))
+				return 0;
+			memcpy(&texels, header_ptr, sizeof(texels));
+			if (texels.magic != XGPU_STREAM_IMAGE_TEXELS_MAGIC || texels.width != stage->width ||
+				texels.height != stage->height ||
+				xgpu_texture_texels_describe(texels.format, texels.width, texels.height, texels.pitch, texels.levels,
+					texels.bytes, &desc) != stage->levels || !texels.bytes || !readable(texels.texels, texels.bytes))
+				return 0;
+			{
+				uint32_t tmeta[3] = { texels.format, texels.pitch, texels.bytes };
+
+				hash = texture_fnv1a(hash, tmeta, sizeof(tmeta));
+			}
+			mip0_offset = xgpu_texture_level_offset(&desc, 0);
+			mip0_bytes = xgpu_texture_level_size(&desc, 0);
+			if (mip0_bytes && (uint64_t)mip0_offset + mip0_bytes <= texels.bytes)
+			{
+				const unsigned char *src = host_pointer(texels.texels);
+
+				if (src)
+					hash = texture_fnv1a(hash, src + mip0_offset, mip0_bytes);
+			}
+		}
+		else
+		{
+			uint64_t mip0 = (uint64_t)stage->width * stage->height * 4u;
+
+			if (!mip0 || mip0 > bytes || mip0 > 0xffffffffu || !readable(stage->data, (uint32_t)mip0))
+				return 0;
+			{
+				const void *pixels = host_pointer(stage->data);
+
+				if (!pixels)
+					return 0;
+				hash = texture_fnv1a(hash, pixels, (size_t)mip0);
+			}
+		}
+		if (!hash)
+			hash = 1ull;
+		if (entry && entry->format_word == stage->resource_size)
+		{
+			entry->content_hash = hash;
+			entry->content_hash_gen = stage->resource_size;
+		}
+		return hash;
+	}
+	if (stage->source == XGPU_STREAM_SOURCE_TEXTURE)
+	{
+		const uint32_t *header;
+		uint32_t data, format_word = stage->resource_format, size_word = stage->resource_size;
+		BOOL palettized = ((format_word & D3DFORMAT_FORMAT_MASK) >> D3DFORMAT_FORMAT_SHIFT) == FORMAT_PALETTIZED;
+		const D3DCOLOR *palette;
+		uint32_t pal_hash, address;
+		struct entry **bucket, *entry;
+		struct xgpu_texture_description desc;
+		unsigned long faces, face_size, mip0_offset, mip0_bytes, face;
+		uint64_t total_size;
+		uint32_t meta[8];
+
+		if (!stage->resource || !readable(stage->resource, 5 * sizeof(uint32_t)))
+			return 0;
+		header = host_pointer(stage->resource);
+		if (!header || !header[1])
+			return 0;
+		data = header[1];
+		palette = palettized && readable(stage->palette, 256 * sizeof(D3DCOLOR)) ?
+			host_pointer(stage->palette) : NULL;
+		pal_hash = palettized ? palette_hash_watched(stage->palette, palette) : 0;
+		bucket = &cache.buckets[bucket_index(data, format_word, size_word)];
+		for (entry = *bucket; entry; entry = entry->next)
+		{
+			if (entry->kind == _entry_xbox && entry->data == data && entry->format_word == format_word &&
+				entry->size_word == size_word && entry->channels == stage->target && entry->palette_hash == pal_hash)
+				break;
+		}
+		if (entry && entry->content_hash && entry->generation && entry->content_hash_gen == entry->generation)
+		{
+			uint32_t serial = host_memory_watch_serial();
+
+			if (entry->watched_serial == serial ||
+				host_memory_watch_generation(entry->address, entry->size) <= entry->generation)
+				return entry->content_hash;
+		}
+		xgpu_texture_describe(format_word, size_word, &desc);
+		if (!xgpu_texture_size_supported(&desc))
+			return 0;
+		faces = desc.cube_map ? 6 : 1;
+		face_size = xgpu_texture_face_size(&desc);
+		total_size = (uint64_t)face_size * faces;
+		address = CONTIGUOUS_BASE | data;
+		if (!total_size || address < CONTIGUOUS_BASE ||
+			(uint64_t)address + total_size > (uint64_t)CONTIGUOUS_BASE + CONTIGUOUS_SIZE)
+			return 0;
+		meta[0] = (uint32_t)_entry_xbox + 1u;
+		meta[1] = (uint32_t)desc.width;
+		meta[2] = (uint32_t)desc.height;
+		meta[3] = (uint32_t)desc.depth;
+		meta[4] = (uint32_t)desc.levels;
+		meta[5] = (uint32_t)desc.format | (desc.cube_map ? 0x10000u : 0u);
+		meta[6] = stage->target;
+		meta[7] = pal_hash;
+		hash = texture_fnv1a(hash, meta, sizeof(meta));
+		mip0_offset = xgpu_texture_level_offset(&desc, 0);
+		mip0_bytes = xgpu_texture_level_size(&desc, 0);
+		if (mip0_bytes && mip0_offset + mip0_bytes <= face_size && readable(address, (uint32_t)total_size))
+		{
+			const unsigned char *base = host_pointer(address);
+
+			if (base)
+			{
+				for (face = 0; face < faces; face++)
+					hash = texture_fnv1a(hash, base + face * face_size + mip0_offset, mip0_bytes);
+			}
+		}
+		if (!hash)
+			hash = 1ull;
+		if (entry && entry->generation)
+		{
+			entry->content_hash = hash;
+			entry->content_hash_gen = entry->generation;
+		}
+		return hash;
+	}
+	return 0;
+}
+
+uint64_t xgpu_vulkan_rt_texture_slot_hash(uint32_t slot)
+{
+	const struct xgpu_stream_texture_stage *stage = xgpu_vulkan_rt_texture_stage(slot);
+
+	return stage ? xgpu_vulkan_textures_content_hash(stage) : 0;
 }
 
 /* an idle entry kept for its thickness: one baked from its texels as the

@@ -117,9 +117,11 @@ void main()
     }
     imageStore(lt2_uint_out[VOLUME_EDGES], column, uvec4(lit ? lt2_volume_edges(column) : uvec2(0u), 0u, 0u));
     vec2 screen = (vec2(column) + 0.5) / vec2(LT2_VOLUME_W, LT2_VOLUME_H) * 2.0 - 1.0;
-    // (one unit along the eye's axis a unit of z: the point at view distance z is the eye's plus it by z)
+    // (one unit along the eye's unjittered axis a unit of z, matching lane D's froxel grid: the point at view distance
+    // z is the eye's plus it by z)
     vec3 eye = pass.camera[0].xyz;
-    vec3 ray = pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y, v = normalize(ray);
+    vec3 axis = camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz);
+    vec3 ray = axis + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y, v = normalize(ray);
     float share = fog_eye_share(fog, eye, own.mode.y);
     vec3 atmospheric = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w), screen_colour = fog_colour(own.screen.w);
     bool fogged = fog_present(fog), screened = fog_screen_present(own.screen);

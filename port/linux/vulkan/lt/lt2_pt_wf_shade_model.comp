@@ -7,6 +7,7 @@
 #include "lt2_material.glsl"
 #include "lt2_lights.glsl"
 #include "lt2_sky_tag.glsl"
+#include "sky.glsl"
 #include "lt2_pt_sharc.glsl"
 #define WF_NEED_RAY_OPS
 #define WF_NEED_LAMPS

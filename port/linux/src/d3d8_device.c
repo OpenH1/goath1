@@ -45,6 +45,7 @@ Conventions carried over from the Xbox:
 #include "report.h"
 #include "bink_import.h"
 #include "halo_linux_source_fixups.h"
+#include "halo_port_capacity.h"
 #include "panini_projection.h"
 #include "rt_shadows.h"
 #include "contact_shadows.h"
@@ -1560,6 +1561,28 @@ float halo_model_detail_scale(int level)
 	if (feed > setting)
 		feed = setting;
 	return feed > 1.0f ? feed : 1.0f;
+}
+
+float halo_detail_object_fade_scale(void)
+{
+#if HALO_PORT_DETAIL_OBJECT_XY_RADIUS >= 3
+	static unsigned long read_at = (unsigned long)-1;
+	static int classic = 0;
+	unsigned long changes = config_changes();
+
+	if (battery_saver_active())
+		return 1.0f;
+	if (read_at != changes)
+	{
+		const char *graphics = config_string("display.graphics");
+
+		read_at = changes;
+		classic = graphics && !strcmp(graphics, "classic");
+	}
+	if (lt_lights_pass_on() || (!classic && !halo_model_detail_stock()))
+		return 2.5f;
+#endif
+	return 1.0f;
 }
 
 /* how many pixels the screen's targets draw to the Xbox's one, the larger

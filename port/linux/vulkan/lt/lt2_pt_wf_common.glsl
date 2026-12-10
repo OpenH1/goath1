@@ -227,6 +227,50 @@ void wf_indirect_update(uint base_word, uint total_items)
     atomicMax(lt2_buffers[WF_BUF_COUNTS].words[base_word + 2u], 1u);
 }
 
+#ifdef LT_SKY_GLSL
+// Sample the 1024x1024 captured sky mip chain (LT2_IMAGE_SKY_MIP) with cone-driven LOD
+// (falling back to LT2_IMAGE_SKY, and to tag_sky for undrawn lower-hemisphere rays) with
+// gentle sun-disk hotspot capping so analytic sun NEE is never double-counted.
+vec3 wf_sample_captured_sky(vec3 dir, bool delta, float cone_y, vec3 tag_sky)
+{
+    vec3 captured = vec3(0.0);
+    bool have_cap = false;
+    if (textureSize(lt2_float[LT2_IMAGE_SKY_MIP], 0).x >= 256)
+    {
+        float lod = delta ? 0.0 : clamp(log2(max(cone_y * 96.0, 1.0)), 0.0, 3.0);
+        captured = max(textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_MIP], lt2_linear),
+            sky_square(normalize(dir)), lod).rgb, vec3(0.0));
+        have_cap = true;
+    }
+    else if (textureSize(lt2_float[LT2_IMAGE_SKY], 0).x == 2 * SKY_SIZE)
+    {
+        vec2 sq = sky_square(normalize(dir)) * float(SKY_SIZE) - 0.5;
+        ivec2 si = ivec2(floor(sq));
+        vec2 sf = sq - vec2(si);
+        ivec2 stop = ivec2(SKY_SIZE - 1);
+        vec3 sa = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(si, ivec2(0), stop), 0).rgb;
+        vec3 sb = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(si + ivec2(1, 0), ivec2(0), stop), 0).rgb;
+        vec3 sc = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(si + ivec2(0, 1), ivec2(0), stop), 0).rgb;
+        vec3 sd = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(si + ivec2(1, 1), ivec2(0), stop), 0).rgb;
+        captured = max(mix(mix(sa, sb, sf.x), mix(sc, sd, sf.x), sf.y), vec3(0.0));
+        have_cap = true;
+    }
+    if (have_cap)
+    {
+        float cap_lum = wf_luminance(captured);
+        if (cap_lum > 1.0e-4)
+        {
+            float tag_lum = max(wf_luminance(tag_sky), 0.15);
+            float max_cap = max(tag_lum * 3.5, 2.2);
+            if (cap_lum > max_cap)
+                captured *= max_cap / cap_lum;
+            return captured;
+        }
+    }
+    return tag_sky;
+}
+#endif
+
 // ---------- vertex & BRDF (matching lt2_pt.comp)
 struct PtVertex
 {
@@ -542,25 +586,40 @@ void wf_result_add(uint ray_idx, vec3 rgb)
 #ifdef WF_NEED_RAY_OPS
 uint wf_ray_mask;
 
+// JCGT 2021 principal-axis ray-cone ellipse projection (k1/k2 dot-product form for low VGPR count).
+// Aligns textureGrad() major/minor differentials with the grazing ellipse so hardware 16x AF stays sharp.
 void wf_cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 dx, out vec2 dy)
 {
     dx = dy = vec2(0.0);
     vec3 plane = cross(e1, e2);
-    float area = dot(plane, plane), facing = dot(d, plane);
-    if (area < 1.0e-24 || abs(facing) < 1.0e-20)
+    float area = dot(plane, plane);
+    if (area < 1.0e-24)
         return;
-    float s = d.z >= 0.0 ? 1.0 : -1.0, a = -1.0 / (s + d.z), c = d.x * d.y * a;
-    vec3 across[2] = vec3[2](vec3(1.0 + s * d.x * d.x * a, s * c, -s * d.x), vec3(c, s + d.y * d.y * a, -d.y));
-    vec2 duv[2];
-    for (int k = 0; k < 2; k++)
+    float inv_len = inversesqrt(area);
+    vec3 n_p = plane * inv_len;
+    float dn = dot(d, n_p);
+    float cos_t = abs(dn);
+    if (cos_t < 1.0e-10)
+        return;
+    vec3 proj = d - dn * n_p;
+    float p2 = dot(proj, proj);
+    vec3 t_maj, t_min;
+    if (p2 > 1.0e-12)
     {
-        vec3 v = across[k] * wide;
-        v -= d * (dot(v, plane) / facing);
-        float wy = dot(cross(v, e2), plane) / area, wz = dot(cross(e1, v), plane) / area;
-        duv[k] = wy * (uv[1] - uv[0]) + wz * (uv[2] - uv[0]);
+        t_maj = proj * inversesqrt(p2);
+        t_min = cross(n_p, t_maj);
     }
-    dx = duv[0];
-    dy = duv[1];
+    else
+    {
+        wf_frame(n_p, t_maj, t_min);
+    }
+    vec3 v_maj = t_maj * (wide / max(cos_t, 0.01));
+    vec3 v_min = t_min * wide;
+    vec3 k1 = cross(e2, n_p) * inv_len;
+    vec3 k2 = cross(n_p, e1) * inv_len;
+    vec2 du1 = uv[1] - uv[0], du2 = uv[2] - uv[0];
+    dx = dot(v_maj, k1) * du1 + dot(v_maj, k2) * du2;
+    dy = dot(v_min, k1) * du1 + dot(v_min, k2) * du2;
 }
 
 uint wf_candidate_material(rayQueryEXT q)
@@ -1194,8 +1253,65 @@ bool wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weig
     return true;
 }
 
-void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool primary,
-    inout vec3 diffuse, inout vec3 specular, inout vec2 weapon_light)
+// Fast early-rejecting target estimator for dynamic changing lights (shared by crowded-cell scan,
+// stratified tail draws, and 8x8 spatial tail reuse). Fetches t0/t2/t3 first so out-of-range and
+// back-facing lights skip t1, lt2_light_more, emitter lookup, and lt2_light_unshadowed completely.
+float wf_changing_light_est(PtVertex v, PtVertex vs, bool glossy_est, uint row)
+{
+    int r = int(row);
+    vec4 t0 = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(0, r), 0);
+    vec4 t2 = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(2, r), 0);
+    int shape = int(t2.w + 0.5);
+    if (shape == LT2_LIGHT_SUN)
+        return 0.0;
+    vec4 t3 = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(3, r), 0);
+    float rad = max(t3.x, 0.0);
+    if (t0.w > 0.0)
+    {
+        vec3 dl = v.p - t0.xyz;
+        float max_r = t0.w + rad + (shape == LT2_LIGHT_LINE ? max(t3.z, 0.0) : 0.0);
+        if (dot(dl, dl) >= max_r * max_r)
+            return 0.0;
+    }
+    if (shape != LT2_LIGHT_LINE && dot(v.face, t0.xyz - v.p) <= -rad)
+        return 0.0;
+    Lt2LightMore m = lt2_light_more(row);
+    if ((m.unlit != 0u && m.unlit == v.owner) || (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
+        return 0.0;
+#ifdef WF_NO_PRIMARY_VIS
+    if (m.emitter != 0u && v.owner != 0u)
+    {
+        uint em_inst = min(m.emitter - 1u, SCENE_INSTANCES_MOST - 1u);
+        uint em_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+            em_inst * SCENE_INSTANCE_WORDS + SCENE_INSTANCE_OBJECT;
+        uint em_obj = table.words[em_at];
+        if (em_obj != 0xffffffffu && (em_obj & 0xFFFFu) + 1u == v.owner)
+            return 0.0;
+    }
+#else
+    if (m.emitter != 0u && m.emitter == v.instance + 1u)
+        return 0.0;
+#endif
+    vec4 t1 = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(1, r), 0);
+    Lt2Light l = Lt2Light(t0, t1, t2, t3);
+    vec3 q0 = lt2_light_nearest(l, v.p);
+    if (dot(v.face, q0 - v.p) <= 0.0 && l.extent.x > 0.0)
+        q0 += v.face * l.extent.x;
+    vec3 e0 = lt2_light_unshadowed(l, m, q0, v.p, v.face, v.n);
+    if (!(wf_luminance(e0) > 0.0))
+        return 0.0;
+    vec3 resp = v.diffuse;
+    if (glossy_est && (m.flags & LT2_LIGHT_FLAG_NO_SPECULAR) == 0u)
+    {
+        vec3 to_q = q0 - v.p;
+        float d2_q = dot(to_q, to_q);
+        if (d2_q > 1.0e-12)
+            resp += pt_specular(vs, to_q * inversesqrt(d2_q));
+    }
+    return wf_luminance(e0 * max(resp, vec3(0.05)));
+}
+
+void wf_direct_suns(PtVertex v, vec3 origin, inout uint h, inout vec3 diffuse, inout vec3 specular)
 {
     for (int s = 0; s < lt2_sun_count(); ++s)
     {
@@ -1218,6 +1334,22 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
             diffuse += e * pt_diffuse_share(v, -l);
         }
     }
+}
+
+// Primary suns + deterministic dominant changing lights, returning the tail RIS reservoir
+// (dyn_row, dyn_W, dyn_t), canonicalized deterministic exclusion rows (dyn_det), and cell ID
+// (dyn_cell = range.x, or 0xffffffffu when not in a crowded cell) for zero-lag 8x8 spatial reuse.
+void wf_direct_suns_and_changing_det(PtVertex v, vec3 origin, inout uint h,
+    inout vec3 diffuse, inout vec3 specular, inout vec2 weapon_light,
+    out uint dyn_row, out float dyn_W, out float dyn_t, out uvec3 dyn_det, out uint dyn_cell)
+{
+    dyn_row = 0xffffffffu;
+    dyn_W = 0.0;
+    dyn_t = 0.0;
+    dyn_det = uvec3(0xffffffffu);
+    dyn_cell = 0xffffffffu;
+
+    wf_direct_suns(v, origin, h, diffuse, specular);
     uvec2 range = lt2_lights_at(v.p);
     if (range.y == 0u)
         return;
@@ -1226,217 +1358,210 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
     if (!playable || range.y <= 4u)
     {
         for (uint i = 0u; i < range.y; ++i)
-            wf_eval_changing_light(v, origin, lt2_light_row(range.x + i), 1.0, primary, false, h,
+            wf_eval_changing_light(v, origin, lt2_light_row(range.x + i), 1.0, true, false, h,
                 diffuse, specular, weapon_light);
         return;
     }
-    uint flashlight = 0xffffffffu;
-    if (primary || dot(v.p - pass.camera[0].xyz, v.p - pass.camera[0].xyz) < 324.0)
+    uint flashlight = lt2_changing_flashlight(range);
+    if (flashlight != 0xffffffffu)
+        wf_eval_changing_light(v, origin, flashlight, 1.0, true, false, h, diffuse, specular, weapon_light);
+
+    // Crowded primary combat cells (>4 changing lights): scan up to 32 strongest lights + 4 stratified
+    // tail draws, evaluate dominant lights deterministically via relative dominance budgeting, and
+    // return the tail reservoir for unbiased same-frame 8x8 spatial reuse.
+    uint top0_row = 0xffffffffu, top1_row = 0xffffffffu, top2_row = 0xffffffffu, res_row = 0xffffffffu;
+    float top0_t = 0.0, top1_t = 0.0, top2_t = 0.0, res_t = 0.0, res_wsum = 0.0;
+    bool glossy_est = v.roughness < 0.50 && any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
+    PtVertex vs = v;
+    vs.roughness = max(v.roughness, 0.20);
+    uint scan = min(range.y, 32u);
+    for (uint i = 0u; i < scan; ++i)
     {
-        flashlight = lt2_changing_flashlight(range);
-        if (flashlight != 0xffffffffu)
-            wf_eval_changing_light(v, origin, flashlight, 1.0, primary, false, h, diffuse, specular, weapon_light);
+        uint row = lt2_light_row(range.x + i);
+        if (row == flashlight)
+            continue;
+        float t_est = wf_changing_light_est(v, vs, glossy_est, row);
+        if (!(t_est > 0.0))
+            continue;
+        uint drop_row = 0xffffffffu;
+        float drop_t = 0.0;
+        if (t_est > top0_t)
+        {
+            drop_row = top2_row; drop_t = top2_t;
+            top2_row = top1_row; top2_t = top1_t;
+            top1_row = top0_row; top1_t = top0_t;
+            top0_row = row;      top0_t = t_est;
+        }
+        else if (t_est > top1_t)
+        {
+            drop_row = top2_row; drop_t = top2_t;
+            top2_row = top1_row; top2_t = top1_t;
+            top1_row = row;      top1_t = t_est;
+        }
+        else if (t_est > top2_t)
+        {
+            drop_row = top2_row; drop_t = top2_t;
+            top2_row = row;      top2_t = t_est;
+        }
+        else
+        {
+            drop_row = row;      drop_t = t_est;
+        }
+        if (drop_row != 0xffffffffu && drop_t > 0.0)
+        {
+            res_wsum += drop_t;
+            if (wf_random(h) * res_wsum < drop_t)
+            {
+                res_row = drop_row;
+                res_t = drop_t;
+            }
+        }
     }
+    // Unbiased 4-stratum CDF sampling over tail lights [scan, range.y) with irradiance-bounded weights.
+    if (range.y > scan)
+    {
+        uint cdf = range.x + range.y;
+        uint cdf_start = lt2_buffers[LT2_LISTS_BUFFER].words[cdf + scan - 1u];
+        uint cdf_end = lt2_buffers[LT2_LISTS_BUFFER].words[cdf + range.y - 1u];
+        if (cdf_end > cdf_start)
+        {
+            uint tail_mass = cdf_end - cdf_start;
+            for (uint ts = 0u; ts < 4u; ++ts)
+            {
+                float u_stratum = (float(ts) + wf_random(h)) * 0.25;
+                uint target_cdf = cdf_start + min(uint(u_stratum * float(tail_mass)), tail_mass - 1u);
+                uint lo = scan, hi = range.y;
+                while (lo < hi)
+                {
+                    uint mid = lo + ((hi - lo) >> 1u);
+                    if (target_cdf < lt2_buffers[LT2_LISTS_BUFFER].words[cdf + mid])
+                        hi = mid;
+                    else
+                        lo = mid + 1u;
+                }
+                if (lo >= range.y)
+                    continue;
+                uint before = lt2_buffers[LT2_LISTS_BUFFER].words[cdf + lo - 1u];
+                uint mass = lt2_buffers[LT2_LISTS_BUFFER].words[cdf + lo] - before;
+                if (mass == 0u)
+                    continue;
+                uint row = lt2_light_row(range.x + lo);
+                if (row == flashlight)
+                    continue;
+                float t_est = wf_changing_light_est(v, vs, glossy_est, row);
+                if (!(t_est > 0.0))
+                    continue;
+                float inv_p = min(float(tail_mass) / (4.0 * float(mass)), float(range.y - scan));
+                float w_tail = min(t_est * inv_p, min(8.0 * t_est, 16.0));
+                if (w_tail > 0.0 && !isinf(w_tail))
+                {
+                    res_wsum += w_tail;
+                    if (wf_random(h) * res_wsum < w_tail)
+                    {
+                        res_row = row;
+                        res_t = t_est;
+                    }
+                }
+            }
+        }
+    }
+    bool top0_occ = false;
+    if (top0_row != 0xffffffffu)
+    {
+        if (top0_t >= 0.0005)
+        {
+            dyn_det.x = top0_row;
+            top0_occ = !wf_eval_changing_light(v, origin, top0_row, 1.0, true, false, h, diffuse, specular, weapon_light);
+        }
+        else
+        {
+            res_wsum += top0_t;
+            if (wf_random(h) * res_wsum < top0_t)
+            {
+                res_row = top0_row;
+                res_t = top0_t;
+            }
+        }
+    }
+    bool top1_occ = false;
+    if (top1_row != 0xffffffffu)
+    {
+        if (top1_t >= max(0.04, 0.20 * top0_t) || (top0_occ && top1_t >= 0.002))
+        {
+            dyn_det.y = top1_row;
+            top1_occ = !wf_eval_changing_light(v, origin, top1_row, 1.0, true, false, h, diffuse, specular, weapon_light);
+        }
+        else
+        {
+            res_wsum += top1_t;
+            if (wf_random(h) * res_wsum < top1_t)
+            {
+                res_row = top1_row;
+                res_t = top1_t;
+            }
+        }
+    }
+    if (top2_row != 0xffffffffu)
+    {
+        if ((top0_occ && top1_occ && top2_t >= 0.005) || top2_t >= max(0.15, 0.35 * top0_t))
+        {
+            dyn_det.z = top2_row;
+            wf_eval_changing_light(v, origin, top2_row, 1.0, true, false, h, diffuse, specular, weapon_light);
+        }
+        else
+        {
+            res_wsum += top2_t;
+            if (wf_random(h) * res_wsum < top2_t)
+            {
+                res_row = top2_row;
+                res_t = top2_t;
+            }
+        }
+    }
+    // Canonicalize exclusion set so adjacent pixels swapping top0/top1 still match in spatial reuse.
+    if (dyn_det.x > dyn_det.y) { uint tmp = dyn_det.x; dyn_det.x = dyn_det.y; dyn_det.y = tmp; }
+    if (dyn_det.y > dyn_det.z) { uint tmp = dyn_det.y; dyn_det.y = dyn_det.z; dyn_det.z = tmp; }
+    if (dyn_det.x > dyn_det.y) { uint tmp = dyn_det.x; dyn_det.x = dyn_det.y; dyn_det.y = tmp; }
+    dyn_cell = range.x;
+    if (res_row != 0xffffffffu && res_t > 0.0 && res_wsum > 0.0)
+    {
+        dyn_row = res_row;
+        dyn_W = res_wsum / res_t;
+        dyn_t = res_t;
+    }
+}
+
+void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool primary,
+    inout vec3 diffuse, inout vec3 specular, inout vec2 weapon_light)
+{
     if (primary)
     {
-        // Crowded primary combat cells (>4 changing lights, e.g. dropped Needlers, Plasma Pistols/Rifles,
-        // shields, or c10's 400+ swamp glows): deterministically evaluate the strongest local light(s)
-        // (weight 1.0, zero color-swapping disco blotches under DLSS RR) and unbiasedly RIS-sample all
-        // remaining lights (including stratified tail draws past the 48-light scan cap so no cell
-        // boundary ever drops a light). Tracking top2 promotes the 3rd light deterministically when
-        // top0 or top1 is occluded behind an opening blast door.
-        uint top0_row = 0xffffffffu, top1_row = 0xffffffffu, top2_row = 0xffffffffu, res_row = 0xffffffffu;
-        float top0_t = 0.0, top1_t = 0.0, top2_t = 0.0, res_t = 0.0, res_wsum = 0.0;
-        vec3 al = max(v.diffuse + v.f0, vec3(0.05));
-        uint scan = min(range.y, 48u);
-        for (uint i = 0u; i < scan; ++i)
-        {
-            uint row = lt2_light_row(range.x + i);
-            if (row == flashlight)
-                continue;
-            Lt2Light l = lt2_light_record(row);
-            Lt2LightMore m = lt2_light_more(row);
-            if (int(l.axis.w + 0.5) == LT2_LIGHT_SUN || (m.unlit != 0u && m.unlit == v.owner) ||
-                (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
-                continue;
-            // Fast range-sphere reject before scattered emitter lookup & gel/cone evaluation.
-            if (l.position.w > 0.0)
-            {
-                vec3 dl = v.p - l.position.xyz;
-                float max_r = l.position.w + max(l.extent.x, 0.0) +
-                    (int(l.axis.w + 0.5) == LT2_LIGHT_LINE ? max(l.extent.z, 0.0) : 0.0);
-                if (dot(dl, dl) >= max_r * max_r)
-                    continue;
-            }
-#ifdef WF_NO_PRIMARY_VIS
-            if (m.emitter != 0u && v.owner != 0u)
-            {
-                uint em_inst = min(m.emitter - 1u, SCENE_INSTANCES_MOST - 1u);
-                uint em_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
-                    em_inst * SCENE_INSTANCE_WORDS + SCENE_INSTANCE_OBJECT;
-                uint em_obj = table.words[em_at];
-                if (em_obj != 0xffffffffu && (em_obj & 0xFFFFu) + 1u == v.owner)
-                    continue;
-            }
-#else
-            if (m.emitter != 0u && m.emitter == v.instance + 1u)
-                continue;
-#endif
-            vec3 q0 = lt2_light_nearest(l, v.p);
-            if (dot(v.face, q0 - v.p) <= 0.0 && l.extent.x > 0.0)
-                q0 += v.face * l.extent.x;
-            vec3 e0 = lt2_light_unshadowed(l, m, q0, v.p, v.face, v.n);
-            float t_est = wf_luminance(e0 * al);
-            if (!(t_est > 0.0))
-                continue;
-            uint drop_row = 0xffffffffu;
-            float drop_t = 0.0;
-            if (t_est > top0_t)
-            {
-                drop_row = top2_row; drop_t = top2_t;
-                top2_row = top1_row; top2_t = top1_t;
-                top1_row = top0_row; top1_t = top0_t;
-                top0_row = row;      top0_t = t_est;
-            }
-            else if (t_est > top1_t)
-            {
-                drop_row = top2_row; drop_t = top2_t;
-                top2_row = top1_row; top2_t = top1_t;
-                top1_row = row;      top1_t = t_est;
-            }
-            else if (t_est > top2_t)
-            {
-                drop_row = top2_row; drop_t = top2_t;
-                top2_row = row;      top2_t = t_est;
-            }
-            else
-            {
-                drop_row = row;      drop_t = t_est;
-            }
-            if (drop_row != 0xffffffffu && drop_t > 0.0)
-            {
-                res_wsum += drop_t;
-                if (wf_random(h) * res_wsum < drop_t)
-                {
-                    res_row = drop_row;
-                    res_t = drop_t;
-                }
-            }
-        }
-        // Unbiased stratified CDF sampling over any tail lights [scan, range.y) so dense
-        // 4.0-unit cells never hard-drop lights at a cell boundary.
-        if (range.y > scan)
-        {
-            uint cdf = range.x + range.y;
-            uint cdf_start = lt2_buffers[LT2_LISTS_BUFFER].words[cdf + scan - 1u];
-            uint cdf_end = lt2_buffers[LT2_LISTS_BUFFER].words[cdf + range.y - 1u];
-            if (cdf_end > cdf_start)
-            {
-                uint tail_mass = cdf_end - cdf_start;
-                for (uint ts = 0u; ts < 2u; ++ts)
-                {
-                    float u_stratum = (float(ts) + wf_random(h)) * 0.5;
-                    uint target_cdf = cdf_start + min(uint(u_stratum * float(tail_mass)), tail_mass - 1u);
-                    uint lo = scan, hi = range.y;
-                    while (lo < hi)
-                    {
-                        uint mid = lo + ((hi - lo) >> 1u);
-                        if (target_cdf < lt2_buffers[LT2_LISTS_BUFFER].words[cdf + mid])
-                            hi = mid;
-                        else
-                            lo = mid + 1u;
-                    }
-                    if (lo >= range.y)
-                        continue;
-                    uint before = lt2_buffers[LT2_LISTS_BUFFER].words[cdf + lo - 1u];
-                    uint mass = lt2_buffers[LT2_LISTS_BUFFER].words[cdf + lo] - before;
-                    if (mass == 0u)
-                        continue;
-                    uint row = lt2_light_row(range.x + lo);
-                    if (row == flashlight)
-                        continue;
-                    Lt2Light l = lt2_light_record(row);
-                    Lt2LightMore m = lt2_light_more(row);
-                    if (int(l.axis.w + 0.5) == LT2_LIGHT_SUN || (m.unlit != 0u && m.unlit == v.owner) ||
-                        (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
-                        continue;
-                    if (l.position.w > 0.0)
-                    {
-                        vec3 dl = v.p - l.position.xyz;
-                        float max_r = l.position.w + max(l.extent.x, 0.0) +
-                            (int(l.axis.w + 0.5) == LT2_LIGHT_LINE ? max(l.extent.z, 0.0) : 0.0);
-                        if (dot(dl, dl) >= max_r * max_r)
-                            continue;
-                    }
-#ifdef WF_NO_PRIMARY_VIS
-                    if (m.emitter != 0u && v.owner != 0u)
-                    {
-                        uint em_inst = min(m.emitter - 1u, SCENE_INSTANCES_MOST - 1u);
-                        uint em_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
-                            em_inst * SCENE_INSTANCE_WORDS + SCENE_INSTANCE_OBJECT;
-                        uint em_obj = table.words[em_at];
-                        if (em_obj != 0xffffffffu && (em_obj & 0xFFFFu) + 1u == v.owner)
-                            continue;
-                    }
-#else
-                    if (m.emitter != 0u && m.emitter == v.instance + 1u)
-                        continue;
-#endif
-                    vec3 q0 = lt2_light_nearest(l, v.p);
-                    if (dot(v.face, q0 - v.p) <= 0.0 && l.extent.x > 0.0)
-                        q0 += v.face * l.extent.x;
-                    vec3 e0 = lt2_light_unshadowed(l, m, q0, v.p, v.face, v.n);
-                    float t_est = wf_luminance(e0 * al);
-                    if (!(t_est > 0.0))
-                        continue;
-                    float w_tail = t_est * (float(tail_mass) / (2.0 * float(mass)));
-                    if (w_tail > 0.0 && !isinf(w_tail))
-                    {
-                        res_wsum += w_tail;
-                        if (wf_random(h) * res_wsum < w_tail)
-                        {
-                            res_row = row;
-                            res_t = t_est;
-                        }
-                    }
-                }
-            }
-        }
-        bool top0_occ = false;
-        if (top0_row != 0xffffffffu && top0_t >= 0.0005)
-            top0_occ = !wf_eval_changing_light(v, origin, top0_row, 1.0, true, false, h, diffuse, specular, weapon_light);
-        bool top1_occ = false;
-        if (top1_row != 0xffffffffu)
-        {
-            if (top1_t >= 0.025 || (top0_occ && top1_t >= 0.001))
-                top1_occ = !wf_eval_changing_light(v, origin, top1_row, 1.0, true, false, h, diffuse, specular, weapon_light);
-            else
-            {
-                res_wsum += top1_t;
-                if (wf_random(h) * res_wsum < top1_t)
-                {
-                    res_row = top1_row;
-                    res_t = top1_t;
-                }
-            }
-        }
-        if (top2_row != 0xffffffffu)
-        {
-            if (top2_t >= 0.05 || ((top0_occ || top1_occ) && top2_t >= 0.002))
-                wf_eval_changing_light(v, origin, top2_row, 1.0, true, false, h, diffuse, specular, weapon_light);
-            else
-            {
-                res_wsum += top2_t;
-                if (wf_random(h) * res_wsum < top2_t)
-                {
-                    res_row = top2_row;
-                    res_t = top2_t;
-                }
-            }
-        }
-        if (res_row != 0xffffffffu && res_t > 0.0 && res_wsum >= 0.001)
-            wf_eval_changing_light(v, origin, res_row, res_wsum / res_t, true, true, h, diffuse, specular, weapon_light);
+        uint dyn_row, dyn_cell;
+        float dyn_W, dyn_t;
+        uvec3 dyn_det;
+        wf_direct_suns_and_changing_det(v, origin, h, diffuse, specular, weapon_light,
+            dyn_row, dyn_W, dyn_t, dyn_det, dyn_cell);
+        if (dyn_row != 0xffffffffu && dyn_W > 0.0 && dyn_W * dyn_t >= 0.001)
+            wf_eval_changing_light(v, origin, dyn_row, dyn_W, true, true, h, diffuse, specular, weapon_light);
         return;
+    }
+    wf_direct_suns(v, origin, h, diffuse, specular);
+    uvec2 range = lt2_lights_at(v.p);
+    if (range.y == 0u)
+        return;
+    bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
+    if (!playable || range.y <= 4u)
+    {
+        for (uint i = 0u; i < range.y; ++i)
+            wf_eval_changing_light(v, origin, lt2_light_row(range.x + i), 1.0, false, false, h,
+                diffuse, specular, weapon_light);
+        return;
+    }
+    if (dot(v.p - pass.camera[0].xyz, v.p - pass.camera[0].xyz) < 324.0)
+    {
+        uint flashlight = lt2_changing_flashlight(range);
+        if (flashlight != 0xffffffffu)
+            wf_eval_changing_light(v, origin, flashlight, 1.0, false, false, h, diffuse, specular, weapon_light);
     }
     // Secondary hits: single CDF sample (flashlight already evaluated above).
     float probability;
@@ -1448,7 +1573,7 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
 
 // ---------- secondary hit shading (shared by shade_bsp & shade_model)
 #ifdef WF_NEED_SECONDARY_SHADE
-void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candidates,
+void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candidates, bool glossy_b2,
     out vec3 diffuse, out vec3 specular, out uint winner)
 {
     diffuse = vec3(0.0);
@@ -1558,7 +1683,12 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
         diffuse = e * pt_diffuse_share(v, l);
         uint kind = wf_lamp_word(LT2_BAKE_LAMPS_AT + chosen_k * 16u + 3u) & 255u;
         if (!pt_mirror(v) || kind == LT2_BAKE_LAMP_STILL)
-            specular = e * pt_specular(v, l);
+        {
+            float lamp_spec = (glossy_b2 && kind != LT2_BAKE_LAMP_STILL && v.roughness < 0.08)
+                ? smoothstep(0.0, 0.08, v.roughness) : 1.0;
+            if (lamp_spec > 0.0)
+                specular = e * pt_specular(v, l) * lamp_spec;
+        }
         if (any(isnan(diffuse)) || any(isinf(diffuse)))
             diffuse = vec3(0.0);
         if (any(isnan(specular)) || any(isinf(specular)))
@@ -1583,6 +1713,8 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
     vec3 origin = v.p + v.face * wf_lift(v.p);
     vec3 diffuse, specular;
     uint winner;
+    bool want_glossy_b2 = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && !sharc_eligible &&
+        v.roughness < 0.25 && any(greaterThan(max(v.f0, v.f90), vec3(0.05)));
     int candidates = max(own.read.z, 1);
 #ifdef WF_USE_PT_SECONDARY
     if ((own.seed.w & WF_FLAG_SECONDARY_GUIDED) != 0u)
@@ -1593,12 +1725,12 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
     else
     {
         pt_secondary_key = 0u;
-        candidates = 4;
+        candidates = ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && lt2_sun_count() > 0 && !delta) ? 2 : 4;
     }
 #else
     candidates = ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && lt2_sun_count() > 0 && !delta) ? 2 : 4;
 #endif
-    wf_secondary_static_lamps(v, origin, h, candidates, diffuse, specular, winner);
+    wf_secondary_static_lamps(v, origin, h, candidates, want_glossy_b2, diffuse, specular, winner);
 #ifdef WF_USE_PT_SECONDARY
     if (pt_secondary_key != 0u && winner != LT2_BAKE_NO_LAMP)
         pt_secondary_record(winner, wf_luminance(v.diffuse * diffuse + specular));
@@ -1611,41 +1743,67 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
     // with view-dependent glossy specular highlights from random incoming bounce directions).
     vec3 sharc_rad = v.diffuse * diffuse;
 
-    // Unified terminal bounce ray: handles both sky visibility (on miss) AND recursive
-    // multi-bounce SHaRC GI (on hit) in a SINGLE rayQueryEXT. On outdoor maps this costs
-    // zero extra rays (reusing the terminal sky ray); on indoor maps it runs only on the
-    // 1/32 SHaRC refresh hits and feeds back the previous frame's converged SHaRC radiance
-    // with strict energy conservation (albedo capped <= 0.72) for infinite-bounce GI.
+    // Unified terminal bounce ray: handles sky visibility (on miss), recursive multi-bounce SHaRC
+    // GI (on SHaRC-eligible hits), AND targeted 2-bounce glossy/specular reflections on shiny
+    // non-SHaRC hits (mirrors, chrome, polished armor) in a SINGLE rayQueryEXT.
     bool want_sky = lt2_sky_tag_count() > 0u;
 #ifdef WF_USE_SHARC
     bool want_multibounce = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u;
 #else
     bool want_multibounce = false;
 #endif
-    if (want_sky || want_multibounce)
+    if (want_sky || want_multibounce || want_glossy_b2)
     {
         float f = max(v.f0.r, max(v.f0.g, v.f0.b));
         bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
-        float chance = !glossy_surface ? 0.0 : all(equal(min(v.f0, v.f90), vec3(1.0))) ? 1.0 : clamp(f, 0.15, 0.85);
-        // When there is no sky (pure interior), always shoot a diffuse cosine ray for multi-bounce GI.
-        bool glossy = want_sky && (wf_random(h) < chance);
+        float chance;
+        bool glossy;
+        if (want_glossy_b2 && !want_sky && !want_multibounce)
+        {
+            chance = 1.0;
+            glossy = true;
+        }
+        else if (want_glossy_b2 && want_sky)
+        {
+            chance = all(equal(min(v.f0, v.f90), vec3(1.0))) ? 1.0 : clamp(max(f, 0.5), 0.5, 0.90);
+            glossy = wf_random(h) < chance;
+        }
+        else
+        {
+            chance = !glossy_surface ? 0.0 : all(equal(min(v.f0, v.f90), vec3(1.0))) ? 1.0 : clamp(f, 0.15, 0.85);
+            // When there is no sky (pure interior), always shoot a diffuse cosine ray for multi-bounce GI.
+            glossy = want_sky && (wf_random(h) < chance);
+        }
         bool term_delta = glossy && pt_mirror(v);
         vec3 b_ray, b_w = vec3(1.0);
         bool valid = true;
         if (glossy)
         {
             float alpha = max(v.roughness * v.roughness, 0.001);
-            vec3 hv = term_delta ? v.n : pt_visible_normal(v.v, v.n, alpha, wf_random_pair(h));
+            vec2 u_spec = wf_random_pair(h);
+            vec3 hv = term_delta ? v.n : pt_visible_normal(v.v, v.n, alpha, u_spec);
             b_ray = reflect(-v.v, hv);
-            float nv = max(dot(v.n, v.v), 0.0), nl = dot(v.n, b_ray);
-            if (!(nl > 0.0))
-                valid = false;
-            else
+            vec3 shade_n = v.n;
+            if (dot(v.face, b_ray) <= 0.0 || dot(shade_n, b_ray) <= 0.0)
             {
-                float sv = pt_smith(nv, alpha * alpha), sl = pt_smith(nl, alpha * alpha);
-                float ratio = nl * (nv + sv) / max(nl * sv + nv * sl, 1.0e-9);
-                b_w = pt_fresnel(v, dot(v.v, hv)) * (ratio / chance);
+                // Bumped-normal reflection pointed below the geometric triangle: fall back to
+                // reflecting around v.face so bumped chrome bevels don't drop bounce-2.
+                shade_n = v.face;
+                hv = term_delta ? v.face : pt_visible_normal(v.v, v.face, alpha, u_spec);
+                b_ray = reflect(-v.v, hv);
+                if (dot(v.face, b_ray) <= 0.0)
+                {
+                    hv = v.face;
+                    b_ray = reflect(-v.v, v.face);
+                }
+                float face_r = dot(v.face, b_ray);
+                if (face_r < 0.08)
+                    b_ray = normalize(b_ray + v.face * (0.08 - face_r));
             }
+            float nv = max(dot(shade_n, v.v), 1.0e-4), nl = max(dot(shade_n, b_ray), 1.0e-4);
+            float sv = pt_smith(nv, alpha * alpha), sl = pt_smith(nl, alpha * alpha);
+            float ratio = nl * (nv + sv) / max(nl * sv + nv * sl, 1.0e-9);
+            b_w = pt_fresnel(v, max(dot(v.v, hv), 0.0)) * (ratio / chance);
         }
         else
         {
@@ -1658,14 +1816,16 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
             vec3 sky = want_sky ? lt2_sky_tag(b_ray) : vec3(0.0);
             bool need_sky_ray = want_sky && wf_luminance(sky) >= 0.002 && wf_luminance(b_w * sky) >= 0.0003;
             bool need_mb_ray = want_multibounce && !glossy;
-            if (need_sky_ray || need_mb_ray)
+            bool need_glossy_b2_ray = want_glossy_b2 && glossy;
+            bool need_closest_hit = need_mb_ray || need_glossy_b2_ray;
+            if (need_sky_ray || need_closest_hit)
             {
                 vec2 b_cone = vec2(v.cone.x, glossy ? v.roughness * v.roughness : wf_cone_spread(1.0 / LT2_BAKE_PI));
                 rayQueryEXT bq;
                 float nearest_glass = uintBitsToFloat(0x7f800000u);
-                // When only checking sky visibility (all model hits & non-SHaRC paths), terminate on
-                // the first opaque blocker instead of doing a full closest-hit BVH traversal.
-                uint b_flags = need_mb_ray ? 0u : gl_RayFlagsTerminateOnFirstHitEXT;
+                // When only checking sky visibility, terminate on the first opaque blocker instead of
+                // doing a full closest-hit BVH traversal.
+                uint b_flags = need_closest_hit ? 0u : gl_RayFlagsTerminateOnFirstHitEXT;
                 LT2_RAY_WALK(bq, rayQueryInitializeEXT(bq, scene, b_flags, wf_ray_mask, origin, 0.0, b_ray, LT2_BAKE_REACH))
                 {
                     uint glass;
@@ -1676,81 +1836,130 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 total_we
                 }
                 if (rayQueryGetIntersectionTypeEXT(bq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
                 {
-                    if (need_sky_ray)
+                    if (need_sky_ray || (need_glossy_b2_ray && want_sky))
                     {
+                        vec3 miss_sky = sky;
+#ifdef LT_SKY_GLSL
+                        if (need_glossy_b2_ray && want_sky)
+                            miss_sky = wf_sample_captured_sky(b_ray, term_delta, b_cone.y, sky);
+#endif
                         vec3 through = nearest_glass <= LT2_BAKE_REACH ?
                             wf_transmission(origin, b_ray, LT2_BAKE_REACH, b_cone) : vec3(1.0);
-                        vec3 sky_add = b_w * sky * through;
+                        vec3 sky_add = b_w * miss_sky * through;
+                        if (need_glossy_b2_ray)
+                        {
+                            float sl = wf_luminance(sky_add);
+                            if (sl > 12.0)
+                                sky_add *= 12.0 / sl;
+                        }
                         rad += sky_add;
                         if (!glossy)
                             sharc_rad += sky_add;
                     }
                 }
 #ifdef WF_USE_SHARC
-                else if (need_mb_ray)
+                else if (need_mb_ray || need_glossy_b2_ray)
                 {
+                    // Extract ALL committed hit fields from bq BEFORE any wf_transmission() call so
+                    // two rayQueryEXT handles are NEVER live simultaneously (RADV requirement).
                     float bt = rayQueryGetIntersectionTEXT(bq, true);
                     uint bsbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(bq, true));
                     uint bmesh = bsbt & (HIT_MESHES - 1u);
+                    uint binst = uint(rayQueryGetIntersectionInstanceIdEXT(bq, true));
+                    uint bgeom = uint(rayQueryGetIntersectionGeometryIndexEXT(bq, true));
+                    uint bprim_raw = uint(rayQueryGetIntersectionPrimitiveIndexEXT(bq, true));
+                    mat4x3 b_to_world = rayQueryGetIntersectionObjectToWorldEXT(bq, true);
+
                     bool b_is_bsp = bmesh == table.words[LT2_BAKE_HEADER + 1u];
                     bool b_is_still = false;
+                    bool b_is_skinned = false;
                     if (!b_is_bsp)
                     {
-                        uint binst = uint(rayQueryGetIntersectionInstanceIdEXT(bq, true));
                         uint binst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
                             min(binst, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
+                        b_is_skinned = table.words[binst_at + SCENE_INSTANCE_SKINNED] != 0u;
                         b_is_still = (table.words[binst_at + SCENE_INSTANCE_FLAGS] & SCENE_INSTANCE_STILL_BIT) != 0u &&
-                            table.words[binst_at + SCENE_INSTANCE_SKINNED] == 0u;
+                            !b_is_skinned;
                     }
-                    if (b_is_bsp || b_is_still)
+                    if (b_is_bsp || b_is_still || need_glossy_b2_ray)
                     {
                         uint rec = bmesh << 2, attrs = table.words[rec + 1u];
                         if (attrs != 0u)
                         {
-                            uint bgeom = uint(rayQueryGetIntersectionGeometryIndexEXT(bq, true));
-                            uint bprim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(bq, true)) +
-                                (bgeom == 1u ? table.words[rec + 3u] : 0u);
-                            uint bcorners = table.words[rec] + bprim * 3u;
-                            uint btris = (attrs - table.words[rec]) / 3u;
-                            uint bpos = table.words[rec + 2u] + (btris + 1u) / 2u;
-                            uint bi0 = table.words[bcorners + 0u];
-                            uint w0 = bpos + bi0 * 3u;
-                            uint w1 = bpos + table.words[bcorners + 1u] * 3u;
-                            uint w2 = bpos + table.words[bcorners + 2u] * 3u;
-                            vec3 bp0 = uintBitsToFloat(uvec3(table.words[w0], table.words[w0 + 1u], table.words[w0 + 2u]));
-                            vec3 bp1 = uintBitsToFloat(uvec3(table.words[w1], table.words[w1 + 1u], table.words[w1 + 2u]));
-                            vec3 bp2 = uintBitsToFloat(uvec3(table.words[w2], table.words[w2 + 1u], table.words[w2 + 2u]));
-                            if (!b_is_bsp)
-                            {
-                                mat4x3 b_to_world = rayQueryGetIntersectionObjectToWorldEXT(bq, true);
-                                bp0 = b_to_world * vec4(bp0, 1.0);
-                                bp1 = b_to_world * vec4(bp1, 1.0);
-                                bp2 = b_to_world * vec4(bp2, 1.0);
-                            }
-                            vec3 bface = cross(bp1 - bp0, bp2 - bp0);
-                            float bf2 = dot(bface, bface);
+                            uint bprim = bprim_raw + (bgeom == 1u ? table.words[rec + 3u] : 0u);
+                            uint bmat_word = table.words[table.words[rec + 2u] + (bprim >> 1)];
+                            uint bmat = (bmat_word >> ((bprim & 1u) << 4)) & 0xFFFFu;
+                            vec3 bface = -b_ray;
                             bool b_backface = false;
-                            if (b_is_bsp)
+                            if (!b_is_skinned)
                             {
-                                vec3 bn0 = lt2_unfold(unpackSnorm2x16(table.words[attrs + bi0 * 6u + 2u]));
-                                bface = bf2 > 0.0 ? bface * inversesqrt(bf2) : bn0;
-                                if (dot(bface, bn0) < 0.0)
-                                    bface = -bface;
-                                b_backface = dot(bface, b_ray) > 0.0;
-                            }
-                            else
-                            {
-                                bface = bf2 > 0.0 ? bface * inversesqrt(bf2) : -b_ray;
-                                if (dot(bface, b_ray) > 0.0)
-                                    bface = -bface;
+                                uint bcorners = table.words[rec] + bprim * 3u;
+                                uint btris = (attrs - table.words[rec]) / 3u;
+                                uint bpos = table.words[rec + 2u] + (btris + 1u) / 2u;
+                                uint bi0 = table.words[bcorners + 0u];
+                                uint w0 = bpos + bi0 * 3u;
+                                uint w1 = bpos + table.words[bcorners + 1u] * 3u;
+                                uint w2 = bpos + table.words[bcorners + 2u] * 3u;
+                                vec3 bp0 = uintBitsToFloat(uvec3(table.words[w0], table.words[w0 + 1u], table.words[w0 + 2u]));
+                                vec3 bp1 = uintBitsToFloat(uvec3(table.words[w1], table.words[w1 + 1u], table.words[w1 + 2u]));
+                                vec3 bp2 = uintBitsToFloat(uvec3(table.words[w2], table.words[w2 + 1u], table.words[w2 + 2u]));
+                                if (!b_is_bsp)
+                                {
+                                    bp0 = b_to_world * vec4(bp0, 1.0);
+                                    bp1 = b_to_world * vec4(bp1, 1.0);
+                                    bp2 = b_to_world * vec4(bp2, 1.0);
+                                }
+                                bface = cross(bp1 - bp0, bp2 - bp0);
+                                float bf2 = dot(bface, bface);
+                                if (b_is_bsp)
+                                {
+                                    vec3 bn0 = lt2_unfold(unpackSnorm2x16(table.words[attrs + bi0 * 6u + 2u]));
+                                    bface = bf2 > 0.0 ? bface * inversesqrt(bf2) : bn0;
+                                    if (dot(bface, bn0) < 0.0)
+                                        bface = -bface;
+                                    b_backface = dot(bface, b_ray) > 0.0;
+                                }
+                                else
+                                {
+                                    bface = bf2 > 0.0 ? bface * inversesqrt(bf2) : -b_ray;
+                                    if (dot(bface, b_ray) > 0.0)
+                                        bface = -bface;
+                                }
                             }
                             if (!b_backface)
                             {
                                 vec3 bp = origin + b_ray * bt;
-                                vec3 bquery = sharc_jitter_pos(bp, bface, pass.camera[0].xyz, wf_random_pair(h));
-                                vec3 brad;
-                                if (sharc_query(bquery, bface, pass.camera[0].xyz, brad) ||
-                                    sharc_query_lod(bp, bface, pass.camera[0].xyz, 1, brad))
+                                vec3 brad = vec3(0.0);
+                                bool have_sharc = false;
+                                if ((own.seed.w & WF_FLAG_SHARC) != 0u)
+                                {
+                                    vec3 bquery = sharc_jitter_pos(bp, bface, pass.camera[0].xyz, wf_random_pair(h));
+                                    have_sharc = sharc_query(bquery, bface, pass.camera[0].xyz, brad) ||
+                                        sharc_query_lod(bp, bface, pass.camera[0].xyz, 1, brad);
+                                }
+                                if (need_glossy_b2_ray)
+                                {
+                                    vec3 b_emit = vec3(0.0);
+                                    if (v.roughness < 0.08 && bmat < LT2_MATERIALS_MOST)
+                                    {
+                                        uint eat = HIT_EVALS + bmat * 32u;
+                                        b_emit = max(uintBitsToFloat(uvec3(
+                                            table.words[eat + 28u], table.words[eat + 29u], table.words[eat + 30u])), vec3(0.0));
+                                        b_emit *= (1.0 - smoothstep(0.0, 0.08, v.roughness));
+                                    }
+                                    vec3 b2_rad = b_emit + (have_sharc ? min(brad, vec3(8.0)) :
+                                        (want_sky ? lt2_sky_tag(bface) * 0.12 : vec3(0.0)));
+                                    if (any(greaterThan(b2_rad, vec3(0.0))))
+                                    {
+                                        vec3 through = nearest_glass <= bt ? wf_transmission(origin, b_ray, bt, b_cone) : vec3(1.0);
+                                        vec3 b2_add = min(b_w, vec3(1.5)) * b2_rad * through;
+                                        float b2_lum = wf_luminance(b2_add);
+                                        if (b2_lum > 12.0)
+                                            b2_add *= 12.0 / b2_lum;
+                                        rad += b2_add;
+                                    }
+                                }
+                                else if (need_mb_ray && have_sharc)
                                 {
                                     vec3 through = nearest_glass <= bt ? wf_transmission(origin, b_ray, bt, b_cone) : vec3(1.0);
                                     // Strict spectral-radius contraction (<= 0.72) prevents multi-bounce energy runaway.

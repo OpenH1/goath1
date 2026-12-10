@@ -32,7 +32,7 @@ layout: saved games of builds before it no longer load. */
 
 #define HALO_PORT_GAME_STATE_BASE_ADDRESS 0x81A00000 /* (0x80061000) */
 #define HALO_PORT_GAME_STATE_CPU_SIZE 0x13C0000 /* (0x305000) */
-#define HALO_PORT_GAME_STATE_GPU_SIZE 0x40000 /* (0x40000) */
+#define HALO_PORT_GAME_STATE_GPU_SIZE 0xC0000 /* (0x40000) */
 #define HALO_PORT_GAME_STATE_SIZE (HALO_PORT_GAME_STATE_CPU_SIZE+HALO_PORT_GAME_STATE_GPU_SIZE)
 
 /* ---------- textures
@@ -278,6 +278,29 @@ caps; desktop builds (x86-64, Windows, macOS) use 4x-8x. */
 #define HALO_PORT_MAXIMUM_DYNAMIC_UNLIT_VERTICES 131072 /* (32768) */
 #define HALO_PORT_MAXIMUM_DYNAMIC_MODEL_VERTICES 16384 /* (2048) */
 #define HALO_PORT_MAXIMUM_DYNAMIC_TRIANGLES 131072 /* (49152) */
+#endif
+
+/* ---------- decals
+
+4x the Xbox decal pool (well within 16-bit signed short max 32767) and 4x the
+decal vertex cache (10240 * 64 = 0xA0000 bytes, fitting inside
+HALO_PORT_GAME_STATE_GPU_SIZE = 0xC0000). */
+#define HALO_PORT_MAXIMUM_DECALS_PER_MAP 8192 /* (2048) */
+#define HALO_PORT_DECAL_VERTEX_CACHE_PAGE_COUNT 10240 /* (2560) */
+
+/* ---------- detail objects (grass/pebbles)
+
+Expanded cell gather grid and per-frame dynamic vertex buffer so desktop builds
+can scale grass/pebble fade distances without clipping at the 3x3x3 Xbox cell
+boundary. Mobile and non-macOS ARM64 guests keep modest limits. */
+#if (defined(HALO_GUEST) && defined(__aarch64__) && !(defined(HALO_MACOS) && !defined(HALO_IOS))) || defined(HALO_ANDROID) || defined(HALO_IOS)
+#define HALO_PORT_DETAIL_OBJECT_XY_RADIUS 2 /* (1) */
+#define HALO_PORT_DETAIL_OBJECT_Z_RADIUS 1 /* (1) */
+#define HALO_PORT_MAXIMUM_DETAIL_OBJECTS_PER_FRAME 8192 /* (4096) */
+#else
+#define HALO_PORT_DETAIL_OBJECT_XY_RADIUS 3 /* (1) */
+#define HALO_PORT_DETAIL_OBJECT_Z_RADIUS 2 /* (1) */
+#define HALO_PORT_MAXIMUM_DETAIL_OBJECTS_PER_FRAME 32768 /* (4096) */
 #endif
 
 #endif /* __HALO_PORT_CAPACITY_H */

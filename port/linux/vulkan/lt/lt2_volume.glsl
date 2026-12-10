@@ -49,8 +49,8 @@
 
 #include "lt2_volume_read.glsl"
 
-// lane D's light in the air (lt/lt2_lights_air.comp's AIR_IMAGE: 2 WIDTH wide, its e0 and e1; the stand-in where D
-// drew none)
+// lane D's light in the air (lt/lt2_lights_air.comp's AIR_IMAGE: 2 WIDTH wide, carrying temporally reprojected still
+// froxel lighting plus live dynamic lights as e0 and e1; the stand-in where D drew none)
 #define LT2_VOLUME_AIR (LT2_IMAGE_OWN_LIGHTS + 1)
 
 // the dispatch's own (xgpu_vulkan_lt2_volume.c's struct volume_own), which a kernel declares before it includes
