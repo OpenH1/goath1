@@ -86,10 +86,12 @@ static struct
 	struct xgpu_vulkan_buffer *list;
 	uint32_t capacity;
 	/* forward glass's: this frame's lt2 frame kept (its slots and
-	uniforms, valid until its submission ends: kept_serial), its light */
+	uniforms, valid across submissions in the same frame: kept_frame), its light */
 	struct xgpu_vulkan_lt2_frame kept;
-	uint64_t kept_serial;
+	struct xgpu_vulkan_lt2_common kept_common;
+	uint64_t kept_serial, kept_frame;
 	int kept_valid, kept_pt_mode;
+	float kept_jitter_ndc[2];
 	struct xgpu_vulkan_image *glass_light, *glass_ratio;
 	int said_glass, said_glass_own, said_water, said_water_under;
 	uint32_t said_traced_glass;
@@ -376,9 +378,16 @@ void xgpu_vulkan_lt2_reflect_draw(struct xgpu_vulkan_lt2_frame *frame)
 		written, 2);
 	lt2_reflect_mirrors(frame, capacity, mirrors);
 	reflect.kept = *frame;
+	if (frame->common)
+	{
+		reflect.kept_common = *frame->common;
+		reflect.kept.common = &reflect.kept_common;
+	}
 	reflect.kept_serial = xgpu_vulkan_serial();
+	reflect.kept_frame = xgpu_vulkan_frame_number();
 	reflect.kept_valid = 1;
 	reflect.kept_pt_mode = 0;
+	reflect.kept_jitter_ndc[0] = reflect.kept_jitter_ndc[1] = 0.0f;
 }
 
 void xgpu_vulkan_lt2_reflect_keep(struct xgpu_vulkan_lt2_frame *frame, int pt_mode)
@@ -386,9 +395,26 @@ void xgpu_vulkan_lt2_reflect_keep(struct xgpu_vulkan_lt2_frame *frame, int pt_mo
 	if (!frame)
 		return;
 	reflect.kept = *frame;
+	if (frame->common)
+	{
+		reflect.kept_common = *frame->common;
+		reflect.kept.common = &reflect.kept_common;
+	}
 	reflect.kept_serial = xgpu_vulkan_serial();
+	reflect.kept_frame = xgpu_vulkan_frame_number();
 	reflect.kept_valid = 1;
 	reflect.kept_pt_mode = pt_mode;
+	reflect.kept_jitter_ndc[0] = reflect.kept_jitter_ndc[1] = 0.0f;
+}
+
+void xgpu_vulkan_lt2_reflect_post_rr(const float jitter[2], uint32_t render_w, uint32_t render_h)
+{
+	if (!reflect.kept_valid || reflect.kept_frame != xgpu_vulkan_frame_number())
+		return;
+	if (reflect.kept_pt_mode)
+		reflect.kept_pt_mode = 1;
+	reflect.kept_jitter_ndc[0] = jitter && render_w ? 2.0f * jitter[0] / (float)render_w : 0.0f;
+	reflect.kept_jitter_ndc[1] = jitter && render_h ? 2.0f * jitter[1] / (float)render_h : 0.0f;
 }
 
 void xgpu_vulkan_lt2_reflect_prepare_glass(void)
@@ -429,7 +455,11 @@ frame drawn in this submission, the kernel not made, no image. */
 
 int xgpu_vulkan_lt2_reflect_glass_ready(void)
 {
-	return reflect.kept_valid && reflect.kept_serial == xgpu_vulkan_serial();
+	if (!reflect.kept_valid || reflect.kept_frame != xgpu_vulkan_frame_number())
+		return 0;
+	if (reflect.kept_serial != xgpu_vulkan_serial())
+		reflect.kept_serial = xgpu_vulkan_serial();
+	return 1;
 }
 
 /* a layer's reflection (the glass's or the water's kernel): over rectangle,
@@ -590,6 +620,8 @@ int xgpu_vulkan_lt2_reflect_traced_glass(struct xgpu_vulkan_image *screen, const
 	memcpy(own, rectangle, 4 * sizeof(own[0]));
 	memcpy(own + 4, corners, 4 * sizeof(own[0]));
 	own[8] = reflect.kept_pt_mode;
+	memcpy(&own[9], &reflect.kept_jitter_ndc[0], sizeof(float));
+	memcpy(&own[10], &reflect.kept_jitter_ndc[1], sizeof(float));
 	groups[0] = ((uint32_t)(rectangle[2] - rectangle[0]) + 7u) / 8u;
 	groups[1] = ((uint32_t)(rectangle[3] - rectangle[1]) + 7u) / 8u;
 	groups[2] = 1;
@@ -697,6 +729,8 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water_pt(struct xgpu_vulkan_im
 		memset(own, 0, sizeof(own));
 		memcpy(own, rectangle, 4 * sizeof(own[0]));
 		own[4] = reflect.kept_pt_mode;
+		memcpy(&own[5], &reflect.kept_jitter_ndc[0], sizeof(float));
+		memcpy(&own[6], &reflect.kept_jitter_ndc[1], sizeof(float));
 		groups[0] = ((uint32_t)(rectangle[2] - rectangle[0]) + 7u) / 8u;
 		groups[1] = ((uint32_t)(rectangle[3] - rectangle[1]) + 7u) / 8u;
 		groups[2] = 1;

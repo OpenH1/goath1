@@ -9920,6 +9920,26 @@ int halo_motion_ray_reconstructed(void)
 	return xgpu_backend_capabilities.ray_reconstruction && lt_lights_pass_on();
 }
 
+int halo_motion_post_opaque_upscale(void)
+{
+	static int enabled = -1;
+	const char *env, *pt, *rr, *ref;
+
+	if (enabled < 0)
+	{
+		env = getenv("HALO_PT_POST_RR_TRANSPARENTS");
+		enabled = (!env || env[0] != '0') ? 1 : 0;
+	}
+	if (!enabled || !temporal_upscaling() || motion_vectors_technique() != 2 || !lt_lights_pass_on())
+		return 0;
+	if (halo_motion_ray_reconstructed())
+		return 1;
+	pt = getenv("HALO_PT");
+	rr = getenv("HALO_PT_RR");
+	ref = getenv("HALO_PT_REFERENCE");
+	return pt && !strcmp(pt, "1") && rr && !strcmp(rr, "1") && !(ref && !strcmp(ref, "1"));
+}
+
 int halo_motion_jitter_phases(void)
 {
 	float fraction = temporal.factor < 1.0f ? temporal.factor : 1.0f;
@@ -9992,10 +10012,10 @@ and far planes, vertical field of view) */
 static void temporal_upscale(struct render_target_entry *source, short x0, short y0, short x1, short y1,
 	int history, int window, float const camera[3])
 {
-	struct render_target_entry *depth = render_target_get(&device.depth_buffer), *destination;
+	struct render_target_entry *depth = render_target_get(&device.depth_buffer), *destination, *destination_depth = NULL;
 	struct xgpu_temporal_pass pass;
 	long corners[4];
-	int index;
+	int index, post_opaque = halo_motion_post_opaque_upscale();
 
 	memset(&pass, 0, sizeof(pass));
 	view_corners(source, x0, y0, x1, y1, corners);
@@ -10007,6 +10027,8 @@ static void temporal_upscale(struct render_target_entry *source, short x0, short
 	buffer of it) */
 	temporal_scale_display();
 	destination = render_target_get(&device.back_buffer);
+	if (post_opaque)
+		destination_depth = render_target_get(&device.depth_buffer);
 	if (!depth || !destination)
 		return;
 	view_corners(destination, x0, y0, x1, y1, corners);
@@ -10017,6 +10039,8 @@ static void temporal_upscale(struct render_target_entry *source, short x0, short
 	pass.hdr = source->target.format == XGPU_FORMAT_RGBA16F;
 	pass.reset = !history;
 	pass.depth = depth->target.number;
+	if (destination_depth && destination_depth != depth)
+		pass.destination_depth = destination_depth->target.number;
 	pass.camera[0] = camera[0];
 	pass.camera[1] = camera[1];
 	pass.camera[2] = camera[2];
@@ -10028,6 +10052,11 @@ static void temporal_upscale(struct render_target_entry *source, short x0, short
 	xgpu_backend_temporal(source->target.number, destination->target.number, &pass);
 	destination->target.written = ++render_target_write_serial;
 	destination->last_rendered = device.frame + 1;
+	if (destination_depth && destination_depth != depth)
+	{
+		destination_depth->target.written = ++render_target_write_serial;
+		destination_depth->last_rendered = device.frame + 1;
+	}
 	temporal.upscaled = TRUE;
 }
 

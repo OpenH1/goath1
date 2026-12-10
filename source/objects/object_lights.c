@@ -209,6 +209,7 @@ void dynamic_lights_copy(long rasterizer_light_index, short number, real_point3d
 boolean dynamic_lights_flashlight_gel(long gel_bitmap_group_index);
 void lt_lights_update(void);
 int lt_lights_pass_on(void);
+int lt_lights_object_glows(long object_index);
 /* port: port/linux/game/door_portals.c (closed doors shut their portals to
 the lights) */
 void door_portals_update(void);
@@ -1132,6 +1133,9 @@ scenery's, a machine's or the map's, whose light the lightmap holds */
 static boolean light_port_flare_lights(
 	struct object_datum const *object)
 {
+	if (lt_lights_pass_on() &&
+		(object->object.type == _object_type_control || object->object.type == _object_type_machine))
+		return TRUE;
 	return object->object.type == _object_type_biped || object->object.type == _object_type_vehicle ||
 		object->object.type == _object_type_weapon || object->object.type == _object_type_equipment;
 }
@@ -1232,12 +1236,16 @@ dynamic_lights_brighten); "in all" is over the weapon's copies of that light
 (the plasma pistol's two triggers) */
 #define LIGHT_PORT_WEAPON_GLOW_HELD 2.0f
 #define LIGHT_PORT_WEAPON_GLOW_HELD_RADIUS 0.3f
+#define LIGHT_PORT_WEAPON_GLOW_HELD_RT 0.85f
+#define LIGHT_PORT_WEAPON_GLOW_HELD_RT_RADIUS 1.25f
 #define LIGHT_PORT_WEAPON_GLOW_CARRIED 0.6f
 #define LIGHT_PORT_WEAPON_GLOW_CARRIED_RADIUS 0.3f
 #define LIGHT_PORT_WEAPON_GLOW_CARRIED_RT 0.90f
 #define LIGHT_PORT_WEAPON_GLOW_CARRIED_RT_RADIUS 0.95f
 #define LIGHT_PORT_WEAPON_GLOW_WORLD 0.85f
 #define LIGHT_PORT_WEAPON_GLOW_WORLD_RADIUS 0.85f
+#define LIGHT_PORT_WEAPON_GLOW_WORLD_RT 0.72f
+#define LIGHT_PORT_WEAPON_GLOW_WORLD_RT_RADIUS 1.6f
 
 static real light_port_weapon_glow(
 	struct light_datum const *light,
@@ -1260,8 +1268,16 @@ static real light_port_weapon_glow(
 	}
 	if (held)
 	{
-		scale = LIGHT_PORT_WEAPON_GLOW_HELD;
-		*radius = LIGHT_PORT_WEAPON_GLOW_HELD_RADIUS;
+		if (lt_lights_pass_on())
+		{
+			scale = LIGHT_PORT_WEAPON_GLOW_HELD_RT;
+			*radius = LIGHT_PORT_WEAPON_GLOW_HELD_RT_RADIUS;
+		}
+		else
+		{
+			scale = LIGHT_PORT_WEAPON_GLOW_HELD;
+			*radius = LIGHT_PORT_WEAPON_GLOW_HELD_RADIUS;
+		}
 	}
 	else if (object->object.parent_object_index != NONE)
 	{
@@ -1278,8 +1294,16 @@ static real light_port_weapon_glow(
 	}
 	else
 	{
-		scale = LIGHT_PORT_WEAPON_GLOW_WORLD;
-		*radius = LIGHT_PORT_WEAPON_GLOW_WORLD_RADIUS;
+		if (lt_lights_pass_on())
+		{
+			scale = LIGHT_PORT_WEAPON_GLOW_WORLD_RT;
+			*radius = LIGHT_PORT_WEAPON_GLOW_WORLD_RT_RADIUS;
+		}
+		else
+		{
+			scale = LIGHT_PORT_WEAPON_GLOW_WORLD;
+			*radius = LIGHT_PORT_WEAPON_GLOW_WORLD_RADIUS;
+		}
 	}
 	return scale * light_port_weapon_glow_rounds(light, object) / (real)MAX(copies, 1);
 }
@@ -1539,7 +1563,10 @@ void lights_preprocess_scene(
 		item's (light_port_flare_lights); not a flare whose lamp the tags
 		light with a dynamic light (light_port_flare_lit_by_tags) */
 		projectile_lights = !TEST_FLAG(light->flags, _point_light_dynamic_bit) && object &&
-			(object->object.type == _object_type_projectile || light_port_flare_lights(object)) &&
+			(object->object.type == _object_type_projectile ||
+				(light_port_flare_lights(object) &&
+					!((object->object.type == _object_type_control || object->object.type == _object_type_machine) &&
+						lt_lights_object_glows(light->object_index)))) &&
 			halo_dynamic_lights_enhanced() && !light_port_flare_lit_by_tags(light, object);
 		if (light->color.red != 0.0f
 			|| light->color.green != 0.0f

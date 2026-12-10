@@ -32,12 +32,20 @@
 #define WF_BUF_HITS_MODEL    (LT2_BUFFER_OWN_REFLECT + 0)
 #define WF_BUF_RESULTS       (LT2_BUFFER_OWN_EFFECTS + 3)
 
-// 3D world-space static-lamp near grid (1-time GPU build per map load; replaces LT2_IMAGE_VIS in DI)
+// 2-level cascaded 3D world-space static-lamp near grid in one 18 MiB buffer:
+// Cascade 1 (coarse): 64x64x32 over world lamp AABB (header words 0..11, cells at WF_LAMP_GRID_HEADER).
+// Cascade 0 (fine):   32x32x16 @ 1.5 wu centered on camera (header words 12..15, cells at WF_LAMP_GRID_C0_BASE).
 #define WF_LAMP_GRID_X       64u
 #define WF_LAMP_GRID_Y       64u
 #define WF_LAMP_GRID_Z       32u
 #define WF_LAMP_GRID_NEAR    32u
 #define WF_LAMP_GRID_HEADER  16u
+#define WF_LAMP_GRID_C0_X       32u
+#define WF_LAMP_GRID_C0_Y       32u
+#define WF_LAMP_GRID_C0_Z       16u
+#define WF_LAMP_GRID_C0_CELL    1.5
+#define WF_LAMP_GRID_C0_INV     (1.0 / 1.5)
+#define WF_LAMP_GRID_C0_BASE    (WF_LAMP_GRID_HEADER + WF_LAMP_GRID_X * WF_LAMP_GRID_Y * WF_LAMP_GRID_Z * WF_LAMP_GRID_NEAR)
 
 // ---------- shared constants (matching lt2_bake.glsl / lt2_path_hit.glsl / material.glsl)
 #ifndef LT2_LIGHT_FLAG_STILL_COPY
@@ -288,13 +296,22 @@ bool pt_mirror(PtVertex v)
 #ifdef LT2_MATERIAL_GLSL
 float pt_roughness(uint material, float roughness, bool authored)
 {
-    if (!authored && roughness == 0.0 && material < LT2_MATERIALS_MOST)
+    float cube_r = 0.0;
+    if (material < LT2_MATERIALS_MOST)
     {
         uint at = HIT_EVALS + material * 32u;
         uint cube = table.words[at + 8u];
         if ((table.words[at + 1u] & 15u) == EVAL_CLASS_MODEL && cube > 0u && cube < HIT_TEXTURES)
-            roughness = uintBitsToFloat(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[cube]);
+            cube_r = uintBitsToFloat(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[cube]);
     }
+    if (authored)
+    {
+        float base_r = cube_r > 0.0 ? clamp(cube_r * 0.50, 0.06, 0.24) : 0.12;
+        float r_orm = min(roughness * 2.0, 1.0);
+        roughness = clamp(sqrt(base_r * base_r + r_orm * r_orm * 0.55), 0.06, 0.95);
+    }
+    else if (roughness == 0.0 && cube_r > 0.0)
+        roughness = cube_r;
     return clamp(lt2_material_roughness(material, roughness), 0.0, 1.0);
 }
 
@@ -731,7 +748,29 @@ bool wf_near_list(uint triangle, uint count, out uint at)
 bool wf_grid_near_list(vec3 p, uint count, out uint at)
 {
     at = 0u;
-    if (lt2_buffers[WF_BUF_LAMP_GRID].words[3u] != count || count == 0u)
+    if (count == 0u)
+        return false;
+    if (lt2_buffers[WF_BUF_LAMP_GRID].words[15u] == count)
+    {
+        vec3 c0_min = uintBitsToFloat(uvec3(
+            lt2_buffers[WF_BUF_LAMP_GRID].words[12u],
+            lt2_buffers[WF_BUF_LAMP_GRID].words[13u],
+            lt2_buffers[WF_BUF_LAMP_GRID].words[14u]));
+        ivec3 c0 = ivec3(floor((p - c0_min) * WF_LAMP_GRID_C0_INV));
+        if (c0.x >= 0 && c0.x < int(WF_LAMP_GRID_C0_X) && c0.y >= 0 && c0.y < int(WF_LAMP_GRID_C0_Y) &&
+            c0.z >= 0 && c0.z < int(WF_LAMP_GRID_C0_Z))
+        {
+            uint cell0 = uint(c0.x) + uint(c0.y) * WF_LAMP_GRID_C0_X +
+                uint(c0.z) * (WF_LAMP_GRID_C0_X * WF_LAMP_GRID_C0_Y);
+            uint at0 = WF_LAMP_GRID_C0_BASE + cell0 * WF_LAMP_GRID_NEAR;
+            if ((lt2_buffers[WF_BUF_LAMP_GRID].words[at0 + WF_LAMP_GRID_NEAR - 1u] >> 16u) == 65535u)
+            {
+                at = at0;
+                return true;
+            }
+        }
+    }
+    if (lt2_buffers[WF_BUF_LAMP_GRID].words[3u] != count)
         return false;
     vec3 gmin = uintBitsToFloat(uvec3(
         lt2_buffers[WF_BUF_LAMP_GRID].words[0u],

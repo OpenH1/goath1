@@ -128,7 +128,7 @@ start) and its values */
 #define LT2_CELL_HIGH_Z 510
 /* a light listed no farther than this (world units): a light of no range, or
 a longer one, is listed to it alone (its light past it not reached) */
-#define LT2_RANGE_MOST 48.0f
+#define LT2_RANGE_MOST 64.0f
 /* the boxes of changes a frame (more: one box of them all) */
 #define LT2_CHANGED_MOST 128
 

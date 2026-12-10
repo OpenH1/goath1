@@ -37,12 +37,15 @@ void main()
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.rectangle.xy;
     if (any(greaterThanEqual(pixel, own.rectangle.zw)))
         return;
-    // (the opaque surface behind: the pre-pass's inputs, at the window's size; mapped where they are another)
+    // (the opaque surface behind: the pre-pass's inputs, at the window's size; mapped where they are another,
+    // shifted by the opaque frame's jitter so t_max and lt2_first_person align with the unjittered output)
+    vec2 jitter_ndc = intBitsToFloat(own.flags.yz);
     ivec2 screen_size = textureSize(lt2_float[LT2_GLASS_SCREEN], 0);
     ivec2 inputs_size = textureSize(lt2_uint[LT2_IMAGE_FULL_INPUTS], 0);
-    ivec2 at = inputs_size == screen_size ? pixel :
-        clamp(ivec2((vec2(pixel) + 0.5) * vec2(inputs_size) / vec2(max(screen_size, ivec2(1)))), ivec2(0),
-            inputs_size - 1);
+    vec2 jitter_px = 0.5 * jitter_ndc * vec2(inputs_size);
+    ivec2 at = (inputs_size == screen_size && jitter_ndc == vec2(0.0)) ? pixel :
+        clamp(ivec2(floor((vec2(pixel) + 0.5) * vec2(inputs_size) / vec2(max(screen_size, ivec2(1))) + jitter_px)),
+            ivec2(0), inputs_size - 1);
     uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, at);
     bool present = (words.y & LT2_INPUT_PRESENT) != 0u;
     // (the weapon in hand is in front of every pane)
@@ -53,7 +56,7 @@ void main()
         return;
     vec3 eye = pass.camera[0].xyz;
     vec2 screen_at = (vec2(pixel) + 0.5 - vec2(own.corners.xy)) * 2.0 / vec2(max(own.corners.zw - own.corners.xy,
-        ivec2(1))) - 1.0;
+        ivec2(1))) - 1.0 + jitter_ndc;
     vec3 d = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen_at, 1.0));
     float angle = lt2_pixel_angle(float(own.corners.z - own.corners.x));
 

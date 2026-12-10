@@ -3551,6 +3551,7 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 {
 	uint32_t *row = frame->common->lane[LT2_LANE_STILL], texels;
 	struct xgpu_vulkan_image *sky = xgpu_vulkan_lt_sky_image();
+	struct xgpu_vulkan_image *sky_mip = xgpu_vulkan_lt_sky_mip_image();
 	uint64_t made = 0, inputs;
 
 	memset(row, 0, sizeof(frame->common->lane[0]));
@@ -3577,6 +3578,8 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 	reflections, the air; the bake and lane G's probes read the sky tag's) */
 	if (sky)
 		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SKY, sky);
+	if (sky_mip)
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SKY_MIP, sky_mip);
 	/* (no lattice this frame (no structure in its scene: a load's frames):
 	the bake kept as it is, unread, till it is back) */
 	/* Pure wavefront PT never reads the 2M-texel bake lattice or lt2_bake_near:

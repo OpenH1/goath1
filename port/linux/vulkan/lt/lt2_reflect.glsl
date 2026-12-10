@@ -426,8 +426,11 @@ vec3 lt2_changing_at(vec3 p, vec3 n, vec3 shaded, uint owner, float wide, bool s
 
 // ---------- the sky map (lt/sky.glsl's sky_radiance, from its slot)
 
-vec3 lt2_sky_radiance(vec3 d)
+vec3 lt2_sky_radiance_lod(vec3 d, float lod)
 {
+    if (textureSize(lt2_float[LT2_IMAGE_SKY_MIP], 0).x >= 256)
+        return max(textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_MIP], lt2_linear),
+            sky_square(normalize(d)), lod).rgb, vec3(0.0));
     if (textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
         return vec3(0.0);
     vec2 q = sky_square(normalize(d)) * float(SKY_SIZE) - 0.5;
@@ -441,14 +444,36 @@ vec3 lt2_sky_radiance(vec3 d)
     return max(mix(mix(a, b, f.x), mix(c, e, f.x), f.y), vec3(0.0));
 }
 
+vec3 lt2_sky_radiance(vec3 d)
+{
+    return lt2_sky_radiance_lod(d, 0.0);
+}
+
 // the sky along d as a GGX lobe of alpha about it sees it, with no ray more and no noise (a rough reflection's miss):
-// the lobe's reflected directions as a von Mises-Fisher lobe (GGX's normals about alpha^2 / 2 a slope's variance,
-// their reflection twice as wide: sharpness kappa = 1 / (2 alpha^2)), whose band l attenuates the sky's harmonics by
-// exp(-l (l + 1) / (2 kappa)) (the sky map's second-order harmonics of its radiance: lt/sky.glsl's sky_irradiance
-// reads the same, convolved with the cosine instead); what is past the second order, the sky's sharp detail, kept by
-// the third band's attenuation, exp(-12 alpha^2): a mirror's sky is the map's own, a wide lobe's its harmonics'
+// samples the prefiltered octahedral sky mipmap (LT2_IMAGE_SKY_MIP) at the lobe's solid-angle LOD, blending smoothly
+// to the sky map's L2 spherical harmonics only for very wide lobes (alpha 0.45..0.90); falls back to the L2 SH blend
+// against level 0 when LT2_IMAGE_SKY_MIP is absent.
 vec3 lt2_sky_lobe(vec3 d, float alpha)
 {
+    float mip_size = float(textureSize(lt2_float[LT2_IMAGE_SKY_MIP], 0).x);
+    if (mip_size >= 256.0)
+    {
+        float lod = clamp(log2(max(alpha * (mip_size / 1.77245385), 1.0)), 0.0, 8.0);
+        vec3 filtered = lt2_sky_radiance_lod(d, lod);
+        float sh_w = smoothstep(0.45, 0.90, alpha);
+        if (sh_w <= 0.0 || textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
+            return filtered;
+        float a2 = alpha * alpha;
+        vec3 smooth_sky = vec3(0.0);
+        vec3 u = normalize(d);
+        for (int i = 0; i < 9; i++)
+        {
+            float band = i == 0 ? 0.0 : i < 4 ? 2.0 : 6.0;
+            smooth_sky += exp(-band * a2) * texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE + i, SKY_SH_ROW), 0).rgb *
+                sky_sh_basis(i, u);
+        }
+        return max(mix(filtered, max(smooth_sky, vec3(0.0)), sh_w), vec3(0.0));
+    }
     vec3 sharp = lt2_sky_radiance(d);
     if (alpha <= 1.0e-2 || textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
         return sharp;
@@ -564,12 +589,30 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
     const uint LAMPS_BUF = LT2_BUFFER_OWN_STILL + 1;
     const uint GRID_BUF = LT2_BUFFER_OWN_MOVERS + 0;
     const uint LAMPS_AT = 196u;
+    const uint C0_BASE = 16u + 64u * 64u * 32u * 32u;
     uint count = lt2_buffers[LAMPS_BUF].words[0u];
     if (count == 0u || count > 65535u)
         return vec3(0.0);
     bool from_grid = false;
     uint near_at = 0u, near_len = 0u;
-    if (lt2_buffers[GRID_BUF].words[3u] == count)
+    if (lt2_buffers[GRID_BUF].words[15u] == count)
+    {
+        vec3 c0_min = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[12u], lt2_buffers[GRID_BUF].words[13u],
+            lt2_buffers[GRID_BUF].words[14u]));
+        ivec3 c0 = ivec3(floor((p - c0_min) * (1.0 / 1.5)));
+        if (c0.x >= 0 && c0.x < 32 && c0.y >= 0 && c0.y < 32 && c0.z >= 0 && c0.z < 16)
+        {
+            uint cell0 = uint(c0.x) + uint(c0.y) * 32u + uint(c0.z) * 1024u;
+            uint at0 = C0_BASE + cell0 * 32u;
+            if ((lt2_buffers[GRID_BUF].words[at0 + 31u] >> 16u) == 65535u)
+            {
+                near_at = at0;
+                near_len = 32u;
+                from_grid = true;
+            }
+        }
+    }
+    if (near_len == 0u && lt2_buffers[GRID_BUF].words[3u] == count)
     {
         vec3 gmin = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[0u], lt2_buffers[GRID_BUF].words[1u],
             lt2_buffers[GRID_BUF].words[2u]));

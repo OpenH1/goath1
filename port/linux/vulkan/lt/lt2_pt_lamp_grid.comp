@@ -3,9 +3,13 @@
 // can eliminate lt2_vis.comp (8.3M eye rays/frame) AND give dynamic models (vehicles/weapons/AI)
 // crisp local static-lamp near lists too.
 //
-// Buffer slot: WF_BUF_LAMP_GRID (LT2_BUFFER_OWN_MOVERS + 0), 16-word header + 64*64*32 * 32 uints (~16 MiB).
-// own.wf.x == 0: 1 workgroup (64 threads) computes world AABB of all static lamps and writes header.
-// own.wf.x == 1: 2048 workgroups (64 threads = 131,072 cells) builds top-32 visibility-weighted lamp CDF per cell.
+// Buffer slot: WF_BUF_LAMP_GRID (LT2_BUFFER_OWN_MOVERS + 0), 16-word header + (64*64*32 + 32*32*16) * 32 uints (~18 MiB).
+// own.wf.x == 0: C1_INIT    - 1 workgroup computes world AABB of all static lamps, writes C1 header and zeroes C0 header.
+// own.wf.x == 1: C1_SLICE   - builds top-32 visibility-weighted lamp CDF per cell for C1 (64x64x32).
+// own.wf.x == 2: C1_PUBLISH - thread 0 publishes C1 count in words[3].
+// own.wf.x == 3: C0_INIT    - thread 0 writes C0 origin (own.seed.xyz) into words[12..14] and zeroes words[15].
+// own.wf.x == 4: C0_SLICE   - builds top-32 visibility-weighted lamp CDF per cell for C0 (32x32x16 @ 1.5 wu).
+// own.wf.x == 5: C0_PUBLISH - thread 0 publishes C0 count in words[15].
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
@@ -178,6 +182,10 @@ void main()
             lt2_buffers[WF_BUF_LAMP_GRID].words[9u] = floatBitsToUint(gmax.y);
             lt2_buffers[WF_BUF_LAMP_GRID].words[10u] = floatBitsToUint(gmax.z);
             lt2_buffers[WF_BUF_LAMP_GRID].words[11u] = 0u;
+            lt2_buffers[WF_BUF_LAMP_GRID].words[12u] = 0u;
+            lt2_buffers[WF_BUF_LAMP_GRID].words[13u] = 0u;
+            lt2_buffers[WF_BUF_LAMP_GRID].words[14u] = 0u;
+            lt2_buffers[WF_BUF_LAMP_GRID].words[15u] = 0u;
         }
         return;
     }
@@ -189,12 +197,40 @@ void main()
         return;
     }
 
+    if (own.wf.x == 3u)
+    {
+        if (gl_GlobalInvocationID.x == 0u)
+        {
+            lt2_buffers[WF_BUF_LAMP_GRID].words[12u] = own.seed.x;
+            lt2_buffers[WF_BUF_LAMP_GRID].words[13u] = own.seed.y;
+            lt2_buffers[WF_BUF_LAMP_GRID].words[14u] = own.seed.z;
+            lt2_buffers[WF_BUF_LAMP_GRID].words[15u] = 0u;
+        }
+        return;
+    }
+
+    if (own.wf.x == 5u)
+    {
+        if (gl_GlobalInvocationID.x == 0u)
+            lt2_buffers[WF_BUF_LAMP_GRID].words[15u] = count;
+        return;
+    }
+
+    if (own.wf.x != 1u && own.wf.x != 4u)
+        return;
+
+    bool is_c0 = (own.wf.x == 4u);
+    uint gx = is_c0 ? WF_LAMP_GRID_C0_X : WF_LAMP_GRID_X;
+    uint gy = is_c0 ? WF_LAMP_GRID_C0_Y : WF_LAMP_GRID_Y;
+    uint gz = is_c0 ? WF_LAMP_GRID_C0_Z : WF_LAMP_GRID_Z;
+    uint base_at = is_c0 ? WF_LAMP_GRID_C0_BASE : WF_LAMP_GRID_HEADER;
+
     uint cell = own.wf.y + gl_GlobalInvocationID.x;
-    uint total_cells = WF_LAMP_GRID_X * WF_LAMP_GRID_Y * WF_LAMP_GRID_Z;
+    uint total_cells = gx * gy * gz;
     if (cell >= total_cells)
         return;
 
-    uint out_at = WF_LAMP_GRID_HEADER + cell * WF_LAMP_GRID_NEAR;
+    uint out_at = base_at + cell * WF_LAMP_GRID_NEAR;
     if (count == 0u)
     {
         for (uint i = 0u; i < WF_LAMP_GRID_NEAR; ++i)
@@ -202,19 +238,31 @@ void main()
         return;
     }
 
-    vec3 gmin = uintBitsToFloat(uvec3(
-        lt2_buffers[WF_BUF_LAMP_GRID].words[0u],
-        lt2_buffers[WF_BUF_LAMP_GRID].words[1u],
-        lt2_buffers[WF_BUF_LAMP_GRID].words[2u]));
-    vec3 gmax = uintBitsToFloat(uvec3(
-        lt2_buffers[WF_BUF_LAMP_GRID].words[8u],
-        lt2_buffers[WF_BUF_LAMP_GRID].words[9u],
-        lt2_buffers[WF_BUF_LAMP_GRID].words[10u]));
-    vec3 cell_size = (gmax - gmin) / vec3(float(WF_LAMP_GRID_X), float(WF_LAMP_GRID_Y), float(WF_LAMP_GRID_Z));
+    vec3 gmin, cell_size;
+    if (is_c0)
+    {
+        gmin = uintBitsToFloat(uvec3(
+            lt2_buffers[WF_BUF_LAMP_GRID].words[12u],
+            lt2_buffers[WF_BUF_LAMP_GRID].words[13u],
+            lt2_buffers[WF_BUF_LAMP_GRID].words[14u]));
+        cell_size = vec3(WF_LAMP_GRID_C0_CELL);
+    }
+    else
+    {
+        gmin = uintBitsToFloat(uvec3(
+            lt2_buffers[WF_BUF_LAMP_GRID].words[0u],
+            lt2_buffers[WF_BUF_LAMP_GRID].words[1u],
+            lt2_buffers[WF_BUF_LAMP_GRID].words[2u]));
+        vec3 gmax = uintBitsToFloat(uvec3(
+            lt2_buffers[WF_BUF_LAMP_GRID].words[8u],
+            lt2_buffers[WF_BUF_LAMP_GRID].words[9u],
+            lt2_buffers[WF_BUF_LAMP_GRID].words[10u]));
+        cell_size = (gmax - gmin) / vec3(float(WF_LAMP_GRID_X), float(WF_LAMP_GRID_Y), float(WF_LAMP_GRID_Z));
+    }
 
-    uint cx = cell & (WF_LAMP_GRID_X - 1u);
-    uint cy = (cell / WF_LAMP_GRID_X) & (WF_LAMP_GRID_Y - 1u);
-    uint cz = cell / (WF_LAMP_GRID_X * WF_LAMP_GRID_Y);
+    uint cx = cell & (gx - 1u);
+    uint cy = (cell / gx) & (gy - 1u);
+    uint cz = cell / (gx * gy);
     vec3 cmin = gmin + vec3(float(cx), float(cy), float(cz)) * cell_size;
     vec3 cmax = cmin + cell_size;
 

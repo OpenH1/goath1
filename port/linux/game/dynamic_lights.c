@@ -631,8 +631,9 @@ fitted, on a50's floodlights (levels\a50\devices\light_ground's "light
 ground spot": radiosity 1.8 white), whose pools on the back walls the old
 fit against the classic's lightmap (0.446 with the colour taken linear
 after it) gave 0.617 of power, the tool's unit 0.573) */
-/* drawn while its reach comes this near the camera */
+/* drawn while its reach comes this near the camera (expanded under RT lighting) */
 #define DYNAMIC_LIGHTS_BAKED_RANGE 40.0f
+#define DYNAMIC_LIGHTS_BAKED_RANGE_RT 128.0f
 
 /* (object_lights.c's light_datum, as far as its intensity scale) */
 struct dynamic_lights_light_datum
@@ -792,7 +793,8 @@ static long dynamic_lights_power_add(long count, real_point3d const *position, r
 		return count;
 	reach = lt_fixture_reach(strongest);
 	vector_from_points3d(&render.camera.position, position, &to);
-	if (magnitude3d(&to) - reach > DYNAMIC_LIGHTS_BAKED_RANGE && !dynamic_lights_survey.lights)
+	if (magnitude3d(&to) - reach > (lt_lights_pass_on() ? DYNAMIC_LIGHTS_BAKED_RANGE_RT : DYNAMIC_LIGHTS_BAKED_RANGE) &&
+		!dynamic_lights_survey.lights)
 		return count;
 	scenario_location_from_point(&location, (real_point3d *)position);
 	if (location.cluster_index == NONE)

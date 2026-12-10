@@ -155,7 +155,7 @@ void main()
             }
         }
     }
-    v.roughness = pt_roughness(material, m.roughness, false);
+    v.roughness = pt_roughness(material, m.roughness, m.authored_roughness);
     v.foliage = wf_is_foliage_material(material);
 
     // Static STILL scenery (trees, rocks, boulders, ferns) populates SHaRC on diffuse/rough

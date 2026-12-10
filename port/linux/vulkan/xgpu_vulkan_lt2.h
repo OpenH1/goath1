@@ -289,7 +289,8 @@ enum
 	LT2_IMAGE_VOLUME,
 	LT2_IMAGE_OWN_EFFECTS = 72,  /* lane I's own: 8 from here */
 	LT2_IMAGE_OWN_VOLUME = 80,   /* lane V's own: 8 from here */
-	LT2_IMAGES = 88
+	LT2_IMAGE_SKY_MIP = 88,      /* 1024x1024 RGBA16F octahedral sky radiance with hardware mip chain (11 levels) */
+	LT2_IMAGES = 89
 };
 /* the buffer slots: 0 the frame lane's, then each lane's own */
 enum
@@ -678,6 +679,7 @@ a 1 where a reflection was traced, 0 not (the final then writes 0). */
 void xgpu_vulkan_lt2_reflect_begin(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_reflect_draw(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_reflect_keep(struct xgpu_vulkan_lt2_frame *frame, int pt_mode);
+void xgpu_vulkan_lt2_reflect_post_rr(const float jitter[2], uint32_t render_w, uint32_t render_h);
 void xgpu_vulkan_lt2_reflect_prepare(void);
 void xgpu_vulkan_lt2_reflect_prepare_glass(void);
 /* forward glass's own reflection with lt2 (lt/lt2_reflect_glass.comp):

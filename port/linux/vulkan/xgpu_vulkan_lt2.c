@@ -18,6 +18,7 @@ the counts of a sparse pass's launch the GPU's own (an indirect dispatch).
 #include "host.h"
 #include "host_render_stream.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
@@ -192,6 +193,8 @@ static struct
 {
 	int enabled, reference, bounces, samples, no_materials, replay_views;
 	int wavefront, wavefront_logged, sharc_on, sharc_valid, lamp_grid_valid, lamp_grid_slice;
+	int lamp_grid_c0_valid, lamp_grid_c0_building, lamp_grid_c0_slice;
+	float lamp_grid_c0_center[3];
 	uint64_t sharc_generation, lamp_grid_generation;
 	uint32_t sharc_mesh;
 	uint32_t wf_stripe_rows, wf_stripe_pixels, wf_stripe_rays, wf_model_hits;
@@ -245,6 +248,9 @@ static void pt_wf_free(void)
 		pt.lamp_grid = NULL;
 	pt.wf_stripe_pixels = pt.wf_stripe_rays = pt.wf_model_hits = 0;
 	pt.di_valid = pt.sharc_valid = pt.lamp_grid_valid = pt.lamp_grid_slice = 0;
+	pt.lamp_grid_c0_valid = pt.lamp_grid_c0_building = pt.lamp_grid_c0_slice = 0;
+	pt.lamp_grid_c0_center[0] = pt.lamp_grid_c0_center[1] = pt.lamp_grid_c0_center[2] = 0.0f;
+	pt.lamp_grid_generation = 0;
 }
 
 static int pt_count(const char *name, int fallback, int low, int high)
@@ -348,7 +354,8 @@ int xgpu_vulkan_pt_wavefront(void)
 
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_lamp_grid(void)
 {
-	return pt.lamp_grid_valid ? pt.lamp_grid : NULL;
+	return (pt.lamp_grid && (pt.lamp_grid_valid || pt.lamp_grid_c0_valid) &&
+		pt.lamp_grid_generation == xgpu_vulkan_lt2_bake_lamps_generation()) ? pt.lamp_grid : NULL;
 }
 
 int xgpu_vulkan_lt2_on(void)
@@ -2013,7 +2020,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		}
 	}
 	if (!pt.lamp_grid)
-		pt.lamp_grid = xgpu_vulkan_lt2_buffer((16u + 64u * 64u * 32u * 32u) * 4u);
+		pt.lamp_grid = xgpu_vulkan_lt2_buffer((16u + (64u * 64u * 32u + 32u * 32u * 16u) * 32u) * 4u);
 	if (pt.lamp_grid)
 	{
 		xgpu_vulkan_lt2_set_buffer(frame, slot_lamp_grid, pt.lamp_grid);
@@ -2086,15 +2093,27 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	writes_combine[1] = LT2_IMAGE_PT_RR_DISTANCE;
 	writes_sharc[0] = LT2_WRITES_BUFFER(slot_sharc);
 
-	if (use_lamp_grid && (!pt.lamp_grid_valid || generation != pt.lamp_grid_generation))
+	if (use_lamp_grid)
 	{
-		const uint32_t grid_slices = 8u;
-		const uint32_t slice_cells = (64u * 64u * 32u) / grid_slices;
-		uint32_t g0[3] = { 1u, 1u, 1u }, g1[3] = { slice_cells / 64u, 1u, 1u };
+		const uint32_t c0_slices = 4u;
+		const uint32_t c0_slice_cells = (32u * 32u * 16u) / c0_slices;
+		const uint32_t c1_slices = 8u;
+		const uint32_t c1_slice_cells = (64u * 64u * 32u) / c1_slices;
+		const float c0_cell = 1.5f;
+		const float *eye = frame->pass->camera[0];
+		uint32_t g0[3] = { 1u, 1u, 1u };
+		uint32_t g_c0[3] = { c0_slice_cells / 64u, 1u, 1u };
+		uint32_t g_c1[3] = { c1_slice_cells / 64u, 1u, 1u };
 		int writes_grid[1] = { LT2_WRITES_BUFFER(slot_lamp_grid) };
 		struct pt_wf_args wf_grid = wf;
+		float dx = eye[0] - pt.lamp_grid_c0_center[0];
+		float dy = eye[1] - pt.lamp_grid_c0_center[1];
+		float dz = eye[2] - pt.lamp_grid_c0_center[2];
+		float d2 = dx * dx + dy * dy + dz * dz;
+		int need_c0_start;
 
-		if (generation != pt.lamp_grid_generation || (!pt.lamp_grid_valid && pt.lamp_grid_slice == 0))
+		if (generation != pt.lamp_grid_generation ||
+			(!pt.lamp_grid_valid && pt.lamp_grid_slice == 0 && !pt.lamp_grid_c0_valid && !pt.lamp_grid_c0_building))
 		{
 			wf_grid.wf[0] = 0u;
 			wf_grid.wf[1] = 0u;
@@ -2102,16 +2121,59 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				return 0;
 			pt.lamp_grid_valid = 0;
 			pt.lamp_grid_slice = 0;
+			pt.lamp_grid_c0_valid = 0;
+			pt.lamp_grid_c0_building = 0;
+			pt.lamp_grid_c0_slice = 0;
 			pt.lamp_grid_generation = generation;
 		}
-		if (!pt.lamp_grid_valid)
+		need_c0_start = pt.lamp_grid_c0_building ?
+			(frame->cut || d2 >= 256.0f) :
+			(!pt.lamp_grid_c0_valid || frame->cut || d2 >= 9.0f);
+		if (need_c0_start)
+		{
+			float c0_center[3], c0_min[3];
+
+			c0_center[0] = floorf(eye[0] / c0_cell + 0.5f) * c0_cell;
+			c0_center[1] = floorf(eye[1] / c0_cell + 0.5f) * c0_cell;
+			c0_center[2] = floorf(eye[2] / c0_cell + 0.5f) * c0_cell;
+			c0_min[0] = c0_center[0] - 16.0f * c0_cell;
+			c0_min[1] = c0_center[1] - 16.0f * c0_cell;
+			c0_min[2] = c0_center[2] - 8.0f * c0_cell;
+			memcpy(wf_grid.seed, c0_min, 12);
+			wf_grid.wf[0] = 3u;
+			wf_grid.wf[1] = 0u;
+			if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_lamp_grid.comp", g0, &wf_grid, sizeof(wf_grid), writes_grid, 1))
+				return 0;
+			memcpy(pt.lamp_grid_c0_center, c0_center, sizeof(c0_center));
+			pt.lamp_grid_c0_valid = 0;
+			pt.lamp_grid_c0_building = 1;
+			pt.lamp_grid_c0_slice = 0;
+		}
+		if (pt.lamp_grid_c0_building)
+		{
+			wf_grid.wf[0] = 4u;
+			wf_grid.wf[1] = (uint32_t)pt.lamp_grid_c0_slice * c0_slice_cells;
+			if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_lamp_grid.comp", g_c0, &wf_grid, sizeof(wf_grid), writes_grid, 1))
+				return 0;
+			pt.lamp_grid_c0_slice++;
+			if (pt.lamp_grid_c0_slice >= (int)c0_slices)
+			{
+				wf_grid.wf[0] = 5u;
+				wf_grid.wf[1] = 0u;
+				if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_lamp_grid.comp", g0, &wf_grid, sizeof(wf_grid), writes_grid, 1))
+					return 0;
+				pt.lamp_grid_c0_building = 0;
+				pt.lamp_grid_c0_valid = 1;
+			}
+		}
+		else if (!pt.lamp_grid_valid)
 		{
 			wf_grid.wf[0] = 1u;
-			wf_grid.wf[1] = (uint32_t)pt.lamp_grid_slice * slice_cells;
-			if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_lamp_grid.comp", g1, &wf_grid, sizeof(wf_grid), writes_grid, 1))
+			wf_grid.wf[1] = (uint32_t)pt.lamp_grid_slice * c1_slice_cells;
+			if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_lamp_grid.comp", g_c1, &wf_grid, sizeof(wf_grid), writes_grid, 1))
 				return 0;
 			pt.lamp_grid_slice++;
-			if (pt.lamp_grid_slice >= (int)grid_slices)
+			if (pt.lamp_grid_slice >= (int)c1_slices)
 			{
 				wf_grid.wf[0] = 2u;
 				wf_grid.wf[1] = 0u;

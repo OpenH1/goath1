@@ -260,4 +260,24 @@ with eight times the enemies asked for 464 in a frame. Each group is 160
 bytes */
 #define HALO_PORT_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS 2048 /* (384) */
 
+/* Fog-screen opaque models, lens flares per frame, and dynamic vertex/triangle
+buffers: the 2001 Xbox caps overflowed in busy scenes with debug.txt errors.
+AArch64 non-macOS guests (Android, Linux ARM64, iOS) use 2x dynamic buffer
+caps; desktop builds (x86-64, Windows, macOS) use 4x-8x. */
+#define HALO_PORT_MAXIMUM_ENVIRONMENT_FOG_SCREEN_OPAQUE_MODELS 1024 /* (128) */
+#define HALO_PORT_MAXIMUM_LENS_FLARES_PER_FRAME 4096 /* (1024) */
+#if defined(HALO_ARM64_GUEST) && !defined(HALO_MACOS)
+#define HALO_PORT_MAXIMUM_DYNAMIC_VERTEX_BUFFERS 2048 /* (1024) */
+#define HALO_PORT_MAXIMUM_DYNAMIC_TRIANGLE_BUFFERS 2048 /* (1024) */
+#define HALO_PORT_MAXIMUM_DYNAMIC_UNLIT_VERTICES 65536 /* (32768) */
+#define HALO_PORT_MAXIMUM_DYNAMIC_MODEL_VERTICES 4096 /* (2048) */
+#define HALO_PORT_MAXIMUM_DYNAMIC_TRIANGLES 65536 /* (49152) */
+#else
+#define HALO_PORT_MAXIMUM_DYNAMIC_VERTEX_BUFFERS 4096 /* (1024) */
+#define HALO_PORT_MAXIMUM_DYNAMIC_TRIANGLE_BUFFERS 4096 /* (1024) */
+#define HALO_PORT_MAXIMUM_DYNAMIC_UNLIT_VERTICES 131072 /* (32768) */
+#define HALO_PORT_MAXIMUM_DYNAMIC_MODEL_VERTICES 16384 /* (2048) */
+#define HALO_PORT_MAXIMUM_DYNAMIC_TRIANGLES 131072 /* (49152) */
+#endif
+
 #endif /* __HALO_PORT_CAPACITY_H */

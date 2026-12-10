@@ -17,6 +17,9 @@
 //
 // The includer defines HIT_TEXTURES, table (the hit table's words) and hit_textures, as the old light pass does.
 
+#ifndef HIT_MATERIALS
+#define HIT_MATERIALS (4096u * 4u)
+#endif
 #define HIT_EVALS (4096u * 4u + 4096u * 16u)
 #ifndef MATERIAL_PT
 #define MATERIAL_PT false
@@ -56,7 +59,29 @@ struct Material
     // in (material_roughness): the one value the guides carry (Ray Reconstruction's, our denoiser's) and the
     // reflections' lobe takes (the old light pass)
     float roughness;
+    bool authored_roughness;
 };
+
+// Apply authored PBR ORM map channels (R=AO, G=Roughness, B=Metallic, A=Emissive) in PT mode.
+void material_pt_apply_orm(vec4 orm, inout Material m)
+{
+    vec3 base_diffuse = max(m.diffuse, vec3(0.0));
+    float ao = mix(1.0, clamp(orm.r, 0.0, 1.0), 0.65);
+    float spec_ao = mix(1.0, clamp(orm.r, 0.0, 1.0), 0.50);
+    float metal = clamp(orm.b * 2.0, 0.0, 1.0);
+    if (orm.a > 0.0)
+        m.emission += base_diffuse * (orm.a * 1.5);
+    if (metal > 0.0)
+    {
+        vec3 cond_f0 = clamp(max(base_diffuse, vec3(0.04)), vec3(0.04), vec3(0.95));
+        m.specular = mix(m.specular, max(m.specular, cond_f0), metal);
+        m.grazing = mix(m.grazing, vec3(1.0), metal);
+        m.diffuse *= (1.0 - metal * 0.85);
+    }
+    m.diffuse *= ao;
+    m.specular *= spec_ao;
+    m.grazing *= spec_ao;
+}
 
 // The cache records an area emitter's linear radiance in the same units the light sampler uses.
 // Where no emitted radiance was authored, retain the shader's animated self-illumination.
@@ -226,6 +251,7 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
 {
     Material m;
     m.known = false;
+    m.authored_roughness = false;
     uint at = HIT_EVALS + material * 32u;
     uint bits = table.words[at + 1u];
     if ((bits & 15u) != EVAL_CLASS_ENVIRONMENT)
@@ -515,6 +541,7 @@ Material material_model_at(uint at, uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 c
     m.normal = vec3(0.0);
     // (the caller's: model_roughness, by its record)
     m.roughness = 1.0;
+    m.authored_roughness = false;
     return m;
 }
 
@@ -565,6 +592,7 @@ Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3
 {
     Material m;
     m.known = false;
+    m.authored_roughness = false;
     uint at = HIT_EVALS + material * 32u;
     uint bits = table.words[at + 1u];
     if ((bits & 15u) != EVAL_CLASS_MODEL)
@@ -583,6 +611,24 @@ Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3
         0.0, 1.0), vec4(0.0), classic, fog);
     m.normal = normalize(tbn[2]);
     m.roughness = model_roughness(at);
+    uint normal_slot = table.words[HIT_MATERIALS + (material << 4) + 12u];
+    uint orm_slot = table.words[HIT_MATERIALS + (material << 4) + 13u];
+    if (normal_slot != 0u)
+    {
+        vec3 rgb = eval_texel(normal_slot, st * base_scale, dx * base_scale, dy * base_scale, false).rgb;
+        vec3 t = (rgb * 255.0 - 128.0) / 127.0;
+        vec3 perturbed = tbn[0] * t.x - tbn[1] * t.y + tbn[2] * max(t.z, 0.001);
+        if (dot(perturbed, perturbed) > 1.0e-8)
+            m.normal = normalize(perturbed);
+    }
+    if (orm_slot != 0u)
+    {
+        vec4 orm_tex = eval_texel(orm_slot, st * base_scale, dx * base_scale, dy * base_scale, false);
+        m.roughness = orm_tex.g;
+        m.authored_roughness = true;
+        if (MATERIAL_PT)
+            material_pt_apply_orm(orm_tex, m);
+    }
     return m;
 }
 
@@ -684,6 +730,7 @@ Material material_hit(rayQueryEXT q, vec3 origin, vec3 d, vec3 dx_dir, vec3 dy_d
 {
     Material m;
     m.known = false;
+    m.authored_roughness = false;
     uint material;
     vec2 st, uv[3];
     vec3 position[3];
@@ -736,6 +783,7 @@ Material material_hit_cone(Committed c, vec3 d, float wide, vec3 view_axis, uint
 {
     Material m;
     m.known = false;
+    m.authored_roughness = false;
     uint material;
     vec2 st, uv[3];
     vec3 position[3];
@@ -754,6 +802,7 @@ Material material_hit_cone_any(rayQueryEXT q, vec3 d, float wide, vec3 view_axis
 {
     Material m;
     m.known = false;
+    m.authored_roughness = false;
     uint material;
     vec2 st, uv[3];
     vec3 position[3];

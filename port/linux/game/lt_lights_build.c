@@ -612,6 +612,36 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 		lt_light_colour_drawn(light->color, out->power);
 		for (channel = 0; channel < 3; channel++)
 			out->power[channel] *= out->power_scale;
+		/* (under RT lighting, the 2001 Xbox light tag radii were clamped tight
+		because unshadowed lights bled through walls. Keep power_scale and
+		power computed from light->radius so near-field brightness stays exact,
+		then expand range to the physical 1e-3 cutoff up to 64 world units for
+		physical 1/d^2 lights -- flashlights, headlights, and baked physical
+		glows -- without distorting hybrid-classic dynamic lights whose
+		lt2_light_classic reads range directly) */
+		if (out->kind != XGPU_LT_LIGHT_PANEL && source != XGPU_LT_LIGHT_SOURCE_FIXTURE &&
+			(out->flags & (XGPU_LT_LIGHT_FLASHLIGHT | XGPU_LT_LIGHT_HEADLIGHT | XGPU_LT_LIGHT_BAKED)))
+		{
+			float peak = out->power[0];
+
+			if (out->power[1] > peak)
+				peak = out->power[1];
+			if (out->power[2] > peak)
+				peak = out->power[2];
+			if (out->flags & XGPU_LT_LIGHT_FLASHLIGHT)
+				peak *= 4.0f;
+			else if (out->flags & XGPU_LT_LIGHT_HEADLIGHT)
+				peak *= 16.0f / (float)(light->lamp_count > 0 ? light->lamp_count : 1u);
+			if (peak > 0.0f)
+			{
+				float phys_reach = sqrtf(peak / 1.0e-3f);
+
+				if (phys_reach > 64.0f)
+					phys_reach = 64.0f;
+				if (phys_reach > out->range)
+					out->range = phys_reach;
+			}
+		}
 		/* Use the same radiosity units as the source light tag. B30 has coloured
 		placements on a shared white lamp. A50 and C10 leave these fields zero. */
 		if (source == XGPU_LT_LIGHT_SOURCE_FIXTURE && (out->kind == XGPU_LT_LIGHT_POINT ||

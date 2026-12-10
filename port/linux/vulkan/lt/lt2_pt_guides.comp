@@ -9,6 +9,29 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 const float sky_distance = 65504.0;
+#define PT_GUIDES_HIT_EVALS (4096u * 4u + 4096u * 16u)
+#define PT_GUIDES_EVAL_CLASS_MODEL 2u
+
+float pt_guides_roughness(uint material, float roughness, bool authored)
+{
+    float cube_r = 0.0;
+    if (material < LT2_MATERIALS_MOST)
+    {
+        uint at = PT_GUIDES_HIT_EVALS + material * 32u;
+        uint cube = table.words[at + 8u];
+        if ((table.words[at + 1u] & 15u) == PT_GUIDES_EVAL_CLASS_MODEL && cube > 0u && cube < HIT_TEXTURES)
+            cube_r = uintBitsToFloat(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[cube]);
+    }
+    if (authored)
+    {
+        float base_r = cube_r > 0.0 ? clamp(cube_r * 0.50, 0.06, 0.24) : 0.12;
+        float r_orm = min(roughness * 2.0, 1.0);
+        roughness = clamp(sqrt(base_r * base_r + r_orm * r_orm * 0.55), 0.06, 0.95);
+    }
+    else if (roughness == 0.0 && cube_r > 0.0)
+        roughness = cube_r;
+    return clamp(lt2_material_roughness(material, roughness), 0.0, 1.0);
+}
 
 bool lighting_texel(ivec2 p, uvec4 surface, uvec4 guide, vec3 point, vec3 face, out ivec2 chosen)
 {
@@ -83,7 +106,8 @@ void main()
         ivec2 q;
         bool same = lighting_texel(p, words, guide, ray * uintBitsToFloat(words.z), geometric, q);
         uint material = (guide.z & 0x8000u) != 0u ? (guide.z & 0x3fffu) - 1u : 0xffffffffu;
-        float roughness = lt2_material_roughness(material, float((guide.z >> 16) & 255u) / 255.0);
+        float roughness = pt_guides_roughness(material, float((guide.z >> 16) & 255u) / 255.0,
+            (guide.z & 0xc000u) == 0xc000u);
         hit = 0.0;
         if (same)
         {

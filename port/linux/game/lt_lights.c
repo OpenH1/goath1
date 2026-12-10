@@ -2207,7 +2207,7 @@ contrails bounds it) */
 #define LT_GLOW_PIECE 8.0f
 #define LT_GLOW_EMISSION 48.0f
 #define LT_GLOW_LEAST 1.0e-3f
-#define LT_GLOW_RANGE_MOST 48.0f
+#define LT_GLOW_RANGE_MOST 64.0f
 #define LT_GLOW_SMOOTH 0.05f
 /* a projectile's trail's least light a world unit of it (scene-referred
 power over its length): a tracer's is about 0.04 (b30's assault rifle,

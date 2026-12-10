@@ -95,7 +95,8 @@ void xgpu_vulkan_lt2_visibility_keep(const struct xgpu_vulkan_lt2_frame *frame)
 
 static int visibility_ready(void)
 {
-	return visibility.kept_valid && visibility.kept_serial == xgpu_vulkan_serial() && xgpu_vulkan_visibility_counts();
+	return visibility.kept_valid && visibility.kept_frame == xgpu_vulkan_frame_number() &&
+		xgpu_vulkan_visibility_counts();
 }
 
 int xgpu_vulkan_lt2_visibility_rays(const struct xgpu_stream_visibility_rays *rays, uint32_t counter)
@@ -110,7 +111,7 @@ int xgpu_vulkan_lt2_visibility_rays(const struct xgpu_stream_visibility_rays *ra
 		host_logf(HOST_LOG_INFO, "vulkan: lt2 visibility: slot %u test %u, %ux%u rays from %.2f %.2f %.2f to %.2f %.2f "
 			"%.2f (kept %d, its submission %s)", rays->slot, rays->test, rays->width, rays->height, rays->eye[0],
 			rays->eye[1], rays->eye[2], rays->corner[0], rays->corner[1], rays->corner[2], visibility.kept_valid,
-			visibility.kept_serial == xgpu_vulkan_serial() ? "this one" : "another");
+			visibility.kept_frame == xgpu_vulkan_frame_number() ? "this frame" : "another");
 	/* (none to trace them with: the test counts 0) */
 	if (!items || !visibility_ready())
 		return 0;

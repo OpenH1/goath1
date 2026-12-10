@@ -242,6 +242,10 @@ struct stream_target
 	struct xgpu_vulkan_image *depth_cleared;
 	uint32_t depth_cleared_writes;
 	float depth_cleared_value;
+	/* (a depth target) > 1.0 when populated by nearest upsampling from a
+	lower-resolution render depth (scales hardware slope bias for coplanar
+	transparents so angled walls never Z-fight against upsampled depth) */
+	float depth_upsample_scale;
 };
 
 /* what a pipeline's shaders are made for besides its key */
@@ -780,7 +784,7 @@ turned to the face's axes, its clip depth row the game's (sky_face_views).
 Cleared at a frame's first sky draw (frame counts the frames, cleared_frame
 the last one cleared). basis: each face's right, up and forward in the world (the kernel
 looks a direction up by them) */
-#define SKY_FACE 512
+#define SKY_FACE 1024
 /* (rasterizer.h's _rasterizer_profile_model_sky: CATEGORY's value) */
 #define SKY_CATEGORY 1u
 /* (halo_linux_source_fixups.h's HALO_TIMING_SKY_LIGHT: the sky drawn for
@@ -987,6 +991,13 @@ static struct
 	int failed;
 } depth_copy;
 
+struct depth_copy_uniforms
+{
+	float scale_jitter[4];
+	float clamp_rect[4];
+	float mode[4];
+};
+
 static int depth_copy_pipeline(struct xgpu_vulkan_pipeline_description *pipeline)
 {
 	if (depth_copy.failed)
@@ -1025,12 +1036,32 @@ static int depth_copy_pipeline(struct xgpu_vulkan_pipeline_description *pipeline
 	return 1;
 }
 
+/* 1-bit first-person stencil copy pass (same shader as depth_copy, discarding
+where source stencil bit 0 is clear and writing ref=1 through write_mask=1) */
+static int stencil_copy_pipeline(struct xgpu_vulkan_pipeline_description *pipeline)
+{
+	if (!depth_copy_pipeline(pipeline))
+		return 0;
+	pipeline->depth_test = 0;
+	pipeline->depth_write = 0;
+	pipeline->stencil_test = 1;
+	pipeline->stencil_function = XGPU_COMPARE_ALWAYS;
+	pipeline->stencil_fail = XGPU_STENCIL_KEEP;
+	pipeline->stencil_depth_fail = XGPU_STENCIL_KEEP;
+	pipeline->stencil_pass = XGPU_STENCIL_REPLACE;
+	pipeline->stencil_read_mask = 0xff;
+	pipeline->stencil_write_mask = 1;
+	return 1;
+}
+
 /* (a map's preparation) */
 static void depth_copy_prepare(void)
 {
 	struct xgpu_vulkan_pipeline_description pipeline;
 
 	if (depth_copy_pipeline(&pipeline))
+		(void)xgpu_vulkan_pipeline_prepare(&pipeline);
+	if (stencil_copy_pipeline(&pipeline))
 		(void)xgpu_vulkan_pipeline_prepare(&pipeline);
 }
 
@@ -1044,15 +1075,20 @@ static int depth_copy_make(struct xgpu_vulkan_image *from, struct xgpu_vulkan_im
 	struct xgpu_vulkan_pipeline_description pipeline;
 	struct xgpu_vulkan_dynamic_state dynamic;
 	struct xgpu_vulkan_draw draw;
+	void *uniforms = NULL;
 
 	memset(&draw, 0, sizeof(draw));
 	if (source->format == destination->format && source->format == XGPU_VULKAN_FORMAT_D24S8 &&
+		source->type == XGPU_VULKAN_IMAGE_2D && destination->type == XGPU_VULKAN_IMAGE_2D &&
 		source->width == destination->width && source->height == destination->height && source->samples <= 1 &&
 		destination->samples <= 1 && source->depth_or_layers <= 1 && destination->depth_or_layers <= 1 &&
 		depth_copy_pipeline(&pipeline))
 		draw.pipeline = stream.prepared ? xgpu_vulkan_pipeline_ready(&pipeline) : xgpu_vulkan_pipeline(&pipeline);
-	if (!draw.pipeline)
+	if (draw.pipeline)
+		uniforms = xgpu_vulkan_upload(UNIFORMS_RANGE, 256, &draw.uniforms);
+	if (!draw.pipeline || !uniforms)
 		return xgpu_vulkan_image_copy_depth(from, into);
+	memset(uniforms, 0, sizeof(struct depth_copy_uniforms));
 	memset(&dynamic, 0, sizeof(dynamic));
 	dynamic.viewport[2] = dynamic.scissor[2] = (int32_t)destination->width;
 	dynamic.viewport[3] = dynamic.scissor[3] = (int32_t)destination->height;
@@ -1061,6 +1097,9 @@ static int depth_copy_make(struct xgpu_vulkan_image *from, struct xgpu_vulkan_im
 	draw.textures[0].image = from;
 	draw.textures[0].kind = XGPU_VULKAN_IMAGE_2D;
 	draw.textures[0].sampler = depth_copy.sampler;
+	draw.textures[1].image = from;
+	draw.textures[1].kind = XGPU_VULKAN_IMAGE_2D_STENCIL;
+	draw.textures[1].sampler = depth_copy.sampler;
 	draw.topology = XGPU_VULKAN_TOPOLOGY_TRIANGLES;
 	draw.count = 3;
 	draw.writes_depth = 1;
@@ -1069,6 +1108,99 @@ static int depth_copy_make(struct xgpu_vulkan_image *from, struct xgpu_vulkan_im
 	xgpu_vulkan_set_target_views(NULL, into, 0, 1);
 	xgpu_vulkan_draw(&draw);
 	/* (the stream's targets again, for what follows) */
+	targets_bind();
+	return 1;
+}
+
+/* unjittered nearest depth + pixel-locked 1-bit first-person stencil upsample
+from render-res depth into display-res dest_depth after DLSS Ray Reconstruction */
+static int depth_upsample_make(struct xgpu_vulkan_image *from, struct xgpu_vulkan_image *into,
+	const int32_t src_rect[4], const int32_t dst_rect[4], const float jitter[2])
+{
+	static const float zero[4];
+	const struct xgpu_vulkan_image_description *source = xgpu_vulkan_image_description(from);
+	const struct xgpu_vulkan_image_description *destination = xgpu_vulkan_image_description(into);
+	struct xgpu_vulkan_pipeline_description pipeline;
+	struct xgpu_vulkan_dynamic_state dynamic;
+	struct xgpu_vulkan_draw draw;
+	struct xgpu_vulkan_range depth_range, stencil_range;
+	struct depth_copy_uniforms *depth_u = NULL, *stencil_u = NULL;
+	VkPipeline depth_pipe, stencil_pipe;
+	int32_t clear_rect[1][4];
+	float scale_x, scale_y;
+	int attempt;
+
+	if (!source || !destination || source->format != XGPU_VULKAN_FORMAT_D24S8 ||
+		destination->format != XGPU_VULKAN_FORMAT_D24S8 || source->type != XGPU_VULKAN_IMAGE_2D ||
+		destination->type != XGPU_VULKAN_IMAGE_2D || source->samples > 1 || destination->samples > 1 ||
+		source->depth_or_layers > 1 || destination->depth_or_layers > 1)
+		return 0;
+	if (src_rect[2] <= src_rect[0] || src_rect[3] <= src_rect[1] ||
+		dst_rect[2] <= dst_rect[0] || dst_rect[3] <= dst_rect[1])
+		return 0;
+	if (!depth_copy_pipeline(&pipeline))
+		return 0;
+	depth_pipe = xgpu_vulkan_pipeline(&pipeline);
+	if (!stencil_copy_pipeline(&pipeline))
+		return 0;
+	stencil_pipe = xgpu_vulkan_pipeline(&pipeline);
+	if (!depth_pipe || !stencil_pipe)
+		return 0;
+	for (attempt = 0; attempt < 3; attempt++)
+	{
+		uint64_t serial = xgpu_vulkan_serial();
+
+		depth_u = xgpu_vulkan_upload(UNIFORMS_RANGE, 256, &depth_range);
+		stencil_u = depth_u ? xgpu_vulkan_upload(UNIFORMS_RANGE, 256, &stencil_range) : NULL;
+		if (!depth_u || !stencil_u)
+			return 0;
+		if (serial == xgpu_vulkan_serial())
+			break;
+	}
+	if (attempt == 3)
+		return 0;
+	scale_x = (float)(src_rect[2] - src_rect[0]) / (float)(dst_rect[2] - dst_rect[0]);
+	scale_y = (float)(src_rect[3] - src_rect[1]) / (float)(dst_rect[3] - dst_rect[1]);
+	memset(depth_u, 0, sizeof(*depth_u));
+	depth_u->scale_jitter[0] = scale_x;
+	depth_u->scale_jitter[1] = scale_y;
+	depth_u->scale_jitter[2] = (float)src_rect[0] - (float)dst_rect[0] * scale_x + jitter[0];
+	depth_u->scale_jitter[3] = (float)src_rect[1] - (float)dst_rect[1] * scale_y + jitter[1];
+	depth_u->clamp_rect[0] = (float)src_rect[0];
+	depth_u->clamp_rect[1] = (float)src_rect[1];
+	depth_u->clamp_rect[2] = (float)(src_rect[2] - 1);
+	depth_u->clamp_rect[3] = (float)(src_rect[3] - 1);
+	depth_u->mode[0] = 1.0f;
+	depth_u->mode[1] = 0.0f;
+	*stencil_u = *depth_u;
+	stencil_u->mode[1] = 1.0f;
+	memset(&dynamic, 0, sizeof(dynamic));
+	dynamic.viewport[0] = dynamic.scissor[0] = clear_rect[0][0] = dst_rect[0];
+	dynamic.viewport[1] = dynamic.scissor[1] = clear_rect[0][1] = dst_rect[1];
+	dynamic.viewport[2] = dynamic.scissor[2] = clear_rect[0][2] = dst_rect[2] - dst_rect[0];
+	dynamic.viewport[3] = dynamic.scissor[3] = clear_rect[0][3] = dst_rect[3] - dst_rect[1];
+	dynamic.depth_range[1] = 1.0f;
+	memset(&draw, 0, sizeof(draw));
+	draw.dynamic = &dynamic;
+	draw.textures[0].image = from;
+	draw.textures[0].kind = XGPU_VULKAN_IMAGE_2D;
+	draw.textures[0].sampler = depth_copy.sampler;
+	draw.textures[1].image = from;
+	draw.textures[1].kind = XGPU_VULKAN_IMAGE_2D_STENCIL;
+	draw.textures[1].sampler = depth_copy.sampler;
+	draw.topology = XGPU_VULKAN_TOPOLOGY_TRIANGLES;
+	draw.count = 3;
+	draw.writes_depth = 1;
+	draw.kind[0] = 0xfb;
+	xgpu_vulkan_set_target_views(NULL, into, 0, 1);
+	xgpu_vulkan_clear((const int32_t (*)[4])clear_rect, 1, XGPU_VULKAN_CLEAR_STENCIL, zero, 1.0f, 0);
+	draw.pipeline = depth_pipe;
+	draw.uniforms = depth_range;
+	xgpu_vulkan_draw(&draw);
+	dynamic.stencil_reference = 1;
+	draw.pipeline = stencil_pipe;
+	draw.uniforms = stencil_range;
+	xgpu_vulkan_draw(&draw);
 	targets_bind();
 	return 1;
 }
@@ -1621,6 +1753,7 @@ static void stream_clear(void *context, const struct xgpu_stream_clear *record)
 		uint32_t index;
 
 		depth->depth_writes++;
+		depth->depth_upsample_scale = 0.0f;
 		if (stream.depth == material.walk_depth)
 			material.walk_depth = 0;
 		/* (cleared whole, one sample, one layer, the image the stream's own,
@@ -3988,11 +4121,20 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	/* (the weapon's pixels' projection, where they are marked) */
 	first_person_latch(&stream.definition->key);
 	traced = preparation_start();
-	if (split)
 	{
-		split_dynamic = stream.dynamic;
-		split_dynamic.stencil_reference = 0;
-		draw.dynamic = &split_dynamic;
+		struct stream_target *depth_target = !prepass.drawing ? target_get(stream.depth) : NULL;
+		int slope_scale = depth_target && depth_target->depth_upsample_scale > 1.0f &&
+			stream.definition->key.depth_bias;
+
+		if (split || slope_scale)
+		{
+			split_dynamic = stream.dynamic;
+			if (slope_scale)
+				split_dynamic.depth_bias[0] *= depth_target->depth_upsample_scale;
+			if (split)
+				split_dynamic.stencil_reference = 0;
+			draw.dynamic = &split_dynamic;
+		}
 	}
 	if (material.drawing)
 		material.recorded = 1;
@@ -5744,9 +5886,10 @@ static void lights_world_take(void)
 {
 	if (xgpu_dynamic_lights_world_take(&lights_world) && lights_world.bounded)
 		host_logf(HOST_LOG_INFO, "vulkan: the dynamic lights' world: %u boxes in %u groups (%u bytes), taken %.3f ms "
-			"after it came (made on a thread of their own)", lights_world.first[XGPU_DYNAMIC_LIGHTS_CLUSTERS],
+			"after it came %s", lights_world.first[XGPU_DYNAMIC_LIGHTS_CLUSTERS],
 			lights_world.group_count, lights_world.group_bytes,
-			(host_load_trace_clock(CLOCK_MONOTONIC) - lights_world_given) * 1000.0);
+			(host_load_trace_clock(CLOCK_MONOTONIC) - lights_world_given) * 1000.0,
+			lights_world.from_cache ? "(loaded from disk cache)" : "(made on a thread of their own)");
 }
 
 /* HALO_LIGHTS_WORLD_VERIFY: each frame's walk mask found again by testing
@@ -7248,6 +7391,7 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 		int32_t rectangle[4];
 		int axis;
 
+		decal_compose_again();
 		motion.objects = 0;
 		xgpu_vulkan_set_motion_target(NULL, NULL);
 		/* (the technique's history begun again: milestone 2's) */
@@ -7315,8 +7459,9 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 	{
 		struct xgpu_temporal_pass pass;
 		struct xgpu_vulkan_fsr_frame frame;
-		struct stream_target *depth, *destination = target_get(record->pad);
+		struct stream_target *depth, *dest_depth, *destination = target_get(record->pad);
 
+		decal_compose_again();
 		memcpy(&pass, &record->pass, sizeof(pass));
 		depth = target_get(pass.depth);
 		if (!target || target->depth || target->samples > 1 || !destination || destination->depth ||
@@ -7365,6 +7510,44 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 			view.reset = frame.reset;
 			xgpu_vulkan_framegen_view(&view);
 		}
+		dest_depth = pass.destination_depth ? target_get(pass.destination_depth) : NULL;
+		if (dest_depth && dest_depth->depth && dest_depth->samples <= 1 && dest_depth != depth)
+		{
+			if (depth_upsample_make(depth->image, dest_depth->image, frame.source, frame.destination_rectangle,
+				frame.jitter))
+			{
+				float sx = (float)(frame.destination_rectangle[2] - frame.destination_rectangle[0]) /
+					(float)(frame.source[2] - frame.source[0]);
+				float sy = (float)(frame.destination_rectangle[3] - frame.destination_rectangle[1]) /
+					(float)(frame.source[3] - frame.source[1]);
+
+				dest_depth->depth_writes++;
+				dest_depth->stencil_clears++;
+				dest_depth->depth_cleared = NULL;
+				dest_depth->depth_upsample_scale = sx > sy ? sx : sy;
+				if (stream.first_person_depth == pass.depth)
+					stream.first_person_depth = pass.destination_depth;
+			}
+		}
+		if (stream.color == record->target)
+			stream.color = record->pad;
+		if (material.away && material.away_color == record->target)
+			material.away_color = record->pad;
+		if (dest_depth && dest_depth != depth && stream.depth == pass.depth)
+			stream.depth = pass.destination_depth;
+		memcpy(glass.corners, pass.destination, sizeof(glass.corners));
+		stream.dynamic.viewport[0] = stream.dynamic.scissor[0] = frame.destination_rectangle[0];
+		stream.dynamic.viewport[1] = stream.dynamic.scissor[1] = frame.destination_rectangle[1];
+		stream.dynamic.viewport[2] = stream.dynamic.scissor[2] = frame.destination_rectangle[2] -
+			frame.destination_rectangle[0];
+		stream.dynamic.viewport[3] = stream.dynamic.scissor[3] = frame.destination_rectangle[3] -
+			frame.destination_rectangle[1];
+		stream.uniforms_dirty = 1;
+		stream.effect_valid = 0;
+		motion.jitter[0] = motion.jitter[1] = 0.0f;
+		if (pass.technique == 2)
+			xgpu_vulkan_lt2_reflect_post_rr(pass.jitter, (uint32_t)(frame.source[2] - frame.source[0]),
+				(uint32_t)(frame.source[3] - frame.source[1]));
 		targets_bind();
 	}
 }

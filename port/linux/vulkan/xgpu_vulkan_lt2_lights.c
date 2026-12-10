@@ -217,6 +217,9 @@ static struct
 	/* the window's object lamps as lt2 takes them (lamps_capacity of room) */
 	struct lt2_lamp_in *lamps;
 	int lamps_capacity;
+	/* scratch copy of the frame's light list when PT expands dynamic light ranges */
+	struct xgpu_stream_lt_light *list_copy;
+	int list_copy_capacity;
 	float said_at;
 	int said_range;
 	/* the objects' glows: the buffers in turn, the last summaries read,
@@ -653,6 +656,8 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 {
 	struct lt2_lights_input input;
 	const struct xgpu_dynamic_lights_block *block = frame->block;
+	const struct xgpu_stream_lt_light *orig_list;
+	float positions[XGPU_DYNAMIC_LIGHTS_MAXIMUM][4];
 	uint32_t *lane = frame->common->lane[LT2_LANE_LIGHTS];
 	int window = xgpu_vulkan_lt_lights_window(), count = 0, index;
 	uint32_t emitters_new = 0;
@@ -683,11 +688,47 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 	input.effect_glows_off = lt2d.effect_glows_off;
 	input.copies = lt2d.copies;
 	input.list = window >= 0 ? xgpu_vulkan_lt_lights(window, &input.listed, &input.list_frame) : NULL;
+	orig_list = input.list;
 	if (input.list)
 	{
 		input.bits = xgpu_vulkan_lt_light_changes(window, &count, NULL, &emitters_new);
 		if (count != input.listed)
 			input.bits = NULL;
+	}
+	/* In PT mode (physical 1/d^2 lighting, no classic T(d/range) curve), expand
+	non-panel/non-fixture/non-still dynamic light ranges to their physical 1e-3
+	cutoff up to LT2_RANGE_MOST while keeping power and power_scale untouched. */
+	if (input.path_traced && input.list && input.listed > 0 &&
+		lt2d_grow((void **)&lt2d.list_copy, &lt2d.list_copy_capacity, input.listed, sizeof(lt2d.list_copy[0]), 256))
+	{
+		memcpy(lt2d.list_copy, input.list, (size_t)input.listed * sizeof(lt2d.list_copy[0]));
+		for (index = 0; index < input.listed; index++)
+		{
+			struct xgpu_stream_lt_light *r = &lt2d.list_copy[index];
+			uint32_t src = r->id[1] >> 24;
+
+			if ((r->kind == XGPU_LT_LIGHT_POINT || r->kind == XGPU_LT_LIGHT_SPOT) &&
+				src != XGPU_LT_LIGHT_SOURCE_FIXTURE && src != XGPU_LT_LIGHT_SOURCE_EFFECT &&
+				src != XGPU_LT_LIGHT_SOURCE_SUN && !(r->flags & XGPU_LT_LIGHT_STILL) && r->range > 0.0f)
+			{
+				float peak = fmaxf(r->power[0], fmaxf(r->power[1], r->power[2]));
+
+				if (r->flags & XGPU_LT_LIGHT_FLASHLIGHT)
+					peak *= 4.0f;
+				else if (r->flags & XGPU_LT_LIGHT_HEADLIGHT)
+					peak *= 16.0f;
+				if (peak > 0.0f)
+				{
+					float phys_reach = sqrtf(peak / LT2_LAMP_LEAST);
+
+					if (phys_reach > LT2_RANGE_MOST)
+						phys_reach = LT2_RANGE_MOST;
+					if (phys_reach > r->range)
+						r->range = phys_reach;
+				}
+			}
+		}
+		input.list = lt2d.list_copy;
 	}
 	input.emitters_new = emitters_new != 0;
 	input.still_set = xgpu_vulkan_lt_still_set(&input.still_set_count, &input.still_set_version,
@@ -698,6 +739,55 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 		input.rows = input.rows < 0 ? 0 : input.rows > XGPU_DYNAMIC_LIGHTS_MAXIMUM ? XGPU_DYNAMIC_LIGHTS_MAXIMUM :
 			input.rows;
 		input.position = (const float (*)[4])block->position;
+		/* Keep block row 1/range in sync with records whose range was expanded in
+		lt_lights_build.c (flashlights/headlights/baked) or above (PT dynamic
+		lights), so lt2_record() matches by (position, range) rather than falling
+		back to lt2_from_block(). */
+		if (input.rows > 0 && input.list && orig_list && input.listed > 0)
+		{
+			int row;
+
+			memcpy(positions, block->position, (size_t)input.rows * sizeof(positions[0]));
+			for (row = 0; row < input.rows; row++)
+			{
+				float w = positions[row][3];
+				float reach = w != 0.0f ? 1.0f / fabsf(w) : 0.0f;
+				int exact = -1, fallback = -1, k;
+
+				if (!(reach > 0.0f))
+					continue;
+				for (k = 0; k < input.listed; k++)
+				{
+					const struct xgpu_stream_lt_light *r = &orig_list[k];
+					float dx = r->position[0] - positions[row][0];
+					float dy = r->position[1] - positions[row][1];
+					float dz = r->position[2] - positions[row][2];
+
+					if (r->kind != XGPU_LT_LIGHT_POINT && r->kind != XGPU_LT_LIGHT_SPOT &&
+						r->kind != XGPU_LT_LIGHT_PANEL)
+						continue;
+					if (dx * dx + dy * dy + dz * dz >= 1.0e-6f)
+						continue;
+					if (fabsf(r->range - reach) <= 1.0e-3f * (reach > 1.0f ? reach : 1.0f))
+					{
+						exact = k;
+						break;
+					}
+					if (fallback < 0 && input.list[k].range > reach)
+						fallback = k;
+				}
+				{
+					int matched = exact >= 0 ? exact : fallback;
+
+					if (matched >= 0 && input.list[matched].range > 0.0f &&
+						fabsf(input.list[matched].range - reach) > 1.0e-3f * (reach > 1.0f ? reach : 1.0f))
+					{
+						positions[row][3] = (w < 0.0f ? -1.0f : 1.0f) / input.list[matched].range;
+					}
+				}
+			}
+			input.position = (const float (*)[4])positions;
+		}
 		input.color = (const float (*)[4])block->color;
 		input.cone = (const float (*)[4])block->cone;
 	}
@@ -1138,7 +1228,7 @@ int xgpu_vulkan_lt2_lights_changing_beams(struct xgpu_vulkan_lt2_volume_spot *ou
 		b->pos[0] = light[0][0];
 		b->pos[1] = light[0][1];
 		b->pos[2] = light[0][2];
-		b->range = light[0][3] > 0.0f ? (light[0][3] < 48.0f ? light[0][3] : 48.0f) : 48.0f;
+		b->range = light[0][3] > 0.0f ? (light[0][3] < LT2_RANGE_MOST ? light[0][3] : LT2_RANGE_MOST) : LT2_RANGE_MOST;
 		b->color[0] = light[1][0];
 		b->color[1] = light[1][1];
 		b->color[2] = light[1][2];
@@ -1206,15 +1296,15 @@ int xgpu_vulkan_lt2_lights_changing_point_glows(const float eye[3], const float 
 		if (!is_proj && lum < 0.35f)
 			continue;
 		range = light[0][3] > 0.0f ? light[0][3] : 6.0f;
-		if (!is_proj && range < 0.40f)
+		if (!is_proj && range < 0.25f)
 			continue;
-		glow_range = range < 1.5f ? 1.5f : range > 12.0f ? 12.0f : range;
+		glow_range = range < 1.5f ? 1.5f : range > 24.0f ? 24.0f : range;
 		dx = light[0][0] - eye[0];
 		dy = light[0][1] - eye[1];
 		dz = light[0][2] - eye[2];
 		along = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
 		d2 = dx * dx + dy * dy + dz * dz;
-		if (along + glow_range < 0.0f || d2 > (45.0f + glow_range) * (45.0f + glow_range))
+		if (along + glow_range < 0.0f || d2 > (80.0f + glow_range) * (80.0f + glow_range))
 			continue;
 		score = lum * (is_proj ? 2.0f : 1.0f) / (d2 + 1.5f);
 		memset(&entry, 0, sizeof(entry));

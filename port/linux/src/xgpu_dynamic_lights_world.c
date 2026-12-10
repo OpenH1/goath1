@@ -38,10 +38,20 @@ What a pixel draws is what it drew with the game's BSP walked.
 #include "xgpu_dynamic_lights_world.h"
 #include "xgpu.h"
 
+#include <errno.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef HALO_GUEST
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+#endif
 
 /* the box the world's points are in, world units each way (a light's
 sphere past it is walked) */
@@ -480,6 +490,8 @@ static void bounds_make(struct xgpu_dynamic_lights_world *world)
 	uint32_t index, cluster;
 
 	world->bounded = 0;
+	world->from_cache = 0;
+	world->plane_count = 0;
 	if (world->count < 2 || !world->first || !world->box)
 		return;
 	memset(&state, 0, sizeof(state));
@@ -531,6 +543,8 @@ static void bounds_make(struct xgpu_dynamic_lights_world *world)
 			all->lower[axis] = INFINITY;
 			all->upper[axis] = -INFINITY;
 		}
+		all->plane_first = 0;
+		all->plane_count = 0;
 		for (index = world->first[cluster]; index < world->first[cluster + 1]; index++)
 		{
 			for (axis = 0; axis < 3; axis++)
@@ -544,6 +558,7 @@ static void bounds_make(struct xgpu_dynamic_lights_world *world)
 	free(state.clusters);
 	free(world->planes);
 	world->planes = state.planes;
+	world->plane_count = state.plane_count;
 	world->bounded = 1;
 }
 
@@ -679,6 +694,8 @@ static int convert_tree(struct xgpu_dynamic_lights_world *world, const uint32_t 
 	int cut = 0;
 
 	world->bounded = 0;
+	world->from_cache = 0;
+	world->plane_count = 0;
 	groups_free(world);
 	if (!world->texels)
 		world->texels = malloc(XGPU_DYNAMIC_LIGHTS_WORLD_TEXELS * sizeof(*world->texels));
@@ -769,6 +786,396 @@ int xgpu_dynamic_lights_world_convert(struct xgpu_dynamic_lights_world *world, c
 	return made != 0;
 }
 
+static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* ---------- the boxes' disk cache */
+
+#ifndef HALO_GUEST
+#define WORLD_CACHE_VERSION 1u
+#define WORLD_CACHE_MAGIC "DLWBVH01"
+#define WORLD_CACHE_ENDIAN 0x01020304u
+#define WORLD_CACHE_FLAG_GROUPS 1u
+#define WORLD_CACHE_BOXES_MOST (1u << 24)
+#define WORLD_CACHE_PLANES_MOST (1u << 26)
+
+struct world_cache_header
+{
+	char magic[8];
+	uint32_t version;
+	uint32_t endian;
+	uint32_t clusters;
+	uint32_t group_boxes;
+	uint32_t tree_count;
+	uint32_t tree_nodes;
+	uint64_t key[2];
+	uint32_t box_count;
+	uint32_t plane_count;
+	uint32_t group_count;
+	uint32_t flags;
+	uint64_t payload_hash[2];
+};
+
+_Static_assert(sizeof(struct xgpu_dynamic_lights_world_box) == 32,
+	"xgpu_dynamic_lights_world_box on-disk size");
+_Static_assert(sizeof(struct xgpu_dynamic_lights_world_group) == 36,
+	"xgpu_dynamic_lights_world_group on-disk size");
+_Static_assert(sizeof(struct world_cache_header) == 80,
+	"world_cache_header on-disk size");
+
+static uint32_t world_cache_save_seq;
+
+static void world_cache_hash_start(uint64_t hash[2])
+{
+	hash[0] = 0xcbf29ce484222325ull;
+	hash[1] = 0x84222325cbf29ce4ull;
+}
+
+static void world_cache_hash_mix(uint64_t hash[2], const void *bytes, size_t size)
+{
+	const unsigned char *at = bytes;
+	size_t k;
+
+	for (k = 0; k < size; k++)
+	{
+		hash[0] = (hash[0] ^ at[k]) * 0x100000001b3ull;
+		hash[1] = (hash[1] ^ (unsigned char)(at[k] ^ 0x5au)) * 0x100000001b3ull;
+	}
+}
+
+static void world_cache_key(const struct xgpu_dynamic_lights_world *world, uint64_t key[2])
+{
+	uint32_t meta[5];
+	double reach = WORLD_REACH;
+
+	meta[0] = WORLD_CACHE_VERSION;
+	meta[1] = XGPU_DYNAMIC_LIGHTS_CLUSTERS;
+	meta[2] = GROUP_BOXES;
+	meta[3] = world->count;
+	meta[4] = world->nodes;
+	world_cache_hash_start(key);
+	world_cache_hash_mix(key, meta, sizeof(meta));
+	world_cache_hash_mix(key, &reach, sizeof(reach));
+	if (world->texels && world->count)
+		world_cache_hash_mix(key, world->texels, (size_t)world->count * sizeof(world->texels[0]));
+}
+
+static void world_cache_payload_hash(uint64_t hash[2], const uint32_t *first,
+	const struct xgpu_dynamic_lights_world_box *box, const struct xgpu_dynamic_lights_world_box *boxes,
+	uint32_t box_count, const float (*planes)[4], uint32_t plane_count, int has_groups, const uint32_t *root,
+	const struct xgpu_dynamic_lights_world_group *groups, uint32_t group_count)
+{
+	world_cache_hash_start(hash);
+	world_cache_hash_mix(hash, first, (XGPU_DYNAMIC_LIGHTS_CLUSTERS + 1) * sizeof(*first));
+	world_cache_hash_mix(hash, box, XGPU_DYNAMIC_LIGHTS_CLUSTERS * sizeof(*box));
+	if (box_count)
+		world_cache_hash_mix(hash, boxes, (size_t)box_count * sizeof(*boxes));
+	if (plane_count)
+		world_cache_hash_mix(hash, planes, (size_t)plane_count * sizeof(*planes));
+	if (has_groups)
+	{
+		world_cache_hash_mix(hash, root, XGPU_DYNAMIC_LIGHTS_CLUSTERS * sizeof(*root));
+		if (group_count)
+			world_cache_hash_mix(hash, groups, (size_t)group_count * sizeof(*groups));
+	}
+}
+
+static int world_cache_folder(char *folder, size_t size, int create)
+{
+	const char *chosen = getenv("HALO_LIGHTS_WORLD_CACHE");
+	char *slash;
+	int written;
+
+	if (chosen)
+	{
+		if (!*chosen)
+			return 0;
+		written = snprintf(folder, size, "%s", chosen);
+	}
+	else
+	{
+#ifdef _WIN32
+		const char *local = getenv("LOCALAPPDATA");
+
+		if (!local || !*local)
+			return 0;
+		written = snprintf(folder, size, "%s\\OpenH1\\lights_world", local);
+#else
+		const char *cache = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+
+		if (cache && *cache)
+			written = snprintf(folder, size, "%s/openh1/lights_world", cache);
+		else if (home && *home)
+			written = snprintf(folder, size, "%s/.cache/openh1/lights_world", home);
+		else
+			return 0;
+#endif
+	}
+	if (written <= 0 || (size_t)written >= size)
+		return 0;
+	if (!create)
+		return 1;
+	for (slash = folder + 1; *slash; slash++)
+	{
+		if (*slash == '/' || *slash == '\\')
+		{
+			char kept = *slash;
+
+			*slash = 0;
+			mkdir(folder, 0755);
+			*slash = kept;
+		}
+	}
+	return !mkdir(folder, 0755) || errno == EEXIST;
+}
+
+static int world_cache_path(const uint64_t key[2], char *path, size_t size, int create)
+{
+	char folder[1024];
+	int written;
+
+	if (!world_cache_folder(folder, sizeof(folder), create))
+		return 0;
+	written = snprintf(path, size, "%s/%016llx%016llx.bin", folder, (unsigned long long)key[0],
+		(unsigned long long)key[1]);
+	return written > 0 && (size_t)written < size;
+}
+
+static int world_cache_load(struct xgpu_dynamic_lights_world *world, const uint64_t key[2])
+{
+	char path[1200];
+	struct world_cache_header header;
+	FILE *file = NULL;
+	uint32_t *first = NULL, *root = NULL;
+	struct xgpu_dynamic_lights_world_box *box = NULL, *boxes = NULL;
+	float (*planes)[4] = NULL;
+	struct xgpu_dynamic_lights_world_group *groups = NULL;
+	uint64_t hash[2];
+	uint32_t index, cluster, group_index;
+	int has_groups;
+
+	if (world->count < 2 || !world->first || !world->box)
+		return 0;
+	if (!world_cache_path(key, path, sizeof(path), 0))
+		return 0;
+	file = fopen(path, "rb");
+	if (!file)
+		return 0;
+	if (fread(&header, sizeof(header), 1, file) != 1)
+		goto fail;
+	if (memcmp(header.magic, WORLD_CACHE_MAGIC, 8) != 0 ||
+		header.version != WORLD_CACHE_VERSION ||
+		header.endian != WORLD_CACHE_ENDIAN ||
+		header.clusters != XGPU_DYNAMIC_LIGHTS_CLUSTERS ||
+		header.group_boxes != GROUP_BOXES ||
+		header.tree_count != world->count ||
+		header.tree_nodes != world->nodes ||
+		header.key[0] != key[0] || header.key[1] != key[1] ||
+		(header.flags & ~WORLD_CACHE_FLAG_GROUPS) != 0u)
+	{
+		goto fail;
+	}
+	has_groups = (header.flags & WORLD_CACHE_FLAG_GROUPS) != 0u;
+	if (header.box_count > WORLD_CACHE_BOXES_MOST ||
+		header.plane_count > WORLD_CACHE_PLANES_MOST ||
+		header.group_count > header.box_count * 2u + 1u ||
+		(!has_groups && header.group_count != 0u))
+	{
+		goto fail;
+	}
+	first = malloc((XGPU_DYNAMIC_LIGHTS_CLUSTERS + 1) * sizeof(*first));
+	box = malloc(XGPU_DYNAMIC_LIGHTS_CLUSTERS * sizeof(*box));
+	boxes = malloc((header.box_count ? (size_t)header.box_count : 1u) * sizeof(*boxes));
+	if (header.plane_count)
+		planes = malloc((size_t)header.plane_count * sizeof(*planes));
+	if (has_groups)
+	{
+		root = malloc(XGPU_DYNAMIC_LIGHTS_CLUSTERS * sizeof(*root));
+		groups = malloc((header.group_count ? (size_t)header.group_count : 1u) * sizeof(*groups));
+	}
+	if (!first || !box || !boxes || (header.plane_count && !planes) || (has_groups && (!root || !groups)))
+		goto fail;
+	if (fread(first, sizeof(*first), XGPU_DYNAMIC_LIGHTS_CLUSTERS + 1, file) != XGPU_DYNAMIC_LIGHTS_CLUSTERS + 1 ||
+		fread(box, sizeof(*box), XGPU_DYNAMIC_LIGHTS_CLUSTERS, file) != XGPU_DYNAMIC_LIGHTS_CLUSTERS ||
+		(header.box_count && fread(boxes, sizeof(*boxes), header.box_count, file) != header.box_count) ||
+		(header.plane_count && fread(planes, sizeof(*planes), header.plane_count, file) != header.plane_count))
+	{
+		goto fail;
+	}
+	if (has_groups)
+	{
+		if (fread(root, sizeof(*root), XGPU_DYNAMIC_LIGHTS_CLUSTERS, file) != XGPU_DYNAMIC_LIGHTS_CLUSTERS ||
+			(header.group_count && fread(groups, sizeof(*groups), header.group_count, file) != header.group_count))
+		{
+			goto fail;
+		}
+	}
+	if (fgetc(file) != EOF)
+		goto fail;
+	fclose(file);
+	file = NULL;
+
+	world_cache_payload_hash(hash, first, box, boxes, header.box_count,
+		(const float (*)[4])planes, header.plane_count, has_groups, root, groups, header.group_count);
+	if (hash[0] != header.payload_hash[0] || hash[1] != header.payload_hash[1])
+		goto fail;
+
+	/* structural index checks */
+	if (first[0] != 0u || first[XGPU_DYNAMIC_LIGHTS_CLUSTERS] != header.box_count)
+		goto fail;
+	for (cluster = 0; cluster < XGPU_DYNAMIC_LIGHTS_CLUSTERS; cluster++)
+	{
+		if (first[cluster] > first[cluster + 1])
+			goto fail;
+	}
+	for (index = 0; index < header.box_count; index++)
+	{
+		if (boxes[index].plane_first > header.plane_count ||
+			boxes[index].plane_count > header.plane_count - boxes[index].plane_first)
+		{
+			goto fail;
+		}
+	}
+	if (has_groups)
+	{
+		for (cluster = 0; cluster < XGPU_DYNAMIC_LIGHTS_CLUSTERS; cluster++)
+		{
+			if (first[cluster] == first[cluster + 1])
+			{
+				if (root[cluster] != XGPU_DYNAMIC_LIGHTS_WORLD_NONE)
+					goto fail;
+			}
+			else if (root[cluster] >= header.group_count ||
+				groups[root[cluster]].past <= root[cluster] ||
+				groups[root[cluster]].past > header.group_count)
+			{
+				goto fail;
+			}
+		}
+		for (group_index = 0; group_index < header.group_count; group_index++)
+		{
+			const struct xgpu_dynamic_lights_world_group *group = &groups[group_index];
+
+			if (group->past <= group_index || group->past > header.group_count ||
+				group->first > header.box_count || group->count > header.box_count - group->first)
+			{
+				goto fail;
+			}
+		}
+	}
+
+	memcpy(world->first, first, (XGPU_DYNAMIC_LIGHTS_CLUSTERS + 1) * sizeof(*first));
+	memcpy(world->box, box, XGPU_DYNAMIC_LIGHTS_CLUSTERS * sizeof(*box));
+	free(first);
+	free(box);
+	free(world->boxes);
+	free(world->planes);
+	groups_free(world);
+	world->boxes = boxes;
+	world->planes = planes;
+	world->plane_count = header.plane_count;
+	if (has_groups)
+	{
+		world->groups = groups;
+		world->root = root;
+		world->group_count = header.group_count;
+		world->group_bytes = (uint32_t)(header.group_count * sizeof(*world->groups) +
+			XGPU_DYNAMIC_LIGHTS_CLUSTERS * sizeof(*world->root));
+	}
+	world->bounded = 1;
+	world->from_cache = 1;
+	return 1;
+
+fail:
+	if (file)
+		fclose(file);
+	free(first);
+	free(box);
+	free(boxes);
+	free(planes);
+	free(root);
+	free(groups);
+	return 0;
+}
+
+static int world_cache_save(const struct xgpu_dynamic_lights_world *world, const uint64_t key[2])
+{
+	char path[1200], temporary[1280];
+	struct world_cache_header header;
+	FILE *file;
+	uint32_t box_count, seq;
+	unsigned long pid;
+	int has_groups, written, saved = 0;
+
+	if (!world->bounded || world->count < 2 || !world->first || !world->box || !world->boxes)
+		return 0;
+	box_count = world->first[XGPU_DYNAMIC_LIGHTS_CLUSTERS];
+	if (box_count > WORLD_CACHE_BOXES_MOST || world->plane_count > WORLD_CACHE_PLANES_MOST)
+		return 0;
+	has_groups = world->groups != NULL && world->root != NULL;
+	if (has_groups && world->group_count > box_count * 2u + 1u)
+		return 0;
+	if (!world_cache_path(key, path, sizeof(path), 1))
+		return 0;
+
+	memset(&header, 0, sizeof(header));
+	memcpy(header.magic, WORLD_CACHE_MAGIC, 8);
+	header.version = WORLD_CACHE_VERSION;
+	header.endian = WORLD_CACHE_ENDIAN;
+	header.clusters = XGPU_DYNAMIC_LIGHTS_CLUSTERS;
+	header.group_boxes = GROUP_BOXES;
+	header.tree_count = world->count;
+	header.tree_nodes = world->nodes;
+	header.key[0] = key[0];
+	header.key[1] = key[1];
+	header.box_count = box_count;
+	header.plane_count = world->plane_count;
+	header.group_count = has_groups ? world->group_count : 0u;
+	header.flags = has_groups ? WORLD_CACHE_FLAG_GROUPS : 0u;
+	world_cache_payload_hash(header.payload_hash, world->first, world->box, world->boxes, box_count,
+		(const float (*)[4])world->planes, world->plane_count, has_groups, world->root, world->groups,
+		header.group_count);
+
+	pthread_mutex_lock(&job_lock);
+	seq = ++world_cache_save_seq;
+	pthread_mutex_unlock(&job_lock);
+#ifdef _WIN32
+	pid = (unsigned long)_getpid();
+#else
+	pid = (unsigned long)getpid();
+#endif
+	if (snprintf(temporary, sizeof(temporary), "%s.tmp.%lu.%u", path, pid, seq) >= (int)sizeof(temporary))
+		return 0;
+	file = fopen(temporary, "wb");
+	if (!file)
+		return 0;
+	written = fwrite(&header, sizeof(header), 1, file) == 1 &&
+		fwrite(world->first, sizeof(*world->first), XGPU_DYNAMIC_LIGHTS_CLUSTERS + 1, file) ==
+			XGPU_DYNAMIC_LIGHTS_CLUSTERS + 1 &&
+		fwrite(world->box, sizeof(*world->box), XGPU_DYNAMIC_LIGHTS_CLUSTERS, file) ==
+			XGPU_DYNAMIC_LIGHTS_CLUSTERS &&
+		(!box_count || fwrite(world->boxes, sizeof(*world->boxes), box_count, file) == box_count) &&
+		(!world->plane_count || fwrite(world->planes, sizeof(*world->planes), world->plane_count, file) ==
+			world->plane_count);
+	if (written && has_groups)
+	{
+		written = fwrite(world->root, sizeof(*world->root), XGPU_DYNAMIC_LIGHTS_CLUSTERS, file) ==
+				XGPU_DYNAMIC_LIGHTS_CLUSTERS &&
+			(!header.group_count || fwrite(world->groups, sizeof(*world->groups), header.group_count, file) ==
+				header.group_count);
+	}
+	if (!fclose(file) && written)
+	{
+#ifdef _WIN32
+		remove(path);
+#endif
+		saved = !rename(temporary, path);
+	}
+	if (!saved)
+		remove(temporary);
+	return saved;
+}
+#endif /* !HALO_GUEST */
+
 /* ---------- the boxes on a thread of their own (convert_later) */
 
 /* a world's boxes and groups being made: a world of their own (its tree a
@@ -780,8 +1187,6 @@ struct xgpu_dynamic_lights_world_job
 	int done, abandoned;
 };
 
-static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
-
 static void job_free(struct xgpu_dynamic_lights_world_job *job)
 {
 	xgpu_dynamic_lights_world_free(&job->made);
@@ -790,8 +1195,19 @@ static void job_free(struct xgpu_dynamic_lights_world_job *job)
 
 static void job_make(struct xgpu_dynamic_lights_world_job *job)
 {
+#ifndef HALO_GUEST
+	uint64_t key[2];
+
+	world_cache_key(&job->made, key);
+	if (world_cache_load(&job->made, key))
+		return;
+#endif
 	bounds_make(&job->made);
 	xgpu_dynamic_lights_world_group(&job->made);
+#ifndef HALO_GUEST
+	if (job->made.bounded)
+		world_cache_save(&job->made, key);
+#endif
 }
 
 static void *job_thread(void *argument)
@@ -896,6 +1312,7 @@ int xgpu_dynamic_lights_world_take(struct xgpu_dynamic_lights_world *world)
 	free(world->box);
 	world->boxes = made->boxes;
 	world->planes = made->planes;
+	world->plane_count = made->plane_count;
 	world->first = made->first;
 	world->box = made->box;
 	world->groups = made->groups;
@@ -903,12 +1320,15 @@ int xgpu_dynamic_lights_world_take(struct xgpu_dynamic_lights_world *world)
 	world->group_count = made->group_count;
 	world->group_bytes = made->group_bytes;
 	world->bounded = made->bounded;
+	world->from_cache = made->from_cache;
 	made->boxes = NULL;
 	made->planes = NULL;
+	made->plane_count = 0;
 	made->first = NULL;
 	made->box = NULL;
 	made->groups = NULL;
 	made->root = NULL;
+	made->from_cache = 0;
 	job_free(job);
 	return 1;
 }

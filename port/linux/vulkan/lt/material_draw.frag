@@ -384,6 +384,8 @@ void main()
     if (alpha_function != 0u && !alpha_passes(alpha_function, base_alpha, draw.alpha_reference))
         discard;
     // (its inputs and guides as its twin's: an occluder's none, the first-person weapon's)
+    bool has_orm = (flags & MATERIAL_FLAG_ORM_MAP) != 0u;
+    vec4 orm_tex = has_orm ? texture(orm_map, uv) : vec4(1.0, 0.0, 0.0, 0.0);
     if ((flags & MATERIAL_FLAG_INPUTS) != 0u)
     {
         inputs = input_words(false);
@@ -394,15 +396,15 @@ void main()
             model_roughness(HIT_EVALS + (index - 1u) * 32u) : -1.0;
         if ((flags & MATERIAL_FLAG_NORMAL_MAP) != 0u)
             shaded = model_mapped_normal(shaded, uv);
-        if ((flags & MATERIAL_FLAG_ORM_MAP) != 0u)
-            roughness = texture(orm_map, uv).g;
+        if (has_orm)
+            roughness = orm_tex.g;
         guides = guide_words(shaded, (flags & MATERIAL_FLAG_PER_PIXEL) != 0u, roughness, -1.0);
         // (its material, the draw's own: the light pass's vis finds a moving object's instance as last drawn, and
         // the first-person weapon's not at all, so its reflection's material comes from here: lt2_reflect_pixel.glsl)
         if (index != 0u && index < GUIDES_MATERIAL_AUTHORED &&
             (table.words[HIT_EVALS + (index - 1u) * 32u + 1u] & 15u) == EVAL_CLASS_MODEL)
             guides.z |= GUIDES_MATERIAL_MARK | index |
-                ((flags & MATERIAL_FLAG_ORM_MAP) != 0u ? GUIDES_MATERIAL_AUTHORED : 0u);
+                (has_orm ? GUIDES_MATERIAL_AUTHORED : 0u);
     }
     if (index == 0u)
         return;
@@ -417,6 +419,8 @@ void main()
     Material m = material_model_at(HIT_EVALS + (index - 1u) * 32u, bits, b0, b1, b2, cube, clamp(d0, 0.0, 1.0),
         clamp(d1, 0.0, 1.0), draw.ps_c0[1].rgb, draw.ps_c0[2].rgb, draw.ps_c0[5].rgb, draw.ps_c1[5].rgb,
         draw.ps_final_c0, model_fog(), classic, fogged);
+    if (MATERIAL_PT && has_orm)
+        material_pt_apply_orm(orm_tex, m);
     // (the specular albedo the draw's own v1, classic's exactly: its vertex program's lerp(parallel, perpendicular,
     // N.V) of the shader's tints and brightnesses by the object's reflection tint (object_lights.c's
     // build_distant_lights: the ground's diffuse texel and the lightmap's under the object, averaged over its

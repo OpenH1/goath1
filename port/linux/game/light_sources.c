@@ -71,9 +71,10 @@ real dynamic_lights_share(short count);
 
 enum
 {
-	LIGHT_SOURCES_MAXIMUM = 32,
+	LIGHT_SOURCES_MAXIMUM = 256,
+	LIGHT_SOURCES_CLASSIC_MAXIMUM = 32,
 	/* the flashes kept a moment after their effects are gone */
-	LIGHT_SOURCES_FLASHES = 32,
+	LIGHT_SOURCES_FLASHES = 64,
 	/* the tags' absolute indices a map has room for (a tag index's low word) */
 	LIGHT_SOURCES_TAG_INDICES = 0x10000,
 };
@@ -85,8 +86,9 @@ object, 3 a firer's flames), its handle, its row and its marker */
 	((unsigned long long)(kind) << 56))
 
 /* lights this far from the camera and nearer are drawn (world units: a
-light reaches past it only when it is as wide, an explosion's) */
-#define LIGHT_SOURCES_RANGE 40.0f
+light reaches past it only when it is as wide, an explosion's; expanded
+under RT lighting where shadows prevent bleeding) */
+#define LIGHT_SOURCES_RANGE (lt_lights_pass_on() ? 128.0f : 40.0f)
 
 
 enum
@@ -139,7 +141,8 @@ struct light_source_object
 	real classic_radius;
 };
 
-/* an effect's light: its time a flash's, seconds */
+/* an effect's light: its time a flash's, seconds; classic_radius in the
+classic light model without ray-traced lighting (0: same as radius) */
 struct light_source_effect
 {
 	char const *name;
@@ -147,6 +150,7 @@ struct light_source_effect
 	real_rgb_color color;
 	real radius;
 	real time;
+	real classic_radius;
 };
 
 /* (colors borrowed: the needler's "needle flare", 0.94 0.44 1; the plasma
@@ -160,25 +164,35 @@ counter's, its display's cyan. The counter's place is estimated: on top of
 the rifle, behind its muzzle by about its barrel's length) */
 static struct light_source_object const light_source_objects[] =
 {
-	{ 'proj', "weapons\\needler\\needle", NULL, _light_source_steady, NONE, { 0.80f, 0.37f, 0.85f }, 2.5f },
-	{ 'proj', "vehicles\\wraith\\wraith mortar", NULL, _light_source_steady, NONE, { 0.50f, 1.00f, 1.00f }, 2.0f },
-	{ 'proj', "weapons\\rocket launcher\\rocket", "exhaust", _light_source_burn, NONE, { 0.96f, 0.91f, 0.69f }, 1.5f },
-	{ 'proj', "characters\\sentinel\\beam", NULL, _light_source_steady, NONE, { 0.45f, 0.87f, 0.99f }, 1.5f },
+	{ 'proj', "weapons\\needler\\needle", NULL, _light_source_steady, NONE, { 0.80f, 0.37f, 0.85f }, 3.5f,
+		{ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 2.5f },
+	{ 'proj', "vehicles\\wraith\\wraith mortar", NULL, _light_source_steady, NONE, { 0.50f, 1.00f, 1.00f }, 3.5f,
+		{ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 2.0f },
+	{ 'proj', "weapons\\rocket launcher\\rocket", "exhaust", _light_source_burn, NONE, { 0.96f, 0.91f, 0.69f }, 3.5f,
+		{ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 1.5f },
+	{ 'proj', "characters\\sentinel\\beam", NULL, _light_source_steady, NONE, { 0.45f, 0.87f, 0.99f }, 3.0f,
+		{ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 1.5f },
 	{ 'proj', "levels\\c20\\devices\\index platform\\light", NULL, _light_source_steady, NONE,
-		{ 0.60f, 0.85f, 0.99f }, 2.0f },
-	{ 'vehi', "vehicles\\ghost\\ghost_mp", "cockpit light", _light_source_steady, 0, { 0.65f, 0.00f, 1.00f }, 1.0f },
-	{ 'vehi', "vehicles\\ghost\\ghost_mp", "running lights", _light_source_steady, 0, { 0.00f, 1.00f, 1.00f }, 1.0f },
-	{ 'vehi', "vehicles\\wraith\\wraith", "hover thrusters", _light_source_steady, NONE, { 0.30f, 0.60f, 0.60f }, 1.5f },
+		{ 0.60f, 0.85f, 0.99f }, 3.5f, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 2.0f },
+	{ 'vehi', "vehicles\\ghost\\ghost_mp", "cockpit light", _light_source_steady, 0, { 0.65f, 0.00f, 1.00f }, 2.2f,
+		{ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 1.0f },
+	{ 'vehi', "vehicles\\ghost\\ghost_mp", "running lights", _light_source_steady, 0, { 0.00f, 1.00f, 1.00f }, 2.5f,
+		{ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 1.0f },
+	{ 'vehi', "vehicles\\wraith\\wraith", "hover thrusters", _light_source_steady, NONE, { 0.30f, 0.60f, 0.60f }, 3.5f,
+		{ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 1.5f },
 	{ 'vehi', "vehicles\\c_dropship\\c_dropship", "hover thrusters", _light_source_steady, NONE,
-		{ 0.30f, 0.60f, 0.60f }, 1.5f },
-	{ 'vehi', "vehicles\\lifepod_entry\\lifepod_entry", "burn", _light_source_burn, NONE, { 1.00f, 0.81f, 0.36f }, 4.0f },
+		{ 0.30f, 0.60f, 0.60f }, 4.5f, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 1.5f },
+	{ 'vehi', "vehicles\\lifepod_entry\\lifepod_entry", "burn", _light_source_burn, NONE, { 1.00f, 0.81f, 0.36f }, 6.0f,
+		{ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 4.0f },
 	{ 'scen', "scenery\\vehicles\\lifepod_atmosphere_entry\\lifepod_atmosphere_entry", "burn", _light_source_burn,
-		NONE, { 1.00f, 0.81f, 0.36f }, 4.0f },
+		NONE, { 1.00f, 0.81f, 0.36f }, 6.0f, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 4.0f },
 	/* the powerups and the teleporters, a pool about them */
-	{ 'eqip', "powerups\\over shield", NULL, _light_source_pulse, NONE, { 1.00f, 0.25f, 0.30f }, 2.0f },
-	{ 'eqip', "powerups\\active camouflage", NULL, _light_source_pulse, NONE, { 0.30f, 0.50f, 1.00f }, 2.0f },
+	{ 'eqip', "powerups\\over shield", NULL, _light_source_pulse, NONE, { 1.00f, 0.25f, 0.30f }, 3.5f,
+		{ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 2.0f },
+	{ 'eqip', "powerups\\active camouflage", NULL, _light_source_pulse, NONE, { 0.30f, 0.50f, 1.00f }, 3.5f,
+		{ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 2.0f },
 	{ 'scen', "scenery\\teleporter_shield\\teleporter", NULL, _light_source_pulse, NONE, { 0.07f, 1.00f, 0.02f },
-		3.0f, { 0.0f, 0.0f, 1.0f } },
+		4.0f, { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 3.0f },
 	/* Covenant plasma torches in b40's dark cave tunnels (their stock light tag has a 1-unit radius) */
 	{ 'scen', "levels\\b40\\scenery\\b40_ctorch\\ctorch", NULL, _light_source_burn, NONE,
 		{ 0.18f, 0.88f, 0.92f }, 6.5f, { 0.0f, 0.0f, 1.05f } },
@@ -204,28 +218,28 @@ energy sword's, 0 1 1; a30's beam emitter; the c10 teleporter's light,
 shaders draw them: an Elite's and a Jackal's blue, a Spartan's gold) */
 static struct light_source_effect const light_source_effects[] =
 {
-	/* explosions, as a grenade's (10 world units, a second) */
-	{ "vehicles\\wraith\\effects\\wraith mortar explosion", _light_source_flash, { 0.53f, 0.95f, 0.98f }, 10.0f, 1.0f },
-	{ "weapons\\fuel rod gun\\effects\\explosion", _light_source_flash, { 0.68f, 1.00f, 0.45f }, 8.0f, 1.0f },
-	{ "vehicles\\banshee\\fuel rod explosion", _light_source_flash, { 0.68f, 1.00f, 0.45f }, 8.0f, 1.0f },
-	{ "weapons\\fuel rod gun\\fuel rod gun detonating", _light_source_flash, { 0.68f, 1.00f, 0.45f }, 8.0f, 1.0f },
-	{ "weapons\\needler\\effects\\needle detonate", _light_source_flash, { 0.97f, 0.34f, 0.93f }, 1.5f, 0.25f },
+	/* explosions, as a grenade's (10 world units, a second; expanded under RT shadows) */
+	{ "vehicles\\wraith\\effects\\wraith mortar explosion", _light_source_flash, { 0.53f, 0.95f, 0.98f }, 16.0f, 1.0f, 10.0f },
+	{ "weapons\\fuel rod gun\\effects\\explosion", _light_source_flash, { 0.68f, 1.00f, 0.45f }, 12.0f, 1.0f, 8.0f },
+	{ "vehicles\\banshee\\fuel rod explosion", _light_source_flash, { 0.68f, 1.00f, 0.45f }, 12.0f, 1.0f, 8.0f },
+	{ "weapons\\fuel rod gun\\fuel rod gun detonating", _light_source_flash, { 0.68f, 1.00f, 0.45f }, 12.0f, 1.0f, 8.0f },
+	{ "weapons\\needler\\effects\\needle detonate", _light_source_flash, { 0.97f, 0.34f, 0.93f }, 3.0f, 0.25f, 1.5f },
 	/* shots, as a muzzle flash (2 world units, a moment) */
-	{ "vehicles\\wraith\\effects\\wraith fire", _light_source_flash, { 0.50f, 1.00f, 1.00f }, 3.0f, 0.2f },
-	{ "vehicles\\banshee\\banshee fuel rod fire", _light_source_flash, { 0.68f, 1.00f, 0.45f }, 3.0f, 0.15f },
-	{ "weapons\\fuel rod gun\\effects\\fuel rod fire", _light_source_flash, { 0.68f, 1.00f, 0.45f }, 2.5f, 0.15f },
-	{ "vehicles\\banshee\\banshee gun fire beam", _light_source_flash, { 0.50f, 1.00f, 1.00f }, 2.0f, 0.1f },
-	{ "vehicles\\ghost\\ghost gun fire beam", _light_source_flash, { 0.50f, 1.00f, 1.00f }, 2.0f, 0.1f },
-	{ "vehicles\\c gun turret\\effects\\c gun turret fire", _light_source_flash, { 0.21f, 0.02f, 1.00f }, 2.0f, 0.12f },
+	{ "vehicles\\wraith\\effects\\wraith fire", _light_source_flash, { 0.50f, 1.00f, 1.00f }, 5.0f, 0.2f, 3.0f },
+	{ "vehicles\\banshee\\banshee fuel rod fire", _light_source_flash, { 0.68f, 1.00f, 0.45f }, 4.5f, 0.15f, 3.0f },
+	{ "weapons\\fuel rod gun\\effects\\fuel rod fire", _light_source_flash, { 0.68f, 1.00f, 0.45f }, 4.0f, 0.15f, 2.5f },
+	{ "vehicles\\banshee\\banshee gun fire beam", _light_source_flash, { 0.50f, 1.00f, 1.00f }, 3.5f, 0.1f, 2.0f },
+	{ "vehicles\\ghost\\ghost gun fire beam", _light_source_flash, { 0.50f, 1.00f, 1.00f }, 3.5f, 0.1f, 2.0f },
+	{ "vehicles\\c gun turret\\effects\\c gun turret fire", _light_source_flash, { 0.21f, 0.02f, 1.00f }, 3.5f, 0.12f, 2.0f },
 	/* shields failing */
-	{ "characters\\elite\\effects\\elite shield depletion", _light_source_flash, { 0.35f, 0.55f, 1.00f }, 2.5f, 0.4f },
-	{ "characters\\jackal\\effects\\shield depletion", _light_source_flash, { 0.40f, 0.50f, 1.00f }, 2.0f, 0.4f },
-	{ "characters\\sentinel\\effects\\sentinel shield depletion", _light_source_flash, { 0.45f, 0.87f, 0.99f }, 2.0f,
-		0.4f },
-	{ "characters\\cyborg\\cyborg shield depletion", _light_source_flash, { 1.00f, 0.85f, 0.40f }, 2.5f, 0.4f },
-	{ "scenery\\c_field_generator\\effects\\shield depletion", _light_source_flash, { 0.45f, 0.87f, 0.99f }, 3.0f,
-		0.5f },
-	{ "weapons\\energy sword\\energy sword dispersal", _light_source_flash, { 0.00f, 1.00f, 1.00f }, 2.0f, 0.5f },
+	{ "characters\\elite\\effects\\elite shield depletion", _light_source_flash, { 0.35f, 0.55f, 1.00f }, 4.0f, 0.4f, 2.5f },
+	{ "characters\\jackal\\effects\\shield depletion", _light_source_flash, { 0.40f, 0.50f, 1.00f }, 3.5f, 0.4f, 2.0f },
+	{ "characters\\sentinel\\effects\\sentinel shield depletion", _light_source_flash, { 0.45f, 0.87f, 0.99f }, 3.5f,
+		0.4f, 2.0f },
+	{ "characters\\cyborg\\cyborg shield depletion", _light_source_flash, { 1.00f, 0.85f, 0.40f }, 4.0f, 0.4f, 2.5f },
+	{ "scenery\\c_field_generator\\effects\\shield depletion", _light_source_flash, { 0.45f, 0.87f, 0.99f }, 5.0f,
+		0.5f, 3.0f },
+	{ "weapons\\energy sword\\energy sword dispersal", _light_source_flash, { 0.00f, 1.00f, 1.00f }, 3.5f, 0.5f, 2.0f },
 	/* energy */
 	{ "levels\\c20\\devices\\index platform\\effects\\lightning", _light_source_flash, { 0.60f, 0.85f, 0.99f }, 6.0f,
 		0.15f },
@@ -233,24 +247,24 @@ static struct light_source_effect const light_source_effects[] =
 		6.0f, 0.15f },
 	{ "levels\\c10\\scenery\\mri lightning\\mri light flash", _light_source_flash, { 0.60f, 0.85f, 0.99f }, 6.0f,
 		0.15f },
-	{ "cinematics\\effects\\teleportation\\teleportation", _light_source_flash, { 0.98f, 0.73f, 0.00f }, 3.0f, 1.0f },
+	{ "cinematics\\effects\\teleportation\\teleportation", _light_source_flash, { 0.98f, 0.73f, 0.00f }, 4.5f, 1.0f, 3.0f },
 	/* fires and sparks, while they last */
-	{ "effects\\burning large", _light_source_burn, { 1.00f, 0.60f, 0.25f }, 4.0f, 0.0f },
-	{ "effects\\c10_lift_falling_burning large", _light_source_burn, { 1.00f, 0.60f, 0.25f }, 4.0f, 0.0f },
-	{ "characters\\sentinel\\effects\\burning", _light_source_burn, { 1.00f, 0.60f, 0.25f }, 2.0f, 0.0f },
+	{ "effects\\burning large", _light_source_burn, { 1.00f, 0.60f, 0.25f }, 6.5f, 0.0f, 4.0f },
+	{ "effects\\c10_lift_falling_burning large", _light_source_burn, { 1.00f, 0.60f, 0.25f }, 6.5f, 0.0f, 4.0f },
+	{ "characters\\sentinel\\effects\\burning", _light_source_burn, { 1.00f, 0.60f, 0.25f }, 3.5f, 0.0f, 2.0f },
 	{ "scenery\\emitters\\sparks constant\\effects\\sparks constant", _light_source_burn, { 0.60f, 0.54f, 0.36f },
-		1.5f, 0.0f },
-	{ "scenery\\emitters\\sparks spurt\\effects\\sparks spurt", _light_source_flash, { 1.00f, 0.90f, 0.60f }, 2.0f,
-		0.3f },
-	{ "effects\\panel death", _light_source_flash, { 1.00f, 0.90f, 0.60f }, 2.0f, 0.3f },
+		2.5f, 0.0f, 1.5f },
+	{ "scenery\\emitters\\sparks spurt\\effects\\sparks spurt", _light_source_flash, { 1.00f, 0.90f, 0.60f }, 3.5f,
+		0.3f, 2.0f },
+	{ "effects\\panel death", _light_source_flash, { 1.00f, 0.90f, 0.60f }, 3.5f, 0.3f, 2.0f },
 	{ "levels\\a50\\devices\\interior tech objects\\holo control\\holo control scrambled", _light_source_burn,
-		{ 0.27f, 0.52f, 0.59f }, 2.0f, 0.0f },
+		{ 0.27f, 0.52f, 0.59f }, 3.5f, 0.0f, 2.0f },
 	{ "levels\\a50\\devices\\interior tech objects\\holo map\\holo map scrambled", _light_source_burn,
-		{ 0.27f, 0.52f, 0.59f }, 2.0f, 0.0f },
+		{ 0.27f, 0.52f, 0.59f }, 3.5f, 0.0f, 2.0f },
 	{ "levels\\b40\\devices\\b40_generator_fx\\effects\\generator particles", _light_source_burn,
-		{ 0.27f, 0.52f, 0.59f }, 3.0f, 0.0f },
+		{ 0.27f, 0.52f, 0.59f }, 5.0f, 0.0f, 3.0f },
 	{ "levels\\b40\\devices\\b40_generator_fx\\effects\\generator particle stream overload", _light_source_burn,
-		{ 0.45f, 0.87f, 0.99f }, 4.0f, 0.0f },
+		{ 0.45f, 0.87f, 0.99f }, 6.5f, 0.0f, 4.0f },
 };
 
 /* a flash under way: its effect (which may be gone), its row, when it
@@ -532,9 +546,13 @@ static void light_sources_effects(
 			continue;
 		}
 		if (going)
-			light_sources_add(&position, entry->radius, &entry->color,
+		{
+			real radius = entry->classic_radius > 0.0f && !lt_lights_pass_on() ? entry->classic_radius : entry->radius;
+
+			light_sources_add(&position, radius, &entry->color,
 				light_sources_flicker(time, (unsigned long)effect_index), FALSE,
 				LIGHT_SOURCES_KEY(1, effect_index, row, 0));
+		}
 	}
 	/* (the flashes, as long as they last, their effects gone or not; one
 	over is kept, lighting nothing, while its effect lasts: an effect
@@ -557,8 +575,12 @@ static void light_sources_effects(
 			continue;
 		}
 		fraction = MAX(fraction, 0.0f);
-		light_sources_add(&flash->position, entry->radius * (0.6f + 0.4f * (1.0f - fraction)), &entry->color,
-			1.0f - fraction, FALSE, LIGHT_SOURCES_KEY(1, flash->effect_index, flash->row, 0));
+		{
+			real radius = entry->classic_radius > 0.0f && !lt_lights_pass_on() ? entry->classic_radius : entry->radius;
+
+			light_sources_add(&flash->position, radius * (0.6f + 0.4f * (1.0f - fraction)), &entry->color,
+				1.0f - fraction, FALSE, LIGHT_SOURCES_KEY(1, flash->effect_index, flash->row, 0));
+		}
 	}
 }
 
@@ -610,7 +632,8 @@ static void light_sources_streams(
 		center.x = light_sources.streams[index].sum.x / count;
 		center.y = light_sources.streams[index].sum.y / count;
 		center.z = light_sources.streams[index].sum.z / count;
-		light_sources_add(&center, entry->radius, &entry->color,
+		light_sources_add(&center,
+			entry->classic_radius > 0.0f && !lt_lights_pass_on() ? entry->classic_radius : entry->radius, &entry->color,
 			MIN(count / (real)LIGHT_SOURCES_STREAM_FULL, 1.0f) *
 				light_sources_flicker(time, (unsigned long)light_sources.streams[index].owner_index),
 			FALSE, LIGHT_SOURCES_KEY(3, light_sources.streams[index].owner_index, light_sources.streams[index].row, 0));
@@ -659,6 +682,7 @@ static void light_sources_objects(
 {
 	struct object_iterator iterator;
 	struct object_datum *object;
+	real range_limit = LIGHT_SOURCES_RANGE + 4.0f;
 
 	object_iterator_new(&iterator, _object_mask_projectile | _object_mask_vehicle | _object_mask_scenery |
 		_object_mask_equipment | _object_mask_weapon, 0);
@@ -675,7 +699,7 @@ static void light_sources_objects(
 			continue;
 		}
 		if (distance_squared3d(&object->object.bounding_sphere_center, &render.camera.position) >
-			(LIGHT_SOURCES_RANGE + 4.0f) * (LIGHT_SOURCES_RANGE + 4.0f))
+			range_limit * range_limit)
 		{
 			continue;
 		}
@@ -848,5 +872,6 @@ short light_sources_gather(
 	if (light_sources.candidate_count > 1)
 		qsort(light_sources.candidates, light_sources.candidate_count, sizeof(*light_sources.candidates),
 			light_sources_compare);
-	return MIN(light_sources.candidate_count, MIN(room, LIGHT_SOURCES_MAXIMUM));
+	return MIN(light_sources.candidate_count, MIN(room,
+		lt_lights_pass_on() ? LIGHT_SOURCES_MAXIMUM : LIGHT_SOURCES_CLASSIC_MAXIMUM));
 }

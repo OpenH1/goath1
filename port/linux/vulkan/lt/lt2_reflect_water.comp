@@ -24,26 +24,10 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 #define BLOCK_MOST 16
 
-// Lightweight 5-tap angularly-prefiltered sky lookup around `dir` (center + 4 orthogonal offsets
-// scaled by `cone_ang`), keeping lt2_sky_lobe's SH convolution for rough lobes without redundant
-// SH reads so crisp sky features (Halo ring, clouds) stay clean while ripples stop sparkling.
+// Hardware trilinear-prefiltered sky lookup via LT2_IMAGE_SKY_MIP (lt2_sky_lobe).
 vec3 water_sky_filtered(vec3 dir, float alpha, float cone_ang)
 {
-    if (!(cone_ang > 1.0e-3))
-        return lt2_sky_lobe(dir, alpha);
-    vec3 t, b;
-    lt2_frame_about(dir, t, b);
-    vec3 s0 = lt2_sky_radiance(dir);
-    vec3 s_avg = 0.32 * s0 +
-        0.17 * (lt2_sky_radiance(normalize(dir + t * cone_ang)) +
-                lt2_sky_radiance(normalize(dir - t * cone_ang)) +
-                lt2_sky_radiance(normalize(dir + b * cone_ang)) +
-                lt2_sky_radiance(normalize(dir - b * cone_ang)));
-    if (alpha <= 1.0e-2)
-        return s_avg;
-    float kept = exp(-12.0 * alpha * alpha);
-    vec3 lobe = lt2_sky_lobe(dir, alpha);
-    return max(lobe + (s_avg - s0) * kept, vec3(0.0));
+    return lt2_sky_lobe(dir, max(alpha, cone_ang * 0.5));
 }
 
 void main()

@@ -898,7 +898,9 @@ drawn into) and in the destination's (the target it is upscaled into: the
 HUD's, at the display's scale); the window (0 to 3), the technique (1
 "fsr", 2 "dlss"), whether the colour is display.hdr's linear light (else an SDR
 picture), whether its history begins again (a cut, a new map, a resize);
-the depth target's number (the view's); the camera's near and far planes
+the depth target's number (the view's) and, where forward transparents draw
+after the upscale at the display's scale, the destination depth target's
+number (0 none); the camera's near and far planes
 (world units), vertical field of view (radians) and meters in a world unit;
 display.temporal_aa_sharpness (0 to 1, 0 none: FSR's RCAS); the frame's
 jitter in the source's pixels (x right, y down) */
@@ -907,7 +909,7 @@ struct xgpu_temporal_pass
 	int32_t corners[4];
 	int32_t destination[4];
 	uint32_t window, technique, hdr, reset;
-	uint32_t depth, unused[3];
+	uint32_t depth, destination_depth, unused[2];
 	float camera[4];
 	float sharpness, pad[3];
 	float jitter[4];

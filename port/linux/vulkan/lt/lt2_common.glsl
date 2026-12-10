@@ -132,7 +132,8 @@ bool lt2_walk_final(rayQueryEXT q, uint walk, uvec3 skip)
 #define LT2_IMAGE_VOLUME 71
 #define LT2_IMAGE_OWN_EFFECTS 72
 #define LT2_IMAGE_OWN_VOLUME 80
-#define LT2_IMAGES 88
+#define LT2_IMAGE_SKY_MIP 88
+#define LT2_IMAGES 89
 #define LT2_BUFFER_FRAME 0
 #define LT2_BUFFER_OWN_VIS 1
 #define LT2_BUFFER_OWN_STILL 3

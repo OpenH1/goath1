@@ -26,9 +26,12 @@ layout(local_size_x = 8, local_size_y = 8) in;
 // Narrow directional suns/moons (< ~19.5 deg diameter); excludes wide sky fills.
 #define LT2_WATER_SUN_MAX_DIAMETER 0.34
 
-// Direct bilinear sky radiance from the captured sky map (includes 3D Halo ring & clouds).
+// Direct sky radiance from the 1024x1024 captured sky mip image (falls back to LT2_IMAGE_SKY).
 vec3 water_sky_radiance(vec3 d)
 {
+    if (textureSize(lt2_float[LT2_IMAGE_SKY_MIP], 0).x >= 256)
+        return max(textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_MIP], lt2_linear),
+            sky_square(normalize(d)), 0.0).rgb, vec3(0.0));
     if (textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
         return vec3(0.0);
     vec2 q = sky_square(normalize(d)) * float(SKY_SIZE) - 0.5;
@@ -131,6 +134,14 @@ void main()
     if (any(greaterThanEqual(pixel, own.rectangle.zw)))
         return;
 
+    vec2 jitter_ndc = intBitsToFloat(own.flags.yz);
+    ivec2 screen_size = textureSize(lt2_float[LT2_WATER_UNDER_SCREEN], 0);
+    ivec2 inputs_size = textureSize(lt2_uint[LT2_IMAGE_FULL_INPUTS], 0);
+    vec2 jitter_px = 0.5 * jitter_ndc * vec2(inputs_size);
+    ivec2 at = (inputs_size == screen_size && jitter_ndc == vec2(0.0)) ? pixel :
+        clamp(ivec2(floor((vec2(pixel) + 0.5) * vec2(inputs_size) / vec2(max(screen_size, ivec2(1))) + jitter_px)),
+            ivec2(0), inputs_size - 1);
+
     uvec4 water_words = texelFetch(lt2_uint[LT2_WATER_LAYER], pixel, 0);
     if (water_words.x == 0u && water_words.y == 0u && water_words.z == 0u)
     {
@@ -138,7 +149,7 @@ void main()
         // actual water pixels, reflecting the captured sky (Halo ring + clouds) & sunlight.
         // Zero RT rays; only activates within ~1.2 m vertically and ~2.6 wu horizontally of
         // real water in LT2_WATER_LAYER so indoor floors are never falsely affected.
-        uvec4 in_w = texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], pixel, 0);
+        uvec4 in_w = texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], at, 0);
         if ((in_w.y & LT2_INPUT_PRESENT) == 0u || lt2_first_person(in_w.w))
             return;
         float t_surf = uintBitsToFloat(in_w.z);
@@ -149,16 +160,16 @@ void main()
             return;
 
         // Reconstruct world position of this shore surface pixel.
-        vec2 vp_low = vec2(pass.corners.xy);
-        vec2 vp_size = max(vec2(pass.corners.zw - pass.corners.xy), vec2(1.0));
-        vec2 ndc = (vec2(pixel) + 0.5 - vp_low) * 2.0 / vp_size - 1.0;
+        vec2 vp_low = vec2(own.rectangle.xy);
+        vec2 vp_size = max(vec2(own.rectangle.zw - own.rectangle.xy), vec2(1.0));
+        vec2 ndc = (vec2(pixel) + 0.5 - vp_low) * 2.0 / vp_size - 1.0 + jitter_ndc;
         vec3 eye_s = pass.camera[0].xyz;
         vec3 ray_s = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, ndc, 1.0));
         vec3 p_shore = eye_s + ray_s * t_surf;
 
         // Search 16 radial taps in LT2_WATER_LAYER scaled by resolution (up to ~96 px at 4K)
         // so the wet-sand boundary is governed by physical height/distance, never screen-space clipping.
-        int sc = max(int(pass.corners.z - pass.corners.x) / 960, 1);
+        int sc = max(int(own.rectangle.z - own.rectangle.x) / 960, 1);
         const ivec2 taps[16] = ivec2[16](
             ivec2(3, 0), ivec2(-3, 0), ivec2(0, 3), ivec2(0, -3),
             ivec2(8, 0), ivec2(-8, 0), ivec2(0, 8), ivec2(0, -8),
@@ -233,7 +244,7 @@ void main()
 
         // Wet water-film Fresnel glint reflecting the sky (Halo ring & clouds) + local dynamic lights
         // (flashlight, plasma bolts, explosions) so dark swamp mudbanks and night shores come alive.
-        vec3 n_sh = lt2_unfold(unpackSnorm2x16(texelFetch(lt2_uint[LT2_IMAGE_FULL_GUIDES], pixel, 0).x));
+        vec3 n_sh = lt2_unfold(unpackSnorm2x16(texelFetch(lt2_uint[LT2_IMAGE_FULL_GUIDES], at, 0).x));
         if (dot(n_sh, n_sh) < 0.5 || dot(n_sh, n_geom) < 0.0)
             n_sh = n_geom;
         vec3 n_wet = normalize(mix(mix(n_sh, n_geom, 0.55 * wetness), vec3(0.0, 0.0, 1.0), 0.78 * puddle));
@@ -314,7 +325,7 @@ void main()
     if (eye.z < p_water.z - 0.02)
         return;
 
-    uvec4 in_words = texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], pixel, 0);
+    uvec4 in_words = texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], at, 0);
     if ((in_words.y & LT2_INPUT_PRESENT) == 0u)
         return;
     if (lt2_first_person(in_words.w))
@@ -412,7 +423,7 @@ void main()
     if (best_sun >= 0 && sun_dir.z > 0.08 && best_lum > 0.02 && vert_depth < 2.25 && t_water < 34.0)
     {
         vec3 n_geom = lt2_unfold(unpackSnorm2x16(in_words.x));
-        vec3 n_seabed = lt2_unfold(unpackSnorm2x16(texelFetch(lt2_uint[LT2_IMAGE_FULL_GUIDES], pixel, 0).x));
+        vec3 n_seabed = lt2_unfold(unpackSnorm2x16(texelFetch(lt2_uint[LT2_IMAGE_FULL_GUIDES], at, 0).x));
         if (dot(n_seabed, n_seabed) < 0.5 || dot(n_seabed, n_geom) < 0.0)
             n_seabed = n_geom;
 
@@ -452,7 +463,7 @@ void main()
 
                 if (any(greaterThan(sun_vis, vec3(1.0e-4))))
                 {
-                    vec3 albedo = texelFetch(lt2_float[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], pixel, 0).rgb;
+                    vec3 albedo = texelFetch(lt2_float[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], at, 0).rgb;
                     if (dot(albedo, vec3(1.0)) < 1.0e-3)
                         albedo = clamp(behind * 0.5, vec3(0.08), vec3(0.70));
                     else
@@ -504,7 +515,7 @@ void main()
                 if (lt2_luminance(dyn_illum) > 0.015)
                 {
                     vec3 c_dyn = water_caustics_rgb(p_seabed.xy + wake_warp, vert_depth, pass.time.x);
-                    vec3 albedo_w = texelFetch(lt2_float[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], pixel, 0).rgb;
+                    vec3 albedo_w = texelFetch(lt2_float[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], at, 0).rgb;
                     albedo_w = dot(albedo_w, vec3(1.0)) < 1.0e-3 ? clamp(behind * 0.5, vec3(0.08), vec3(0.70)) :
                         clamp(albedo_w, vec3(0.05), vec3(0.95));
                     caustic_add += (albedo_w * (1.0 / 3.14159265)) * min(dyn_illum, vec3(3.0)) *

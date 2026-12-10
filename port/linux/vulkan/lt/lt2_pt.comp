@@ -241,14 +241,24 @@ void pt_direct(PtVertex v, vec3 origin, inout uint h, bool primary, out vec3 dif
 float pt_roughness(uint material, float roughness, bool authored)
 {
     // A model's zero from model_roughness means a mirror *lookup*. Its authored
-    // cube already contains the blur. Keep an explicit ORM or material override.
-    if (!authored && roughness == 0.0 && material < LT2_MATERIALS_MOST)
+    // cube already contains the blur. Also prevent MCC v1 orm.g == 0.0 from
+    // collapsing glossy metals/painted armor into delta mirrors.
+    float cube_r = 0.0;
+    if (material < LT2_MATERIALS_MOST)
     {
         uint at = HIT_EVALS + material * 32u;
         uint cube = table.words[at + 8u];
         if ((table.words[at + 1u] & 15u) == EVAL_CLASS_MODEL && cube > 0u && cube < HIT_TEXTURES)
-            roughness = uintBitsToFloat(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[cube]);
+            cube_r = uintBitsToFloat(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[cube]);
     }
+    if (authored)
+    {
+        float base_r = cube_r > 0.0 ? clamp(cube_r * 0.50, 0.06, 0.24) : 0.12;
+        float r_orm = min(roughness * 2.0, 1.0);
+        roughness = clamp(sqrt(base_r * base_r + r_orm * r_orm * 0.55), 0.06, 0.95);
+    }
+    else if (roughness == 0.0 && cube_r > 0.0)
+        roughness = cube_r;
     return clamp(lt2_material_roughness(material, roughness), 0.0, 1.0);
 }
 
@@ -367,7 +377,7 @@ void pt_path(PtVertex v, uint primary_paths, uint path_index, inout uint h, inou
             v.instance = hit.instance;
             v.cone = vec2(wide, 0.0);
             lt2_pt_reflectance(lt2_material_reflectance(material), m.specular, m.grazing, m.environment_mask, v.f0, v.f90);
-            v.roughness = pt_roughness(material, m.roughness, false);
+            v.roughness = pt_roughness(material, m.roughness, m.authored_roughness);
         }
         if (specular_path) specular_sum += weight * emission;
         else diffuse_sum += weight * emission;
