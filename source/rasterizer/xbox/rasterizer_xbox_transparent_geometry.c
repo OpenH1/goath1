@@ -4283,14 +4283,15 @@ static short transparent_chain_root(short index, long count)
    objects. Conflicting planes or malformed links leave the input untouched. */
 void rasterizer_transparent_geometry_order_models(short *order, long count)
 {
-	short roots[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
-	short units[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
-	short surfaces[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
-	short original_gap[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
-	short target_gap[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
-	short result[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
-	boolean seen[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS] = {0};
-	boolean unit_seen[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS] = {0};
+	/* port: static BSS (single-threaded, non-recursive) to keep 56 KB off the stack */
+	static short roots[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
+	static short units[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
+	static short surfaces[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
+	static short original_gap[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
+	static short target_gap[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
+	static short result[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
+	static boolean seen[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
+	static boolean unit_seen[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
 	long i, j, gap, phase, unit_count = 0, surface_count = 0, emitted = 0;
 	boolean changed = FALSE;
 
@@ -4310,6 +4311,8 @@ void rasterizer_transparent_geometry_order_models(short *order, long count)
 	{
 		return;
 	}
+	memset(seen, 0, (size_t)count * sizeof(seen[0]));
+	memset(unit_seen, 0, (size_t)count * sizeof(unit_seen[0]));
 	surface_count = 0;
 	for (i = 0; i < count; ++i)
 	{

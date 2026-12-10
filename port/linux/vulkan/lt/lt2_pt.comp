@@ -6,6 +6,9 @@
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read;
 #define LT2_BAKE_MASK_TRACED pt_mask
 #include "lt2_common.glsl"
+#ifndef LT2_INPUT_CARDS
+#define LT2_INPUT_CARDS 0x800u
+#endif
 uint pt_mask;
 #include "lt2_still.glsl"
 
@@ -268,7 +271,14 @@ void pt_path(PtVertex v, uint primary_paths, uint path_index, inout uint h, inou
     bool specular_path = false;
     for (uint depth = 0u; depth <= own.seed.y; ++depth)
     {
-        vec3 origin = v.p + v.face * lt2_reference_lift(v.p);
+        float lift = lt2_reference_lift(v.p);
+        vec3 origin = v.p + v.face * lift;
+        if (depth == 0u)
+        {
+            float grazing = smoothstep(0.08, 0.02, dot(v.face, v.v));
+            if (grazing > 0.0)
+                origin += v.v * (lift * grazing);
+        }
         vec3 diffuse, specular;
 #ifdef PT_FEEDBACK
         pt_primary = depth == 0u;
@@ -406,8 +416,17 @@ void pt_shade(ivec2 pixel, out vec4 result_d, out vec4 result_s)
 #endif
         pt_mask = lt2_path_mask(v.owner);
         v.v = normalize(pass.camera[0].xyz - v.p);
-        if (dot(v.face, v.v) < 0.0) v.face = -v.face;
-        if (dot(v.n, v.v) <= 0.0 || dot(v.n, v.face) <= 0.0) v.n = v.face;
+        float fv = dot(v.face, v.v);
+        if (fv < 0.0)
+        {
+            bool two_sided = (lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel).y & LT2_INPUT_CARDS) != 0u;
+            v.face = two_sided ? -v.face : normalize(v.face + v.v * (0.02 - fv));
+        }
+        float nv = dot(v.n, v.v);
+        if (nv <= 0.0)
+            v.n = normalize(v.n + v.v * (0.02 - nv));
+        if (dot(v.n, v.face) <= 0.0)
+            v.n = v.face;
         Lt2Vis vis = lt2_vis_read(pixel);
         v.instance = vis.kind != LT2_VIS_KIND_NONE ? vis.instance : 0xffffffffu;
         v.triangle = vis.kind == LT2_VIS_KIND_STRUCTURE ? vis.triangle : LT2_BAKE_NO_TRIANGLE;

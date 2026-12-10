@@ -117,6 +117,8 @@ enum
 	/* A nongelled fixture also carries its scenario placement's linear power. The
 	three fields are otherwise unused for these lights. The tag power stays in power[]. */
 	XGPU_LT_LIGHT_FIXTURE_PLACEMENT = 1 << 22,
+	/* A sky directional light whose .sky tag carries a lens_flare reference. */
+	XGPU_LT_LIGHT_SUN_FLARE = 1 << 23,
 };
 
 /* an id's source (its high word's top byte; dynamic_lights.c's keys, as

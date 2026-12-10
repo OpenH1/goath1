@@ -159,7 +159,7 @@ of particles that share a definition, and the dynamic lights (an assault
 rifle's flashlight, each plasma bolt's light) found in the clusters it sees.
 A busy multiplayer fight spends the Xbox's 512 and 128, and plasma bolts,
 charge glows and flashlights stop drawing. The desktop builds (x86-64 and
-the Mac's) draw four times as many. Only what is drawn changes: these are
+the Mac's) draw more. Only what is drawn changes: these are
 rebuilt every frame, outside the game state, and nothing of them reaches
 the network, so machines with other limits still play the same game.
 Android's and Linux arm64's (boards and phones' cores)
@@ -198,7 +198,7 @@ and at 512/128; raise them if the frame has room, lower the runs if not. */
 #define HALO_PORT_MAXIMUM_RENDERED_PARTICLE_GROUPS 1024 /* (512) */
 #define HALO_PORT_MAXIMUM_RENDERED_LIGHTS 256 /* (128) */
 #else
-#define HALO_PORT_MAXIMUM_RENDERED_PARTICLE_GROUPS 2048 /* (512) */
+#define HALO_PORT_MAXIMUM_RENDERED_PARTICLE_GROUPS 4096 /* (512) */
 #define HALO_PORT_MAXIMUM_RENDERED_LIGHTS 4096 /* (128): HALO_PORT_MAXIMUM_LIGHTS_PER_MAP's */
 #endif
 
@@ -249,6 +249,20 @@ without its widget */
 #define HALO_PORT_MAXIMUM_LIGHTS_PER_MAP 4096 /* (896) */
 #define HALO_PORT_MAXIMUM_GAME_LOOPING_SOUNDS 4096 /* (1024) */
 
+/* Non-game-state C-heap effect pools (source/effects/effects.c):
+first-person weapon effect locations and particle-spawned effects/locations,
+allocated via data_new() outside game_state so raising them does not change
+checkpoint, demo, or netcode game_state layout. */
+#if (defined(HALO_GUEST) && defined(__aarch64__) && !(defined(HALO_MACOS) && !defined(HALO_IOS))) || defined(HALO_ANDROID) || defined(HALO_IOS)
+#define HALO_PORT_MAXIMUM_PARTICLE_EFFECTS 1024 /* (512) */
+#define HALO_PORT_MAXIMUM_PARTICLE_EFFECT_LOCATIONS 2048 /* (1024) */
+#define HALO_PORT_MAXIMUM_EFFECT_FIRST_PERSON_LOCATIONS 1024 /* (512) */
+#else
+#define HALO_PORT_MAXIMUM_PARTICLE_EFFECTS 2048 /* (512) */
+#define HALO_PORT_MAXIMUM_PARTICLE_EFFECT_LOCATIONS 4096 /* (1024) */
+#define HALO_PORT_MAXIMUM_EFFECT_FIRST_PERSON_LOCATIONS 2048 /* (512) */
+#endif
+
 /* ---------- rasterizer
 
 A frame's transparent geometry groups: each transparent part of a model drawn,
@@ -257,8 +271,21 @@ dynamic geometry (particles, contrails), each transparent surface of the
 structure. A full pool draws the frame without the
 rest ("too many transparent geometry groups" in debug.txt): a b30 co-op game
 with eight times the enemies asked for 464 in a frame. Each group is 160
-bytes */
+bytes. Groups2 holds secondary transparent geometry groups (32 on Xbox).
+The rasterizer memory pool holds per-frame transient rasterizer allocations
+outside game_state (0x18000 on Xbox, previously 0xC0000). Rendered clusters
+is the per-frame visible BSP cluster cap (128 on Xbox, <= 512 max clusters
+per structure). */
+#if (defined(HALO_GUEST) && defined(__aarch64__) && !(defined(HALO_MACOS) && !defined(HALO_IOS))) || defined(HALO_ANDROID) || defined(HALO_IOS)
 #define HALO_PORT_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS 2048 /* (384) */
+#define HALO_PORT_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS2 128 /* (32) */
+#define HALO_PORT_RASTERIZER_MEMORY_POOL_SIZE 0x180000 /* (0x18000; prev 0xC0000) */
+#else
+#define HALO_PORT_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS 4096 /* (384) */
+#define HALO_PORT_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS2 256 /* (32) */
+#define HALO_PORT_RASTERIZER_MEMORY_POOL_SIZE 0x400000 /* (0x18000; prev 0xC0000) */
+#endif
+#define HALO_PORT_MAXIMUM_RENDERED_CLUSTERS 256 /* (128) */
 
 /* Fog-screen opaque models, lens flares per frame, and dynamic vertex/triangle
 buffers: the 2001 Xbox caps overflowed in busy scenes with debug.txt errors.

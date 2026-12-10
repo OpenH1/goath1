@@ -1396,6 +1396,30 @@ void xgpu_backend_world_rt_facts(unsigned int kind, const unsigned int *pairs, u
 		world_rt_records(pairs, count, 8u, kind, XGPU_WORLD_RT_TEXTURES);
 }
 
+void xgpu_backend_world_rt_water_wakes(const void *wakes, unsigned int count);
+
+void xgpu_backend_world_rt_water_wakes(const void *wakes, unsigned int count)
+{
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open)
+		return;
+	if (count > XGPU_WORLD_RT_WATER_WAKES)
+		count = XGPU_WORLD_RT_WATER_WAKES;
+	if (count && !wakes)
+		count = 0;
+	size = (uint32_t)(count * sizeof(struct xgpu_world_rt_water_wake));
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), size ? carried_one(size) : 0, &place);
+	record_body->id = 0;
+	record_body->count = count;
+	record_body->size = size;
+	record_body->data = size ? carry_one(&place, wakes, size) : 0;
+	record_body->kind = XGPU_WORLD_AO_MESH_WATER_WAKES;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
 static void world_rt_mesh_kind(unsigned long id, const void *data, unsigned long size, uint32_t kind);
 
 void xgpu_backend_world_ao_mesh_indexed(unsigned long id, const void *data, unsigned long size)

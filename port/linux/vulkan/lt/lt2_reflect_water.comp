@@ -19,6 +19,7 @@
 #define LT2_OWN ivec4 rectangle; ivec4 block;
 #include "lt2_common.glsl"
 #include "lt2_reflect.glsl"
+#include "lt2_water_wakes.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -30,6 +31,32 @@ vec3 water_sky_filtered(vec3 dir, float alpha, float cone_ang)
     return lt2_sky_lobe(dir, max(alpha, cone_ang * 0.5));
 }
 
+// Bend a water pixel's reflection direction by live interactive wake slopes.
+vec3 water_wake_perturb_dir(vec3 p_water, vec3 l_base, vec3 eye)
+{
+    vec2 grad_xy;
+    float foam;
+    lt2_water_wakes_eval(p_water, grad_xy, foam);
+    if (dot(grad_xy, grad_xy) <= 1.0e-8)
+        return l_base;
+    vec3 to_water = p_water - eye;
+    float t2 = dot(to_water, to_water);
+    if (!(t2 > 1.0e-6))
+        return l_base;
+    vec3 view_dir = to_water * inversesqrt(t2);
+    vec3 n_raw = l_base - view_dir;
+    if (dot(n_raw, n_raw) <= 1.0e-6)
+        return l_base;
+    vec3 n_base = normalize(n_raw);
+    vec3 n_wake = n_base - vec3(grad_xy * 0.30, 0.0);
+    n_wake.z = max(n_wake.z, 0.15);
+    n_wake = normalize(n_wake);
+    vec3 l_wake = reflect(view_dir, n_wake);
+    if (l_base.z > 0.0)
+        l_wake.z = max(l_wake.z, 0.01);
+    return normalize(l_wake);
+}
+
 void main()
 {
     int side = clamp(own.block.x, 1, BLOCK_MOST);
@@ -37,6 +64,8 @@ void main()
     if (any(greaterThanEqual(first, own.rectangle.zw)))
         return;
     ivec2 last = min(first + side, own.rectangle.zw);
+    vec3 eye = pass.camera[0].xyz;
+    bool has_wakes = lt2_water_wakes_count() > 0u;
     vec3 point = vec3(0.0), along = vec3(0.0);
     float count = 0.0;
     for (int y = first.y; y < last.y; y++)
@@ -45,10 +74,17 @@ void main()
             uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
             if (words.x == 0u && words.y == 0u && words.z == 0u)
                 continue;
-            point += uintBitsToFloat(words.xyz);
-            along += lt2_unfold(unpackSnorm2x16(words.w));
+            vec3 p_px = uintBitsToFloat(words.xyz);
+            vec3 l_base = lt2_unfold(unpackSnorm2x16(words.w));
+            if (has_wakes)
+                l_base = water_wake_perturb_dir(p_px, l_base, eye);
+            point += p_px;
+            along += l_base;
             count += 1.0;
         }
+    float total_px = float((last.x - first.x) * (last.y - first.y));
+    float edge_frac = total_px > 1.0 ? clamp(1.0 - count / total_px, 0.0, 1.0) : 0.0;
+    float edge_far = 0.0;
     vec4 light = vec4(0.0);
     bool sky_miss = false;
     vec3 l = vec3(0.0, 0.0, 1.0);
@@ -61,16 +97,20 @@ void main()
         l = length(along) > 1.0e-6 ? normalize(along) : vec3(0.0, 0.0, 1.0);
         dist_eye = length(point - pass.camera[0].xyz);
         float dist_aa = smoothstep(18.0, 110.0, dist_eye);
-        // (the ripples' spread within the block plus distance spread as the lobe, capped at 0.24
-        // so grazing/distant waves prefilter smoothly without smearing near sky features)
+        edge_far = edge_frac * dist_aa;
+        float edge_w = edge_frac * mix(0.35, 1.0, dist_aa);
+        // (the ripples' spread within the block plus distance spread as the lobe, widened on
+        // silhouette blocks straddling rocks/shorelines so 2x2 edges don't strobe between dark rock
+        // and sharp horizon sky)
         float r = clamp(resultant, 0.0, 0.9999);
         float kappa = r * (3.0 - r * r) / (1.0 - r * r);
         float block_alpha = count > 1.0 ? clamp(sqrt(1.0 / (2.0 * max(kappa, 1.0e-3))), 0.0, 0.24) : 0.0;
-        lt2_reflect_alpha = clamp(block_alpha + 0.14 * dist_aa, 0.0, 0.24);
+        lt2_reflect_alpha = clamp(block_alpha + 0.14 * dist_aa + 0.10 * edge_w, 0.0, 0.32);
         float width = float(own.rectangle.z - own.rectangle.x);
         float px_ang = lt2_pixel_angle(width);
         float wide = px_ang * float(side) * dist_eye;
-        cone_ang = clamp(px_ang * float(side) * 0.75 + lt2_reflect_alpha * 0.45 + 0.035 * dist_aa, 0.0, 0.14);
+        cone_ang = clamp(px_ang * float(side) * 0.75 + lt2_reflect_alpha * 0.45 + 0.035 * dist_aa + 0.08 * edge_w,
+            0.0, 0.22);
         vec3 origin = point + l * lt2_ray_lift(wide);
         float t_hit;
         // Principal-axis JCGT 2021 cone differentials (in lt2_reflect.glsl) preserve 16x hardware AF
@@ -95,10 +135,19 @@ void main()
         {
             vec3 seen = effects.rgb + effects.a * behind;
             vec3 radiance = any(isnan(seen)) || any(isinf(seen)) ? behind : seen;
-            light = vec4(max(radiance, vec3(0.0)), met);
+            radiance = max(radiance, vec3(0.0));
+            // On distant silhouette 2x2 blocks straddling a rock-water edge, soften the hard jump
+            // between a dark grazing rock hit and a bright horizon sky miss.
+            if (has_sky && met > 0.5 && edge_far > 0.01)
+            {
+                vec3 sky_env = water_sky_filtered(l, max(lt2_reflect_alpha, 0.22), max(cone_ang, 0.14));
+                vec3 sky_seen = max(effects.rgb + effects.a * sky_env, vec3(0.0));
+                radiance = mix(radiance, sky_seen, edge_far * 0.45);
+            }
+            light = vec4(radiance, met);
         }
     }
-    float far_blend = 0.55 * smoothstep(25.0, 110.0, dist_eye);
+    float far_blend = mix(0.55 * smoothstep(25.0, 110.0, dist_eye), 1.0, edge_far);
     for (int y = first.y; y < last.y; y++)
         for (int x = first.x; x < last.x; x++)
         {
@@ -111,10 +160,13 @@ void main()
                 {
                     // Per-pixel sky evaluation eliminates 2x2 block quantization speckles while
                     // preserving 1 BVH ray per block; blend gently toward block mean at long range.
-                    vec3 l_px = normalize(mix(lt2_unfold(unpackSnorm2x16(words.w)), l, far_blend));
+                    vec3 l_base_px = lt2_unfold(unpackSnorm2x16(words.w));
+                    if (has_wakes)
+                        l_base_px = water_wake_perturb_dir(uintBitsToFloat(words.xyz), l_base_px, eye);
+                    vec3 l_px = normalize(mix(l_base_px, l, far_blend));
                     vec3 px_rad = water_sky_filtered(l_px, lt2_reflect_alpha, cone_ang);
                     float lum = lt2_luminance(px_rad);
-                    px_rad *= 1.0 + 0.45 * smoothstep(0.95, 2.4, lum / dc_lum);
+                    px_rad *= 1.0 + 0.45 * (1.0 - edge_far) * smoothstep(0.95, 2.4, lum / dc_lum);
                     vec3 px_seen = effects.rgb + effects.a * px_rad;
                     if (any(isnan(px_seen)) || any(isinf(px_seen)))
                         px_seen = px_rad;

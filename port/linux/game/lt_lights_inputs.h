@@ -108,6 +108,10 @@ struct lt_input_light
 	unsigned int still;
 };
 
+/* high bit carried in struct lt_input_sky_light.flags when the sky tag's light
+has a lens_flare reference (preserves LT_INPUTS_VERSION 8 layout) */
+#define LT_INPUT_SKY_LIGHT_SUN_FLARE (1u << 31)
+
 /* one of the sky's lights, as the tag has it, its direction worked out (the
 game's vector3d_from_euler_angles2d, HALO_LT_SUN_ANGLES applied) */
 struct lt_input_sky_light

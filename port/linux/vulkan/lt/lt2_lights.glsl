@@ -80,6 +80,9 @@ struct Lt2LightMore
 // (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_HEADLIGHT: a vehicle's lamp, a spot with a gel on a vehicle, the list's
 // XGPU_LT_LIGHT_HEADLIGHT)
 #define LT2_LIGHT_FLAG_HEADLIGHT 2048u
+// (bit 4096u is LT2_LIGHT_FLAG_STILL_COPY in lt2_pt.comp / lt2_pt_wf_common.glsl)
+// (sky directional light with a lens_flare tag in Halo's .sky: XGPU_LT_LIGHT_SUN_FLARE)
+#define LT2_LIGHT_FLAG_SUN_FLARE 8192u
 // a vehicle's headlight over its derived power (lt2_light_unshadowed) and over the game's term (lt/lt2_direct_classic.
 // glsl's lt2_light_classic): the game's lamp, classic's, is a fortieth of b30's sun on the ground ahead, as real
 // headlights are by day, and its beam and the spot it lights did not read at all where the eye is adapted to the sun;
@@ -96,8 +99,8 @@ struct Lt2LightMore
 // (the lane's w's low bit: the frame has the cookie and the falloff)
 #define LT2_LIGHTS_COOKIE_ON ((pass.lane[LT2_LANE_LIGHTS].w & 1u) != 0u)
 #define LT2_CELL 4.0
-#define LT2_GRID_WIDTH 64
-#define LT2_COOKIE_ROW 2048
+#define LT2_GRID_WIDTH 128
+#define LT2_COOKIE_ROW 8192
 #define LT2_LISTS_BUFFER (LT2_BUFFER_OWN_LIGHTS + 2)
 #define LT2_COOKIE_SIZE 80
 
@@ -198,8 +201,8 @@ uvec2 lt2_lights_at(vec3 p)
         return uvec2(0u);
     ivec3 c = clamp(ivec3(floor(p / LT2_CELL)), ivec3(-1023, -1023, -511), ivec3(1022, 1022, 510));
     uint key = uint(c.x + 1024) | uint(c.y + 1024) << 11 | uint(c.z + 512) << 22;
-    ivec3 m = c & ivec3(63, 63, 31);
-    uvec4 head = texelFetch(lt2_uint[LT2_IMAGE_OWN_LIGHTS], ivec2(m.x, m.z * 64 + m.y), 0);
+    ivec3 m = c & ivec3(127, 127, 63);
+    uvec4 head = texelFetch(lt2_uint[LT2_IMAGE_OWN_LIGHTS], ivec2(m.x, m.z * 128 + m.y), 0);
     if (head.x != key)
         return uvec2(0u);
     // (the list's first word in the lists' buffer, its count)

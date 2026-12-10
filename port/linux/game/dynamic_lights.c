@@ -633,7 +633,7 @@ fit against the classic's lightmap (0.446 with the colour taken linear
 after it) gave 0.617 of power, the tool's unit 0.573) */
 /* drawn while its reach comes this near the camera (expanded under RT lighting) */
 #define DYNAMIC_LIGHTS_BAKED_RANGE 40.0f
-#define DYNAMIC_LIGHTS_BAKED_RANGE_RT 128.0f
+#define DYNAMIC_LIGHTS_BAKED_RANGE_RT 256.0f
 
 /* (object_lights.c's light_datum, as far as its intensity scale) */
 struct dynamic_lights_light_datum

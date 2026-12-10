@@ -1148,6 +1148,18 @@ void halo_world_rt_facts(unsigned int kind, unsigned int const *pairs, unsigned 
 		xgpu_backend_world_rt_facts(kind, pairs, count);
 }
 
+_Static_assert(sizeof(struct world_rt_water_wake) == sizeof(struct xgpu_world_rt_water_wake) &&
+	WORLD_RT_WATER_WAKES == XGPU_WORLD_RT_WATER_WAKES,
+	"the renderer's water wakes");
+
+extern void xgpu_backend_world_rt_water_wakes(const void *wakes, unsigned int count);
+
+void halo_world_rt_water_wakes(const void *wakes, unsigned int count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_water_wakes(wakes, count);
+}
+
 void halo_world_ao_mesh_release(unsigned long id)
 {
 	if (xgpu_backend_capabilities.ray_queries)

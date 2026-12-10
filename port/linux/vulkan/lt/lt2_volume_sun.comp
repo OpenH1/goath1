@@ -251,14 +251,13 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen)
 #define BEAM_FLASHLIGHT_STEPS 4
 // (a light listed with no range reaches as far as the lights' lists take it: xgpu_vulkan_lt2_lights_grid.h's
 // LT2_RANGE_MOST)
-#define BEAM_RANGE_MOST 48.0
+#define BEAM_RANGE_MOST 64.0
 // the step either side of a point over which the fog's extinction there is taken (world units)
 #define BEAM_FOG_STEP 0.25
-#define BEAM_SKY_FAR  128.0
-#define BEAM_TILE_MAX 12u
+#define BEAM_SKY_FAR  256.0
 
-shared uint s_beams[BEAM_TILE_MAX];
-shared uint s_beam_count;
+shared uint s_beam_mask[2];
+shared uint s_tile_max_seen_u;
 
 // Read one 64-byte unified volumetric spotlight beam from LT2_BUFFER_FRAME (slot 0).
 void beam_load(uint idx, out vec4 p_range, out vec4 c_outer, out vec4 a_inner, out vec4 r_dens_near_meta)
@@ -390,50 +389,74 @@ float beam_fog_transmittance(Fog fog, vec3 eye, vec3 unit, float t)
     return fog_transmittance(fog, eye, x, max(z, 0.0));
 }
 
-// Workgroup 8x8 tile culling: each thread tests 1 beam against the tile's bounding ray cone.
-void volume_cull_tile(ivec4 vol_corners, ivec2 group_origin, uint beam_count)
+// Workgroup 8x8 tile culling: lock-free 64-bit bitmask against the tile's conservative ray cone
+// and per-tile maximum visible depth (eliminates warp-race beam eviction and skips occluded beams).
+void volume_cull_tile(ivec4 vol_corners, ivec2 group_origin, uint beam_count, float seen_for_tile)
 {
     uint tid = gl_LocalInvocationIndex;
     if (tid == 0u)
-        s_beam_count = 0u;
+    {
+        s_beam_mask[0] = 0u;
+        s_beam_mask[1] = 0u;
+        s_tile_max_seen_u = 0u;
+    }
+    barrier();
+    if (beam_count == 0u)
+        return;
+
+    if (seen_for_tile > 0.0)
+        atomicMax(s_tile_max_seen_u, floatBitsToUint(max(seen_for_tile, 0.0)));
     barrier();
 
-    if (tid < beam_count && beam_count > 0u)
+    float tile_max_seen = uintBitsToFloat(s_tile_max_seen_u);
+    if (tid < beam_count && tile_max_seen > 0.0)
     {
         vec4 p_range, c_outer, a_inner, r_meta;
         beam_load(tid, p_range, c_outer, a_inner, r_meta);
         vec3 eye = pass.camera[0].xyz;
         vec2 inv_vp = 2.0 / max(vec2(vol_corners.zw - vol_corners.xy), vec2(1.0));
-        vec2 mid_sc = (vec2(group_origin) + 4.0 - vec2(vol_corners.xy)) * inv_vp - 1.0;
-        vec2 c0_sc = (vec2(group_origin) - vec2(vol_corners.xy)) * inv_vp - 1.0;
+        vec2 base_sc = (vec2(group_origin) - vec2(vol_corners.xy)) * inv_vp - 1.0;
+        vec2 step_sc = 8.0 * inv_vp;
+        vec2 mid_sc = base_sc + 0.5 * step_sc;
         vec3 tile_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, mid_sc, 1.0));
-        vec3 corner_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, c0_sc, 1.0));
-        float tile_sin = sqrt(max(1.0 - dot(tile_dir, corner_dir) * dot(tile_dir, corner_dir), 0.0)) + 0.02;
+        vec3 c00 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, base_sc, 1.0));
+        vec3 c10 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz,
+            base_sc + vec2(step_sc.x, 0.0), 1.0));
+        vec3 c01 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz,
+            base_sc + vec2(0.0, step_sc.y), 1.0));
+        vec3 c11 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz,
+            base_sc + step_sc, 1.0));
+        float tile_cos = min(min(dot(tile_dir, c00), dot(tile_dir, c10)),
+            min(dot(tile_dir, c01), dot(tile_dir, c11)));
+        float inv_tile_cos = 1.0 / max(tile_cos, 0.1);
+        float tile_tan = sqrt(max(1.0 - tile_cos * tile_cos, 0.0)) * inv_tile_cos + 0.02;
 
-        // Bounding sphere: centered on the emitter for point glows, or halfway down the cone for spots.
+        // Conservative bounding sphere: emitter-centered for point glows, cone-midpoint-centered for spots.
         bool is_point = (floatBitsToUint(r_meta.w) & 0x40000u) != 0u;
         float half_r = p_range.w * 0.5;
         vec3 center = is_point ? p_range.xyz : (p_range.xyz + a_inner.xyz * half_r);
-        float bound_r = is_point ? min(p_range.w, 14.0) : (half_r * 1.15 + 0.5);
+        float bound_r;
+        if (is_point)
+            bound_r = min(p_range.w, BEAM_RANGE_MOST) + 0.5;
+        else
+        {
+            float oc = max(c_outer.w - 0.015, 0.0);
+            bound_r = p_range.w * sqrt(max(1.25 - oc, 0.25)) + 0.5;
+        }
         vec3 to_c = center - eye;
         float along = dot(to_c, tile_dir);
         float d2 = dot(to_c, to_c);
         float perp2 = max(d2 - along * along, 0.0);
-        float max_r = bound_r + max(along, 0.0) * tile_sin;
-        if (along + bound_r > 0.0 && perp2 <= max_r * max_r)
-        {
-            uint slot = atomicAdd(s_beam_count, 1u);
-            if (slot < BEAM_TILE_MAX)
-                s_beams[slot] = tid;
-        }
+        float max_r = bound_r * inv_tile_cos + max(along, 0.0) * tile_tan;
+        if (along + bound_r > 0.0 && along - bound_r <= tile_max_seen && perp2 <= max_r * max_r)
+            atomicOr(s_beam_mask[tid >> 5u], 1u << (tid & 31u));
     }
     barrier();
 }
 
 vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
 {
-    uint local_count = min(s_beam_count, BEAM_TILE_MAX);
-    if (local_count == 0u || !(seen > 0.0))
+    if ((s_beam_mask[0] | s_beam_mask[1]) == 0u || !(seen > 0.0))
         return vec3(0.0);
     vec2 low = vec2(own.corners.xy), size = max(vec2(own.corners.zw) - low, vec2(1.0));
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
@@ -444,10 +467,16 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
     bool fogged = fog_present(fog);
     vec3 sum = vec3(0.0);
 
-    for (uint bi = 0u; bi < local_count; ++bi)
+    for (uint w = 0u; w < 2u; ++w)
     {
-        vec4 p_range, c_outer, a_inner, r_meta;
-        beam_load(s_beams[bi], p_range, c_outer, a_inner, r_meta);
+        uint mask = s_beam_mask[w];
+        while (mask != 0u)
+        {
+            uint b = uint(findLSB(mask));
+            mask &= mask - 1u;
+            uint bi = (w << 5u) | b;
+            vec4 p_range, c_outer, a_inner, r_meta;
+            beam_load(bi, p_range, c_outer, a_inner, r_meta);
         vec3 lamp = p_range.xyz, axis = a_inner.xyz;
         float reach = min(p_range.w, BEAM_RANGE_MOST);
         float outer_cos = c_outer.w, inner_cos = a_inner.w;
@@ -602,7 +631,8 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
                 lt2_through(x, dir, shadow_d, LT2_MASK_SHADOW, skip, emitter) : vec3(1.0);
             light_sum += e * through * (sigma * transmittance * phase * h * (1.0 + along * along));
         }
-        sum += 0.25 * light_sum * ((a1 - a0) / float(steps));
+            sum += 0.25 * light_sum * ((a1 - a0) / float(steps));
+        }
     }
     return sum;
 }
@@ -618,19 +648,37 @@ void main()
         (pass.corners.zw + vol_scale - 1) / vol_scale);
     ivec2 group_origin = ivec2(gl_WorkGroupID.xy * 8u) + vol_rect.xy;
     uint beam_count = min(floatBitsToUint(own.mode.w), 64u);
-    volume_cull_tile(vol_corners, group_origin, beam_count);
 
     ivec2 texel = ivec2(gl_GlobalInvocationID.xy) + vol_rect.xy;
-    if (any(greaterThanEqual(texel, vol_rect.zw)))
-        return;
+    bool in_bounds = all(lessThan(texel, vol_rect.zw));
+    ivec2 pixel = own.corners.xy;
+    bool surface_present = false;
+    bool first_person = false;
+    float seen = 0.0;
+    float seen_for_tile = 0.0;
+    if (in_bounds)
+    {
+        vec2 screen = (vec2(texel) + 0.5 - vec2(vol_corners.xy)) * 2.0 /
+            max(vec2(vol_corners.zw - vol_corners.xy), vec2(1.0)) - 1.0;
+        pixel = clamp(ivec2(floor(vec2(own.corners.xy) + (screen + 1.0) * 0.5 * vec2(own.corners.zw -
+            own.corners.xy))), own.corners.xy, own.corners.zw - 1);
+        uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
+        surface_present = (words.y & LT2_INPUT_PRESENT) != 0u;
+        first_person = surface_present && lt2_first_person(words.w);
+        if (!surface_present)
+            seen_for_tile = BEAM_SKY_FAR;
+        else if (!first_person)
+        {
+            seen = uintBitsToFloat(words.z);
+            seen_for_tile = seen > 0.0 ? seen : 0.0;
+        }
+    }
 
-    vec2 screen = (vec2(texel) + 0.5 - vec2(vol_corners.xy)) * 2.0 /
-        max(vec2(vol_corners.zw - vol_corners.xy), vec2(1.0)) - 1.0;
-    ivec2 pixel = clamp(ivec2(floor(vec2(own.corners.xy) + (screen + 1.0) * 0.5 * vec2(own.corners.zw -
-        own.corners.xy))), own.corners.xy, own.corners.zw - 1);
-    uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
-    bool surface_present = (words.y & LT2_INPUT_PRESENT) != 0u;
-    bool first_person = surface_present && lt2_first_person(words.w);
+    // Runs before any out-of-bounds or first-person early return so all 64 threads participate in barrier().
+    volume_cull_tile(vol_corners, group_origin, beam_count, seen_for_tile);
+
+    if (!in_bounds)
+        return;
     if (first_person)
     {
         imageStore(lt2_float_out[VOLUME_SUN], texel, vec4(0.0));
@@ -638,7 +686,6 @@ void main()
     }
     if (surface_present)
     {
-        float seen = uintBitsToFloat(words.z);
         imageStore(lt2_float_out[VOLUME_SUN], texel,
             vec4(volume_sun(pixel, texel, seen) + volume_beams(pixel, texel, seen), seen));
     }

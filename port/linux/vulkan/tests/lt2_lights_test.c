@@ -276,6 +276,57 @@ done:
 	lt2_lights_free(&lights);
 }
 
+/* PT mode lifts the 128-row classic dynamic-light block cap and bins distant
+open-valley lights (e.g. x = 180 wu) into the expanded 128x128x64 grid. */
+static void pt_beyond_classic_cap(void)
+{
+	struct lt2_lights_input input;
+	static int slots[LISTED_MOST];
+	float p[3] = { 180.0f, 0.0f, 1.0f };
+	int i, count;
+
+	lt2_lights_reset(&lights);
+	for (i = 0; i < 160; i++)
+	{
+		float x = i < 128 ? 2.0f + 0.5f * (float)i :
+			i < 159 ? -10.0f - 0.5f * (float)(i - 128) : 180.0f;
+		float range = i == 159 ? 12.0f : 8.0f;
+		struct xgpu_stream_lt_light *light = record(i, XGPU_LT_LIGHT_POINT, x, 0.0f, 1.0f, range);
+
+		light->id[0] = 90000u + (uint32_t)i;
+		light->id[1] = (uint32_t)XGPU_LT_LIGHT_SOURCE_GAME << 24;
+		light->power[0] = light->power[1] = light->power[2] = i == 159 ? 5.0f : 1.0f;
+		bits[i] = SCENE_LIGHT_NEW;
+		if (i < 128)
+			row_of(i, light);
+	}
+	/* Classic (non-PT) still respects the 128-row block cap */
+	input_make(&input, 160, 128, 70);
+	lt2_lights_frame(&lights, &input);
+	CHECK(lights.changing == 128);
+	CHECK(lt2_lights_at(&lights, p, slots, LISTED_MOST) == 0);
+
+	/* PT ingests all 160 lights and bins the x = 180 wu light into the 128x128x64 grid */
+	input_make(&input, 160, 128, 71);
+	input.path_traced = 1;
+	lt2_lights_frame(&lights, &input);
+	CHECK(lights.changing == 160);
+	count = lt2_lights_at(&lights, p, slots, LISTED_MOST);
+	CHECK(count == 1 && lights.slots[slots[0]].id[0] == list[159].id[0]);
+
+	/* skip_grid + rebuild_cpu fallback round-trip */
+	input.skip_grid = 1;
+	list[159].position[0] = list[159].emitter[0] = 184.0f;
+	lt2_lights_frame(&lights, &input);
+	CHECK(lights.grid_dirty == 1 && lights.cells_made == 0);
+	lt2_lights_rebuild_cpu(&lights);
+	p[0] = 184.0f;
+	count = lt2_lights_at(&lights, p, slots, LISTED_MOST);
+	CHECK(count == 1 && lights.slots[slots[0]].id[0] == list[159].id[0]);
+
+	lt2_lights_free(&lights);
+}
+
 int main(void)
 {
 	struct lt2_lights_input input;
@@ -922,6 +973,7 @@ int main(void)
 
 	gate_fixtures();
 	changing_proposals();
+	pt_beyond_classic_cap();
 	if (failures)
 		printf("%d failures\n", failures);
 	else

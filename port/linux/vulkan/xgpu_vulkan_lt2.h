@@ -709,6 +709,11 @@ applied to screen in place right before water reflections are traced from layer 
 int xgpu_vulkan_lt2_water_under_on(void);
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water_pt(struct xgpu_vulkan_image *layer,
 	const int32_t rectangle[4], struct xgpu_vulkan_image *screen);
+/* live interactive water wake impulses (xgpu_stream.h's
+XGPU_WORLD_AO_MESH_WATER_WAKES): uploaded to a 1040-byte buffer bound at
+LT2_BUFFER_OWN_REFLECT during water reflection and underwater passes */
+void xgpu_vulkan_lt2_reflect_water_wakes(const void *data, uint32_t count);
+void xgpu_vulkan_lt2_reflect_water_wakes_shutdown(void);
 /* the traced glass (lt/lt2_glass.comp): the structure's breakable panes and
 their fragments (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_GLASS), drawn into
 screen (a copy of the window's colour, its format, a storage image) over

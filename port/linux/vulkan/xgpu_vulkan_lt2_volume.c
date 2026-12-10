@@ -141,12 +141,12 @@ static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_
 	for (i = 0; i < count; i++)
 		scores[i] = 1.0e9f; /* always keep dynamic gel headlights/sirens */
 
-	/* Add up to 16 strongest active combat point glows (plasma bolts, grenades, explosions, muzzle flashes). */
+	/* Add up to 24 strongest active combat point glows (plasma bolts, grenades, explosions, muzzle flashes). */
 	if (count < VOLUME_BEAMS_MOST)
 	{
 		int room = VOLUME_BEAMS_MOST - count;
 		int glows = xgpu_vulkan_lt2_lights_changing_point_glows(eye, fwd_unit, out + count,
-			room < 16 ? room : 16);
+			room < 24 ? room : 24);
 
 		for (i = 0; i < glows; i++)
 			scores[count + i] = 1.0e8f; /* keep active combat glows ahead of static ceiling spots */
@@ -154,44 +154,65 @@ static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_
 	}
 
 	static_count = xgpu_vulkan_lt2_bake_volume_spots(&statics);
-	if (static_count <= 0 || !statics)
+	if (static_count <= 0 || !statics || count >= VOLUME_BEAMS_MOST)
 		return count;
 
-	for (i = 0; i < static_count; i++)
 	{
-		const struct xgpu_vulkan_lt2_volume_spot *s = &statics[i];
-		/* Bounding sphere centered halfway down the cone. */
-		float half_r = s->range * 0.5f;
-		float cx = s->pos[0] + s->axis[0] * half_r - eye[0];
-		float cy = s->pos[1] + s->axis[1] * half_r - eye[1];
-		float cz = s->pos[2] + s->axis[2] * half_r - eye[2];
-		float bound_r = half_r * 1.15f + 0.5f;
-		float along = cx * fx + cy * fy + cz * fz;
-		float d2 = cx * cx + cy * cy + cz * cz;
-		float lum, score;
+		int static_start = count;
 
-		/* Behind camera or too far to contribute visibly. */
-		if (along + bound_r < 0.0f || d2 > (55.0f + bound_r) * (55.0f + bound_r))
-			continue;
-		lum = 0.2126f * s->color[0] + 0.7152f * s->color[1] + 0.0722f * s->color[2];
-		score = lum / (d2 + 4.0f);
-		if (count < VOLUME_BEAMS_MOST)
+		for (i = 0; i < static_count; i++)
 		{
-			out[count] = *s;
-			scores[count] = score;
-			count++;
-		}
-		else
-		{
-			int worst = 0, j;
-			for (j = 1; j < VOLUME_BEAMS_MOST; j++)
-				if (scores[j] < scores[worst])
-					worst = j;
-			if (score > scores[worst])
+			const struct xgpu_vulkan_lt2_volume_spot *s = &statics[i];
+			/* Conservative bounding sphere centered halfway down the cone. */
+			float half_r = s->range * 0.5f;
+			float cx = s->pos[0] + s->axis[0] * half_r - eye[0];
+			float cy = s->pos[1] + s->axis[1] * half_r - eye[1];
+			float cz = s->pos[2] + s->axis[2] * half_r - eye[2];
+			float bound_r = s->range * sqrtf(fmaxf(1.25f - fmaxf(s->outer_cos - 0.015f, 0.0f), 0.25f)) + 0.5f;
+			float along = cx * fx + cy * fy + cz * fz;
+			float d2 = cx * cx + cy * cy + cz * cz;
+			float lum, score;
+
+			/* Behind camera or too far to contribute visibly. */
+			if (along + bound_r < 0.0f || d2 > (120.0f + bound_r) * (120.0f + bound_r))
+				continue;
+			lum = 0.2126f * s->color[0] + 0.7152f * s->color[1] + 0.0722f * s->color[2];
+			score = lum / (d2 + 4.0f);
+			if (count < VOLUME_BEAMS_MOST)
 			{
-				out[worst] = *s;
-				scores[worst] = score;
+				out[count] = *s;
+				scores[count] = score;
+				count++;
 			}
+			else
+			{
+				int worst = static_start, j;
+				for (j = static_start + 1; j < VOLUME_BEAMS_MOST; j++)
+					if (scores[j] < scores[worst])
+						worst = j;
+				if (score > scores[worst])
+				{
+					out[worst] = *s;
+					scores[worst] = score;
+				}
+			}
+		}
+
+		/* Sort gathered static spots by descending score so highest-impact beams are always prioritized. */
+		for (i = static_start + 1; i < count; i++)
+		{
+			struct xgpu_vulkan_lt2_volume_spot key_spot = out[i];
+			float key_score = scores[i];
+			int j = i - 1;
+
+			while (j >= static_start && scores[j] < key_score)
+			{
+				out[j + 1] = out[j];
+				scores[j + 1] = scores[j];
+				j--;
+			}
+			out[j + 1] = key_spot;
+			scores[j + 1] = key_score;
 		}
 	}
 	return count;

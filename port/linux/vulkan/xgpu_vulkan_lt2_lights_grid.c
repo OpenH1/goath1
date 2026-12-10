@@ -35,7 +35,7 @@ Classified:
 #include <stdlib.h>
 #include <string.h>
 
-_Static_assert(LT2_GRID_X == 64 && LT2_GRID_Y == 64 && LT2_GRID_Z == 32 && LT2_CELL_TEXELS == 1 &&
+_Static_assert(LT2_GRID_X == 128 && LT2_GRID_Y == 128 && LT2_GRID_Z == 64 && LT2_CELL_TEXELS == 1 &&
 	LT2_LIGHT_ROW_STILL == 8, "lt/lt2_lights.glsl's grid and rows");
 _Static_assert((LT2_LISTS_FIRST & (LT2_LISTS_FIRST - 1)) == 0 && LT2_LISTS_FIRST % LT2_LIST_PAGE == 0,
 	"the lists' buffer's size a power of two, of whole pages");
@@ -247,6 +247,10 @@ static int lt2_sky_stand_in(const struct xgpu_stream_lt_light *light)
 		((light->flags & XGPU_LT_LIGHT_SKY_DOME) || light->angular_diameter >= LT_SKY_FILL_NARROWEST);
 }
 
+/* (matches lt/lt2_lights.glsl's LT2_LIGHT_FLAG_SUN_FLARE; sits above
+xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_STILL_COPY = 4096) */
+#define LT2_LIGHT_FLAG_SUN_FLARE 8192u
+
 static uint32_t lt2_flags(const struct xgpu_stream_lt_light *light)
 {
 	uint32_t flags = 0;
@@ -274,6 +278,8 @@ static uint32_t lt2_flags(const struct xgpu_stream_lt_light *light)
 		flags |= LT2_LIGHT_GLOWING;
 	if (light->flags & XGPU_LT_LIGHT_HEADLIGHT)
 		flags |= LT2_LIGHT_HEADLIGHT;
+	if (light->flags & XGPU_LT_LIGHT_SUN_FLARE)
+		flags |= LT2_LIGHT_FLAG_SUN_FLARE;
 	return flags;
 }
 
@@ -1308,6 +1314,7 @@ void lt2_lights_free(struct lt2_lights *lights)
 	free(lights->lamp_groups);
 	free(lights->lamp_rank);
 	free(lights->lamp_chosen);
+	free(lights->list_matched);
 	memset(lights, 0, sizeof(*lights));
 }
 
@@ -1426,6 +1433,30 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 	struct lt2_frame_light *out)
 {
 	int row, count = 0;
+	unsigned char *matched = NULL;
+
+	if (input->path_traced && input->list && input->listed > 0)
+	{
+		if ((uint32_t)input->listed > lights->list_matched_cap)
+		{
+			uint32_t cap = lights->list_matched_cap ? lights->list_matched_cap : 256u;
+			unsigned char *grown;
+
+			while (cap < (uint32_t)input->listed)
+				cap *= 2u;
+			grown = realloc(lights->list_matched, cap);
+			if (grown)
+			{
+				lights->list_matched = grown;
+				lights->list_matched_cap = cap;
+			}
+		}
+		if (lights->list_matched && (uint32_t)input->listed <= lights->list_matched_cap)
+		{
+			matched = lights->list_matched;
+			memset(matched, 0, (size_t)input->listed);
+		}
+	}
 
 	for (row = 0; row < input->rows; row++)
 	{
@@ -1442,6 +1473,8 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 			const struct xgpu_stream_lt_light *r = &input->list[record];
 			int gel = 0;
 
+			if (matched)
+				matched[record] = 1;
 			/* (still: the bake's, where its still set has it; one it has not,
 			whose gel is not there yet or past the set's room, lit as a
 			changing light meanwhile) */
@@ -1469,9 +1502,12 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 				{
 					const struct xgpu_stream_lt_light *c = &input->list[other];
 
-					if (other == record || !(c->flags & XGPU_LT_LIGHT_HEADLIGHT) || c->id[0] != r->id[0] ||
+					if (other == record || (matched && matched[other]) ||
+						!(c->flags & XGPU_LT_LIGHT_HEADLIGHT) || c->id[0] != r->id[0] ||
 						(c->id[1] >> 24) != XGPU_LT_LIGHT_SOURCE_COPY)
 						continue;
+					if (matched)
+						matched[other] = 1;
 					light->slot = -1;
 					light = &out[++count];
 					lt2_from_record(c, gel, input->cookie_width, input->path_traced, 0u, light->t);
@@ -1490,6 +1526,45 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 		}
 		light->slot = -1;
 		count++;
+	}
+	/* In PT mode, lift the 128-row classic dynamic-light block cap: ingest
+	any remaining dynamic/combat/fixture light records from input->list that
+	were beyond the 128-slot rasterizer block. */
+	if (input->path_traced && input->list && input->listed > 0)
+	{
+		int k;
+
+		for (k = 0; k < input->listed; k++)
+		{
+			const struct xgpu_stream_lt_light *r = &input->list[k];
+			struct lt2_frame_light *light;
+			int gel = 0;
+
+			if (matched && matched[k])
+				continue;
+			if (r->kind != XGPU_LT_LIGHT_POINT && r->kind != XGPU_LT_LIGHT_SPOT &&
+				r->kind != XGPU_LT_LIGHT_PANEL)
+				continue;
+			if ((r->flags & XGPU_LT_LIGHT_SURVEYED) || (r->id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_EFFECT)
+				continue;
+			if (!(r->range > 0.0f) || !(r->power[0] > 0.0f || r->power[1] > 0.0f || r->power[2] > 0.0f))
+				continue;
+			if (input->bits && (input->bits[k] & SCENE_LIGHT_STILL) && lt2_still_find(lights, r->id) >= 0)
+				continue;
+			if (r->gel_slot >= XGPU_LT_GEL_TEXTURE)
+				gel = lt2_gel(lights, input, (uint32_t)(r->gel_slot - XGPU_LT_GEL_TEXTURE));
+			if (gel < 0 && (r->flags & XGPU_LT_LIGHT_FLASHLIGHT))
+				gel = 0;
+			if (gel < 0)
+				continue;
+			light = &out[count];
+			lt2_from_record(r, gel, input->cookie_width, input->path_traced,
+				lt2_lightmap_fixture(r) && lt2_still_find(lights, r->id) >= 0 ? LT2_LIGHT_STILL_COPY : 0u, light->t);
+			light->identified = !(r->flags & XGPU_LT_LIGHT_UNSTABLE_ID);
+			memcpy(light->id, r->id, sizeof(light->id));
+			light->slot = -1;
+			count++;
+		}
 	}
 	return count;
 }
@@ -1967,7 +2042,7 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 	struct lt2_frame_light *frame;
 	int *gone, gone_count = 0, count, index, slot, axis, moved = 0, camera[3], most, room;
 	struct lt2_dirty_region *regions;
-	int region_count = 0;
+	int region_count = 0, pt_changed = 0;
 	const int size[3] = { LT2_GRID_X, LT2_GRID_Y, LT2_GRID_Z };
 
 	if (!lights->rows && !lt2_slots_room(lights, LT2_LIGHTS_FIRST))
@@ -2003,6 +2078,7 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 		lights->still_set_version = -1;
 		lights->path_traced = input->path_traced;
 		lights->origin_set = 0; /* rebuild all cell lists with this mode's layout */
+		pt_changed = 1;
 	}
 	/* (the suns; the still set once a list) */
 	lt2_suns(lights, input);
@@ -2202,34 +2278,56 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 		if (!lights->origin_set || abs(camera[axis] - (lights->origin[axis] + size[axis] / 2)) > size[axis] / 4)
 			moved = 1;
 	}
-	if (moved || region_count > 0)
-		memset(lights->cell_done, 0, sizeof(lights->cell_done));
-	if (moved)
+	lights->grid_dirty = moved || region_count > 0 || !lights->origin_set || pt_changed;
+	if (input->skip_grid)
 	{
-		for (axis = 0; axis < 3; axis++)
-			lights->origin[axis] = camera[axis] - size[axis] / 2;
-		lights->origin_set = 1;
-		lt2_window_clear(lights);
-		/* (every light's cells, the new ones among them; those made already this
-		frame once) */
-		for (slot = 0; slot < lights->top; slot++)
-			if (lights->slots[slot].used && lights->slots[slot].boxed)
-			{
-				const float (*r)[4] = (const float (*)[4])lights->rows[lights->changing_row + slot];
+		if (moved)
+		{
+			for (axis = 0; axis < 3; axis++)
+				lights->origin[axis] = camera[axis] - size[axis] / 2;
+			lights->origin_set = 1;
+			for (slot = 0; slot < lights->top; slot++)
+				if (lights->slots[slot].used && lights->slots[slot].boxed)
+				{
+					const float (*r)[4] = (const float (*)[4])lights->rows[lights->changing_row + slot];
 
-				memcpy(lights->slots[slot].grid_t, r, sizeof(lights->slots[slot].grid_t));
-				lights->slots[slot].grid_reach = lt2_reach(r);
-				lights->slots[slot].grid_lum = 0.2126f * r[1][0] + 0.7152f * r[1][1] + 0.0722f * r[1][2];
-				lt2_cells_make(lights, (const int (*)[3])lights->slots[slot].box, r);
-			}
+					memcpy(lights->slots[slot].grid_t, r, sizeof(lights->slots[slot].grid_t));
+					lights->slots[slot].grid_reach = lt2_reach(r);
+					lights->slots[slot].grid_lum = 0.2126f * r[1][0] + 0.7152f * r[1][1] + 0.0722f * r[1][2];
+				}
+		}
 	}
-	for (index = 0; index < region_count; index++)
-		lt2_cells_make(lights, (const int (*)[3])regions[index].box,
-			regions[index].has_filter ? (const float (*)[4])regions[index].filter : NULL);
-	if (lights->longest > lights->peak_longest)
-		lights->peak_longest = lights->longest;
-	if (lights->lists_used > lights->peak_words)
-		lights->peak_words = lights->lists_used;
+	else
+	{
+		if (moved || region_count > 0)
+			memset(lights->cell_done, 0, sizeof(lights->cell_done));
+		if (moved)
+		{
+			for (axis = 0; axis < 3; axis++)
+				lights->origin[axis] = camera[axis] - size[axis] / 2;
+			lights->origin_set = 1;
+			lt2_window_clear(lights);
+			/* (every light's cells, the new ones among them; those made already this
+			frame once) */
+			for (slot = 0; slot < lights->top; slot++)
+				if (lights->slots[slot].used && lights->slots[slot].boxed)
+				{
+					const float (*r)[4] = (const float (*)[4])lights->rows[lights->changing_row + slot];
+
+					memcpy(lights->slots[slot].grid_t, r, sizeof(lights->slots[slot].grid_t));
+					lights->slots[slot].grid_reach = lt2_reach(r);
+					lights->slots[slot].grid_lum = 0.2126f * r[1][0] + 0.7152f * r[1][1] + 0.0722f * r[1][2];
+					lt2_cells_make(lights, (const int (*)[3])lights->slots[slot].box, r);
+				}
+		}
+		for (index = 0; index < region_count; index++)
+			lt2_cells_make(lights, (const int (*)[3])regions[index].box,
+				regions[index].has_filter ? (const float (*)[4])regions[index].filter : NULL);
+		if (lights->longest > lights->peak_longest)
+			lights->peak_longest = lights->longest;
+		if (lights->lists_used > lights->peak_words)
+			lights->peak_words = lights->lists_used;
+	}
 
 	/* (the cookie) */
 	if (input->cookie && memcmp(lights->grid[LT2_COOKIE_ROW], input->cookie, LT2_COOKIE_SIZE * LT2_COOKIE_SIZE))
@@ -2259,6 +2357,42 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 	if (lights->light_rows[1] < lights->changing_row + lights->top)
 		lights->light_rows[1] = lights->changing_row + lights->top;
 	lights->changed_read = lights->changed_count;
+}
+
+void lt2_lights_rebuild_cpu(struct lt2_lights *lights)
+{
+	int row, texel, slot;
+
+	if (!lights->rows)
+		return;
+	memset(lights->cell_done, 0, sizeof(lights->cell_done));
+	for (row = 0; row < LT2_GRID_ROWS; row++)
+		for (texel = 0; texel < LT2_GRID_WIDTH; texel += LT2_CELL_TEXELS)
+		{
+			uint32_t *entry = lights->grid[row][texel];
+
+			if (entry[0])
+			{
+				lt2_list_free(lights, entry[2], entry[3]);
+				memset(entry, 0, LT2_CELL_TEXELS * 16);
+			}
+		}
+	for (slot = 0; slot < lights->top; slot++)
+		if (lights->slots[slot].used && lights->slots[slot].boxed)
+		{
+			const float (*r)[4] = (const float (*)[4])lights->rows[lights->changing_row + slot];
+
+			memcpy(lights->slots[slot].grid_t, r, sizeof(lights->slots[slot].grid_t));
+			lights->slots[slot].grid_reach = lt2_reach(r);
+			lights->slots[slot].grid_lum = 0.2126f * r[1][0] + 0.7152f * r[1][1] + 0.0722f * r[1][2];
+			lt2_cells_make(lights, (const int (*)[3])lights->slots[slot].box, r);
+		}
+	if (lights->longest > lights->peak_longest)
+		lights->peak_longest = lights->longest;
+	if (lights->lists_used > lights->peak_words)
+		lights->peak_words = lights->lists_used;
+	lights->all_dirty = 1;
+	lights->lists_grown = 1;
 }
 
 int lt2_lights_regions(struct lt2_lights *lights, struct lt2_lights_region *regions, int most)

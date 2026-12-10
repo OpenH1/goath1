@@ -48,6 +48,9 @@
 #define WF_LAMP_GRID_C0_BASE    (WF_LAMP_GRID_HEADER + WF_LAMP_GRID_X * WF_LAMP_GRID_Y * WF_LAMP_GRID_Z * WF_LAMP_GRID_NEAR)
 
 // ---------- shared constants (matching lt2_bake.glsl / lt2_path_hit.glsl / material.glsl)
+#ifndef LT2_INPUT_CARDS
+#define LT2_INPUT_CARDS 0x800u
+#endif
 #ifndef LT2_LIGHT_FLAG_STILL_COPY
 #define LT2_LIGHT_FLAG_STILL_COPY 4096u
 #endif
@@ -190,13 +193,20 @@ float wf_lift(vec3 p)
 
 vec3 wf_primary_origin(vec3 p, vec3 face, uint owner)
 {
-    if (owner == 0u)
+    float lift = owner == 0u
+        ? max(0.0006, 4.0e-6 * max(max(abs(p.x), abs(p.y)),
+            max(abs(p.z), max(abs(pass.camera[0].x), max(abs(pass.camera[0].y), abs(pass.camera[0].z))))))
+        : wf_lift(p);
+    vec3 to_cam = pass.camera[0].xyz - p;
+    float d2 = dot(to_cam, to_cam);
+    if (d2 > 1.0e-12)
     {
-        float lift = max(0.0006, 4.0e-6 * max(max(abs(p.x), abs(p.y)),
-            max(abs(p.z), max(abs(pass.camera[0].x), max(abs(pass.camera[0].y), abs(pass.camera[0].z))))));
-        return p + face * lift;
+        vec3 view = to_cam * inversesqrt(d2);
+        float grazing = smoothstep(0.08, 0.02, dot(face, view));
+        if (grazing > 0.0)
+            return p + face * lift + view * (lift * grazing);
     }
-    return p + face * wf_lift(p);
+    return p + face * lift;
 }
 
 float wf_cone_spread(float omega)
@@ -388,8 +398,15 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
     float depth = uintBitsToFloat(words.z);
     v.p = pass.camera[0].xyz + lt2_pixel_ray(pixel, v.owner) * depth;
     v.v = normalize(pass.camera[0].xyz - v.p);
-    if (dot(v.face, v.v) < 0.0) v.face = -v.face;
-    if (dot(v.n, v.v) <= 0.0 || dot(v.n, v.face) <= 0.0) v.n = v.face;
+    bool two_sided = (words.y & LT2_INPUT_CARDS) != 0u;
+    float fv = dot(v.face, v.v);
+    if (fv < 0.0)
+        v.face = two_sided ? -v.face : normalize(v.face + v.v * (0.02 - fv));
+    float nv = dot(v.n, v.v);
+    if (nv <= 0.0)
+        v.n = normalize(v.n + v.v * (0.02 - nv));
+    if (dot(v.n, v.face) <= 0.0)
+        v.n = v.face;
     uint key = guide.z & 0x3fffu;
     bool has_key = (guide.z & 0x8000u) != 0u && key != 0u;
     uint material;

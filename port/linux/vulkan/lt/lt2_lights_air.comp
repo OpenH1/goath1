@@ -72,16 +72,6 @@ float air_distance(float s, float near, float far)
     return near * pow(far / near, s / float(AIR_DEPTH));
 }
 
-// Cranley-Patterson rotated R3 low-discrepancy jitter in [-0.5, +0.5)^3 keyed by froxel coordinate and frame counter
-vec3 air_jitter(int col, int row, int slice, out uint cell_hash)
-{
-    uvec4 h = pcg4d(uvec4(uint(col), uint(row), uint(slice), 0x4149524au));
-    cell_hash = h.w;
-    vec3 offset = vec3(h.xyz >> 8u) * (1.0 / 16777216.0);
-    float t = float(own.air.x & 1023u);
-    return fract(offset + t * vec3(0.81917251, 0.67104361, 0.54970048)) - 0.5;
-}
-
 // a point placed at offset j in [-0.5, +0.5]^3 inside the froxel, clamped in front of the scene surface drawn at its
 // own pixel (ignoring sky and first-person weapon pixels)
 vec3 air_jitter_point(vec3 j, vec3 eye, vec3 axis, vec2 screen, float slice, float near, float far)
@@ -323,7 +313,7 @@ void main()
         vec2 at_screen = screen + (vec2(float(k % 3), float(k / 3)) - 1.0) / vec2(AIR_WIDTH, AIR_HEIGHT);
         ivec2 at = clamp(ivec2(low + (at_screen + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
         uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, at);
-        if ((words.y & LT2_INPUT_PRESENT) == 0u)
+        if ((words.y & LT2_INPUT_PRESENT) == 0u || lt2_first_person(words.w))
             every = false;
         else
             farthest = max(farthest, uintBitsToFloat(words.z));
@@ -334,21 +324,19 @@ void main()
     vec3 e0_still = vec3(0.0), e1_still = vec3(0.0);
     float lamps_still = 0.0;
     float stamp = own.air.x != 0u ? float(own.air.x % 1024u + 1u) : 0.0;
-    uint cell_hash = 0u;
-    vec3 j = AIR_TEMPORAL ? air_jitter(column, row, slice, cell_hash) : vec3(0.0);
-    vec3 jitter_u = j + 0.5;
     vec3 prev_sun0 = vec3(1.0), prev_e0 = vec3(0.0), prev_e1 = vec3(0.0);
     float prev_lamps = 0.0, alpha = 1.0;
     bool have_sun0 = lt2_sun_count() > 0 && lt2_luminance(lt2_sun(0).colour.rgb) > 0.0;
     bool have_hist = (AIR_TEMPORAL || have_sun0) &&
         air_history_fetch(p, AIR_TEMPORAL, prev_sun0, prev_e0, prev_e1, prev_lamps, alpha);
-    // (the suns: when temporal history is live, 4 jittered stratified rays (2 even + 2 odd on edges) converge across
-    // ~8 frames; on cut/disocclusion or legacy mode, 8 deterministic rays. CRITICAL algebraic cancellation for
-    // lt2_volume_sun.comp: AIR_SUN_NOW stores through_filt = mix(prev_sun0, through_raw, alpha), while AIR_TEMPORAL
-    // adds sun.colour.rgb * through_raw into e0_still/e1_still so the single unified EMA matches AIR_SUN_NOW with zero
-    // double-EMA; legacy !AIR_TEMPORAL adds through_filt directly)
-    int sun_points = (AIR_TEMPORAL && have_hist) ? 4 : AIR_SUN_POINTS;
-    bool sun_jitter = AIR_TEMPORAL && have_hist;
+    // (the suns: always deterministic unjittered AIR_SUN_POINTS (8) rays so shadow-edge froxels never snap to 0/1
+    // on a 2-ray early-out or toggle VOLUME_EDGES when walking, while keeping smooth AIR_SUN_BEFORE / AIR_HIST_BEFORE
+    // temporal reprojection. CRITICAL algebraic cancellation for lt2_volume_sun.comp: AIR_SUN_NOW stores
+    // through_filt = mix(prev_sun0, through_raw, alpha), while AIR_TEMPORAL adds sun.colour.rgb * through_raw into
+    // e0_still/e1_still so the single unified EMA matches AIR_SUN_NOW with zero double-EMA; legacy !AIR_TEMPORAL adds
+    // through_filt directly)
+    const int sun_points = AIR_SUN_POINTS;
+    const bool sun_jitter = false;
     LT2_DONT_UNROLL for (int s = 0; s < lt2_sun_count(); s++)
     {
         Lt2Light sun = lt2_sun(s);
@@ -359,7 +347,7 @@ void main()
         bool same = true;
         LT2_DONT_UNROLL for (int k = 0; k < sun_points; k += 2)
         {
-            vec3 q = air_sun_point(k, sun_points, jitter_u, sun_jitter, eye, axis, screen, float(slice), near, far);
+            vec3 q = air_sun_point(k, sun_points, vec3(0.5), sun_jitter, eye, axis, screen, float(slice), near, far);
             vec3 t = lt2_through(q, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
             if (k == 0)
                 first = t;
@@ -372,7 +360,7 @@ void main()
         {
             LT2_DONT_UNROLL for (int k = 1; k < sun_points; k += 2)
             {
-                vec3 q = air_sun_point(k, sun_points, jitter_u, sun_jitter, eye, axis, screen, float(slice), near, far);
+                vec3 q = air_sun_point(k, sun_points, vec3(0.5), sun_jitter, eye, axis, screen, float(slice), near, far);
                 through_raw += lt2_through(q, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
             }
             through_raw /= float(sun_points);
@@ -411,28 +399,13 @@ void main()
         else if ((own.air.y & 1u) != 0u)
         {
             // Pure-PT air lighting (probes disabled):
-            vec3 p_jitter = (AIR_TEMPORAL && have_hist)
-                ? air_jitter_point(j, eye, axis, screen, float(slice), near, far) : p;
-            // 1. Sky canopy occlusion: with temporal history, 3 temporally azimuth-rotated rays from
-            //    p_jitter (zenith 0.24 + 2 antipodal 50 deg rays 0.38 each); on cut/disocclusion or
-            //    legacy mode, full 5-ray symmetric canopy from unjittered p.
-            vec3 sky_vis;
-            if (AIR_TEMPORAL && have_hist)
-            {
-                float phi = fract(j.x + 0.5) * 6.2831853;
-                float cp = cos(phi), sp = sin(phi);
-                sky_vis = lt2_through(p_jitter, vec3(0.0, 0.0, 1.0), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.24;
-                sky_vis += lt2_through(p_jitter, vec3(0.766 * cp, 0.766 * sp, 0.643), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.38;
-                sky_vis += lt2_through(p_jitter, vec3(-0.766 * cp, -0.766 * sp, 0.643), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.38;
-            }
-            else
-            {
-                sky_vis = lt2_through(p, vec3(0.0, 0.0, 1.0), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.24;
-                sky_vis += lt2_through(p, vec3(0.766, 0.0, 0.643), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
-                sky_vis += lt2_through(p, vec3(-0.766, 0.0, 0.643), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
-                sky_vis += lt2_through(p, vec3(0.0, 0.766, 0.643), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
-                sky_vis += lt2_through(p, vec3(0.0, -0.766, 0.643), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
-            }
+            // 1. Sky canopy occlusion: deterministic 5-ray symmetric canopy from unjittered p
+            //    (zenith 0.24 + 4 cardinal 50 deg rays 0.19 each).
+            vec3 sky_vis = lt2_through(p, vec3(0.0, 0.0, 1.0), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.24;
+            sky_vis += lt2_through(p, vec3(0.766, 0.0, 0.643), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
+            sky_vis += lt2_through(p, vec3(-0.766, 0.0, 0.643), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
+            sky_vis += lt2_through(p, vec3(0.0, 0.766, 0.643), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
+            sky_vis += lt2_through(p, vec3(0.0, -0.766, 0.643), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
             still *= mix(vec3(0.15), vec3(1.0), clamp(sky_vis, vec3(0.0), vec3(1.0)));
 
             // 2. Static emissive lamps & fixtures from the 2-level cascaded PT lamp grid
@@ -445,7 +418,7 @@ void main()
                 uint count = lt2_buffers[LAMPS_BUF].words[0u];
                 if (count > 0u && count <= 65535u)
                 {
-                    vec3 p_lamp = (AIR_TEMPORAL && have_hist) ? p_jitter : p;
+                    vec3 p_lamp = p;
                     uint gat = 0u;
                     bool have_grid = false;
                     if (lt2_buffers[GRID_BUF].words[15u] == count)
@@ -484,13 +457,12 @@ void main()
                     }
                     if (have_grid)
                     {
-                        // Scan the cell's 32-entry CDF list once to find valid count and top-2
-                        // brightest lamps by visibility-weighted CDF mass (entries are unsorted).
-                        uint top0_i = 32u, top1_i = 32u;
-                        uint top0_m = 0u, top1_m = 0u;
-                        uint kept = 0u;
+                        // Scan the cell's 32-entry CDF list once to select the top-6 brightest
+                        // lamps by visibility-weighted CDF mass (entries are unsorted), then
+                        // evaluate them deterministically at weight 1.0 (shadowing the top 4).
+                        uint top_k[6] = uint[6](0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu);
+                        uint top_m[6] = uint[6](0u, 0u, 0u, 0u, 0u, 0u);
                         uint below = 0u;
-                        uint total_mass = 0u;
                         for (uint li = 0u; li < 32u; ++li)
                         {
                             uint word = lt2_buffers[GRID_BUF].words[gat + li];
@@ -500,119 +472,37 @@ void main()
                             below = upto;
                             if (k >= count || dm == 0u)
                                 break;
-                            kept = li + 1u;
-                            total_mass = upto;
-                            if (dm > top0_m)
+                            if (dm > top_m[5])
                             {
-                                top1_m = top0_m; top1_i = top0_i;
-                                top0_m = dm;     top0_i = li;
-                            }
-                            else if (dm > top1_m)
-                            {
-                                top1_m = dm;     top1_i = li;
+                                uint cur_k = k;
+                                uint cur_m = dm;
+                                for (int slot = 0; slot < 6; ++slot)
+                                {
+                                    if (cur_m > top_m[slot])
+                                    {
+                                        uint prev_k = top_k[slot];
+                                        uint prev_m = top_m[slot];
+                                        top_k[slot] = cur_k;
+                                        top_m[slot] = cur_m;
+                                        cur_k = prev_k;
+                                        cur_m = prev_m;
+                                    }
+                                }
                             }
                         }
-                        if (kept > 0u)
+                        int shadowed = 0;
+                        LT2_DONT_UNROLL for (int slot = 0; slot < 6; ++slot)
                         {
-                            // Always evaluate top-2 brightest lamps deterministically (weight = 1.0)
-                            // so bright corridor strip lights never pulse across frames.
-                            int taken = 0;
-                            int shadowed = 0;
-                            if (top0_i < kept)
-                            {
-                                uint k0 = lt2_buffers[GRID_BUF].words[gat + top0_i] & 0xFFFFu;
-                                if (k0 < count && air_add_static_lamp(k0, p_lamp, 1.0, true, e0_still, e1_still, lamps_still))
-                                {
-                                    taken++;
-                                    shadowed++;
-                                }
-                            }
-                            if (top1_i < kept)
-                            {
-                                uint k1 = lt2_buffers[GRID_BUF].words[gat + top1_i] & 0xFFFFu;
-                                if (k1 < count && air_add_static_lamp(k1, p_lamp, 1.0, true, e0_still, e1_still, lamps_still))
-                                {
-                                    taken++;
-                                    shadowed++;
-                                }
-                            }
-                            if (kept > 2u)
-                            {
-                                if (AIR_TEMPORAL && have_hist)
-                                {
-                                    // Warm temporal froxel: evaluate small tails deterministically, or
-                                    // draw 2 stratified CDF-weighted tail lamps with a clamped weight.
-                                    if (kept <= 4u)
-                                    {
-                                        LT2_DONT_UNROLL for (uint li = 0u; li < kept; ++li)
-                                        {
-                                            if (li == top0_i || li == top1_i)
-                                                continue;
-                                            uint k = lt2_buffers[GRID_BUF].words[gat + li] & 0xFFFFu;
-                                            if (k < count)
-                                                air_add_static_lamp(k, p_lamp, 1.0, true, e0_still, e1_still, lamps_still);
-                                        }
-                                    }
-                                    else
-                                    {
-                                        uint tail_mass = total_mass > (top0_m + top1_m) ? (total_mass - top0_m - top1_m) : 0u;
-                                        if (tail_mass > 0u)
-                                        {
-                                            float base_u = fract(float(cell_hash >> 8u) * (1.0 / 16777216.0) +
-                                                float(own.air.x & 1023u) * 0.61803399);
-                                            LT2_DONT_UNROLL for (uint s = 0u; s < 2u; ++s)
-                                            {
-                                                float u_s = fract(base_u + float(s) * 0.5);
-                                                uint target = min(uint(u_s * float(tail_mass)), tail_mass - 1u);
-                                                uint below_t = 0u, acc = 0u;
-                                                uint chosen_k = 0xFFFFu, chosen_dm = 0u;
-                                                for (uint li = 0u; li < kept; ++li)
-                                                {
-                                                    uint word = lt2_buffers[GRID_BUF].words[gat + li];
-                                                    uint upto = word >> 16u;
-                                                    uint dm = upto > below_t ? (upto - below_t) : 0u;
-                                                    below_t = upto;
-                                                    if (li == top0_i || li == top1_i || dm == 0u)
-                                                        continue;
-                                                    acc += dm;
-                                                    if (acc > target)
-                                                    {
-                                                        chosen_k = word & 0xFFFFu;
-                                                        chosen_dm = dm;
-                                                        break;
-                                                    }
-                                                }
-                                                if (chosen_k < count && chosen_dm > 0u)
-                                                {
-                                                    float weight = min(float(tail_mass) / (2.0 * float(chosen_dm)), 4.0);
-                                                    air_add_static_lamp(chosen_k, p_lamp, weight, true,
-                                                        e0_still, e1_still, lamps_still);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                else
-                                {
-                                    // Cold/disoccluded froxel (!have_hist) or non-temporal mode:
-                                    // never apply stochastic kept/K weighting; take up to 6 lamps at weight 1.0.
-                                    LT2_DONT_UNROLL for (uint li = 0u; li < kept && taken < 6; ++li)
-                                    {
-                                        if (li == top0_i || li == top1_i)
-                                            continue;
-                                        uint k = lt2_buffers[GRID_BUF].words[gat + li] & 0xFFFFu;
-                                        if (k >= count)
-                                            continue;
-                                        if (air_add_static_lamp(k, p_lamp, 1.0, shadowed < 2,
-                                            e0_still, e1_still, lamps_still))
-                                        {
-                                            taken++;
-                                            if (shadowed < 2)
-                                                shadowed++;
-                                        }
-                                    }
-                                }
-                            }
+                            uint k = slot == 0 ? top_k[0] : (slot == 1 ? top_k[1] : (slot == 2 ? top_k[2] :
+                                (slot == 3 ? top_k[3] : (slot == 4 ? top_k[4] : top_k[5]))));
+                            uint m = slot == 0 ? top_m[0] : (slot == 1 ? top_m[1] : (slot == 2 ? top_m[2] :
+                                (slot == 3 ? top_m[3] : (slot == 4 ? top_m[4] : top_m[5]))));
+                            if (m == 0u || k >= count)
+                                break;
+                            bool do_shadow = shadowed < 4;
+                            if (air_add_static_lamp(k, p_lamp, 1.0, do_shadow, e0_still, e1_still, lamps_still) &&
+                                do_shadow)
+                                shadowed++;
                         }
                     }
                 }

@@ -1153,28 +1153,45 @@ void render_interpolation_tick(void)
 		continuing = record->object_index == iterator.index &&
 			record->node_count == node_count &&
 			record->tick == previous_tick;
-		if (continuing)
 		{
-			record->latest ^= 1;
-			correction_advance(&record->correction, &record->correction_pending);
-		}
-		else
-		{
-			record->correction = *global_zero_vector3d;
-			record->correction_pending = *global_zero_vector3d;
-			record->node_moves_tick[0] = NONE;
-			record->node_moves_tick[1] = NONE;
-		}
-		memcpy(
-			record->nodes + record->latest * record->node_capacity,
-			object_get_node_matrices(iterator.index),
-			node_count * sizeof(real_matrix4x3));
+			real_matrix4x3 *latest_nodes = record->nodes + record->latest * record->node_capacity;
+			real_matrix4x3 *next_nodes = record->nodes + (record->latest ^ 1) * record->node_capacity;
+			real_matrix4x3 const *src = object_get_node_matrices(iterator.index);
+			size_t pose_bytes = (size_t)node_count * sizeof(real_matrix4x3);
+			boolean pose_unchanged = FALSE;
+
+			if (continuing)
+			{
+				record->latest ^= 1;
+				correction_advance(&record->correction, &record->correction_pending);
+			}
+			else
+			{
+				record->correction = *global_zero_vector3d;
+				record->correction_pending = *global_zero_vector3d;
+				record->node_moves_tick[0] = NONE;
+				record->node_moves_tick[1] = NONE;
+			}
 #ifdef HALO_PORT_RAGDOLLS
-		/* (a dead body's ragdoll: its pose drawn, blended as any, the
-		game's kept: ragdolls.c) */
-		ragdolls_pose(iterator.index, record->nodes + record->latest * record->node_capacity, node_count);
+			/* (a dead body's ragdoll: its pose drawn, blended as any, the
+			game's kept: ragdolls.c) */
+			if (ragdolls_pose(iterator.index, record->nodes + 2 * record->node_capacity, node_count))
+				src = record->nodes + 2 * record->node_capacity;
 #endif
-		record->rotations_valid[record->latest] = FALSE;
+			if (continuing && record->has_previous &&
+				!memcmp(src, latest_nodes, pose_bytes) &&
+				!memcmp(next_nodes, latest_nodes, pose_bytes))
+			{
+				/* Pose is bit-identical to both latest and previous snapshots:
+				next_nodes already holds it and its cached quaternions stay valid. */
+				pose_unchanged = TRUE;
+			}
+			if (!pose_unchanged)
+			{
+				memcpy(record->nodes + record->latest * record->node_capacity, src, pose_bytes);
+				record->rotations_valid[record->latest] = FALSE;
+			}
+		}
 		record->object_index = iterator.index;
 		record->node_count = node_count;
 		record->tick = interpolation_tick;
@@ -2668,6 +2685,31 @@ void render_interpolation_object_point(long object_index, real_point3d *point)
 
 	if (!drawn)
 		return;
+#ifdef HALO_PORT_RAGDOLLS
+	/* ragdolls_frame_begin() swaps object->object.bounding_sphere_center to
+	ragdoll->center, which is already in the ragdoll's pose space rather than
+	the raw tick's node_matrices[0]. Do not inverse-transform by raw nodes[0];
+	interpolate from ragdoll[0] to drawn[0] (a no-op when static or unblended). */
+	if (frame_ragdolls && object_index != NONE)
+	{
+		real_matrix4x3 const *ragdoll = ragdolls_drawn_pose(object_index);
+
+		if (ragdoll)
+		{
+			struct object_datum const *object = object_try_and_get(object_index);
+
+			if (object && !csmemcmp(&object->object.bounding_sphere_center, point, sizeof(*point)))
+			{
+				if (drawn != ragdoll && csmemcmp(&drawn[0], &ragdoll[0], sizeof(drawn[0])))
+				{
+					matrix4x3_inverse_transform_point(&ragdoll[0], point, &local);
+					matrix4x3_transform_point(&drawn[0], &local, point);
+				}
+				return;
+			}
+		}
+	}
+#endif
 	/* (as of the last tick: object_get_node_matrices gives the drawn pose
 	while a frame is drawn) */
 	nodes = (real_matrix4x3 const *)object_header_block_get(object_index, &object_get(object_index)->object.node_matrices);

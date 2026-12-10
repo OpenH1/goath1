@@ -9,6 +9,9 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 const float sky_distance = 65504.0;
+#ifndef LT2_INPUT_CARDS
+#define LT2_INPUT_CARDS 0x800u
+#endif
 #define PT_GUIDES_HIT_EVALS (4096u * 4u + 4096u * 16u)
 #define PT_GUIDES_EVAL_CLASS_MODEL 2u
 
@@ -100,9 +103,17 @@ void main()
         uvec4 guide = lt2_fetch_uint(LT2_IMAGE_FULL_GUIDES, p);
         vec3 geometric = lt2_unfold(unpackSnorm2x16(words.x)), face = geometric;
         vec3 n = lt2_unfold(unpackSnorm2x16(guide.x));
-        if (dot(n, geometric) < 0.0) n = geometric;
-        if (dot(face, ray) > 0.0) face = -face;
-        if (dot(n, face) <= 0.0 || dot(n, ray) >= 0.0) n = face;
+        if (dot(n, n) < 0.5 || dot(n, geometric) < 0.0) n = geometric;
+        vec3 view = -ray;
+        bool two_sided = (words.y & LT2_INPUT_CARDS) != 0u;
+        float fv = dot(face, view);
+        if (fv < 0.0)
+            face = two_sided ? -face : normalize(face + view * (0.02 - fv));
+        float nv = dot(n, view);
+        if (nv <= 0.0)
+            n = normalize(n + view * (0.02 - nv));
+        if (dot(n, face) <= 0.0)
+            n = face;
         ivec2 q;
         bool same = lighting_texel(p, words, guide, ray * uintBitsToFloat(words.z), geometric, q);
         uint material = (guide.z & 0x8000u) != 0u ? (guide.z & 0x3fffu) - 1u : 0xffffffffu;

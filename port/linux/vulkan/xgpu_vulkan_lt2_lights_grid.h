@@ -107,9 +107,10 @@ lt/lt2_direct_classic.glsl).
 #define LT2_LIST_PAGE 256u
 
 #define LT2_CELL 4.0f
-#define LT2_GRID_X 64
-#define LT2_GRID_Y 64
-#define LT2_GRID_Z 32
+#define LT2_GRID_X 128
+#define LT2_GRID_Y 128
+#define LT2_GRID_Z 64
+#define LT2_GRID_CELLS (LT2_GRID_X * LT2_GRID_Y * LT2_GRID_Z)
 #define LT2_CELL_TEXELS 1
 #define LT2_GRID_WIDTH (LT2_GRID_X * LT2_CELL_TEXELS)
 #define LT2_GRID_ROWS (LT2_GRID_Y * LT2_GRID_Z)
@@ -265,6 +266,8 @@ struct lt2_lights_input
 	/* the objects' glows summed on the GPU (count of them; NULL none) */
 	const struct lt2_glow_in *glows;
 	int glow_count;
+	/* skip CPU grid binning (GPU compute builds the grid instead) */
+	int skip_grid;
 };
 
 /* an upload: texels x to x + width of rows y to y + height */
@@ -315,9 +318,11 @@ struct lt2_lights
 	int changed_count, changed_read;
 	/* the grid */
 	uint32_t grid[LT2_GRID_HEIGHT][LT2_GRID_WIDTH][4];
-	/* 16 KB L1-resident deduplication bitset for cells rebuilt this frame */
-	uint64_t cell_done[(LT2_GRID_ROWS * LT2_GRID_X) / 64];
+	/* deduplication bitset for cells rebuilt this frame */
+	uint64_t cell_done[LT2_GRID_CELLS / 64];
 	int origin[3], origin_set;
+	/* 1 if the changing-light grid needs a rebuild this frame (for GPU grid) */
+	int grid_dirty;
 	uint32_t serial, list_frame;
 	int list_seen, path_traced;
 	/* the BSP's still set's number the still set was last made from */
@@ -372,6 +377,9 @@ struct lt2_lights
 	void *lamp_groups;
 	float *lamp_rank;
 	int *lamp_chosen;
+	/* scratch flags for matching input->list entries in PT mode */
+	unsigned char *list_matched;
+	uint32_t list_matched_cap;
 	/* the whole grid uploaded (the image made again) */
 	int all_dirty;
 };
@@ -382,6 +390,8 @@ void lt2_lights_reset(struct lt2_lights *lights);
 void lt2_lights_free(struct lt2_lights *lights);
 /* the frame's lights from its inputs: rows, still set, changes, grid */
 void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *input);
+/* rebuild the CPU grid from current active slots (used when falling back from GPU grid) */
+void lt2_lights_rebuild_cpu(struct lt2_lights *lights);
 /* the grid's uploads this frame (count; at most most), then the dirty marks
 cleared */
 int lt2_lights_regions(struct lt2_lights *lights, struct lt2_lights_region *regions, int most);

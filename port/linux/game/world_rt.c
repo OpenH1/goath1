@@ -365,6 +365,7 @@ this map, world_rt_material_of) */
 	unsigned long sent_colour_count;
 	int colours_sent;
 	unsigned long texture_evictions;
+	unsigned int sent_water_wake_count;
 } world_rt = { 1, 0, 0, 0, -1 };
 
 /* ---------- the arithmetic (world_rt.h) */
@@ -1668,31 +1669,33 @@ static void world_rt_structure_glows_add(long *count)
 	}
 }
 
-/* (as drawn) the structure's render mesh in its collision
-mesh's place, the frame after that was made: its opaque triangles, then its
-alpha-tested ones and the transparent ones that let less than all light
-through; the other transparent ones counted and left out */
-static void world_rt_structure_render(void)
+/* (as drawn) a BSP's render mesh (its opaque triangles, then its alpha-tested
+ones and the transparent ones that let less than all light through; the other
+transparent ones counted and left out), plus its breakable panes and glows.
+With set_active = 0 (initial map preload of inactive campaign BSPs), populates
+world_rt.bsps[bsp_index] without overwriting world_rt.structure or
+world_rt.bsp_index. Returns the triangle count uploaded, or 0 if skipped. */
+static int world_rt_structure_render_bsp(short bsp_index, int set_active)
 {
-	short bsp_index = world_rt.bsp_index;
 	struct world_rt_source_mesh mesh;
 	long count, expected;
 	unsigned long id, size;
 	unsigned long long started = platform_shared_clock_microseconds();
 
-	world_rt.render_due = 0;
+	if (bsp_index < 0 || bsp_index >= WORLD_RT_BSPS)
+		return 0;
 	memset(&mesh, 0, sizeof(mesh));
 	expected = world_rt_source_structure_mesh(bsp_index, &mesh);
 	if (expected <= 0 || expected > WORLD_RT_MESH_TRIANGLES || !world_rt_source_mesh_make(&mesh))
 	{
 		world_rt_source_mesh_free(&mesh);
-		return;
+		return 0;
 	}
 	/* (past the budget: its collision mesh kept) */
 	if (!world_rt_render_fits(expected, 0))
 	{
 		world_rt_source_mesh_free(&mesh);
-		return;
+		return 0;
 	}
 	count = world_rt_source_structure_mesh(bsp_index, &mesh);
 	size = count == expected ? world_rt_blob(&mesh) : 0;
@@ -1700,13 +1703,15 @@ static void world_rt_structure_render(void)
 	if (!id)
 	{
 		world_rt_source_mesh_free(&mesh);
-		return;
+		return 0;
 	}
 	halo_world_rt_mesh(id, world_rt.blob, size);
 	world_rt.count_triangles += count;
 	world_rt.render_bytes += (unsigned long long)count * WORLD_RT_TRIANGLE_BYTES;
 	/* (in its collision mesh's place, which is let go of) */
-	world_rt.structure = world_rt.bsps[bsp_index].render = id;
+	world_rt.bsps[bsp_index].render = id;
+	if (set_active)
+		world_rt.structure = id;
 	if (world_rt.bsps[bsp_index].collision)
 		halo_world_ao_mesh_release(world_rt.bsps[bsp_index].collision);
 	world_rt.bsps[bsp_index].collision = 0;
@@ -1714,11 +1719,20 @@ static void world_rt_structure_render(void)
 	world_rt_structure_glows_make(bsp_index);
 	platform_log("world ao: the ray-traced scene's structure, BSP %d, as drawn: %ld "
 		"triangles (collision %ld), %ld of them alpha-tested or transparent, %ld transparent left out; %ld vertices, %ld materials "
-		"(%ld of the map's), %ld textures; %.0f KB, read in %.2f ms", (int)bsp_index, count, world_rt.collision_count,
+		"(%ld of the map's), %ld textures; %.0f KB, read in %.2f ms", (int)bsp_index, count,
+		set_active ? world_rt.collision_count : 0L,
 		count - mesh.opaque_count, mesh.left_out, mesh.vertex_count, mesh.material_count, world_rt.material_count,
 		world_rt.slot_count > 0 ? world_rt.slot_count - 1 : 0, (double)size / 1024.0,
 		(double)(platform_shared_clock_microseconds() - started) / 1000.0);
 	world_rt_source_mesh_free(&mesh);
+	return (int)count;
+}
+
+/* (as drawn) the active structure's render mesh in its collision mesh's place */
+static void world_rt_structure_render(void)
+{
+	world_rt.render_due = 0;
+	(void)world_rt_structure_render_bsp(world_rt.bsp_index, 1);
 }
 
 /* a point (or, rotation alone, a direction) by a row-major 3x4 */
@@ -2479,6 +2493,30 @@ static void world_rt_instance_colours(long count)
 	world_rt.sent_colour_count = total;
 }
 
+/* max component delta ignored when diffing skinned poses (suppresses sub-mm
+ragdoll micro-shiver without blocking real motion) */
+#define WORLD_RT_POSE_EPSILON 5.0e-4f
+
+/* whether a skinned pose's transforms agree with what was last handed within
+WORLD_RT_POSE_EPSILON; when within tolerance but not bit-identical, copy the
+sent transforms back into current so slow motion accumulates without drifting */
+static int world_rt_pose_same(float const (*sent)[3][4], float (*current)[3][4], unsigned int node_count)
+{
+	float const *a = &sent[0][0][0];
+	float *b = &current[0][0][0];
+	unsigned int count = node_count * 12u, i;
+
+	if (!memcmp(a, b, (size_t)count * sizeof(float)))
+		return 1;
+	for (i = 0; i < count; i++)
+	{
+		if (!(fabsf(a[i] - b[i]) < WORLD_RT_POSE_EPSILON))
+			return 0;
+	}
+	memcpy(b, a, (size_t)count * sizeof(float));
+	return 1;
+}
+
 /* the frame's poses handed to the renderer: those whose nodes moved since
 they were last handed (or new), by key; the last frame's then this one's */
 static void world_rt_poses_send(long pose_count)
@@ -2508,7 +2546,7 @@ static void world_rt_poses_send(long pose_count)
 		}
 		if (last >= 0 && world_rt.sent_poses[last].mesh == pose->mesh && world_rt.sent_poses[last].owner == pose->owner &&
 			world_rt.sent_poses[last].node_count == pose->node_count &&
-			!memcmp(world_rt.sent_poses[last].transforms, pose->transforms, pose->node_count * sizeof(pose->transforms[0])))
+			world_rt_pose_same(world_rt.sent_poses[last].transforms, world_rt.poses[index].transforms, pose->node_count))
 			continue;
 		memcpy(&world_rt.pose_changes[changes], pose, 16 + pose->node_count * sizeof(pose->transforms[0]));
 		memset(world_rt.pose_changes[changes].transforms[pose->node_count], 0,
@@ -2847,6 +2885,73 @@ done:
 	free(counted.keys);
 }
 
+/* pre-upload every inactive campaign BSP's render mesh, panes and glows during
+initial map load (while world_rt.preloading == 1, right before
+world_rt_textures_frame() so all pre-uploaded BSPs' alpha cutout textures get
+slot->alpha = 1 and load synchronously before rt_settle()), giving 0 ms
+mid-level BSP transitions; guarded by HALO_RT_PRELOAD_BSPS (default 1, "0"
+disables) and safe headroom reserves so models and alpha slots are never
+starved */
+static void world_rt_preload_bsps(void)
+{
+#ifdef HARNESS_H
+	return;
+#else
+	char const *env = getenv("HALO_RT_PRELOAD_BSPS");
+	short bsp_count, b;
+	int uploaded = 0;
+	unsigned long total_triangles = 0;
+	unsigned long long started;
+
+	if (!world_rt.render_geometry)
+		return;
+	if (env && !strcmp(env, "0"))
+		return;
+	bsp_count = world_rt_source_bsp_count();
+	if (bsp_count > WORLD_RT_BSPS)
+		bsp_count = WORLD_RT_BSPS;
+	if (bsp_count <= 1)
+		return;
+	started = platform_shared_clock_microseconds();
+	world_rt.preloading = 1;
+	for (b = 0; b < bsp_count; b++)
+	{
+		struct world_rt_source_mesh glow_probe;
+		long slots_used = world_rt.slot_count > 0 ? world_rt.slot_count : 1;
+		short pane_count;
+		long glow_count;
+		int tris;
+
+		if (b == world_rt.bsp_index || world_rt.bsps[b].render != 0)
+			continue;
+		if (slots_used > WORLD_RT_TEXTURES - 64 || world_rt.material_count > WORLD_RT_MATERIALS - 256)
+			break;
+		pane_count = world_rt_source_pane_count(b);
+		if (pane_count < 0)
+			pane_count = 0;
+		if (pane_count > WORLD_RT_PANES)
+			pane_count = WORLD_RT_PANES;
+		memset(&glow_probe, 0, sizeof(glow_probe));
+		world_rt_source_structure_glows(b, &glow_probe);
+		glow_count = glow_probe.material_count > 0 ? glow_probe.material_count : 0;
+		if ((long)world_rt.next_mesh + 1 + (long)pane_count + glow_count > WORLD_RT_MESHES - 128)
+			continue;
+		tris = world_rt_structure_render_bsp(b, 0);
+		if (tris > 0)
+		{
+			uploaded++;
+			total_triangles += (unsigned long)tris;
+		}
+	}
+	if (uploaded > 0)
+	{
+		platform_log("world_rt: pre-uploaded %d inactive BSPs (%lu triangles) in %.1f ms",
+			uploaded, total_triangles,
+			(double)(platform_shared_clock_microseconds() - started) / 1000.0);
+	}
+#endif
+}
+
 void world_rt_frame(unsigned long frame)
 {
 	long object_count, object_index, count = 0, pose_count = 0;
@@ -2875,10 +2980,13 @@ void world_rt_frame(unsigned long frame)
 	world_rt.glow_count = 0;
 	world_rt_source_still_check();
 	world_rt_structure();
-	/* (the map's object types', once, as it loads; their alpha maps read
-	with this frame's textures) */
+	/* (the map's object types' and inactive campaign BSPs', once, as it loads;
+	their alpha maps read with this frame's textures before rt_settle()) */
 	if (!world_rt.preloaded)
+	{
 		world_rt_preload();
+		world_rt_preload_bsps();
+	}
 	world_rt_textures_frame();
 	world_rt.preloading = 0;
 	if (world_rt.structure)
@@ -3132,6 +3240,18 @@ void world_rt_frame(unsigned long frame)
 	world_rt_instance_colours(count);
 	world_rt_glows_send();
 	world_rt_instances_send(count);
+#ifndef HARNESS_H
+	{
+		struct world_rt_water_wake wakes[WORLD_RT_WATER_WAKES];
+		unsigned int wake_count = world_rt_source_water_wakes(wakes, WORLD_RT_WATER_WAKES);
+
+		if (wake_count > 0 || world_rt.sent_water_wake_count > 0)
+		{
+			halo_world_rt_water_wakes(wake_count ? wakes : NULL, wake_count);
+			world_rt.sent_water_wake_count = wake_count;
+		}
+	}
+#endif
 	/* (measuring) */
 	if (world_rt.counts_wanted > 0)
 	{
@@ -3238,4 +3358,12 @@ void world_rt_map_unloaded(void)
 	free(world_rt.triangles);
 	world_rt.triangles = NULL;
 	world_rt.triangle_capacity = 0;
+#ifndef HARNESS_H
+	world_rt_source_water_wakes_reset();
+	if (world_rt.sent_water_wake_count > 0)
+	{
+		halo_world_rt_water_wakes(NULL, 0);
+		world_rt.sent_water_wake_count = 0;
+	}
+#endif
 }

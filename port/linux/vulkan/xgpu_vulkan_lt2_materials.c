@@ -78,6 +78,9 @@ struct materials_entry
 	/* its glow_light (host side alone: lane D's objects' glows and the
 	bake's still objects'), negative none */
 	float glow_light;
+	/* host-side model relief parameters (lt/material_draw.frag's MODEL path):
+	parallax [0, 0.1], relief_bump [0, 2.0], relief_ao [0, 1.0] */
+	float parallax, relief_bump, relief_ao;
 };
 
 static struct
@@ -90,6 +93,8 @@ static struct
 	/* each material's object glow light (its entry's glow_light, else the
 	default) and the default (HALO_LT2_OBJECT_GLOW_LIGHT in its place) */
 	float glow_light[MATERIALS_MOST], glow_light_default;
+	/* each material's host-side relief parameters: parallax, relief_bump, relief_ao */
+	float relief[MATERIALS_MOST][3];
 	struct xgpu_vulkan_buffer *buffer;
 } materials;
 
@@ -204,6 +209,24 @@ static int materials_parse(const char *text, const char *source)
 					entry->glow_light = (float)read;
 				continue;
 			}
+			/* (model relief mapping: host side, passed via draw.material_view.xyz) */
+			if (!strcmp(key, "parallax") || !strcmp(key, "relief_bump") || !strcmp(key, "relief_ao"))
+			{
+				double limit = !strcmp(key, "parallax") ? 0.1 : !strcmp(key, "relief_bump") ? 2.0 : 1.0;
+
+				read = strtod(value, &end);
+				end = materials_trim(end);
+				if (end == value || (*end && *end != '#') || read < 0.0 || read > limit)
+					host_logf(HOST_LOG_WARN, "vulkan: lt2 materials: %s:%d: %s = %s left out (0 to %g)",
+						source, number, key, value, limit);
+				else if (!strcmp(key, "parallax"))
+					entry->parallax = (float)read;
+				else if (!strcmp(key, "relief_bump"))
+					entry->relief_bump = (float)read;
+				else
+					entry->relief_ao = (float)read;
+				continue;
+			}
 			for (field = 0; field < MATERIALS_FIELDS && strcmp(key, materials_fields[field]); field++)
 				;
 			read = strtod(value, &end);
@@ -273,6 +296,9 @@ static int materials_match(uint32_t material)
 
 	memset(words, 0, MATERIALS_WORDS * sizeof(words[0]));
 	materials.glow_light[material] = materials.glow_light_default;
+	materials.relief[material][0] = 0.0f;
+	materials.relief[material][1] = 0.0f;
+	materials.relief[material][2] = 0.0f;
 	if (!materials.names[material] || !materials.entry_count || !(folded = strdup(materials.names[material])))
 		return 0;
 	materials_fold(folded);
@@ -284,10 +310,15 @@ static int materials_match(uint32_t material)
 				memcpy(&words[1 + field], &materials.entries[k].values[field], sizeof(float));
 			if (materials.entries[k].glow_light >= 0.0f)
 				materials.glow_light[material] = materials.entries[k].glow_light;
+			materials.relief[material][0] = materials.entries[k].parallax;
+			materials.relief[material][1] = materials.entries[k].relief_bump;
+			materials.relief[material][2] = materials.entries[k].relief_ao;
 			break;
 		}
 	free(folded);
-	return words[0] != 0 || materials.glow_light[material] != materials.glow_light_default;
+	return words[0] != 0 || materials.glow_light[material] != materials.glow_light_default ||
+		materials.relief[material][0] > 0.0f || materials.relief[material][1] > 0.0f ||
+		materials.relief[material][2] > 0.0f;
 }
 
 void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names *record, const void *data)
@@ -312,6 +343,7 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 			materials.names[k] = NULL;
 		}
 		memset(materials.words, 0, sizeof(materials.words));
+		memset(materials.relief, 0, sizeof(materials.relief));
 		if (materials.buffer)
 			xgpu_vulkan_buffer_write(materials.buffer, 0, materials.words, sizeof(materials.words), 0);
 		return;
@@ -332,7 +364,7 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 		if (materials_match(material))
 		{
 			const uint32_t *words = &materials.words[material * MATERIALS_WORDS];
-			char said[160];
+			char said[256];
 			int field, at = 0;
 
 			said[0] = 0;
@@ -345,7 +377,13 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 					at += snprintf(said + at, sizeof(said) - (size_t)at, " %s %g", materials_fields[field], value);
 				}
 			if (materials.glow_light[material] != materials.glow_light_default && at < (int)sizeof(said))
-				snprintf(said + at, sizeof(said) - (size_t)at, " glow_light %g", (double)materials.glow_light[material]);
+				at += snprintf(said + at, sizeof(said) - (size_t)at, " glow_light %g", (double)materials.glow_light[material]);
+			if (materials.relief[material][0] > 0.0f && at < (int)sizeof(said))
+				at += snprintf(said + at, sizeof(said) - (size_t)at, " parallax %g", (double)materials.relief[material][0]);
+			if (materials.relief[material][1] > 0.0f && at < (int)sizeof(said))
+				at += snprintf(said + at, sizeof(said) - (size_t)at, " relief_bump %g", (double)materials.relief[material][1]);
+			if (materials.relief[material][2] > 0.0f && at < (int)sizeof(said))
+				at += snprintf(said + at, sizeof(said) - (size_t)at, " relief_ao %g", (double)materials.relief[material][2]);
 			host_logf(HOST_LOG_INFO, "vulkan: lt2 materials: material %u (%s):%s", material, name, said);
 		}
 		else if (materials.logging)
@@ -405,4 +443,24 @@ float xgpu_vulkan_lt2_material_glow_light(uint32_t material)
 	materials_read();
 	return material < MATERIALS_MOST && materials.names[material] ? materials.glow_light[material] :
 		materials.glow_light_default;
+}
+
+int xgpu_vulkan_lt2_material_relief(uint32_t material, float *parallax, float *bump, float *ao)
+{
+	float p = 0.0f, b = 0.0f, a = 0.0f;
+
+	materials_read();
+	if (material < MATERIALS_MOST && materials.names[material])
+	{
+		p = materials.relief[material][0];
+		b = materials.relief[material][1];
+		a = materials.relief[material][2];
+	}
+	if (parallax)
+		*parallax = p;
+	if (bump)
+		*bump = b;
+	if (ao)
+		*ao = a;
+	return p > 0.0f || b > 0.0f || a > 0.0f;
 }

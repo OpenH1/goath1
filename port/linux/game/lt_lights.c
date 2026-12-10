@@ -797,7 +797,8 @@ static void lt_gather_sky(struct lt_inputs *in)
 		out->color[2] = light->color.blue;
 		out->power = light->power;
 		out->diameter = light->diameter;
-		out->flags = (unsigned int)light->flags;
+		out->flags = ((unsigned int)light->flags & ~LT_INPUT_SKY_LIGHT_SUN_FLARE) |
+			(light->lens_flare.index != NONE ? LT_INPUT_SKY_LIGHT_SUN_FLARE : 0u);
 		out->test_distance = light->test_distance > 0.0f && light->test_distance < 1.0e6f ? light->test_distance : 0.0f;
 	}
 	/* (each narrow sun at the strength the level's own bake shows it, the

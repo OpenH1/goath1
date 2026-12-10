@@ -248,12 +248,35 @@ static struct
 	/* the cells' lists' buffer (LT2_LISTS_SLOT) and its room (words) */
 	struct xgpu_vulkan_buffer *lists;
 	uint32_t lists_words;
+	/* GPU-computed changing-light grid (lt/lt2_lights_grid.comp) */
+	struct xgpu_vulkan_buffer *gpu_grid_meta;
+	int gpu_grid_on, gpu_grid_valid, gpu_grid_frame, gpu_grid_used_last;
 } lt2d;
 
 /* the cells' lists' buffer's slot (lt/lt2_lights.glsl's LT2_LISTS_BUFFER) */
 #define LT2_LISTS_SLOT (LT2_BUFFER_OWN_LIGHTS + 2)
 /* the lists' uploads a frame (more: the rest in the last) */
 #define LT2_LIST_RUNS_MOST 256
+#define LT2_GPU_GRID_KERNEL "lt2_lights_grid.comp"
+#define LT2_GPU_GRID_MAX_LIGHTS 512
+#define LT2_GPU_GRID_LISTS_WORDS (4u * 1024u * 1024u)
+
+/* compact 64-byte changing-light descriptor for lt/lt2_lights_grid.comp */
+struct lt2_gpu_light_meta
+{
+	float pos[3], reach;
+	float axis[3];
+	uint32_t meta;
+	float lum, floor2, inv_range2, rad;
+	float aux;
+	uint32_t box_x, box_y, box_z;
+};
+_Static_assert(sizeof(struct lt2_gpu_light_meta) == 64, "lt2_gpu_light_meta 64 bytes");
+
+static uint32_t lt2d_pack_i16_pair(int lo, int hi)
+{
+	return (uint32_t)(uint16_t)(int16_t)lo | ((uint32_t)(uint16_t)(int16_t)hi << 16);
+}
 
 /* *items grown to hold need of size bytes each (doubling, from first; its
 contents kept, the new room zeroed): FALSE where it cannot be */
@@ -676,6 +699,7 @@ static void lt2d_glows(struct xgpu_vulkan_lt2_frame *frame)
 void xgpu_vulkan_lt2_lights_prepare(void)
 {
 	xgpu_vulkan_lt2_kernel_prepare(LT2_GLOW_KERNEL);
+	xgpu_vulkan_lt2_kernel_prepare(LT2_GPU_GRID_KERNEL);
 	lt2d.glows_said = 0;
 }
 
@@ -714,6 +738,7 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 	if (xgpu_vulkan_lt2_settings_fresh(&log_seen))
 	{
 		const char *given = getenv("HALO_LT2_LIGHTS_LOG"), *glows = getenv("HALO_LT2_GLOWS");
+		const char *gpu_grid = getenv("HALO_LT2_GPU_GRID");
 
 		lt2d.log_read = 1;
 		lt2d.log = given && atoi(given) > 0;
@@ -722,6 +747,7 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 		lt2d.effect_glows_off = glows && atoi(glows) == 0;
 		glows = getenv("HALO_LT2_LIGHTS_COPIES");
 		lt2d.copies = glows ? atoi(glows) : 0;
+		lt2d.gpu_grid_on = !gpu_grid || atoi(gpu_grid) != 0;
 		if (!lt2d.glows_on)
 			lt2d.glow_count = 0;
 	}
@@ -762,7 +788,7 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 				if (peak > 0.0f)
 				{
 					float phys_reach = sqrtf(peak / LT2_LAMP_LEAST);
-					float cap = (r->flags & (XGPU_LT_LIGHT_FLASHLIGHT | XGPU_LT_LIGHT_HEADLIGHT)) ?
+					float cap = ((r->flags & (XGPU_LT_LIGHT_FLASHLIGHT | XGPU_LT_LIGHT_HEADLIGHT)) || peak > 12.0f) ?
 						LT2_RANGE_MOST : LT2_DYNAMIC_RANGE_MOST;
 
 					if (phys_reach > cap)
@@ -883,7 +909,25 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 		input.glows = lt2d.glow_count ? lt2d.glows : NULL;
 		input.glow_count = lt2d.glow_count;
 	}
-	lt2_lights_frame(&lt2_lights, &input);
+	{
+		int want_gpu = lt2d.gpu_grid_on && lt2d.copies <= 1;
+
+		input.skip_grid = want_gpu || lt2d.gpu_grid_used_last;
+		lt2_lights_frame(&lt2_lights, &input);
+		if (want_gpu && lt2_lights.top <= LT2_GPU_GRID_MAX_LIGHTS)
+		{
+			lt2d.gpu_grid_frame = 1;
+			lt2d.gpu_grid_used_last = 1;
+		}
+		else
+		{
+			if (input.skip_grid)
+				lt2_lights_rebuild_cpu(&lt2_lights);
+			lt2d.gpu_grid_frame = 0;
+			lt2d.gpu_grid_used_last = 0;
+			lt2d.gpu_grid_valid = 0;
+		}
+	}
 	if (lt2_lights.lamps_taken > 0 && !lt2d.glows_said)
 	{
 		host_logf(HOST_LOG_INFO, "vulkan: lt2: the objects' glows: %d taken as lights (of %d glowing objects), the "
@@ -950,14 +994,14 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 	}
 }
 
-static struct xgpu_vulkan_image *lt2d_image(uint8_t format, uint32_t width, uint32_t height)
+static struct xgpu_vulkan_image *lt2d_image(uint8_t format, uint32_t width, uint32_t height, uint32_t extra_usage)
 {
 	struct xgpu_vulkan_image_description description;
 
 	memset(&description, 0, sizeof(description));
 	description.type = XGPU_VULKAN_IMAGE_2D;
 	description.format = format;
-	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COPIED;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COPIED | extra_usage;
 	description.width = width;
 	description.height = height;
 	description.depth_or_layers = 1;
@@ -1173,58 +1217,20 @@ uint32_t xgpu_vulkan_lt2_lights_air_stamp(void)
 	return lt2d.air_stamp;
 }
 
-void xgpu_vulkan_lt2_lights_draw(struct xgpu_vulkan_lt2_frame *frame)
+static void lt2d_upload_cpu_grid_and_lists(void)
 {
 	struct lt2_lights_region regions[LT2_REGIONS_MOST];
 	struct lt2_lights_words runs[LT2_LIST_RUNS_MOST];
 	int count, index;
 
-	if (!lt2d.made || !lt2_lights.rows)
-		return;
-	/* (the rows' image as tall as the rows' room: made again, larger, as the
-	frame's lights outgrow it; every row in use is uploaded each frame) */
-	if (lt2d.lights && xgpu_vulkan_image_description(lt2d.lights)->height < (uint32_t)lt2_lights.rows_capacity)
-	{
-		xgpu_vulkan_lt2_image_free(lt2d.lights);
-		lt2d.lights = NULL;
-	}
-	if (!lt2d.lights)
-		lt2d.lights = lt2d_image(XGPU_VULKAN_FORMAT_RGBA32F, LT2_LIGHT_TEXELS, (uint32_t)lt2_lights.rows_capacity);
-	if (!lt2d.grid)
-	{
-		lt2d.grid = lt2d_image(XGPU_VULKAN_FORMAT_RGBA32_UINT, LT2_GRID_WIDTH, LT2_GRID_HEIGHT);
-		/* (a new image: all of it, its texels' first) */
-		lt2_lights.all_dirty = 1;
-	}
-	/* (the lists' buffer as large as the lists' room: made again, larger,
-	and all of it sent, as they outgrow it) */
-	if (lt2d.lists && lt2d.lists_words < lt2_lights.lists_capacity)
-	{
-		xgpu_vulkan_lt2_buffer_free(lt2d.lists);
-		lt2d.lists = NULL;
-	}
-	if (!lt2d.lists && lt2_lights.lists_capacity)
-	{
-		lt2d.lists = xgpu_vulkan_lt2_buffer(lt2_lights.lists_capacity * 4u);
-		lt2d.lists_words = lt2d.lists ? lt2_lights.lists_capacity : 0u;
-		lt2_lights.lists_grown = 1;
-	}
-	if (!lt2d.lights || !lt2d.grid || (lt2_lights.lists_capacity && !lt2d.lists))
-	{
-		xgpu_vulkan_lt_grid_set(NULL);
-		return;
-	}
-	if (lt2_lights.light_rows[1] > 0)
-		xgpu_vulkan_image_upload(lt2d.lights, 0, 0, 0, 0, 0, LT2_LIGHT_TEXELS, (uint32_t)lt2_lights.light_rows[1], 1,
-			lt2_lights.rows, LT2_LIGHT_TEXELS * 16, LT2_LIGHT_TEXELS * 16 * (uint32_t)lt2_lights.light_rows[1]);
 	count = lt2_lights_list_regions(&lt2_lights, runs, LT2_LIST_RUNS_MOST);
 	if (lt2_lights.lists_grown)
 	{
 		lt2_lights.lists_grown = 0;
-		if (lt2_lights.lists_top)
+		if (lt2_lights.lists_top && lt2d.lists)
 			xgpu_vulkan_buffer_write(lt2d.lists, 0, lt2_lights.lists, lt2_lights.lists_top * 4u, 0);
 	}
-	else if (count > 0)
+	else if (count > 0 && lt2d.lists)
 	{
 		struct xgpu_vulkan_buffer_region list_regions[LT2_LIST_RUNS_MOST];
 
@@ -1244,6 +1250,210 @@ void xgpu_vulkan_lt2_lights_draw(struct xgpu_vulkan_lt2_frame *frame)
 		xgpu_vulkan_image_upload(lt2d.grid, 0, 0, region->x, region->y, 0, region->width, region->height, 1,
 			lt2_lights.grid[region->y][region->x], LT2_GRID_WIDTH * 16, LT2_GRID_WIDTH * 16 * region->height);
 	}
+}
+
+/* Dispatch lt/lt2_lights_grid.comp to compute the 128x128x64 changing-light grid on the GPU.
+Returns 1 on success, 0 if compute dispatch failed (caller falls back to CPU). */
+static int lt2d_gpu_grid_dispatch(struct xgpu_vulkan_lt2_frame *frame)
+{
+	struct lt2_gpu_light_meta packed[LT2_GPU_GRID_MAX_LIGHTS];
+	struct
+	{
+		int32_t origin_count[4];
+		uint32_t flags_cap[4];
+	} own;
+	uint32_t groups[3];
+	int written[2], slot, active_count = 0, ok;
+
+	if (!lt2d.gpu_grid_meta)
+		lt2d.gpu_grid_meta = xgpu_vulkan_lt2_buffer(LT2_GPU_GRID_MAX_LIGHTS * (uint32_t)sizeof(packed[0]));
+	if (!lt2d.gpu_grid_meta || !lt2d.lists || lt2d.lists_words < LT2_GPU_GRID_LISTS_WORDS)
+		return 0;
+
+	for (slot = 0; slot < lt2_lights.top && active_count < LT2_GPU_GRID_MAX_LIGHTS; slot++)
+	{
+		const struct lt2_lights_slot *s = &lt2_lights.slots[slot];
+		const float (*t)[4];
+		struct lt2_gpu_light_meta *m;
+		float range, reach, floor2, aux = 0.0f;
+		int shape, has_gel, is_flashlight;
+		uint32_t flags, prop_kind;
+
+		if (!s->used || !s->boxed)
+			continue;
+		t = (const float (*)[4])lt2_lights.rows[lt2_lights.changing_row + slot];
+		range = t[0][3];
+		reach = (range > 0.0f && range <= LT2_RANGE_MOST ? range : LT2_RANGE_MOST) +
+			(t[3][0] > 0.0f ? t[3][0] : 0.0f);
+		floor2 = t[3][0] * t[3][0];
+		if (floor2 < 0.01f)
+			floor2 = 0.01f;
+		shape = (int)t[2][3];
+		has_gel = t[3][2] > 0.0f && t[3][1] != 0.0f;
+		memcpy(&flags, &t[4][3], sizeof(flags));
+		is_flashlight = (flags & LT2_LIGHT_FLASHLIGHT) != 0u;
+		if ((flags & LT2_LIGHT_STILL_COPY) || shape == LT2_SHAPE_SUN)
+			prop_kind = 1u;
+		else if (is_flashlight)
+			prop_kind = (flags & LT2_LIGHT_FIRST_PERSON) ? 3u : 2u;
+		else
+			prop_kind = 0u;
+
+		if (shape == LT2_SHAPE_LINE)
+			aux = t[3][2];
+		else if (has_gel)
+			aux = 1.0f / sqrtf(1.0f + 2.0f * t[3][2] * t[3][2]);
+		else if (shape == LT2_SHAPE_SPOT)
+			aux = t[1][3] > 0.0f ? t[1][3] : 0.0f;
+
+		m = &packed[active_count++];
+		m->pos[0] = t[0][0];
+		m->pos[1] = t[0][1];
+		m->pos[2] = t[0][2];
+		m->reach = reach;
+		m->axis[0] = t[2][0];
+		m->axis[1] = t[2][1];
+		m->axis[2] = t[2][2];
+		m->meta = ((uint32_t)slot & 0x3ffu) | (((uint32_t)shape & 7u) << 10) |
+			((prop_kind & 3u) << 13) | ((uint32_t)(has_gel != 0) << 15) |
+			((uint32_t)(is_flashlight != 0) << 16);
+		m->lum = 0.2126f * t[1][0] + 0.7152f * t[1][1] + 0.0722f * t[1][2];
+		m->floor2 = floor2;
+		m->inv_range2 = range > 0.0f ? 1.0f / (range * range) : 0.0f;
+		m->rad = t[3][0];
+		m->aux = aux;
+		m->box_x = lt2d_pack_i16_pair(s->box[0][0], s->box[1][0]);
+		m->box_y = lt2d_pack_i16_pair(s->box[0][1], s->box[1][1]);
+		m->box_z = lt2d_pack_i16_pair(s->box[0][2], s->box[1][2]);
+	}
+
+	if (active_count > 0)
+		xgpu_vulkan_buffer_write(lt2d.gpu_grid_meta, 0, packed,
+			(uint32_t)active_count * (uint32_t)sizeof(packed[0]), 1);
+
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_LIGHTS, lt2d.gpu_grid_meta);
+	xgpu_vulkan_lt2_fill(frame, LT2_LISTS_SLOT, 0, 4, 1u);
+
+	own.origin_count[0] = lt2_lights.origin[0];
+	own.origin_count[1] = lt2_lights.origin[1];
+	own.origin_count[2] = lt2_lights.origin[2];
+	own.origin_count[3] = active_count;
+	own.flags_cap[0] = (uint32_t)(lt2_lights.path_traced != 0);
+	own.flags_cap[1] = lt2d.lists_words;
+	own.flags_cap[2] = 0u;
+	own.flags_cap[3] = 0u;
+
+	groups[0] = LT2_GRID_X / 4u;
+	groups[1] = LT2_GRID_Y / 4u;
+	groups[2] = LT2_GRID_Z / 4u;
+	written[0] = LT2_IMAGE_OWN_LIGHTS;
+	written[1] = LT2_WRITES_BUFFER(LT2_LISTS_SLOT);
+	ok = xgpu_vulkan_lt2_dispatch(frame, LT2_GPU_GRID_KERNEL, groups, &own, sizeof(own), written, 2);
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_LIGHTS, NULL);
+	return ok;
+}
+
+void xgpu_vulkan_lt2_lights_draw(struct xgpu_vulkan_lt2_frame *frame)
+{
+	int index;
+	uint32_t want_lists_words;
+
+	if (!lt2d.made || !lt2_lights.rows)
+		return;
+	/* (the rows' image as tall as the rows' room: made again, larger, as the
+	frame's lights outgrow it; every row in use is uploaded each frame) */
+	if (lt2d.lights && xgpu_vulkan_image_description(lt2d.lights)->height < (uint32_t)lt2_lights.rows_capacity)
+	{
+		xgpu_vulkan_lt2_image_free(lt2d.lights);
+		lt2d.lights = NULL;
+	}
+	if (!lt2d.lights)
+		lt2d.lights = lt2d_image(XGPU_VULKAN_FORMAT_RGBA32F, LT2_LIGHT_TEXELS, (uint32_t)lt2_lights.rows_capacity, 0u);
+	if (!lt2d.grid)
+	{
+		lt2d.grid = lt2d_image(XGPU_VULKAN_FORMAT_RGBA32_UINT, LT2_GRID_WIDTH, LT2_GRID_HEIGHT,
+			XGPU_VULKAN_USAGE_COMPUTE);
+		/* (a new image: all of it, its texels' first) */
+		lt2_lights.all_dirty = 1;
+		lt2d.gpu_grid_valid = 0;
+	}
+	/* (the lists' buffer as large as the lists' room: pre-allocated to 16 MiB
+	when GPU grid is active, else grown to CPU lists_capacity) */
+	want_lists_words = lt2d.gpu_grid_frame ? LT2_GPU_GRID_LISTS_WORDS : lt2_lights.lists_capacity;
+	if (lt2d.lists && lt2d.lists_words < want_lists_words)
+	{
+		xgpu_vulkan_lt2_buffer_free(lt2d.lists);
+		lt2d.lists = NULL;
+		lt2d.lists_words = 0u;
+	}
+	if (!lt2d.lists && want_lists_words)
+	{
+		lt2d.lists = xgpu_vulkan_lt2_buffer(want_lists_words * 4u);
+		lt2d.lists_words = lt2d.lists ? want_lists_words : 0u;
+		if (lt2d.gpu_grid_frame)
+			lt2d.gpu_grid_valid = 0;
+		else
+			lt2_lights.lists_grown = 1;
+	}
+	if (!lt2d.lights || !lt2d.grid || (want_lists_words && !lt2d.lists))
+	{
+		xgpu_vulkan_lt_grid_set(NULL);
+		return;
+	}
+	if (lt2_lights.light_rows[1] > 0)
+		xgpu_vulkan_image_upload(lt2d.lights, 0, 0, 0, 0, 0, LT2_LIGHT_TEXELS, (uint32_t)lt2_lights.light_rows[1], 1,
+			lt2_lights.rows, LT2_LIGHT_TEXELS * 16, LT2_LIGHT_TEXELS * 16 * (uint32_t)lt2_lights.light_rows[1]);
+
+	frame->lights = lt2d.lights;
+	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_LIGHTS, lt2d.lights);
+	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_LIGHTS, lt2d.grid);
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_LISTS_SLOT, lt2d.lists);
+
+	if (lt2d.gpu_grid_frame)
+	{
+		struct lt2_lights_region regions[LT2_REGIONS_MOST];
+		int count = lt2_lights_regions(&lt2_lights, regions, LT2_REGIONS_MOST);
+
+		/* Only upload cookie/falloff rows (y >= LT2_COOKIE_ROW); GPU compute owns y < LT2_COOKIE_ROW. */
+		for (index = 0; index < count; index++)
+		{
+			uint32_t y0 = regions[index].y;
+			uint32_t y1 = y0 + regions[index].height;
+
+			if (y1 <= (uint32_t)LT2_COOKIE_ROW)
+				continue;
+			if (y0 < (uint32_t)LT2_COOKIE_ROW)
+				y0 = (uint32_t)LT2_COOKIE_ROW;
+			xgpu_vulkan_image_upload(lt2d.grid, 0, 0, regions[index].x, y0, 0, regions[index].width, y1 - y0, 1,
+				lt2_lights.grid[y0][regions[index].x], LT2_GRID_WIDTH * 16, LT2_GRID_WIDTH * 16 * (y1 - y0));
+		}
+		if (lt2_lights.grid_dirty || !lt2d.gpu_grid_valid)
+		{
+			if (lt2d_gpu_grid_dispatch(frame))
+				lt2d.gpu_grid_valid = 1;
+			else
+			{
+				/* Compute grid unavailable (e.g. non-compute or pipeline missing): fall back to CPU cleanly. */
+				lt2d.gpu_grid_on = 0;
+				lt2d.gpu_grid_frame = 0;
+				lt2d.gpu_grid_used_last = 0;
+				lt2d.gpu_grid_valid = 0;
+				lt2_lights_rebuild_cpu(&lt2_lights);
+				if (lt2_lights.lists_capacity && (!lt2d.lists || lt2d.lists_words < lt2_lights.lists_capacity))
+				{
+					xgpu_vulkan_lt2_buffer_free(lt2d.lists);
+					lt2d.lists = xgpu_vulkan_lt2_buffer(lt2_lights.lists_capacity * 4u);
+					lt2d.lists_words = lt2d.lists ? lt2_lights.lists_capacity : 0u;
+					xgpu_vulkan_lt2_set_buffer(frame, LT2_LISTS_SLOT, lt2d.lists);
+				}
+				lt2d_upload_cpu_grid_and_lists();
+			}
+		}
+	}
+	else
+	{
+		lt2d_upload_cpu_grid_and_lists();
+	}
 	/* Keep the pixel pass off clear views with no projected beam. The local
 	flashlight lights the fog through the air grid from its gel projector. */
 	for (index = 0; index < lt2_lights.top; index++)
@@ -1262,10 +1472,6 @@ void xgpu_vulkan_lt2_lights_draw(struct xgpu_vulkan_lt2_frame *frame)
 			frame->beam_first = row;
 		frame->beam_end = row + 1;
 	}
-	frame->lights = lt2d.lights;
-	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_LIGHTS, lt2d.lights);
-	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_LIGHTS, lt2d.grid);
-	xgpu_vulkan_lt2_set_buffer(frame, LT2_LISTS_SLOT, lt2d.lists);
 	lt2d_glows(frame);
 	/* (no air while the loading screen holds for the bake: no picture reads it) */
 	if (!xgpu_vulkan_lt2_bake_holding())
@@ -1334,13 +1540,13 @@ int xgpu_vulkan_lt2_lights_changing_beams(struct xgpu_vulkan_lt2_volume_spot *ou
 int xgpu_vulkan_lt2_lights_changing_point_glows(const float eye[3], const float fwd[3],
 	struct xgpu_vulkan_lt2_volume_spot *out, int capacity)
 {
-	float scores[16];
+	float scores[24];
 	int index, count = 0;
 
 	if (!lt2d.made || !lt2_lights.rows || !out || capacity <= 0 || !eye || !fwd)
 		return 0;
-	if (capacity > 16)
-		capacity = 16;
+	if (capacity > 24)
+		capacity = 24;
 	for (index = 0; index < lt2_lights.top; index++)
 	{
 		int row = lt2_lights.changing_row + index;
@@ -1376,9 +1582,9 @@ int xgpu_vulkan_lt2_lights_changing_point_glows(const float eye[3], const float 
 		dz = light[0][2] - eye[2];
 		along = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
 		d2 = dx * dx + dy * dy + dz * dz;
-		if (along + glow_range < 0.0f || d2 > (80.0f + glow_range) * (80.0f + glow_range))
+		if (along + glow_range < 0.0f || d2 > (200.0f + glow_range) * (200.0f + glow_range))
 			continue;
-		score = lum * (is_proj ? 2.0f : 1.0f) / (d2 + 1.5f);
+		score = lum * (is_proj ? 2.0f : 1.0f) / (d2 + 4.0f);
 		memset(&entry, 0, sizeof(entry));
 		entry.pos[0] = light[0][0];
 		entry.pos[1] = light[0][1];
@@ -1434,4 +1640,5 @@ void xgpu_vulkan_lt2_lights_forget(void)
 {
 	if (lt2d.made)
 		lt2_lights_forget(&lt2_lights);
+	lt2d.gpu_grid_valid = 0;
 }

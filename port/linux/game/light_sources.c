@@ -45,6 +45,8 @@ the game simulates, nothing sent between machines.
 #include "effects/effects.h"
 #include "render/render.h"
 #include "game/game.h"
+#include "scenario/scenario.h"
+#include "scenario/scenario_definitions.h"
 #include "tag_files/tag_groups.h"
 #include "units/units.h"
 #include "items/weapons.h"
@@ -71,10 +73,10 @@ real dynamic_lights_share(short count);
 
 enum
 {
-	LIGHT_SOURCES_MAXIMUM = 256,
+	LIGHT_SOURCES_MAXIMUM = 512,
 	LIGHT_SOURCES_CLASSIC_MAXIMUM = 32,
 	/* the flashes kept a moment after their effects are gone */
-	LIGHT_SOURCES_FLASHES = 64,
+	LIGHT_SOURCES_FLASHES = 128,
 	/* the tags' absolute indices a map has room for (a tag index's low word) */
 	LIGHT_SOURCES_TAG_INDICES = 0x10000,
 };
@@ -88,7 +90,7 @@ object, 3 a firer's flames), its handle, its row and its marker */
 /* lights this far from the camera and nearer are drawn (world units: a
 light reaches past it only when it is as wide, an explosion's; expanded
 under RT lighting where shadows prevent bleeding) */
-#define LIGHT_SOURCES_RANGE (lt_lights_pass_on() ? 128.0f : 40.0f)
+#define LIGHT_SOURCES_RANGE (lt_lights_pass_on() ? 256.0f : 40.0f)
 
 
 enum
@@ -139,6 +141,11 @@ struct light_source_object
 	/* (its radius in the classic light model, without the ray-traced
 	lighting's (lt_lights.h): 0 the same) */
 	real classic_radius;
+	/* optional strength multiplier (0: 1.0) */
+	real strength;
+	/* emit even when the object also has RT glowing geometry/particles
+	(e.g. Pelican interior ceiling strips while exterior thrusters glow) */
+	boolean always_emit;
 };
 
 /* an effect's light: its time a flash's, seconds; classic_radius in the
@@ -182,6 +189,9 @@ static struct light_source_object const light_source_objects[] =
 		{ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 1.5f },
 	{ 'vehi', "vehicles\\c_dropship\\c_dropship", "hover thrusters", _light_source_steady, NONE,
 		{ 0.30f, 0.60f, 0.60f }, 4.5f, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 1.5f },
+	/* Pelican troop-bay ceiling strip interior light (rear bay center, soft cool-white) */
+	{ 'vehi', "vehicles\\pelican\\pelican", NULL, _light_source_steady, NONE,
+		{ 0.92f, 0.96f, 1.00f }, 5.5f, { -1.2f, 0.0f, 0.55f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 4.0f, 0.78f, TRUE },
 	{ 'vehi', "vehicles\\lifepod_entry\\lifepod_entry", "burn", _light_source_burn, NONE, { 1.00f, 0.81f, 0.36f }, 6.0f,
 		{ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 4.0f },
 	{ 'scen', "scenery\\vehicles\\lifepod_atmosphere_entry\\lifepod_atmosphere_entry", "burn", _light_source_burn,
@@ -291,6 +301,10 @@ static struct
 	byte effect_rows[LIGHT_SOURCES_TAG_INDICES];
 	/* each row of light_source_objects' tag (NONE: the map has none) */
 	long object_definitions[NUMBEROF(light_source_objects)];
+	/* teleporter shield scenery tag, for skipping duplicate ground-pad lights */
+	long teleporter_shield_definition;
+	real_point3d teleporter_shields[64];
+	short teleporter_shield_count;
 	struct light_source_flash flashes[LIGHT_SOURCES_FLASHES];
 	/* the frame's firers' flames (_light_source_stream): whose, their row,
 	how many, and where all together */
@@ -326,6 +340,7 @@ static void light_sources_find(
 	memset(light_sources.flashes, 0, sizeof(light_sources.flashes));
 	light_sources.any_objects = FALSE;
 	light_sources.any_effects = FALSE;
+	light_sources.teleporter_shield_definition = tag_loaded('scen', "scenery\\teleporter_shield\\teleporter");
 	for (row = 0; row < (short)NUMBEROF(light_source_objects); row++)
 	{
 		light_sources.object_definitions[row] = tag_loaded(light_source_objects[row].group,
@@ -698,6 +713,13 @@ static void light_sources_objects(
 		{
 			continue;
 		}
+		if (light_sources.teleporter_shield_definition != NONE &&
+			object->definition_index == light_sources.teleporter_shield_definition &&
+			light_sources.teleporter_shield_count < (short)NUMBEROF(light_sources.teleporter_shields))
+		{
+			render_interpolation_object_origin(iterator.index,
+				&light_sources.teleporter_shields[light_sources.teleporter_shield_count++]);
+		}
 		if (distance_squared3d(&object->object.bounding_sphere_center, &render.camera.position) >
 			range_limit * range_limit)
 		{
@@ -706,7 +728,7 @@ static void light_sources_objects(
 		for (row = 0; row < (short)NUMBEROF(light_source_objects); row++)
 		{
 			struct light_source_object const *entry = &light_source_objects[row];
-			real strength = 1.0f;
+			real strength = entry->strength > 0.0f ? entry->strength : 1.0f;
 			real_point3d position;
 
 			if (light_sources.object_definitions[row] != object->definition_index)
@@ -714,7 +736,7 @@ static void light_sources_objects(
 			/* (with the ray-traced lighting, an object that glows lights by
 			its glow, its real source: lt_lights.c's lamps, the light tree's
 			emitters) */
-			if (lt_lights_object_glows(iterator.index))
+			if (!entry->always_emit && lt_lights_object_glows(iterator.index))
 				continue;
 			if (TEST_FLAG(_object_mask_unit, object->object.type) && !(object->object.body_vitality > 0.0f))
 				continue;
@@ -813,11 +835,20 @@ static void light_sources_objects(
 				continue;
 			}
 			render_interpolation_object_origin(iterator.index, &position);
-			/* (up its own up: an origin on the floor is in no cluster,
-			and lights nothing: a teleporter's) */
-			position.x += entry->offset.k * object->object.up.i;
-			position.y += entry->offset.k * object->object.up.j;
-			position.z += entry->offset.k * object->object.up.k;
+			/* (along its own forward, left and up: an origin on the floor is in no
+			cluster and lights nothing, or a vehicle's interior sits off its origin) */
+			if (entry->offset.i != 0.0f || entry->offset.j != 0.0f || entry->offset.k != 0.0f)
+			{
+				real_vector3d left;
+
+				cross_product3d(&object->object.up, &object->object.forward, &left);
+				position.x += entry->offset.i * object->object.forward.i +
+					entry->offset.j * left.i + entry->offset.k * object->object.up.i;
+				position.y += entry->offset.i * object->object.forward.j +
+					entry->offset.j * left.j + entry->offset.k * object->object.up.j;
+				position.z += entry->offset.i * object->object.forward.k +
+					entry->offset.j * left.k + entry->offset.k * object->object.up.k;
+			}
 			{
 				struct light_source *source = light_sources_add(&position, light_sources_object_radius(entry),
 					&entry->color, strength,
@@ -830,6 +861,65 @@ static void light_sources_objects(
 				if (source && entry->kind == _light_source_pulse)
 					source->baked = TRUE;
 			}
+		}
+	}
+}
+
+/* ground teleporter pad lights (bloodgulch, sidewinder, Custom Edition maps):
+gentle pulsing green-cyan pool above each teleporter netgame flag that does not
+already sit inside a teleporter shield scenery object */
+static void light_sources_teleporters(
+	real time)
+{
+	struct scenario *scenario = global_scenario_get();
+	real_rgb_color color;
+	real_point3d emitted[64];
+	short emitted_count = 0;
+	long index;
+
+	if (!scenario || scenario->netgame_flags.count <= 0)
+		return;
+	color.red = 0.15f;
+	color.green = 0.95f;
+	color.blue = 0.25f;
+	for (index = 0; index < scenario->netgame_flags.count; index++)
+	{
+		struct scenario_netgame_flag const *flag =
+			TAG_BLOCK_GET_ELEMENT(&scenario->netgame_flags, index, struct scenario_netgame_flag);
+		real_point3d position;
+		real strength;
+		short other;
+		boolean skip = FALSE;
+
+		if (flag->type != _netgame_flag_teleporter_source && flag->type != _netgame_flag_teleporter_target)
+			continue;
+		for (other = 0; other < light_sources.teleporter_shield_count; other++)
+		{
+			if (distance_squared3d(&flag->position, &light_sources.teleporter_shields[other]) < 1.5f * 1.5f)
+			{
+				skip = TRUE;
+				break;
+			}
+		}
+		for (other = 0; !skip && other < emitted_count; other++)
+		{
+			if (distance_squared3d(&flag->position, &emitted[other]) < 1.5f * 1.5f)
+			{
+				skip = TRUE;
+				break;
+			}
+		}
+		if (skip)
+			continue;
+		position = flag->position;
+		position.z += 0.65f;
+		strength = light_sources_pulse(time, (unsigned long)(index + 1));
+		if (light_sources_add(&position, 4.5f, &color, strength, FALSE,
+			LIGHT_SOURCES_KEY(2, (unsigned long)NONE,
+				(unsigned short)(0xFF00u | ((index >> 8) & 0xFF)), (unsigned char)(index & 0xFF))))
+		{
+			if (emitted_count < (short)NUMBEROF(emitted))
+				emitted[emitted_count++] = flag->position;
 		}
 	}
 }
@@ -857,6 +947,7 @@ short light_sources_gather(
 	real time = render_interpolation_game_time_sec(game_time_get());
 
 	light_sources.candidate_count = 0;
+	light_sources.teleporter_shield_count = 0;
 	*sources = light_sources.candidates;
 	if (room <= 0 || !game_in_progress())
 		return 0;
@@ -869,6 +960,7 @@ short light_sources_gather(
 		light_sources_objects(time);
 		light_sources_streams(time);
 	}
+	light_sources_teleporters(time);
 	if (light_sources.candidate_count > 1)
 		qsort(light_sources.candidates, light_sources.candidate_count, sizeof(*light_sources.candidates),
 			light_sources_compare);

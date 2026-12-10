@@ -355,8 +355,11 @@ static struct
 	/* (the constant depth bias the uniforms were made with) */
 	float depth_bias;
 	/* (the draw's fog register's function: material_fog; its twin words'
-	flags: material_flags) */
+	flags: material_flags; a model draw's relief parameters for
+	draw.material_view.xyz: material_is_model, material_relief) */
 	float material_fog, material_flags;
+	int material_is_model;
+	float material_relief[3];
 	/* the uniforms uploaded have the VR effects' views (effect_views: 1,
 	the eyes'; 2, a flat screen's one), for
 	the projection as it is; and the views, made for the projection, the
@@ -639,6 +642,10 @@ static struct
 	struct xgpu_vulkan_image *words[2];
 	int making;
 	float flags;
+	/* (a model draw's host-side relief parameters passed via draw.material_view.xyz:
+	parallax, relief_bump, relief_ao; structure draws leave material_view.xyz as view_axis) */
+	int is_model;
+	float relief[3];
 	/* the material draws in their twins' place (the light pass on, not
 	checking): their inputs and guides the pre-pass's own, their depth
 	written with their twins' function (depth_function: the lightmap pass's,
@@ -3078,6 +3085,13 @@ static int uniforms_update(const struct stream_pipeline *entry)
 		stream.material_flags = material.flags;
 		stream.uniforms_dirty = 1;
 	}
+	if (material.is_model != stream.material_is_model ||
+		(material.is_model && memcmp(material.relief, stream.material_relief, sizeof(material.relief)) != 0))
+	{
+		stream.material_is_model = material.is_model;
+		memcpy(stream.material_relief, material.relief, sizeof(stream.material_relief));
+		stream.uniforms_dirty = 1;
+	}
 	if (stream.uniforms_dirty || stream.uniforms_uploaded != serial)
 	{
 		const struct xgpu_stream_draw_uniforms *from = &stream.uniforms;
@@ -3119,6 +3133,12 @@ static int uniforms_update(const struct stream_pipeline *entry)
 		memcpy(to->material, from->material, sizeof(to->material));
 		to->material[1] = (float)xgpu_vulkan_rt_eval_frame_at();
 		to->material[3] = stream.material_fog;
+		if (stream.material_is_model)
+		{
+			to->material[4] = stream.material_relief[0];
+			to->material[5] = stream.material_relief[1];
+			to->material[6] = stream.material_relief[2];
+		}
 		to->material[7] = stream.material_flags;
 		/* (the enhanced dynamic lights' tint: in linear light, or, with the
 		ray-traced lighting's light model (xgpu_vulkan_lt_mode), gamma, as
@@ -7097,8 +7117,14 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 		xgpu_vulkan_rt_instance_facts(record->size ? host_pointer(record->data) : NULL, record->count);
 	else if (record->kind == XGPU_WORLD_AO_MESH_TEXTURE_FACTS)
 		xgpu_vulkan_rt_texture_facts(record->size ? host_pointer(record->data) : NULL, record->count);
+	else if (record->kind == XGPU_WORLD_AO_MESH_WATER_WAKES)
+		xgpu_vulkan_lt2_reflect_water_wakes(record->size ? host_pointer(record->data) : NULL, record->count);
 	else
+	{
+		if (record->id == 0 && record->count == 0)
+			xgpu_vulkan_lt2_reflect_water_wakes(NULL, 0);
 		xgpu_vulkan_rt_mesh(record->id, record->count, record->size ? host_pointer(record->data) : NULL);
+	}
 }
 
 static void stream_world_ao_instances(void *context, const struct xgpu_stream_world_ao_instances *record)
@@ -7953,6 +7979,15 @@ static int material_draw(const struct draw_input *input)
 	material.flags = material_flags(definition, model);
 	if (material.replaces && xgpu_vulkan_pt_on())
 		material.flags = (float)((unsigned)material.flags | MATERIAL_FLAG_PT);
+	material.is_model = model;
+	material.relief[0] = material.relief[1] = material.relief[2] = 0.0f;
+	if (model && stream.uniforms.material[0] >= 0.5f)
+	{
+		uint32_t mat_index = (uint32_t)(stream.uniforms.material[0] + 0.5f) - 1u;
+
+		(void)xgpu_vulkan_lt2_material_relief(mat_index, &material.relief[0], &material.relief[1],
+			&material.relief[2]);
+	}
 	if (material.check > 0 && !model && material.counted &&
 		(uint32_t)(stream.uniforms.material[0] + 0.5f) - 1u < XGPU_WORLD_RT_MATERIALS)
 		material.counted[(uint32_t)(stream.uniforms.material[0] + 0.5f) - 1u][3]++;
@@ -7969,6 +8004,8 @@ static int material_draw(const struct draw_input *input)
 		material_blended(definition)))
 	{
 		material.flags = 0.0f;
+		material.is_model = 0;
+		material.relief[0] = material.relief[1] = material.relief[2] = 0.0f;
 		return 1;
 	}
 	material.drawing = entry;
@@ -7985,6 +8022,8 @@ static int material_draw(const struct draw_input *input)
 	material.drawing = NULL;
 	material.making = 0;
 	material.flags = 0.0f;
+	material.is_model = 0;
+	material.relief[0] = material.relief[1] = material.relief[2] = 0.0f;
 	material.bump = NULL;
 	material.illumination = NULL;
 	stream.definition = definition;

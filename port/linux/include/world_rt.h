@@ -404,8 +404,10 @@ void world_rt_face_out(struct world_rt_source_vertex const *vertices, unsigned l
 
 /* ---------- what the scene reads of the game (port/linux/game/world_rt_game.c) */
 
-/* the loaded structure BSP's index (-1 none) */
+/* the loaded structure BSP's index (-1 none), and how many BSPs the
+scenario has (0 none) */
 short world_rt_source_bsp(void);
+short world_rt_source_bsp_count(void);
 /* its collision geometry's triangles, world space (nine floats each, into
 triangles: NULL for the count alone, at most maximum): how many (0 none) */
 long world_rt_source_structure(short bsp_index, float *triangles, long maximum);
@@ -624,6 +626,22 @@ enum
 	WORLD_RT_FACT_PLACED = 2,
 };
 void halo_world_rt_facts(unsigned int kind, unsigned int const *pairs, unsigned long count);
+/* interactive water ripples and wakes (xgpu_stream.h's
+XGPU_WORLD_AO_MESH_WATER_WAKES, struct xgpu_world_rt_water_wake): up to
+WORLD_RT_WATER_WAKES active ripple impulses per frame */
+#define WORLD_RT_WATER_WAKES 32
+struct world_rt_water_wake
+{
+	float pos[3];
+	float age;
+	float radius_scale;
+	float strength;
+	float wave_speed;
+	float foam_bias;
+};
+void halo_world_rt_water_wakes(const void *wakes, unsigned int count);
+unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsigned int maximum);
+void world_rt_source_water_wakes_reset(void);
 /* a definition's nodes (at most WORLD_RT_NODES), its bounding sphere in
 its model's space (centre, radius) and whether it is an item (a weapon,
 equipment or garbage); 0 if it has none */

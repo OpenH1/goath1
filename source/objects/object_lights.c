@@ -1377,6 +1377,57 @@ void lights_preprocess_scene(
 		light_get_bounding_sphere,
 		light_unmarked,
 		light_mark);
+	/* port: in ray-traced / PT mode, gather distant dynamic/combat lights across
+	PVS clusters within 256 wu so off-frustum reflections/bounces and open-valley
+	explosions, projectiles, vehicles, and weapon lights are never frustum-clipped */
+	if (lt_lights_pass_on() && render.cluster_index != NONE)
+	{
+		struct structure_bsp *structure = global_structure_bsp_get();
+
+		if (structure && render.cluster_index >= 0 && render.cluster_index < structure->clusters.count)
+		{
+			unsigned long *cluster_pvs = structure_bsp_get_cluster_pvs(structure, (short)render.cluster_index);
+			short cluster_index;
+
+			for (cluster_index = 0;
+				cluster_index < structure->clusters.count &&
+				lights_globals.scene_point_light_count < MAXIMUM_RENDERED_LIGHTS;
+				cluster_index++)
+			{
+				long iterator;
+				long pvs_light_index;
+
+				if (!BIT_VECTOR_TEST_FLAG(cluster_pvs, cluster_index))
+					continue;
+				for (pvs_light_index = cluster_get_first_light(&iterator, cluster_index);
+					pvs_light_index != NONE &&
+					lights_globals.scene_point_light_count < MAXIMUM_RENDERED_LIGHTS;
+					pvs_light_index = cluster_get_next_light(&iterator))
+				{
+					struct light_datum *light;
+					struct object_datum *object;
+					boolean include_light;
+
+					if (!light_unmarked(pvs_light_index))
+						continue;
+					light = light_get(pvs_light_index);
+					object = light->object_index != NONE ? object_try_and_get(light->object_index) : NULL;
+					include_light = TEST_FLAG(light->flags, _point_light_dynamic_bit) ||
+						TEST_FLAG(light->flags, _point_light_port_glow_bit) ||
+						(object != NULL && (object->object.type == _object_type_projectile ||
+							object->object.type == _object_type_vehicle ||
+							object->object.type == _object_type_weapon ||
+							object->object.type == _object_type_biped));
+					if (!include_light)
+						continue;
+					if (distance_squared3d(&light->position, &render.camera.position) > 256.0f * 256.0f)
+						continue;
+					lights_globals.scene_point_lights[lights_globals.scene_point_light_count++] = pvs_light_index;
+					light_mark(pvs_light_index);
+				}
+			}
+		}
+	}
 	light_marker_end();
 	/* port: more lights than the rasterizer's 128, the most visible first
 	(port/linux/game/dynamic_lights.c: as drawn last frame), not the first

@@ -31,12 +31,14 @@ void main()
     uint tid = gl_LocalInvocationIndex;
     bool reset = own.flags.x != 0u;
 
-    // Select the brightest narrow sun/moon in the active sky.
+    // Select the brightest narrow sun in the active sky that carries a lens_flare tag.
     int best = -1;
     float best_lum = 0.0;
     int suns = min(lt2_sun_count(), 8);
     for (int s = 0; s < suns; ++s)
     {
+        if ((lt2_light_more(uint(s)).flags & LT2_LIGHT_FLAG_SUN_FLARE) == 0u)
+            continue;
         Lt2Light sun = lt2_sun(s);
         float lum = lt2_luminance(sun.colour.rgb);
         if (lum > best_lum && sun.extent.x < LT2_SUN_FLARE_MAX_DIAMETER)
@@ -118,9 +120,9 @@ void main()
         float vis_scalar = clamp(max(smooth_vis.r, max(smooth_vis.g, smooth_vis.b)), 0.0, 1.0);
 
         // Normalize sun hue and map physical irradiance cleanly into HDR flare intensity
-        // (warm golden sun on a30/b30 pops; dim pale moon on b40 stays soft & atmospheric).
+        // (warm golden sun on a30/b30 pops; dim directional lights fade out smoothly without a hard floor).
         vec3 hue = sun.colour.rgb / max(best_lum, 1.0e-5);
-        float strength = clamp(pow(best_lum, 0.42) * 0.52, 0.12, 1.65);
+        float strength = smoothstep(0.06, 0.25, best_lum) * clamp(pow(best_lum, 0.42) * 0.42, 0.0, 1.15);
         vec3 flare_col = hue * strength * smooth_vis;
 
         LT2_SUN_FLARE_BUF[0] = floatBitsToUint(sun_dir.x);

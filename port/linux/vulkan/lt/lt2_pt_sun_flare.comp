@@ -84,14 +84,14 @@ void main()
             // 2. Crisp 6-blade optical aperture starburst (with gentle 12-blade harmonic & radial falloff).
             float theta = atan(d_sun.y, d_sun.x);
             float sun_spin = 0.22 + (sun_ndc.x * 0.12 - sun_ndc.y * 0.08);
-            float blades6 = pow(abs(cos(3.0 * (theta + sun_spin))), 48.0);
-            float blades12 = pow(abs(cos(6.0 * (theta + sun_spin + 0.26))), 28.0);
-            float star_env = exp(-r * 7.2) * (1.0 - exp(-r * 45.0));
+            float blades6 = pow(abs(cos(3.0 * (theta + sun_spin))), 96.0);
+            float blades12 = pow(abs(cos(6.0 * (theta + sun_spin + 0.26))), 64.0);
+            float star_env = exp(-r * 14.5) * (1.0 - exp(-r * 45.0));
             vec3 star_chroma = vec3(
                 0.95 + 0.15 * sin(r * 26.0),
                 1.0,
                 0.95 + 0.15 * sin(r * 26.0 + 2.1));
-            sun_add += flare_col * star_chroma * (blades6 * 0.95 + blades12 * 0.22) * star_env;
+            sun_add += flare_col * star_chroma * (blades6 * 0.22 + blades12 * 0.06) * star_env;
 
             // 3. Tasteful, thin optical anamorphic horizontal streak (anchored at sun).
             float streak_y = exp(-abs(d_sun.y) * 78.0);

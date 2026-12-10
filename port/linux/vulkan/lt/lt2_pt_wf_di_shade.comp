@@ -190,11 +190,20 @@ void main()
                         float Wn = uintBitsToFloat(rn.z);
                         if (isnan(Wn) || isinf(Wn) || !(Wn > 0.0))
                             Wn = 0.0;
-                        vec3 view_n = pass.camera[0].xyz - pq;
+                        vec3 view_n = normalize(pass.camera[0].xyz - pq);
                         vec3 face_n = lt2_unfold(unpackSnorm2x16(sn.x));
-                        if (dot(face_n, view_n) < 0.0)
-                            face_n = -face_n;
-                        vec3 n_n = (dot(ng, ng) < 0.5 || dot(ng, view_n) <= 0.0 || dot(ng, face_n) <= 0.0) ? face_n : ng;
+                        float fv_n = dot(face_n, view_n);
+                        if (fv_n < 0.0)
+                        {
+                            bool two_sided_n = (lt2_fetch_uint(LT2_IMAGE_INPUTS, q).y & LT2_INPUT_CARDS) != 0u;
+                            face_n = two_sided_n ? -face_n : normalize(face_n + view_n * (0.02 - fv_n));
+                        }
+                        vec3 n_n = dot(ng, ng) < 0.5 ? face_n : ng;
+                        float nv_n = dot(n_n, view_n);
+                        if (nv_n <= 0.0)
+                            n_n = normalize(n_n + view_n * (0.02 - nv_n));
+                        if (dot(n_n, face_n) <= 0.0)
+                            n_n = face_n;
                         nbr_valid[si] = true;
                         nbr_p[si] = pq;
                         nbr_face[si] = face_n;

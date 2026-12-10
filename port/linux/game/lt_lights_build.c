@@ -212,6 +212,8 @@ static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *ligh
 		out->power_scale = lt_sky_light_scale(light->diameter);
 		if (live)
 			out->flags |= XGPU_LT_LIGHT_REAL_SKY;
+		if (light->flags & LT_INPUT_SKY_LIGHT_SUN_FLARE)
+			out->flags |= XGPU_LT_LIGHT_SUN_FLARE;
 		lt_copy3(out->color, light->color[0], light->color[1], light->color[2]);
 		lt_copy3(out->power, colour[0] * light->power * out->power_scale, colour[1] * light->power * out->power_scale,
 			colour[2] * light->power * out->power_scale);

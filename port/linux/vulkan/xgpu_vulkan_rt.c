@@ -355,6 +355,11 @@ struct rt_skinned
 	VkDeviceSize bytes, update_scratch;
 	uint32_t out_at, vertex_count;
 	int built, due, named;
+	/* (sleeping BLAS rebuild: refits accumulated since last full build,
+	consecutive static frames since last pose change, and whether a one-shot
+	full MODE_BUILD_KHR is queued to restore SAH quality after settling) */
+	uint32_t refit_count, static_frames;
+	uint8_t needs_rebuild;
 	float frames[XGPU_WORLD_RT_POSE_NODES][3][4];
 	uint32_t frame_count;
 	float last[XGPU_WORLD_RT_POSE_NODES][3][4];
@@ -597,6 +602,10 @@ static struct
 	uint32_t skinned_count;
 	/* (some object's pose is yet to be skinned: the scene built again) */
 	int skin_due;
+	/* (sleeping skinned BLAS rebuild: last frame serial checked for sleep,
+	and last frame serial + count of budgeted one-shot full rebuilds) */
+	uint64_t skin_sleep_serial, skin_rebuild_serial;
+	uint32_t skin_rebuild_count;
 	VkQueryPool skin_times;
 	int skin_timed;
 	uint64_t skin_timed_serial;
@@ -5861,13 +5870,22 @@ static int rt_skinned_out(struct rt_skinned *object, const struct rt_mesh *mesh)
 	return 1;
 }
 
+/* sleeping skinned BLAS rebuild: after enough refits (e.g. a ragdoll collapse),
+once poses stop changing for RT_SKIN_SLEEP_FRAMES consecutive frames, run a
+one-shot full MODE_BUILD_KHR (at most RT_SKIN_REBUILD_BUDGET per frame) */
+#define RT_SKIN_SLEEP_REFITS 12u
+#define RT_SKIN_SLEEP_FRAMES 8u
+#define RT_SKIN_REBUILD_BUDGET 2u
+
 /* a skinned object's structure's geometries and build (its own buffer made
-the first time: building, else refitting) */
-static void rt_skinned_geometry(const struct rt_mesh *mesh, const struct rt_skinned *object,
+the first time: building, else refitting unless full_rebuild requests a fresh
+MODE_BUILD_KHR in place) */
+static void rt_skinned_geometry(const struct rt_mesh *mesh, const struct rt_skinned *object, int full_rebuild,
 	VkAccelerationStructureGeometryKHR geometries[2], VkAccelerationStructureBuildRangeInfoKHR ranges[2],
 	VkAccelerationStructureBuildGeometryInfoKHR *info, uint32_t primitives[2])
 {
 	uint32_t index, count = mesh->opaque_count < mesh->count ? 2 : 1;
+	int update = object->built && !full_rebuild;
 
 	primitives[0] = mesh->opaque_count;
 	primitives[1] = mesh->count - mesh->opaque_count;
@@ -5898,9 +5916,9 @@ static void rt_skinned_geometry(const struct rt_mesh *mesh, const struct rt_skin
 	info->type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
 	info->flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
 		VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
-	info->mode = object->built ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR :
+	info->mode = update ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR :
 		VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
-	info->srcAccelerationStructure = object->built ? object->structure : VK_NULL_HANDLE;
+	info->srcAccelerationStructure = update ? object->structure : VK_NULL_HANDLE;
 	info->dstAccelerationStructure = object->structure;
 	info->geometryCount = count;
 	info->pGeometries = geometries;
@@ -5941,6 +5959,8 @@ static void rt_skin(VkCommandBuffer commands)
 	VkDeviceSize scratch_offsets[XGPU_WORLD_RT_POSES], scratch_bytes = 0;
 	struct rt_skinned *job_objects[XGPU_WORLD_RT_POSES];
 	int job_built[XGPU_WORLD_RT_POSES];
+	uint32_t job_refits[XGPU_WORLD_RT_POSES];
+	uint8_t job_needs_rebuild[XGPU_WORLD_RT_POSES];
 	uint32_t jobs = 0, most = 0, matrices_at = XGPU_WORLD_RT_POSES * 4u, frame_slot, index, posed = 0;
 	uint32_t *words;
 	uint64_t serial = xgpu_vulkan_serial(), done = xgpu_vulkan_completed();
@@ -5951,6 +5971,11 @@ static void rt_skin(VkCommandBuffer commands)
 	if (!rt.skin_due || !rt_skin_pipeline_make())
 		return;
 	rt.skin_due = 0;
+	if (rt.skin_rebuild_serial != serial)
+	{
+		rt.skin_rebuild_serial = serial;
+		rt.skin_rebuild_count = 0;
+	}
 	/* (the output made, or made larger for the objects that found no room:
 	nothing of the old is copied, as an object's positions are read only by
 	the refit that follows its skinning in the same frame; the old let go of
@@ -6022,9 +6047,18 @@ static void rt_skin(VkCommandBuffer commands)
 		uint32_t node, primitives[2];
 		float transforms[XGPU_WORLD_RT_POSE_NODES][3][4];
 		VkAccelerationStructureBuildSizesInfoKHR sizes;
+		int full_rebuild = 0;
 
-		if (!object->due || !mesh || !mesh->skinned || !mesh->inverses)
+		if ((!object->due && !object->needs_rebuild) || !mesh || !mesh->skinned || !mesh->inverses)
 			continue;
+		if (!object->due)
+		{
+			/* (budget sleeping-BLAS full rebuilds per frame; any remaining
+			stay queued via needs_rebuild for the next frame's check) */
+			if (rt.skin_rebuild_count >= RT_SKIN_REBUILD_BUDGET)
+				continue;
+			full_rebuild = 1;
+		}
 		if (jobs >= XGPU_WORLD_RT_POSES || matrices_at + XGPU_WORLD_RT_POSE_NODES * 12u > RT_SKIN_FRAME_WORDS)
 		{
 			rt.skin_due = 1;
@@ -6032,20 +6066,25 @@ static void rt_skin(VkCommandBuffer commands)
 		}
 		posed++;
 		rt_skinning(mesh, object, transforms);
-		/* (in the skinning it was last skinned in: as it is) */
+		/* (in the skinning it was last skinned in: as it is, unless doing a
+		one-shot sleeping BLAS rebuild) */
 		if (object->built && object->node_count == object->frame_count &&
 			!memcmp(object->last, transforms, object->frame_count * 48u))
 		{
 			object->due = 0;
-			continue;
+			if (!object->needs_rebuild)
+				continue;
+			if (rt.skin_rebuild_count >= RT_SKIN_REBUILD_BUDGET)
+				continue;
+			full_rebuild = 1;
 		}
 		if (!rt_skinned_out(object, mesh))
 		{
 			rt.skin_due = 1;
 			continue;
 		}
-		/* its structure, the first time */
-		rt_skinned_geometry(mesh, object, geometries[jobs], ranges[jobs], &infos[jobs], primitives);
+		/* its structure, the first time (or a fresh MODE_BUILD_KHR in place) */
+		rt_skinned_geometry(mesh, object, full_rebuild, geometries[jobs], ranges[jobs], &infos[jobs], primitives);
 		memset(&sizes, 0, sizeof(sizes));
 		sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
 		rt.sizes(rt.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &infos[jobs], primitives, &sizes);
@@ -6077,8 +6116,8 @@ static void rt_skin(VkCommandBuffer commands)
 			infos[jobs].dstAccelerationStructure = object->structure;
 		}
 		scratch_offsets[jobs] = scratch_bytes;
-		scratch_bytes += ((object->built ? sizes.updateScratchSize : sizes.buildScratchSize) + rt.scratch_alignment - 1) &
-			~(VkDeviceSize)(rt.scratch_alignment - 1);
+		scratch_bytes += (((object->built && !full_rebuild) ? sizes.updateScratchSize : sizes.buildScratchSize) +
+			rt.scratch_alignment - 1) & ~(VkDeviceSize)(rt.scratch_alignment - 1);
 		range_pointers[jobs] = ranges[jobs];
 		/* its job and matrices (every node's to the most a pose has: unused
 		ones never read past a vertex's nodes, which were checked) */
@@ -6096,11 +6135,32 @@ static void rt_skin(VkCommandBuffer commands)
 		object->due = 0;
 		if (mesh->vertex_count > most)
 			most = mesh->vertex_count;
-		/* (built now, refit from the next) */
-		infos[jobs].mode = object->built ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR :
+		/* (built now, refit from the next; or one-shot full rebuild on sleep) */
+		infos[jobs].mode = (object->built && !full_rebuild) ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR :
 			VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
 		job_objects[jobs] = object;
 		job_built[jobs] = object->built;
+		job_refits[jobs] = object->refit_count;
+		job_needs_rebuild[jobs] = object->needs_rebuild;
+		if (full_rebuild)
+		{
+			object->refit_count = 0;
+			object->static_frames = 0;
+			object->needs_rebuild = 0;
+			rt.skin_rebuild_count++;
+		}
+		else if (object->built)
+		{
+			object->refit_count++;
+			object->static_frames = 0;
+			object->needs_rebuild = 0;
+		}
+		else
+		{
+			object->refit_count = 0;
+			object->static_frames = 0;
+			object->needs_rebuild = 0;
+		}
 		/* (its structure named from now on: rt_skinned_address) */
 		if (!object->built)
 			rt.instances_serial++;
@@ -6130,6 +6190,8 @@ static void rt_skin(VkCommandBuffer commands)
 			for (index = 0; index < jobs; index++)
 			{
 				job_objects[index]->built = job_built[index];
+				job_objects[index]->refit_count = job_refits[index];
+				job_objects[index]->needs_rebuild = job_needs_rebuild[index];
 				job_objects[index]->node_count = 0;
 				job_objects[index]->due = 1;
 			}
@@ -7265,6 +7327,9 @@ static void rt_omm_make(VkCommandBuffer commands)
 				each->structure = VK_NULL_HANDLE;
 				each->address = 0;
 				each->built = 0;
+				each->refit_count = 0;
+				each->static_frames = 0;
+				each->needs_rebuild = 0;
 				each->due = 1;
 				rt.skin_due = 1;
 			}
@@ -8863,6 +8928,30 @@ int xgpu_vulkan_rt_build(void)
 		rt.objects_opaque = xgpu_vulkan_lt_mode() != 0;
 		rt.given_new = 1;
 		rt.instances_serial++;
+	}
+	/* (once per frame serial: detect skinned objects that stopped updating
+	after many refits—e.g. settled ragdolls—and queue a one-shot full BLAS
+	rebuild to restore tight SAH bounds) */
+	if (rt.skinned_count && rt.skin_sleep_serial != serial)
+	{
+		rt.skin_sleep_serial = serial;
+		for (index = 0; index < rt.skinned_count; index++)
+		{
+			struct rt_skinned *object = rt.skinned[index];
+
+			if (!object->built || object->due || object->refit_count < RT_SKIN_SLEEP_REFITS)
+				continue;
+			if (object->needs_rebuild)
+			{
+				rt.skin_due = 1;
+				continue;
+			}
+			if (++object->static_frames >= RT_SKIN_SLEEP_FRAMES)
+			{
+				object->needs_rebuild = 1;
+				rt.skin_due = 1;
+			}
+		}
 	}
 	/* (nothing moved, no mesh to build, no pose to skin, no micromap to
 	make: the scene as it is) */

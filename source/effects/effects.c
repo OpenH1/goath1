@@ -622,7 +622,11 @@ outside the game state (the process's memory: a saved game's layout, size
 and allocations' checksum as before them), the ticks never read them but
 to place those particles, and a game state written over as a whole puts
 them right (effects_port_game_state_rewritten). */
+#ifdef HALO_PORT_MAXIMUM_EFFECT_FIRST_PERSON_LOCATIONS
+#define MAXIMUM_EFFECT_FIRST_PERSON_LOCATIONS HALO_PORT_MAXIMUM_EFFECT_FIRST_PERSON_LOCATIONS
+#else
 #define MAXIMUM_EFFECT_FIRST_PERSON_LOCATIONS 512
+#endif
 
 struct effect_first_person
 {
@@ -649,8 +653,16 @@ particle makes one (effects_port_particles_begin) and while the frames move
 them (effects_port_particles_update), with the frame's time as the
 particles. Such an effect makes no objects, damage or lights (effect_allocate
 refuses one that must be deterministic), nor first-person locations. */
+#ifdef HALO_PORT_MAXIMUM_PARTICLE_EFFECTS
+#define MAXIMUM_PARTICLE_EFFECTS HALO_PORT_MAXIMUM_PARTICLE_EFFECTS
+#else
 #define MAXIMUM_PARTICLE_EFFECTS 512
+#endif
+#ifdef HALO_PORT_MAXIMUM_PARTICLE_EFFECT_LOCATIONS
+#define MAXIMUM_PARTICLE_EFFECT_LOCATIONS HALO_PORT_MAXIMUM_PARTICLE_EFFECT_LOCATIONS
+#else
 #define MAXIMUM_PARTICLE_EFFECT_LOCATIONS 1024
+#endif
 
 static struct data_array *effect_particle_data;
 static struct data_array *effect_particle_location_data;

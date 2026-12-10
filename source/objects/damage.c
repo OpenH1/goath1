@@ -1046,7 +1046,8 @@ static void object_damage_aftermath(
 	real shield_damage,
 	real body_damage,
 	real body_damage_multiplier,
-	short body_part)
+	short body_part,
+	short hit_node_index)
 {
 	struct object_datum *object = object_get(object_index);
 	struct object_definition *object_definition =
@@ -1059,7 +1060,7 @@ static void object_damage_aftermath(
 #ifdef HALO_PORT_RAGDOLLS
 	/* port: the blow, for the ragdoll of a death it brings or one it strikes
 	(port/linux/game/ragdolls.c; only the picture) */
-	ragdolls_note_damage(object_index, damage);
+	ragdolls_note_damage_hit(object_index, damage, body_part, hit_node_index);
 #endif
 
 	if (object_definition->object.acceleration_scale > _real_epsilon)
@@ -1992,7 +1993,8 @@ void object_cause_damage(
 				shield_damage,
 				body_damage,
 				body_damage_multiplier,
-				body_part);
+				body_part,
+				current_object_index == object_index ? node_index : NONE);
 			/* (the host's, for its clients) */
 			network_damage_aftermath(
 				current_object_index,
@@ -2845,7 +2847,7 @@ void damage_replay_aftermath(
 	overwrite, and no kill, without the body depleted) */
 	SET_FLAG(damage->flags, _damage_no_statistics_bit, FALSE);
 	object_damage_aftermath(object_index, damage, being_damaged_flags & ~FLAG(_object_being_damaged_body_depleted_bit),
-		shield_damage, body_damage, body_damage_multiplier, body_part);
+		shield_damage, body_damage, body_damage_multiplier, body_part, NONE);
 }
 
 /* ... a player's killing blow, dealt as the host dealt it */

@@ -1951,6 +1951,9 @@ enum
 	/* A nongelled fixture also carries its scenario placement's linear power. The
 	three fields are otherwise unused for these lights. The tag power stays in power[]. */
 	XGPU_LT_LIGHT_FIXTURE_PLACEMENT = 1 << 22,
+	/* A sky directional light whose .sky tag carries a lens_flare reference (used to
+	gate procedural sun corona/starburst so flareless night moons do not trigger it). */
+	XGPU_LT_LIGHT_SUN_FLARE = 1 << 23,
 };
 enum
 {
@@ -2311,6 +2314,22 @@ sent once a map as its material is made: with the pass on its texels are
 never loaded, so no header gives it (lt/scene_records.glsl's SCENE_TEXTURE) */
 #define XGPU_WORLD_AO_MESH_INSTANCE_FACTS 11u
 #define XGPU_WORLD_AO_MESH_TEXTURE_FACTS 12u
+/* (_WATER_WAKES, id 0): live interactive water ripple/wake impulses
+(struct xgpu_world_rt_water_wake, count of them, at most
+XGPU_WORLD_RT_WATER_WAKES): submerged bipeds, vehicles, and projectiles
+carving expanding ripple rings that bend water reflections, warp underwater
+caustics, and generate whitewater foam crests */
+#define XGPU_WORLD_AO_MESH_WATER_WAKES 13u
+#define XGPU_WORLD_RT_WATER_WAKES 32u
+struct xgpu_world_rt_water_wake
+{
+	float pos[3];
+	float age;
+	float radius_scale;
+	float strength;
+	float wave_speed;
+	float foam_bias;
+};
 /* (an instance's: its nodes can never move, from its tags: the structure,
 or scenery, sound scenery or a light fixture attached to nothing, with no
 animation graph, in no device group, not named by the scripts
