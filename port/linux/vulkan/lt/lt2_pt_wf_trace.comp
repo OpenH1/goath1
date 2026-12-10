@@ -141,6 +141,7 @@ void main()
     uint total_rays = min(lt2_buffers[WF_BUF_COUNTS].words[3], own.wf.z);
     uint task = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + lane;
     bool active_ray = task < total_rays;
+    uint ray_idx = 0u;
 
     bool push_bsp = false;
     bool push_model = false;
@@ -153,12 +154,13 @@ void main()
 
     if (active_ray)
     {
+        ray_idx = ((own.seed.w & WF_FLAG_RAY_SORT) != 0u) ? lt2_buffers[WF_BUF_RAY_ORDER].words[task] : task;
         float nearest_glass = uintBitsToFloat(0x7f800000u);
         mat4x3 h_to_world = mat4x3(1.0);
         vec3 origin, dir, weight;
         vec2 cone;
         uint packed_flags, seed_h;
-        wf_ray_read(task, origin, packed_flags, dir, seed_h, weight, cone);
+        wf_ray_read(ray_idx, origin, packed_flags, dir, seed_h, weight, cone);
 
         bool specular_path = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u;
         bool delta = specular_path && (packed_flags & WF_RAY_FLAG_DELTA) != 0u;
@@ -216,18 +218,18 @@ void main()
             if (gi_capture)
             {
                 wf_gi_store_init(ray_pixel, dir, -1.0, h_through * sky_col, -dir);
-                wf_result_write(task, vec3(0.0), false, 0.0);
+                wf_result_write(ray_idx, vec3(0.0), false, 0.0);
             }
             else if (spec_capture)
             {
                 wf_spec_store_init(ray_pixel, dir, -1.0, h_through * sky_col, -dir);
                 // Preserve direct wf_path_glow residual in rgb (zero otherwise) and dist_clamped for DLSS-RR.
-                wf_result_write(task, rgb, true, dist_clamped);
+                wf_result_write(ray_idx, rgb, true, dist_clamped);
             }
             else
             {
                 rgb += weight * h_through * sky_col;
-                wf_result_write(task, rgb, specular_path, dist_clamped);
+                wf_result_write(ray_idx, rgb, specular_path, dist_clamped);
             }
         }
         else
@@ -252,7 +254,7 @@ void main()
             bool cached_hit = false;
             bool bsp_backface = false;
             bool sharc_eligible = (is_bsp || is_still_scenery) && (!specular_path || (!delta && cone.y >= 0.25));
-            bool try_sharc = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u && ((task ^ own.seed.x) & 31u) != 0u;
+            bool try_sharc = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u && ((ray_idx ^ own.seed.x) & 31u) != 0u;
             bool need_spec_pre = spec_capture && (is_bsp || is_still_scenery) &&
                 cone.y >= 0.09 && cone.y < 0.25 && (own.seed.w & WF_FLAG_SHARC) != 0u;
             uint record = mesh << 2;
@@ -326,15 +328,15 @@ void main()
                 if (!bsp_backface && !cached_hit && need_spec_pre)
                 {
                     // Pre-record hit geometry (M = 0, elig = false) in case shade_bsp/shade_model
-                    // takes its early SHaRC fast-path and completes WF_IMG_SPEC_INIT_RAD in wf_result_add.
+                    // takes its early SHaRC fast-path and completes WF_IMG_SPEC_INIT_{POS,RAD} in wf_result_add.
                     vec3 hit_p = origin + dir * hit_t;
-                    imageStore(lt2_float_out[WF_IMG_SPEC_INIT_POS], ray_pixel, vec4(hit_p, max(hit_t, 1.0e-4)));
-                    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], ray_pixel,
-                        wf_spec_pack_rad(vec3(0.0), hit_face, 0.0, 0u, 0.0, false));
+                    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], ray_pixel,
+                        wf_res_pack_pos(vec4(hit_p, max(hit_t, 1.0e-4)), hit_face, 0u, 0.0, false));
+                    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], ray_pixel, uvec4(0u));
                 }
             }
 
-            wf_result_write(task, rgb, specular_path, dist_clamped);
+            wf_result_write(ray_idx, rgb, specular_path, dist_clamped);
             if (!cached_hit && !bsp_backface && attributes != 0u)
             {
                 uint mat_prim = is_bsp ? h_bsp_prim : (h_primitive + (h_geom == 1u ? table.words[record + 3u] : 0u));
@@ -400,6 +402,8 @@ void main()
         for (uint b = 0u; b < WF_BSP_MAT_BUCKETS; ++b)
             bsp_total += s_bsp_count[b];
         uint wg_bsp_base = bsp_total > 0u ? atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[7], bsp_total) : 0u;
+        if (bsp_total > 0u)
+            wf_indirect_update(4u, min(wg_bsp_base + bsp_total, own.wf.z));
         uint run = wg_bsp_base;
         for (uint b = 0u; b < WF_BSP_MAT_BUCKETS; ++b)
         {
@@ -413,6 +417,8 @@ void main()
         for (uint b = 0u; b < WF_MODEL_MAT_BUCKETS; ++b)
             model_total += s_model_count[b];
         uint wg_model_base = model_total > 0u ? atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[11], model_total) : 0u;
+        if (model_total > 0u)
+            wf_indirect_update(8u, min(wg_model_base + model_total, own.wf.w));
         uint run = wg_model_base;
         for (uint b = 0u; b < WF_MODEL_MAT_BUCKETS; ++b)
         {
@@ -426,12 +432,12 @@ void main()
     {
         uint dst = s_bsp_base[bsp_bucket] + bsp_local_off;
         if (dst < own.wf.z)
-            wf_hit_bsp_write(dst, task, hit_t, h_bsp_prim, h_bary, h_through, h_instance);
+            wf_hit_bsp_write(dst, ray_idx, hit_t, h_bsp_prim, h_bary, h_through, h_instance);
     }
     else if (push_model)
     {
         uint dst = s_model_base[model_bucket] + model_local_off;
         if (dst < own.wf.w)
-            wf_hit_model_write(dst, task, hit_t, h_primitive, h_instance, h_sbt, h_custom, h_geom, h_bary, h_through);
+            wf_hit_model_write(dst, ray_idx, hit_t, h_primitive, h_instance, h_sbt, h_custom, h_geom, h_bary, h_through);
     }
 }

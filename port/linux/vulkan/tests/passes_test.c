@@ -919,6 +919,128 @@ static void uploads_test(void)
 	assert(last_destination == AFTER_STAGES);
 }
 
+static unsigned int direct_copies;
+static uint64_t direct_async_value;
+
+static void VKAPI_CALL direct_copy_buffer(VkCommandBuffer command, VkBuffer source, VkBuffer destination,
+	uint32_t count, const VkBufferCopy *regions)
+{
+	(void)command; (void)source; (void)destination; (void)count; (void)regions;
+	direct_copies++;
+}
+
+static VkResult VKAPI_CALL direct_async_counter(VkDevice device, VkSemaphore semaphore, uint64_t *value)
+{
+	(void)device; (void)semaphore;
+	*value = direct_async_value;
+	return VK_SUCCESS;
+}
+
+/* Idle mapped host-coherent buffers take direct CPU writes with zero staging
+copies; buffers with in-flight GPU reads, staging writes, cached device memory
+after GPU use, active async compute, or the disable flag fall back to staging. */
+static void direct_buffer_write_test(void)
+{
+	struct xgpu_vulkan_buffer buffer;
+	struct xgpu_vulkan_buffer_region regions[2];
+	unsigned char ring[256], mapped[64], a[8], b[8];
+
+	reset();
+	vk.slot->main = (VkCommandBuffer)(uintptr_t)1;
+	vk.slot->early = (VkCommandBuffer)(uintptr_t)2;
+	vk.early_recording = 1;
+	vk.ring_mapped = ring;
+	vk.ring_size = sizeof(ring);
+	vkCmdCopyBuffer = direct_copy_buffer;
+	vkGetSemaphoreCounterValue = direct_async_counter;
+	memset(mapped, 0, sizeof(mapped));
+	memset(a, 0x3a, sizeof(a));
+	memset(b, 0x5c, sizeof(b));
+	memset(&buffer, 0, sizeof(buffer));
+	buffer.buffer = (VkBuffer)(uintptr_t)3;
+	buffer.mapped = mapped;
+	buffer.size = sizeof(mapped);
+	buffer.host = BUFFER_HOST;
+	buffer.host_coherent = 1;
+	direct_copies = 0;
+
+	/* Idle mapped host-coherent write: 0 vkCmdCopyBuffer calls. */
+	xgpu_vulkan_buffer_write(&buffer, 4, a, sizeof(a), 0);
+	assert(direct_copies == 0 && buffer.written == 0);
+	assert(!memcmp(mapped + 4, a, sizeof(a)));
+
+	/* Idle ordered batch write: also 0 vkCmdCopyBuffer calls. */
+	regions[0].offset = 16;
+	regions[0].bytes = a;
+	regions[0].size = sizeof(a);
+	regions[1].offset = 32;
+	regions[1].bytes = b;
+	regions[1].size = sizeof(b);
+	assert(xgpu_vulkan_buffer_write_ordered_batch(&buffer, regions, 2) == 1);
+	assert(direct_copies == 0 && buffer.written == 0);
+	assert(!memcmp(mapped + 16, a, sizeof(a)) && !memcmp(mapped + 32, b, sizeof(b)));
+
+	/* Fallback to staging when buffer->used == vk.serial. */
+	buffer.used = vk.serial;
+	xgpu_vulkan_buffer_write(&buffer, 0, b, sizeof(b), 0);
+	assert(direct_copies == 1 && buffer.written == vk.serial);
+
+	/* Fallback to staging when buffer->written == vk.serial (even if used == 0). */
+	buffer.used = 0;
+	xgpu_vulkan_buffer_write(&buffer, 0, a, sizeof(a), 0);
+	assert(direct_copies == 2 && buffer.written == vk.serial);
+
+	/* Once GPU passes written/used serials, direct CPU write resumes. */
+	vk.completed = vk.serial;
+	vk.serial++;
+	xgpu_vulkan_buffer_write(&buffer, 0, b, sizeof(b), 0);
+	assert(direct_copies == 2 && !memcmp(mapped, b, sizeof(b)));
+
+	/* UMA mapped device-local buffer (uncached): idle direct write, then fallback on used. */
+	memset(mapped, 0, sizeof(mapped));
+	memset(&buffer, 0, sizeof(buffer));
+	buffer.buffer = (VkBuffer)(uintptr_t)4;
+	buffer.mapped = mapped;
+	buffer.size = sizeof(mapped);
+	buffer.host = BUFFER_DEVICE;
+	buffer.host_coherent = 1;
+	xgpu_vulkan_buffer_write(&buffer, 8, a, sizeof(a), 0);
+	assert(direct_copies == 2 && !memcmp(mapped + 8, a, sizeof(a)));
+	assert(xgpu_vulkan_buffer_write_ordered_batch(&buffer, regions, 2) == 1);
+	assert(direct_copies == 2 && !memcmp(mapped + 32, b, sizeof(b)));
+
+	/* Cached UMA device buffer after GPU use falls back even after serial passes. */
+	buffer.host_cached = 1;
+	buffer.used = vk.completed;
+	xgpu_vulkan_buffer_write(&buffer, 8, b, sizeof(b), 0);
+	assert(direct_copies == 3 && buffer.written == vk.serial);
+
+	/* Async compute in flight blocks direct write until counter catches up. */
+	buffer.host_cached = 0;
+	buffer.used = 0;
+	buffer.written = 0;
+	vk.async_queue = (VkQueue)(uintptr_t)9;
+	vk.async_timeline = (VkSemaphore)(uintptr_t)10;
+	vk.async_serial = 5;
+	vk.async_completed = 4;
+	direct_async_value = 4;
+	xgpu_vulkan_buffer_write(&buffer, 0, a, sizeof(a), 0);
+	assert(direct_copies == 4 && buffer.written == vk.serial);
+	buffer.written = 0;
+	buffer.used = 0;
+	direct_async_value = 5;
+	xgpu_vulkan_buffer_write(&buffer, 0, a, sizeof(a), 0);
+	assert(direct_copies == 4 && vk.async_completed == 5 && !memcmp(mapped, a, sizeof(a)));
+	vk.async_queue = VK_NULL_HANDLE;
+	vk.async_timeline = VK_NULL_HANDLE;
+
+	/* Env disable toggle forces staging path. */
+	vk.no_direct_buffer_write = 1;
+	xgpu_vulkan_buffer_write(&buffer, 0, b, sizeof(b), 0);
+	assert(direct_copies == 5 && buffer.written == vk.serial);
+	vk.no_direct_buffer_write = 0;
+}
+
 static VkResult VKAPI_CALL fake_reset_pool(VkDevice device, VkCommandPool pool, VkCommandPoolResetFlags flags)
 { (void)device; (void)pool; (void)flags; return VK_SUCCESS; }
 
@@ -4678,6 +4800,7 @@ int main(void)
 	shaders_test();
 	vertex_input_test();
 	uploads_test();
+	direct_buffer_write_test();
 	dynamic_lights_test();
 	submissions_test();
 	texture_sets_test();

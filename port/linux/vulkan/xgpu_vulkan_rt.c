@@ -217,6 +217,8 @@ matrices' words, and the frames its GPU time is logged over */
 must, up to RT_SKIN_RESTS and _OUTS: a map's few characters need a few
 hundred thousand) */
 #define RT_SKIN_FIRST_WORDS (1u << 18)
+/* (at most 5 doublings from RT_SKIN_FIRST_WORDS to RT_SKIN_RESTS) */
+#define RT_RESTS_COPIES 8u
 #define RT_SKIN_FRAME_WORDS (XGPU_WORLD_RT_POSES * 4u + (1u << 19))
 #define RT_SKIN_LOGGED 600u
 /* the scene's memory is logged every so many frames (rt_memory_log) */
@@ -306,12 +308,10 @@ struct rt_mesh
 	VkDeviceSize bytes;
 	uint32_t compacting;
 	int compaction_asked;
-	/* (an indexed one: xgpu_vulkan_rt_mesh_indexed) its positions and
-	corners until it is built, its vertices, its opaque triangles (the
-	first so many: the rest alpha-tested) */
+	/* (an indexed one: xgpu_vulkan_rt_mesh_indexed) its vertices and its
+	opaque triangles (the first so many: the rest alpha-tested); its
+	positions and corners live in the hit table (rt.hit_buffer) */
 	int indexed;
-	float *positions;
-	uint32_t *indices;
 	uint32_t vertex_count, opaque_count;
 	/* (a skinned one: xgpu_vulkan_rt_skin) its rest vertices' first word in
 	the rest buffer, its corners for its objects' builds, and its nodes'
@@ -439,6 +439,7 @@ static struct
 	PFN_vkCmdPipelineBarrier barrier;
 	PFN_vkCmdPipelineBarrier2 barrier2;
 	PFN_vkCmdFillBuffer fill;
+	PFN_vkCmdCopyBuffer copy_buffer;
 	PFN_vkCreateQueryPool create_queries;
 	PFN_vkDestroyQueryPool destroy_queries;
 	PFN_vkCmdResetQueryPool reset_queries;
@@ -624,9 +625,10 @@ static struct
 	/* (the hit sets' skinning output until it is made: rt_hit_set) */
 	struct rt_buffer skin_stand_in;
 	uint32_t rests_used, outs_used, outs_wanted;
-	/* (the rest buffer's words, a copy the CPU reads when it is made
-	larger: the buffer itself is written only, RT_HOST_NEAR) */
-	uint32_t *rest_words;
+	/* (pending GPU copies from previous rest buffers after rt_rests_room
+	grew rt.rests: flushed in rt_skin before the skinning compute pass) */
+	struct { struct rt_buffer src; VkDeviceSize offset, size; } rests_copies[RT_RESTS_COPIES];
+	uint32_t rests_copy_count;
 	struct rt_slot { uint32_t at, count; } free_outs[RT_SKINNED];
 	uint32_t free_out_count;
 	struct rt_skinned *skinned[RT_SKINNED];
@@ -757,8 +759,8 @@ static void rt_omm_free(struct rt_mesh *mesh);
 static void rt_store_hash_words(uint64_t hash[2], const uint32_t *words, uint32_t count);
 static void rt_emitters_gpu_again(void);
 static void rt_store_forget(void);
-static int rt_skinned_mesh_keep(struct rt_mesh *mesh, const float *positions, const uint32_t *skin,
-	const struct xgpu_world_rt_vertex *attributes, const float *inverses, uint32_t node_count);
+static int rt_skinned_mesh_keep(struct rt_mesh *mesh, const float *positions, const uint32_t *indices,
+	const uint32_t *skin, const struct xgpu_world_rt_vertex *attributes, const float *inverses, uint32_t node_count);
 
 static int rt_memory_type(uint32_t bits, VkMemoryPropertyFlags wanted)
 {
@@ -1231,8 +1233,6 @@ static void rt_meshes_release(void)
 			rt_garbage_add(&mesh->corners, VK_NULL_HANDLE);
 		rt_omm_free(mesh);
 		free(mesh->triangles);
-		free(mesh->positions);
-		free(mesh->indices);
 		free(mesh->inverses);
 		free(mesh->emitter_materials);
 		free(mesh);
@@ -1246,6 +1246,10 @@ static void rt_meshes_release(void)
 	while (rt.skinned_count)
 		rt_skinned_release(rt.skinned_count - 1);
 	rt.free_out_count = 0;
+	for (id = 0; id < rt.rests_copy_count; id++)
+		rt_garbage_add(&rt.rests_copies[id].src, VK_NULL_HANDLE);
+	memset(rt.rests_copies, 0, sizeof(rt.rests_copies));
+	rt.rests_copy_count = 0;
 	if (rt.rests.buffer)
 		rt_garbage_add(&rt.rests, VK_NULL_HANDLE);
 	if (rt.outs.buffer)
@@ -1253,8 +1257,6 @@ static void rt_meshes_release(void)
 	memset(&rt.rests, 0, sizeof(rt.rests));
 	memset(&rt.outs, 0, sizeof(rt.outs));
 	rt.rests_used = rt.outs_used = rt.outs_wanted = 0;
-	free(rt.rest_words);
-	rt.rest_words = NULL;
 	rt.skin_due = 0;
 	rt_store_forget();
 	/* (a new hit table: the GPU may still read the old) */
@@ -1344,8 +1346,6 @@ void xgpu_vulkan_rt_mesh_release(uint32_t id)
 		(double)mesh->bytes / 1048576.0, (double)rt.live_bytes / 1048576.0);
 	rt_omm_free(mesh);
 	free(mesh->triangles);
-	free(mesh->positions);
-	free(mesh->indices);
 	free(mesh->inverses);
 	free(mesh->emitter_materials);
 	free(mesh);
@@ -1468,7 +1468,8 @@ static uint32_t rt_hit_room(uint32_t count)
 			grown[SCENE_TEXTURE_AT + slot * SCENE_TEXTURE_WORDS + SCENE_TEXTURE_LIGHTMAP_SIZE] = rt.lightmap_sizes[slot];
 	}
 	rt.hit_words = grown;
-	if (!rt_buffer_make((VkDeviceSize)capacity * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, RT_HOST_NEAR, &buffer))
+	if (!rt_buffer_make((VkDeviceSize)capacity * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+		VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, RT_HOST_NEAR, &buffer))
 		return 0;
 	memcpy(buffer.mapped, rt.hit_words, (size_t)rt.hit_used * 4u);
 	if (rt.hit_buffer.buffer)
@@ -1598,21 +1599,15 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 	mesh = calloc(1, sizeof(*mesh));
 	if (!mesh)
 		return;
-	mesh->positions = malloc((size_t)vertex_count * 12u);
-	mesh->indices = malloc((size_t)triangle_count * 12u);
 	/* (its positions after its triangles' materials, the mesh's own space:
 	the material evaluation's footprint, lt/material.glsl's material_hit, at
 	materials + (triangles + 1) / 2) */
 	corners_at = rt_hit_room(triangle_count * 3u + vertex_count * 6u + (triangle_count + 1u) / 2u + vertex_count * 3u);
-	if (!mesh->positions || !mesh->indices || !corners_at)
+	if (!corners_at)
 	{
-		free(mesh->positions);
-		free(mesh->indices);
 		free(mesh);
 		return;
 	}
-	memcpy(mesh->positions, positions, (size_t)vertex_count * 12u);
-	memcpy(mesh->indices, indices, (size_t)triangle_count * 12u);
 	rt_mesh_bounds(mesh, positions, vertex_count);
 	mesh->indexed = 1;
 	mesh->count = triangle_count;
@@ -1638,11 +1633,9 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 	rt_hit_write(RT_HIT_MESH + id * 4u, record, 4);
 	/* (a skinned one: its rest vertices for the skinning, its corners kept
 	for its objects' builds; no structure of its own) */
-	if (skinned && !rt_skinned_mesh_keep(mesh, positions, (const uint32_t *)(materials + header->material_count),
+	if (skinned && !rt_skinned_mesh_keep(mesh, positions, indices, (const uint32_t *)(materials + header->material_count),
 		attributes, inverses, node_count))
 	{
-		free(mesh->positions);
-		free(mesh->indices);
 		free(mesh);
 		return;
 	}
@@ -6106,28 +6099,38 @@ static uint32_t rt_skin_words(uint32_t used, uint32_t more, uint32_t most)
 	return words > most ? 0 : (uint32_t)words;
 }
 
-/* the rest buffer made, or made larger, with room for more words, and its
-copy as large (its words copied from the copy: the buffer is written only;
-the old let go of once the GPU is done with it). FALSE: no room */
+/* the rest buffer made, or made larger, with room for more words (on growth
+the old buffer's bytes are copied on the GPU in rt_skin before the compute
+pass reads it, then deferred-freed via rt_garbage_add). FALSE: no room */
 static int rt_rests_room(uint32_t more)
 {
-	uint32_t words = rt_skin_words(rt.rests_used, more, RT_SKIN_RESTS), *copy;
+	uint32_t words = rt_skin_words(rt.rests_used, more, RT_SKIN_RESTS);
 	struct rt_buffer grown;
 
 	if (!words)
 		return 0;
 	if (rt.rests.buffer && (VkDeviceSize)words * 4u <= rt.rests.size)
 		return 1;
-	copy = realloc(rt.rest_words, (size_t)words * 4u);
-	if (!copy)
+	if (rt.rests.buffer && rt.rests_copy_count >= RT_RESTS_COPIES)
 		return 0;
-	rt.rest_words = copy;
-	if (!rt_buffer_make((VkDeviceSize)words * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, RT_HOST_NEAR, &grown))
+	if (!rt_buffer_make((VkDeviceSize)words * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+		VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, RT_HOST_NEAR, &grown))
 		return 0;
 	if (rt.rests.buffer)
 	{
-		memcpy(grown.mapped, rt.rest_words, (size_t)rt.rests_used * 4u);
-		rt_garbage_add(&rt.rests, VK_NULL_HANDLE);
+		VkDeviceSize start = rt.rests_copy_count ?
+			rt.rests_copies[rt.rests_copy_count - 1].offset + rt.rests_copies[rt.rests_copy_count - 1].size : 0;
+		VkDeviceSize end = (VkDeviceSize)rt.rests_used * 4u;
+
+		if (end > start)
+		{
+			rt.rests_copies[rt.rests_copy_count].src = rt.rests;
+			rt.rests_copies[rt.rests_copy_count].offset = start;
+			rt.rests_copies[rt.rests_copy_count].size = end - start;
+			rt.rests_copy_count++;
+		}
+		else
+			rt_garbage_add(&rt.rests, VK_NULL_HANDLE);
 	}
 	rt.rests = grown;
 	return 1;
@@ -6180,10 +6183,10 @@ static void rt_unfold(uint32_t packed, float out[3])
 tangent: xgpu_spirv.h's XGPU_SPIRV_RT_SKIN_REST_WORDS) into the rest buffer,
 its corners into a buffer of their own, its nodes' default inverses kept
 (FALSE: no room) */
-static int rt_skinned_mesh_keep(struct rt_mesh *mesh, const float *positions, const uint32_t *skin,
-	const struct xgpu_world_rt_vertex *attributes, const float *inverses, uint32_t node_count)
+static int rt_skinned_mesh_keep(struct rt_mesh *mesh, const float *positions, const uint32_t *indices,
+	const uint32_t *skin, const struct xgpu_world_rt_vertex *attributes, const float *inverses, uint32_t node_count)
 {
-	uint32_t index, *words;
+	uint32_t index, done = 0;
 
 	mesh->inverses = malloc((size_t)node_count * 48u);
 	if (!mesh->inverses || !rt_rests_room(mesh->vertex_count * XGPU_SPIRV_RT_SKIN_REST_WORDS) ||
@@ -6197,35 +6200,41 @@ static int rt_skinned_mesh_keep(struct rt_mesh *mesh, const float *positions, co
 	}
 	memcpy(mesh->inverses, inverses, (size_t)node_count * 48u);
 	mesh->node_count = node_count;
-	memcpy(mesh->corners.mapped, mesh->indices, (size_t)mesh->count * 12u);
-	/* (into the copy, then the buffer in one pass) */
-	words = rt.rest_words + rt.rests_used;
-	for (index = 0; index < mesh->vertex_count; index++)
+	memcpy(mesh->corners.mapped, indices, (size_t)mesh->count * 12u);
+	/* (pack into a small cached stack batch and stream sequentially into
+	write-combined rest memory) */
+	while (done < mesh->vertex_count)
 	{
-		uint32_t *rest = &words[index * XGPU_SPIRV_RT_SKIN_REST_WORDS];
-		float axes[6];
+		uint32_t batch[64u * XGPU_SPIRV_RT_SKIN_REST_WORDS];
+		uint32_t chunk = mesh->vertex_count - done;
 
-		memcpy(rest, &positions[index * 3u], 12);
-		rest[3] = skin[index * 2u];
-		rest[4] = skin[index * 2u + 1u];
-		/* (its normal and tangent as halves, nx ny, nz tx, ty tz: what the
-		skinning turns, lt/hit_skinned.glsl's reading) */
-		rt_unfold(attributes[index].normal, axes);
-		rt_unfold(attributes[index].tangent, axes + 3);
-		rest[5] = rt_half(axes[0]) | rt_half(axes[1]) << 16;
-		rest[6] = rt_half(axes[2]) | rt_half(axes[3]) << 16;
-		rest[7] = rt_half(axes[4]) | rt_half(axes[5]) << 16;
+		if (chunk > 64u)
+			chunk = 64u;
+		for (index = 0; index < chunk; index++)
+		{
+			uint32_t v = done + index;
+			uint32_t *rest = &batch[index * XGPU_SPIRV_RT_SKIN_REST_WORDS];
+			float axes[6];
+
+			memcpy(rest, &positions[v * 3u], 12);
+			rest[3] = skin[v * 2u];
+			rest[4] = skin[v * 2u + 1u];
+			/* (its normal and tangent as halves, nx ny, nz tx, ty tz: what the
+			skinning turns, lt/hit_skinned.glsl's reading) */
+			rt_unfold(attributes[v].normal, axes);
+			rt_unfold(attributes[v].tangent, axes + 3);
+			rest[5] = rt_half(axes[0]) | rt_half(axes[1]) << 16;
+			rest[6] = rt_half(axes[2]) | rt_half(axes[3]) << 16;
+			rest[7] = rt_half(axes[4]) | rt_half(axes[5]) << 16;
+		}
+		memcpy((uint32_t *)rt.rests.mapped + rt.rests_used + (size_t)done * XGPU_SPIRV_RT_SKIN_REST_WORDS, batch,
+			(size_t)chunk * XGPU_SPIRV_RT_SKIN_REST_WORDS * 4u);
+		done += chunk;
 	}
-	memcpy((uint32_t *)rt.rests.mapped + rt.rests_used, words,
-		(size_t)mesh->vertex_count * XGPU_SPIRV_RT_SKIN_REST_WORDS * 4u);
 	mesh->rest_at = rt.rests_used;
 	rt.rests_used += mesh->vertex_count * XGPU_SPIRV_RT_SKIN_REST_WORDS;
 	mesh->skinned = 1;
 	mesh->built = 1;
-	free(mesh->positions);
-	free(mesh->indices);
-	mesh->positions = NULL;
-	mesh->indices = NULL;
 	return 1;
 }
 
@@ -6991,6 +7000,34 @@ static void rt_skin(VkCommandBuffer commands)
 		write.pBufferInfo = buffers;
 		rt.update_sets(rt.device, 1, &write, 0, NULL);
 	}
+	/* (flush any pending GPU copies from earlier rest buffer growths into
+	the current rt.rests before the skinning compute pass reads it) */
+	if (rt.rests_copy_count)
+	{
+		memset(&barrier, 0, sizeof(barrier));
+		barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		rt.barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0,
+			NULL, 0, NULL);
+		for (index = 0; index < rt.rests_copy_count; index++)
+		{
+			VkBufferCopy copy;
+
+			memset(&copy, 0, sizeof(copy));
+			copy.srcOffset = rt.rests_copies[index].offset;
+			copy.dstOffset = rt.rests_copies[index].offset;
+			copy.size = rt.rests_copies[index].size;
+			rt.copy_buffer(commands, rt.rests_copies[index].src.buffer, rt.rests.buffer, 1, &copy);
+			rt_garbage_add(&rt.rests_copies[index].src, VK_NULL_HANDLE);
+		}
+		memset(rt.rests_copies, 0, sizeof(rt.rests_copies));
+		rt.rests_copy_count = 0;
+		barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+		rt.barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0,
+			NULL, 0, NULL);
+	}
 	/* (the output and scratch no earlier build reads or writes still, nor
 	an earlier light pass's draw or kernel reads: a hit's corners,
 	lt/hit_skinned.glsl) */
@@ -7038,14 +7075,13 @@ static VkDeviceAddress rt_skinned_address(const struct xgpu_world_ao_instance *g
 	return object && object->mesh == given->mesh && object->built ? object->address : 0;
 }
 
-/* a mesh's build's input: its triangles, or an indexed one's positions
-and corners (each aligned) */
+/* a mesh's temporary build-input staging bytes: unindexed meshes copy their
+triangles; indexed meshes build directly from rt.hit_buffer (0 bytes staged) */
 static VkDeviceSize rt_mesh_input_bytes(const struct rt_mesh *mesh)
 {
-	if (!mesh->indexed)
-		return ((VkDeviceSize)mesh->count * 36u + 15u) & ~(VkDeviceSize)15u;
-	return (((VkDeviceSize)mesh->vertex_count * 12u + 15u) & ~(VkDeviceSize)15u) +
-		(((VkDeviceSize)mesh->count * 12u + 15u) & ~(VkDeviceSize)15u);
+	if (mesh->indexed)
+		return 0;
+	return ((VkDeviceSize)mesh->count * 36u + 15u) & ~(VkDeviceSize)15u;
 }
 
 static int rt_omm_ready(const struct rt_mesh *mesh);
@@ -7142,13 +7178,15 @@ static void rt_meshes_build(VkCommandBuffer commands)
 		goto done;
 	for (s = 0; s < selected_count; s++)
 		vertex_bytes += rt_mesh_input_bytes(rt.meshes[selected[s]]);
-	if (!rt_buffer_make(vertex_bytes, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, 1, &vertices))
+	if (vertex_bytes && !rt_buffer_make(vertex_bytes, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, 1,
+		&vertices))
 		goto done;
 	alloc_ok = 1;
 	vertex_bytes = 0;
 	for (s = 0; s < selected_count; s++)
 	{
 		struct rt_mesh *mesh = rt.meshes[selected[s]];
+		const uint32_t *record;
 		VkAccelerationStructureBuildSizesInfoKHR sizes;
 		VkAccelerationStructureCreateInfoKHR create;
 		VkAccelerationStructureDeviceAddressInfoKHR address;
@@ -7158,12 +7196,13 @@ static void rt_meshes_build(VkCommandBuffer commands)
 
 		if (!mesh || mesh->built)
 			continue;
+		record = mesh->indexed ? &rt.hit_words[RT_HIT_MESH + selected[s] * 4u] : NULL;
 		/* (left out from now on, whether it is built or not) */
 		mesh->built = 1;
 		/* its geometries: a mesh of triangles' one, an indexed one's opaque
 		triangles (geometry 0, opaque: never a ray's candidate) and, where
 		it has them, its alpha-tested ones (geometry 1, which the pass's
-		candidate loop tests), their corners after its positions */
+		candidate loop tests), built directly from rt.hit_buffer */
 		mesh_geometries = mesh->indexed && mesh->opaque_count < mesh->count ? 2 : 1;
 		primitives[0] = mesh->indexed ? mesh->opaque_count : mesh->count;
 		primitives[1] = mesh->count - primitives[0];
@@ -7175,17 +7214,19 @@ static void rt_meshes_build(VkCommandBuffer commands)
 			each->geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
 			each->geometry.triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
 			each->geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-			each->geometry.triangles.vertexData.deviceAddress = vertices.address + vertex_bytes;
 			each->geometry.triangles.vertexStride = 12;
 			if (mesh->indexed)
 			{
+				each->geometry.triangles.vertexData.deviceAddress = rt.hit_buffer.address +
+					(VkDeviceSize)(record[2] + (mesh->count + 1u) / 2u) * 4u;
 				each->geometry.triangles.maxVertex = mesh->vertex_count - 1;
 				each->geometry.triangles.indexType = VK_INDEX_TYPE_UINT32;
-				each->geometry.triangles.indexData.deviceAddress = vertices.address + vertex_bytes +
-					(((VkDeviceSize)mesh->vertex_count * 12u + 15u) & ~(VkDeviceSize)15u);
+				each->geometry.triangles.indexData.deviceAddress = rt.hit_buffer.address +
+					(VkDeviceSize)record[0] * 4u;
 			}
 			else
 			{
+				each->geometry.triangles.vertexData.deviceAddress = vertices.address + vertex_bytes;
 				each->geometry.triangles.maxVertex = mesh->count * 3 - 1;
 				each->geometry.triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
 			}
@@ -7198,15 +7239,11 @@ static void rt_meshes_build(VkCommandBuffer commands)
 			/* (the alpha-tested ones' corners after the opaque ones', in bytes) */
 			ranges[geometry_count + geometry_index].primitiveOffset = geometry_index ? primitives[0] * 12u : 0;
 		}
-		if (mesh->indexed)
+		if (!mesh->indexed)
 		{
-			memcpy((unsigned char *)vertices.mapped + vertex_bytes, mesh->positions, (size_t)mesh->vertex_count * 12u);
-			memcpy((unsigned char *)vertices.mapped + vertex_bytes + (((VkDeviceSize)mesh->vertex_count * 12u + 15u) &
-				~(VkDeviceSize)15u), mesh->indices, (size_t)mesh->count * 12u);
-		}
-		else
 			memcpy((unsigned char *)vertices.mapped + vertex_bytes, mesh->triangles, (size_t)mesh->count * 36u);
-		vertex_bytes += rt_mesh_input_bytes(mesh);
+			vertex_bytes += rt_mesh_input_bytes(mesh);
+		}
 		own = mesh->count >= RT_OWN_TRIANGLES;
 		info->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
 		info->type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
@@ -7326,10 +7363,7 @@ done:
 		if (mesh->built && mesh->omm != RT_OMM_WANTED)
 		{
 			free(mesh->triangles);
-			free(mesh->positions);
-			free(mesh->indices);
-			mesh->triangles = mesh->positions = NULL;
-			mesh->indices = NULL;
+			mesh->triangles = NULL;
 		}
 		else if (alloc_ok && !mesh->skinned && !mesh->built)
 			rt.pending++;
@@ -7684,10 +7718,9 @@ to the device's most */
 static uint32_t rt_omm_level(const struct rt_mesh *mesh, uint32_t id, uint32_t triangle, uint32_t width, uint32_t height)
 {
 	const struct xgpu_world_rt_material *kept = &rt.materials_kept[mesh->omm_materials[triangle - mesh->opaque_count]];
-	/* (a skinned one's, its own let go of, in the hit table's copy: the
-	same corners its corners' buffer has (both copied from them in
-	xgpu_vulkan_rt_mesh_indexed), which is written only, RT_HOST_NEAR) */
-	const uint32_t *corners = &(mesh->indices ? mesh->indices : rt.hit_words + rt.hit_words[RT_HIT_MESH + id * 4u])[triangle * 3u];
+	/* (its corners in the hit table's CPU copy: written in
+	xgpu_vulkan_rt_mesh_indexed) */
+	const uint32_t *corners = &(rt.hit_words + rt.hit_words[RT_HIT_MESH + id * 4u])[triangle * 3u];
 	const float *a = &mesh->omm_uvs[corners[0] * 2u], *b = &mesh->omm_uvs[corners[1] * 2u];
 	const float *c = &mesh->omm_uvs[corners[2] * 2u];
 	double area = fabs((double)(b[0] - a[0]) * (c[1] - a[1]) - (double)(b[1] - a[1]) * (c[0] - a[0])) * 0.5 *
@@ -10001,6 +10034,7 @@ int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device)
 	LOAD(vkCmdPipelineBarrier, barrier)
 	LOAD(vkCmdPipelineBarrier2, barrier2)
 	LOAD(vkCmdFillBuffer, fill)
+	LOAD(vkCmdCopyBuffer, copy_buffer)
 	LOAD(vkCreateQueryPool, create_queries)
 	LOAD(vkDestroyQueryPool, destroy_queries)
 	LOAD(vkCmdResetQueryPool, reset_queries)
@@ -10047,7 +10081,7 @@ int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device)
 	}
 	rt.ready = rt.create && rt.destroy && rt.sizes && rt.build && rt.structure_address && rt.buffer_address &&
 		rt.create_buffer && rt.destroy_buffer && rt.requirements && rt.allocate && rt.free_memory && rt.bind && rt.map &&
-		rt.barrier;
+		rt.barrier && rt.copy_buffer;
 	/* (the builds' GPU time, where the queue has timestamps) */
 	rt.timestamp_period = device->timestamp_period;
 	if (rt.ready && rt.timestamp_period > 0.0f && rt.create_queries && rt.destroy_queries && rt.reset_queries &&
@@ -10132,8 +10166,6 @@ void xgpu_vulkan_rt_destroy(void)
 	for (which = 0; which < (int)RT_SKIN_FRAMES; which++)
 		rt_buffer_free(&rt.skin_frames[which]);
 	rt_buffer_free(&rt.rests);
-	free(rt.rest_words);
-	rt.rest_words = NULL;
 	rt_buffer_free(&rt.outs);
 	rt_buffer_free(&rt.skin_stand_in);
 	rt_buffer_free(&rt.skin_scratch);

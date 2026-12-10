@@ -297,6 +297,9 @@ struct stream_pipeline
 	and the run of registers from the first of them to the last */
 	uint64_t constants_read[3], constants_run[3];
 	uint8_t constants_first, constants_end;
+	/* generation of stream.pipeline_gen[id] this entry was built for (0 = unset) */
+	uint32_t defined_gen;
+	uint8_t defined_model;
 };
 
 struct program_entry
@@ -340,6 +343,7 @@ static struct
 	struct xgpu_vulkan_buffer *segments[MIRROR_SEGMENT_MAXIMUM];
 	struct program_entry *programs[PROGRAM_BUCKETS], *lightings[PROGRAM_BUCKETS];
 	struct stream_pipeline pipelines[XGPU_STREAM_PIPELINES];
+	uint32_t pipeline_gen[XGPU_STREAM_PIPELINES];
 
 	/* the draws' pipeline: its number and definition, its fixed-function
 	part */
@@ -708,6 +712,8 @@ static struct
 	uint8_t *models_drawn;
 	uint32_t models_seen, models_walked, models_room;
 	int recorded;
+	int prepass_motion_ready;
+	uint32_t models_motion_skipped;
 	/* HALO_LT_MASKING_DRAWN=1: every masking draw drawn, as before (-1 not
 	read yet) */
 	int masking_drawn;
@@ -920,7 +926,9 @@ static struct
 	struct xgpu_vulkan_image *drawn, *motion;
 	struct stream_pipeline *entries;
 	struct xgpu_stream_pipeline_define *definitions;
-	VkShaderModule vertex, resolve, view;
+	VkShaderModule vertex, resolve, view, resolve_lt2;
+	unsigned resolve_lt2_gen, resolve_lt2_reloads;
+	int resolve_lt2_failed;
 	VkSampler sampler;
 } motion;
 
@@ -2559,6 +2567,9 @@ static void stream_pipeline_define(void *context, const struct xgpu_stream_pipel
 	{
 		stream.pipelines[record->id].state = XGPU_STREAM_PIPELINE_UNKNOWN;
 		stream.stand_ins[record->id] = 0;
+		stream.pipeline_gen[record->id]++;
+		if (!stream.pipeline_gen[record->id])
+			stream.pipeline_gen[record->id] = 1;
 		if (sky.planet_entries)
 			sky.planet_entries[record->id].state = XGPU_STREAM_PIPELINE_UNKNOWN;
 	}
@@ -3999,6 +4010,7 @@ static int effect_first_person_uniforms(void)
 /* (display.temporal_aa's: below) */
 static int motion_tables(void);
 static int motion_writer(const struct xgpu_stream_pipeline_define *definition);
+static int pt_fast_path_on(void);
 
 /* whether a draw now is drawn into the window's motion (display.temporal_aa),
 and, the bound pipeline's, with its variant that writes it (motion.entries') */
@@ -4195,8 +4207,12 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 			pipeline.depth_write = 0;
 			pipeline.stencil_test = 0;
 		}
-		/* (an occluder's guides unwritten, as its twin's) */
+		/* (an occluder's guides unwritten, as its twin's; under PT, BSP draws leave
+		the unused 6th RGBA16F attachment unwritten via colorWriteMask = 0 while
+		model draws keep writing it for ui.map's no-lattice model_still_light) */
 		pipeline.extra_unwritten = ((unsigned)material.flags & MATERIAL_FLAG_OCCLUDER) ? 1u << 2 : 0;
+		if (!material.is_model && xgpu_vulkan_pt_on() && !(material.check > 0) && pt_fast_path_on())
+			pipeline.extra_unwritten |= 1u << 3;
 		pipeline.motion_format = XGPU_VULKAN_FORMAT_RGBA16F;
 		pipeline.motion_mask = 15;
 		pipeline.extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA16F;
@@ -4537,7 +4553,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		}
 	}
 	if (material.drawing)
-		material.recorded = 1;
+		material.recorded = ((unsigned)material.flags & MATERIAL_FLAG_INPUTS) ? 3 : 1;
 	{
 		int coalescable = draw_coalesce_enabled() && !ids_target &&
 			!stream.definition->key.immediate &&
@@ -4872,10 +4888,49 @@ static int pt_fast_path_on(void)
 	if (enabled < 0)
 	{
 		const char *fast = getenv("HALO_PT_FAST_PATH");
+		const char *skip = getenv("HALO_LT2_SKIP_CLASSIC_PASSES");
 
-		enabled = !(fast && *fast && atoi(fast) == 0);
+		enabled = !(fast && *fast && atoi(fast) == 0) &&
+			!(skip && *skip && atoi(skip) == 0);
 	}
 	return enabled;
+}
+
+static int skip_model_motion_replay(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		const char *skip = getenv("HALO_LT2_SKIP_MODEL_MOTION_REPLAY");
+
+		enabled = !(skip && *skip && atoi(skip) == 0);
+	}
+	return enabled;
+}
+
+static VkShaderModule motion_resolve_lt2_shader(void)
+{
+	unsigned gen = xgpu_vulkan_lt_kernels_generation();
+	unsigned reloads = xgpu_vulkan_lt_shaders_reloads();
+
+	if ((motion.resolve_lt2 || motion.resolve_lt2_failed) &&
+		(motion.resolve_lt2_gen != gen || motion.resolve_lt2_reloads != reloads))
+	{
+		motion.resolve_lt2 = VK_NULL_HANDLE;
+		motion.resolve_lt2_failed = 0;
+	}
+	if (motion.resolve_lt2_failed)
+		return VK_NULL_HANDLE;
+	if (!motion.resolve_lt2)
+	{
+		motion.resolve_lt2 = xgpu_vulkan_lt2_kernel("lt2_motion_resolve.frag");
+		motion.resolve_lt2_gen = gen;
+		motion.resolve_lt2_reloads = reloads;
+		if (!motion.resolve_lt2)
+			motion.resolve_lt2_failed = 1;
+	}
+	return motion.resolve_lt2;
 }
 
 /* the draw's part of the fog screen taken (in a view the material pass
@@ -5025,12 +5080,15 @@ static int compose_model(void)
 }
 
 /* (the pre-pass: its next model draw's material draw drawn or not, as
-material.models_drawn keeps it) */
+material.models_drawn keeps it; 2 bits per draw: bit 0 drawn, bit 1 wrote
+MATERIAL_FLAG_INPUTS / prepass.guides.w motion) */
 static void model_drawn_note(int drawn)
 {
 	uint32_t index = material.models_seen;
+	uint32_t byte_index = index / 4;
+	unsigned shift = (index % 4) * 2;
 
-	if (index / 8 >= material.models_room)
+	if (byte_index >= material.models_room)
 	{
 		uint32_t room = material.models_room ? material.models_room * 2 : 256;
 		uint8_t *grown = realloc(material.models_drawn, room);
@@ -5046,10 +5104,8 @@ static void model_drawn_note(int drawn)
 		material.models_drawn = grown;
 		material.models_room = room;
 	}
-	if (drawn)
-		material.models_drawn[index / 8] |= (uint8_t)(1u << (index % 8));
-	else
-		material.models_drawn[index / 8] &= (uint8_t)~(1u << (index % 8));
+	material.models_drawn[byte_index] = (uint8_t)((material.models_drawn[byte_index] & ~(3u << shift)) |
+		(((unsigned)drawn & 3u) << shift));
 	material.models_seen = index + 1;
 }
 
@@ -5061,7 +5117,8 @@ image unchanged since, not cleared), into which the draw's material draw
 its twin's place, the same vertex program, constants, depth function and
 stencil state) already wrote the depth and stencil the masking draw would
 write; its colour is masked; and its motion (display.temporal_aa's,
-draw_motion_drawn) is not drawn.
+draw_motion_drawn) is either not drawn or unpacked from prepass.guides.w in
+lt2_motion_resolve.frag (HALO_LT2_SKIP_MODEL_MOTION_REPLAY).
 A world model's alone: the first-person weapon's are drawn as before
 (left out, the effects drawn after them, the muzzle flash, came out over
 the weapon: what they test of the window's depth and stencil there is not
@@ -5069,16 +5126,29 @@ the copy's). HALO_LT_MASKING_DRAWN=1 draws them all, as before. */
 static int masking_left_out(uint32_t walked)
 {
 	struct stream_target *depth;
+	unsigned bits;
 
 	if (debug_switch("HALO_LT_MASKING_DRAWN", &material.masking_drawn) || stream.preparing || !material.walk_depth ||
 		stream.depth != material.walk_depth || stream.views > 1 || MATERIAL_KIND() != MATERIAL_KIND_MODEL ||
-		walked >= material.models_seen ||
-		walked / 8 >= material.models_room || !(material.models_drawn[walked / 8] & (1u << (walked % 8))))
+		walked >= material.models_seen || walked / 4 >= material.models_room)
+		return 0;
+	bits = (material.models_drawn[walked / 4] >> ((walked % 4) * 2)) & 3u;
+	if (!(bits & 1u))
 		return 0;
 	depth = target_get(stream.depth);
 	if (!depth || depth->image != material.walk_depth_image)
 		return 0;
-	return !draw_motion_drawn();
+	if (!draw_motion_drawn())
+		return 1;
+	if ((bits & 2u) && skip_model_motion_replay() && xgpu_vulkan_lt_mode() && material.replaces &&
+		!(material.check > 0) && material.prepass_motion_ready &&
+		prepass.inputs && prepass.guides && prepass.depth &&
+		motion_resolve_lt2_shader() != VK_NULL_HANDLE)
+	{
+		material.models_motion_skipped++;
+		return 1;
+	}
+	return 0;
 }
 
 /* (M3) a surface the compose did not light, in a composed view: one that
@@ -8394,14 +8464,16 @@ static int motion_passes(void)
 	return 0;
 }
 
-/* a pass's triangle over the rectangle into an image, sampling two */
+/* a pass's triangle over the rectangle into an image, sampling up to five */
 static void motion_pass_draw(VkShaderModule pixel_shader, struct xgpu_vulkan_image *into, uint8_t color_mask,
 	const int32_t rectangle[4], struct xgpu_vulkan_image *image0, struct xgpu_vulkan_image *image1,
+	struct xgpu_vulkan_image *image2, struct xgpu_vulkan_image *image3, struct xgpu_vulkan_image *image4,
 	const struct xgpu_vulkan_post_uniforms *uniforms)
 {
 	struct xgpu_vulkan_pipeline_description pipeline;
 	struct xgpu_vulkan_dynamic_state dynamic;
 	struct xgpu_vulkan_draw draw;
+	struct xgpu_vulkan_image *images[5] = { image0, image1, image2, image3, image4 };
 	void *bytes;
 	int stage;
 
@@ -8416,9 +8488,9 @@ static void motion_pass_draw(VkShaderModule pixel_shader, struct xgpu_vulkan_ima
 	draw.pipeline = xgpu_vulkan_pipeline(&pipeline);
 	if (!draw.pipeline)
 		return;
-	for (stage = 0; stage < 4; stage++)
+	for (stage = 0; stage < 5; stage++)
 	{
-		draw.textures[stage].image = stage == 0 ? image0 : stage == 1 ? image1 : NULL;
+		draw.textures[stage].image = images[stage];
 		draw.textures[stage].kind = XGPU_VULKAN_IMAGE_2D;
 		draw.textures[stage].sampler = motion.sampler;
 	}
@@ -8629,12 +8701,31 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 			memcpy(uniforms.motion, record->pass.motion, sizeof(uniforms.motion));
 			uniforms.motion[2] = XGPU_VULKAN_REVERSED_DEPTH ? 1.0f : 0.0f;
 			target_resolve(depth);
-			motion_pass_draw(motion.resolve, motion.motion, 15, rectangle, motion.drawn, depth->image, &uniforms);
+			{
+				VkShaderModule resolve_lt2 = VK_NULL_HANDLE;
+
+				if (material.models_motion_skipped && prepass.inputs && prepass.guides && prepass.depth &&
+					xgpu_vulkan_image_description(prepass.inputs)->width == target->width &&
+					xgpu_vulkan_image_description(prepass.inputs)->height == target->height &&
+					xgpu_vulkan_image_description(prepass.guides)->width == target->width &&
+					xgpu_vulkan_image_description(prepass.guides)->height == target->height &&
+					xgpu_vulkan_image_description(prepass.depth)->width == target->width &&
+					xgpu_vulkan_image_description(prepass.depth)->height == target->height)
+					resolve_lt2 = motion_resolve_lt2_shader();
+				if (resolve_lt2 != VK_NULL_HANDLE)
+					motion_pass_draw(resolve_lt2, motion.motion, 15, rectangle, motion.drawn, depth->image,
+						prepass.inputs, prepass.guides, prepass.depth, &uniforms);
+				else
+					motion_pass_draw(motion.resolve, motion.motion, 15, rectangle, motion.drawn, depth->image,
+						NULL, NULL, NULL, &uniforms);
+			}
+			material.models_motion_skipped = 0;
 			/* (debug.motion_vectors: drawn over the view) */
 			if (record->pass.jitter[2] != 0.0f)
 			{
 				target->written++;
-				motion_pass_draw(motion.view, target->image, 7, rectangle, motion.motion, NULL, &uniforms);
+				motion_pass_draw(motion.view, target->image, 7, rectangle, motion.motion, NULL,
+					NULL, NULL, NULL, &uniforms);
 			}
 		}
 		xgpu_vulkan_pass_owner(NULL);
@@ -9026,7 +9117,7 @@ its own twin's (prepass_draw: inputs, an occluder or none; its per-pixel
 shading and material maps, its reflection's cube) */
 static float material_flags(const struct xgpu_stream_pipeline_define *definition, int model)
 {
-	struct xgpu_stream_pipeline_define twin = *definition;
+	struct xgpu_stream_pipeline_define twin;
 	struct xgpu_pixel_program pixel;
 	unsigned flags = 0, maps;
 
@@ -9036,6 +9127,7 @@ static float material_flags(const struct xgpu_stream_pipeline_define *definition
 	material.depth_write = 1;
 	if (!model)
 		return (float)(MATERIAL_FLAG_INPUTS | MATERIAL_FLAG_CUBE);
+	twin = *definition;
 	if (!xgpu_stream_world_ao_twin(&twin))
 		return 0.0f;
 	if (xgpu_vulkan_lt_mode())
@@ -9075,8 +9167,8 @@ static int material_draw(const struct draw_input *input)
 	uint32_t id = stream.pipeline_id;
 	const struct xgpu_stream_pipeline_define *definition = stream.definition;
 	struct xgpu_vulkan_pipeline_description pipeline = stream.pipeline;
-	struct xgpu_stream_pipeline_define lit;
 	struct stream_pipeline *entry;
+	uint32_t gen;
 	int model;
 
 	if (!MATERIAL_TAGGED() || MATERIAL_KIND() == MATERIAL_KIND_LIGHTMAP)
@@ -9108,25 +9200,33 @@ static int material_draw(const struct draw_input *input)
 	the world's normal, binormal, tangent and position; a model's lit as
 	it is, its light and reflection's tint its vertex colours) */
 	model = MATERIAL_KIND() == MATERIAL_KIND_MODEL || MATERIAL_KIND() == MATERIAL_KIND_FIRST_PERSON;
-	lit = *definition;
-	if (!model)
-		lit.key.lighting = XGPU_LIGHTING_ENVIRONMENT;
-	/* (its vertex colours the whole vertex light, as the check's classic
-	takes it: no light left to its pixels; the evaluation reads none of it
-	but the check's reproduction) */
-	lit.key.pixel.per_pixel_lighting = lit.pixel_program.per_pixel_lighting = 0;
 	/* (the check turned on or off: every pipeline made again, with or
 	without the check's outputs) */
 	if (material.check_made != (material.check > 0))
 	{
 		material.check_made = material.check > 0;
+		memset(material.entries, 0, XGPU_STREAM_PIPELINES * sizeof(*material.entries));
+		memset(material.check_entries, 0, XGPU_STREAM_PIPELINES * sizeof(*material.check_entries));
 		memset(material.definitions, 0, XGPU_STREAM_PIPELINES * sizeof(*material.definitions));
 	}
+	gen = stream.pipeline_gen[id];
+	if (!gen)
+		gen = stream.pipeline_gen[id] = 1;
 	entry = &material.entries[id];
-	if (memcmp(&lit, &material.definitions[id], sizeof(lit)))
+	if (entry->defined_gen != gen || entry->defined_model != (uint8_t)model)
 	{
+		struct xgpu_stream_pipeline_define lit = *definition;
+
+		if (!model)
+			lit.key.lighting = XGPU_LIGHTING_ENVIRONMENT;
+		/* (its vertex colours the whole vertex light, as the check's classic
+		takes it: no light left to its pixels; the evaluation reads none of it
+		but the check's reproduction) */
+		lit.key.pixel.per_pixel_lighting = lit.pixel_program.per_pixel_lighting = 0;
 		material.definitions[id] = lit;
 		memset(entry, 0, sizeof(*entry));
+		entry->defined_gen = gen;
+		entry->defined_model = (uint8_t)model;
 		memset(&material.check_entries[id], 0, sizeof(material.check_entries[id]));
 		/* (the check's classic: the game's own pixel shader as the
 		classic renderer makes it, without the enhanced dynamic lights,
@@ -9883,6 +9983,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 
 		material.walk_depth = 0;
 		material.models_seen = 0;
+		material.prepass_motion_ready = motion.on;
+		material.models_motion_skipped = 0;
 		/* (the decals of the view before composed, before this one's light) */
 		decal_compose_again();
 
@@ -10467,6 +10569,7 @@ static void stream_frame_end(void *context)
 	/* (lt2's effects: this frame's are the next one's) */
 	xgpu_vulkan_lt2_effects_frame_end();
 	material.walk_depth = 0;
+	material.models_motion_skipped = 0;
 	decal_compose_again();
 	decal_run_end();
 	world_make_some();

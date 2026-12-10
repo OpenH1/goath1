@@ -1276,17 +1276,51 @@ static long world_rt_material(struct world_rt_source_material const *source, str
 	return index;
 }
 
-/* a mesh as drawn laid out as the renderer takes it (world_rt.blob), its
-materials the map's; its size (0: none, no room) */
-static unsigned long world_rt_blob(struct world_rt_source_mesh const *mesh)
+/* (zero-copy handoff threshold: blobs at or above 64 KB allocate directly
+through the command stream's aside allocator and transfer ownership without
+copying into the 32 MB ring) */
+#define WORLD_RT_OWNED_THRESHOLD (64UL * 1024UL)
+
+static void world_rt_mesh_discard(unsigned char *owned)
+{
+#ifndef HARNESS_H
+	if (owned)
+		halo_world_ao_mesh_indexed_owned(0, owned, 0);
+#else
+	(void)owned;
+#endif
+}
+
+static void world_rt_mesh_submit(unsigned long id, unsigned char *owned, unsigned long size)
+{
+#ifndef HARNESS_H
+	if (owned)
+	{
+		halo_world_ao_mesh_indexed_owned(id, owned, size);
+		return;
+	}
+#else
+	(void)owned;
+#endif
+	halo_world_rt_mesh(id, world_rt.blob, size);
+}
+
+/* a mesh as drawn laid out as the renderer takes it (into an owned aside
+buffer when owned_out is non-NULL and size >= WORLD_RT_OWNED_THRESHOLD, else
+world_rt.blob), its materials the map's; its size (0: none, no room) */
+static unsigned long world_rt_blob_build(struct world_rt_source_mesh const *mesh, unsigned char **owned_out)
 {
 	unsigned long size, corners_at, vertices_at, materials_at, made_at;
 	struct world_rt_mesh_header *header;
 	unsigned short *triangle_materials;
 	struct world_rt_material *made;
+	unsigned char *buffer = NULL;
+	unsigned char *owned = NULL;
 	long *indices = NULL, index;
 	long count = 0;
 
+	if (owned_out)
+		*owned_out = NULL;
 	if (mesh->vertex_count <= 0 || mesh->triangle_count <= 0)
 		return 0;
 	corners_at = sizeof(*header) + (unsigned long)mesh->vertex_count * 12;
@@ -1294,22 +1328,37 @@ static unsigned long world_rt_blob(struct world_rt_source_mesh const *mesh)
 	materials_at = vertices_at + (unsigned long)mesh->vertex_count * sizeof(struct world_rt_vertex);
 	made_at = materials_at + (((unsigned long)mesh->triangle_count * 2 + 3) & ~3UL);
 	size = made_at + (unsigned long)mesh->material_count * sizeof(struct world_rt_material);
-	if (size > world_rt.blob_capacity)
+#ifndef HARNESS_H
+	if (owned_out && size >= WORLD_RT_OWNED_THRESHOLD)
 	{
-		unsigned char *grown = realloc(world_rt.blob, size);
+		owned = halo_world_ao_mesh_alloc(size);
+		if (owned)
+			buffer = owned;
+	}
+#endif
+	if (!buffer)
+	{
+		if (size > world_rt.blob_capacity)
+		{
+			unsigned char *grown = realloc(world_rt.blob, size);
 
-		if (!grown)
-			return 0;
-		world_rt.blob = grown;
-		world_rt.blob_capacity = size;
+			if (!grown)
+				return 0;
+			world_rt.blob = grown;
+			world_rt.blob_capacity = size;
+		}
+		buffer = world_rt.blob;
 	}
 	indices = malloc(sizeof(*indices) * (size_t)(mesh->material_count > 0 ? mesh->material_count : 1));
 	if (!indices)
+	{
+		world_rt_mesh_discard(owned);
 		return 0;
-	memset(world_rt.blob, 0, size);
-	header = (struct world_rt_mesh_header *)world_rt.blob;
-	triangle_materials = (unsigned short *)(world_rt.blob + materials_at);
-	made = (struct world_rt_material *)(world_rt.blob + made_at);
+	}
+	memset(buffer, 0, size);
+	header = (struct world_rt_mesh_header *)buffer;
+	triangle_materials = (unsigned short *)(buffer + materials_at);
+	made = (struct world_rt_material *)(buffer + made_at);
 	/* its materials the map's, those new to it carried */
 	for (index = 0; index < mesh->material_count; index++)
 	{
@@ -1322,10 +1371,10 @@ static unsigned long world_rt_blob(struct world_rt_source_mesh const *mesh)
 	for (index = 0; index < mesh->vertex_count; index++)
 	{
 		struct world_rt_source_vertex const *in = &mesh->vertices[index];
-		struct world_rt_vertex *out = (struct world_rt_vertex *)(world_rt.blob + vertices_at) + index;
+		struct world_rt_vertex *out = (struct world_rt_vertex *)(buffer + vertices_at) + index;
 		float cross[3];
 
-		memcpy(world_rt.blob + sizeof(*header) + index * 12, in->position, 12);
+		memcpy(buffer + sizeof(*header) + index * 12, in->position, 12);
 		out->uv[0] = in->uv[0];
 		out->uv[1] = in->uv[1];
 		out->normal = (unsigned int)world_rt_octahedral(in->normal);
@@ -1347,7 +1396,7 @@ static unsigned long world_rt_blob(struct world_rt_source_mesh const *mesh)
 
 		for (corner = 0; corner < 3; corner++)
 			corners[corner] = (unsigned int)mesh->triangles[index][corner];
-		memcpy(world_rt.blob + corners_at + index * 12, corners, 12);
+		memcpy(buffer + corners_at + index * 12, corners, 12);
 		/* (none left: the map's first, which the cutoff then tests) */
 		triangle_materials[index] = (unsigned short)(material >= 0 ? material : 0);
 	}
@@ -1356,8 +1405,15 @@ static unsigned long world_rt_blob(struct world_rt_source_mesh const *mesh)
 	header->triangle_count = (unsigned int)mesh->triangle_count;
 	header->opaque_count = (unsigned int)mesh->opaque_count;
 	header->material_count = (unsigned int)count;
+	if (owned_out)
+		*owned_out = owned;
 	/* (the new materials alone: the size less the rest) */
 	return made_at + (unsigned long)count * sizeof(struct world_rt_material);
+}
+
+static unsigned long world_rt_blob(struct world_rt_source_mesh const *mesh)
+{
+	return world_rt_blob_build(mesh, NULL);
 }
 
 /* a source mesh's arrays for its counts (FALSE: no room); and let go of */
@@ -1395,6 +1451,7 @@ static void world_rt_panes_render(short bsp_index)
 	for (pane = 0; pane < count && pane < WORLD_RT_PANES; pane++)
 	{
 		struct world_rt_source_mesh mesh;
+		unsigned char *owned = NULL;
 		long expected, got;
 		unsigned long size, id;
 
@@ -1408,16 +1465,20 @@ static void world_rt_panes_render(short bsp_index)
 			continue;
 		}
 		got = world_rt_source_pane_mesh(bsp_index, pane, &mesh);
-		size = got == expected ? world_rt_blob(&mesh) : 0;
+		size = got == expected ? world_rt_blob_build(&mesh, &owned) : 0;
 		id = size ? world_rt_id_take() : 0;
 		if (id)
 		{
-			halo_world_rt_mesh(id, world_rt.blob, size);
+			world_rt_mesh_submit(id, owned, size);
 			world_rt.count_triangles += got;
 			world_rt.render_bytes += (unsigned long long)got * WORLD_RT_TRIANGLE_BYTES;
 			world_rt.bsps[bsp_index].panes[pane] = id;
 			triangles += got;
 			made++;
+		}
+		else
+		{
+			world_rt_mesh_discard(owned);
 		}
 		/* (its glass: its shards' meshes', world_rt_shards_add) */
 		world_rt.bsps[bsp_index].pane_shaders[pane] = id && mesh.material_count > 0 ? mesh.materials[0].shader : -1;
@@ -1637,6 +1698,7 @@ static void world_rt_structure_glows_make(short bsp_index)
 		struct world_rt_structure_glow *out = &world_rt.bsps[bsp_index].glows[made_count];
 		struct world_rt_source_map maps[4];
 		struct world_rt_material made;
+		unsigned char *owned = NULL;
 		unsigned long id, size;
 		long found;
 		int map, new_one;
@@ -1665,12 +1727,15 @@ static void world_rt_structure_glows_make(short bsp_index)
 		part.opaque_count = part.triangle_count;
 		part.material_count = 1;
 		part.materials[0] = *source;
-		size = world_rt_blob(&part);
+		size = world_rt_blob_build(&part, &owned);
 		found = size ? world_rt_material(source, &source->maps[WORLD_RT_MAP_LIGHTMAP], &made, &new_one) : -1;
 		id = found >= 0 ? world_rt_id_take() : 0;
 		if (!id)
+		{
+			world_rt_mesh_discard(owned);
 			continue;
-		halo_world_rt_mesh(id, world_rt.blob, size);
+		}
+		world_rt_mesh_submit(id, owned, size);
 		world_rt.count_triangles += part.triangle_count;
 		world_rt.render_bytes += (unsigned long long)part.triangle_count * WORLD_RT_TRIANGLE_BYTES;
 		out->mesh = id;
@@ -1736,6 +1801,7 @@ world_rt.bsp_index. Returns the triangle count uploaded, or 0 if skipped. */
 static int world_rt_structure_render_bsp(short bsp_index, int set_active)
 {
 	struct world_rt_source_mesh mesh;
+	unsigned char *owned = NULL;
 	long count, expected;
 	unsigned long id, size;
 	unsigned long long started = platform_shared_clock_microseconds();
@@ -1756,14 +1822,15 @@ static int world_rt_structure_render_bsp(short bsp_index, int set_active)
 		return 0;
 	}
 	count = world_rt_source_structure_mesh(bsp_index, &mesh);
-	size = count == expected ? world_rt_blob(&mesh) : 0;
+	size = count == expected ? world_rt_blob_build(&mesh, &owned) : 0;
 	id = size ? world_rt_id_take() : 0;
 	if (!id)
 	{
+		world_rt_mesh_discard(owned);
 		world_rt_source_mesh_free(&mesh);
 		return 0;
 	}
-	halo_world_rt_mesh(id, world_rt.blob, size);
+	world_rt_mesh_submit(id, owned, size);
 	world_rt.count_triangles += count;
 	world_rt.render_bytes += (unsigned long long)count * WORLD_RT_TRIANGLE_BYTES;
 	/* (in its collision mesh's place, which is let go of) */
@@ -1983,6 +2050,7 @@ static void world_rt_definition_glows(long definition, struct world_rt_definitio
 		{
 			struct world_rt_glow_mesh *grown;
 			struct world_rt_material made;
+			unsigned char *owned = NULL;
 			unsigned long id, size;
 			long found;
 			int side, new_one;
@@ -2039,15 +2107,21 @@ static void world_rt_definition_glows(long definition, struct world_rt_definitio
 			part.opaque_count = part.triangle_count;
 			part.material_count = 1;
 			part.materials[0] = *source;
-			size = world_rt_blob(&part);
+			size = world_rt_blob_build(&part, &owned);
 			found = size ? world_rt_material(source, &source->maps[WORLD_RT_MAP_LIGHTMAP], &made, &new_one) : -1;
 			id = found >= 0 ? world_rt_id_take() : 0;
 			if (!id)
+			{
+				world_rt_mesh_discard(owned);
 				continue;
+			}
 			grown = realloc(entry->glows, sizeof(*entry->glows) * (size_t)(entry->glow_count + 1));
 			if (!grown)
+			{
+				world_rt_mesh_discard(owned);
 				continue;
-			halo_world_rt_mesh(id, world_rt.blob, size);
+			}
+			world_rt_mesh_submit(id, owned, size);
 			world_rt.count_triangles += part.triangle_count;
 			world_rt.render_bytes += (unsigned long long)part.triangle_count * WORLD_RT_TRIANGLE_BYTES;
 			entry->glows = grown;
@@ -2213,6 +2287,7 @@ static long world_rt_definition_render(long definition, struct world_rt_definiti
 	memset(stamps, 0xFF, sizeof(*stamps) * (size_t)mesh.vertex_count);
 	for (node_index = 0; node_index < entry->node_count; node_index++)
 	{
+		unsigned char *owned = NULL;
 		unsigned long id, size;
 
 		part.vertex_count = part.triangle_count = part.opaque_count = 0;
@@ -2251,11 +2326,14 @@ static long world_rt_definition_render(long definition, struct world_rt_definiti
 		}
 		if (!part.triangle_count)
 			continue;
-		size = world_rt_blob(&part);
+		size = world_rt_blob_build(&part, &owned);
 		id = size ? world_rt_id_take() : 0;
 		if (!id)
+		{
+			world_rt_mesh_discard(owned);
 			continue;
-		halo_world_rt_mesh(id, world_rt.blob, size);
+		}
+		world_rt_mesh_submit(id, owned, size);
 		world_rt.count_triangles += part.triangle_count;
 		entry->meshes[node_index] = (unsigned short)id;
 		made += part.triangle_count;

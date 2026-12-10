@@ -22,10 +22,11 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-// Compute-SER: 8-bucket per-workgroup ray compaction (crisp glossy, rough glossy, 6 cube-face
-// diffuse cones) so wf_trace gets coherent BVH traversal warps.
+// Compute-SER: 8-bucket per-workgroup ray compaction (when WF_FLAG_RAY_SORT is off),
+// and 128-bin global ray-direction histogram (when WF_FLAG_RAY_SORT is on).
 shared uint s_bucket_count[WF_RAY_BUCKETS];
 shared uint s_bucket_base[WF_RAY_BUCKETS];
+shared uint s_hist[WF_RAY_SORT_BINS];
 
 // Zero-lag 8x8 workgroup-local spatial reuse for crowded dynamic combat light tail reservoirs.
 shared uint s_dyn_any;
@@ -70,9 +71,15 @@ void main()
     if (default_light)
         return;
 
+    bool ray_sort = (own.seed.w & WF_FLAG_RAY_SORT) != 0u;
     uint lid = gl_LocalInvocationIndex;
     if (lid < WF_RAY_BUCKETS)
         s_bucket_count[lid] = 0u;
+    if (ray_sort)
+    {
+        s_hist[lid] = 0u;
+        s_hist[lid + 64u] = 0u;
+    }
     if (lid == 0u)
         s_dyn_any = 0u;
     s_dyn_cell[lid] = 0xffffffffu;
@@ -93,9 +100,9 @@ void main()
     if (in_stripe)
     {
         if (restir_gi)
-            imageStore(lt2_float_out[WF_IMG_GI_INIT_POS], pixel, vec4(0.0));
+            imageStore(lt2_uint_out[WF_IMG_GI_INIT_POS], pixel, uvec4(0u));
         if (restir_spec)
-            imageStore(lt2_float_out[WF_IMG_SPEC_INIT_POS], pixel, vec4(0.0));
+            imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], pixel, uvec4(0u));
         if (!wf_primary_vertex_ex(pixel, false, v, words, guide))
         {
             imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
@@ -611,7 +618,8 @@ void main()
                 {
                     r0 = packed_r;
                     r0_w1 = packed_w1;
-                    ray_bucket = wf_ray_bucket(glossy, delta, v.roughness, ray);
+                    if (!ray_sort)
+                        ray_bucket = wf_ray_bucket(glossy, delta, v.roughness, ray);
                 }
                 else if (ray_count == 1u) { r1 = packed_r; r1_w1 = packed_w1; }
                 else { r2 = packed_r; r2_w1 = packed_w1; }
@@ -620,66 +628,112 @@ void main()
         }
     }
 
-    // Compute-SER: Coherent 8-bucket workgroup compaction via subgroup reduction before LDS atomics
-    // (<=8 LDS atomics on Wave64, <=16 on Wave32; s_bucket_count[0..7] was zeroed above).
     uint local_off = 0u;
-#ifdef GL_KHR_shader_subgroup_arithmetic
-    for (uint b = 0u; b < WF_RAY_BUCKETS; ++b)
+    if (ray_sort)
     {
-        uint c = (ray_count > 0u && ray_bucket == b) ? ray_count : 0u;
-        uint sg_sum = subgroupAdd(c);
-        uint sg_off = subgroupExclusiveAdd(c);
+        // Linear workgroup compaction into WF_BUF_RAYS; global 128-bin sort orders trace.comp.
+#ifdef GL_KHR_shader_subgroup_arithmetic
+        uint sg_sum = subgroupAdd(ray_count);
+        uint sg_off = subgroupExclusiveAdd(ray_count);
         uint sg_base = 0u;
         if (subgroupElect() && sg_sum > 0u)
-            sg_base = atomicAdd(s_bucket_count[b], sg_sum);
+            sg_base = atomicAdd(s_bucket_count[0], sg_sum);
         sg_base = subgroupBroadcastFirst(sg_base);
-        if (ray_count > 0u && ray_bucket == b)
-            local_off = sg_base + sg_off;
-    }
+        local_off = sg_base + sg_off;
 #else
-    if (ray_count > 0u)
-        local_off = atomicAdd(s_bucket_count[ray_bucket], ray_count);
+        if (ray_count > 0u)
+            local_off = atomicAdd(s_bucket_count[0], ray_count);
 #endif
-    barrier();
+        barrier();
 
-    if (lid == 0u)
+        if (lid == 0u)
+        {
+            uint total = s_bucket_count[0];
+            s_bucket_base[0] = total > 0u ? atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[3], total) : 0u;
+        }
+        barrier();
+    }
+    else
     {
-        uint total = 0u;
-        for (uint b = 0u; b < WF_RAY_BUCKETS; ++b)
-            total += s_bucket_count[b];
-        uint wg_base = total > 0u ? atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[3], total) : 0u;
-        uint run = wg_base;
+        // Compute-SER: Coherent 8-bucket workgroup compaction via subgroup reduction before LDS atomics
+        // (<=8 LDS atomics on Wave64, <=16 on Wave32; s_bucket_count[0..7] was zeroed above).
+#ifdef GL_KHR_shader_subgroup_arithmetic
         for (uint b = 0u; b < WF_RAY_BUCKETS; ++b)
         {
-            s_bucket_base[b] = run;
-            run += s_bucket_count[b];
+            uint c = (ray_count > 0u && ray_bucket == b) ? ray_count : 0u;
+            uint sg_sum = subgroupAdd(c);
+            uint sg_off = subgroupExclusiveAdd(c);
+            uint sg_base = 0u;
+            if (subgroupElect() && sg_sum > 0u)
+                sg_base = atomicAdd(s_bucket_count[b], sg_sum);
+            sg_base = subgroupBroadcastFirst(sg_base);
+            if (ray_count > 0u && ray_bucket == b)
+                local_off = sg_base + sg_off;
+        }
+#else
+        if (ray_count > 0u)
+            local_off = atomicAdd(s_bucket_count[ray_bucket], ray_count);
+#endif
+        barrier();
+
+        if (lid == 0u)
+        {
+            uint total = 0u;
+            for (uint b = 0u; b < WF_RAY_BUCKETS; ++b)
+                total += s_bucket_count[b];
+            uint wg_base = total > 0u ? atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[3], total) : 0u;
+            if (total > 0u)
+                wf_indirect_update(0u, min(wg_base + total, own.wf.z));
+            uint run = wg_base;
+            for (uint b = 0u; b < WF_RAY_BUCKETS; ++b)
+            {
+                s_bucket_base[b] = run;
+                run += s_bucket_count[b];
+            }
+        }
+        barrier();
+    }
+
+    if (in_stripe)
+    {
+        uint first_ray = ray_count > 0u ? ((ray_sort ? s_bucket_base[0] : s_bucket_base[ray_bucket]) + local_off) : 0u;
+        if (first_ray >= own.wf.z)
+            ray_count = 0u;
+        else if (first_ray + ray_count > own.wf.z)
+            ray_count = own.wf.z - first_ray;
+
+        uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
+            uint(pixel.x - pass.rectangle.x);
+        lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx] =
+            (first_ray & 0x00FFFFFFu) | ((ray_count & 0x3u) << 24u) | ((samples & 0x3u) << 26u) |
+            (is_fp_pixel ? (1u << 28u) : 0u) | (gi_eligible ? WF_PMAP_FLAG_GI_ELIGIBLE : 0u) |
+            (spec_eligible ? WF_PMAP_FLAG_SPEC_ELIGIBLE : 0u);
+
+        if (ray_count > 0u)
+        {
+            uint ox = floatBitsToUint(origin.x);
+            uint oy = floatBitsToUint(origin.y);
+            uint oz = floatBitsToUint(origin.z);
+            wf_ray_write_packed(first_ray + 0u, ox, oy, oz, r0, r0_w1);
+            if (ray_count >= 2u) wf_ray_write_packed(first_ray + 1u, ox, oy, oz, r1, r1_w1);
+            if (ray_count >= 3u) wf_ray_write_packed(first_ray + 2u, ox, oy, oz, r2, r2_w1);
+            if (ray_sort)
+            {
+                atomicAdd(s_hist[wf_ray_sort_bin(r0.x, r0.y)], 1u);
+                if (ray_count >= 2u) atomicAdd(s_hist[wf_ray_sort_bin(r1.x, r1.y)], 1u);
+                if (ray_count >= 3u) atomicAdd(s_hist[wf_ray_sort_bin(r2.x, r2.y)], 1u);
+            }
         }
     }
-    barrier();
 
-    if (!in_stripe)
-        return;
-
-    uint first_ray = ray_count > 0u ? (s_bucket_base[ray_bucket] + local_off) : 0u;
-    if (first_ray >= own.wf.z)
-        ray_count = 0u;
-    else if (first_ray + ray_count > own.wf.z)
-        ray_count = own.wf.z - first_ray;
-
-    uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
-        uint(pixel.x - pass.rectangle.x);
-    lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx] =
-        (first_ray & 0x00FFFFFFu) | ((ray_count & 0x3u) << 24u) | ((samples & 0x3u) << 26u) |
-        (is_fp_pixel ? (1u << 28u) : 0u) | (gi_eligible ? WF_PMAP_FLAG_GI_ELIGIBLE : 0u) |
-        (spec_eligible ? WF_PMAP_FLAG_SPEC_ELIGIBLE : 0u);
-
-    if (ray_count > 0u)
+    if (ray_sort)
     {
-        uint ox = floatBitsToUint(origin.x);
-        uint oy = floatBitsToUint(origin.y);
-        uint oz = floatBitsToUint(origin.z);
-        wf_ray_write_packed(first_ray + 0u, ox, oy, oz, r0, r0_w1);
-        if (ray_count >= 2u) wf_ray_write_packed(first_ray + 1u, ox, oy, oz, r1, r1_w1);
-        if (ray_count >= 3u) wf_ray_write_packed(first_ray + 2u, ox, oy, oz, r2, r2_w1);
+        barrier();
+        uint c0 = s_hist[lid];
+        if (c0 > 0u)
+            atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[WF_SORT_HIST_BASE + lid], c0);
+        uint c1 = s_hist[lid + 64u];
+        if (c1 > 0u)
+            atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[WF_SORT_HIST_BASE + lid + 64u], c1);
     }
 }

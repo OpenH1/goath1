@@ -23,6 +23,7 @@
 #define WF_FLAG_RESTIR_SPEC      1024u
 #define WF_FLAG_SPEC_HISTORY     2048u
 #define WF_FLAG_LIGHT_CDF        4096u
+#define WF_FLAG_RAY_SORT         8192u
 
 // ---------- image slots (unused in PT)
 #define WF_IMG_DI_RES_PREV       (LT2_IMAGE_OWN_DIRECT + 0)
@@ -59,6 +60,7 @@
 #define WF_BUF_HITS_BSP      (LT2_BUFFER_OWN_MOVERS + 1)
 #define WF_BUF_HITS_MODEL    (LT2_BUFFER_OWN_REFLECT + 0)
 #define WF_BUF_RESULTS       (LT2_BUFFER_OWN_EFFECTS + 3)
+#define WF_BUF_RAY_ORDER     (LT2_BUFFER_OWN_STILL + 2)
 
 // 2-level cascaded 3D world-space static-lamp near grid in one 36 MiB buffer (stride 64 when WF_FLAG_LIGHT_CDF,
 // else legacy stride 32 in the first 18 MiB):
@@ -271,9 +273,12 @@ void wf_indirect_update(uint base_word, uint total_items)
     uint groups = (total_items + 63u) >> 6u;
     uint gx = min(groups, 65535u);
     uint gy = (groups + 65534u) / 65535u;
-    atomicMax(lt2_buffers[WF_BUF_COUNTS].words[base_word + 0u], gx);
-    atomicMax(lt2_buffers[WF_BUF_COUNTS].words[base_word + 1u], gy);
-    atomicMax(lt2_buffers[WF_BUF_COUNTS].words[base_word + 2u], 1u);
+    if (lt2_buffers[WF_BUF_COUNTS].words[base_word + 0u] < gx)
+        atomicMax(lt2_buffers[WF_BUF_COUNTS].words[base_word + 0u], gx);
+    if (lt2_buffers[WF_BUF_COUNTS].words[base_word + 1u] < gy)
+        atomicMax(lt2_buffers[WF_BUF_COUNTS].words[base_word + 1u], gy);
+    if (lt2_buffers[WF_BUF_COUNTS].words[base_word + 2u] == 0u)
+        atomicMax(lt2_buffers[WF_BUF_COUNTS].words[base_word + 2u], 1u);
 }
 
 #ifdef LT_SKY_GLSL
@@ -557,42 +562,101 @@ uint wf_pack_bump16(vec3 n)
     return packSnorm4x8(vec4(wf_oct_encode(n), 0.0, 0.0)) & 0xFFFFu;
 }
 
-// ---------- ReSTIR GI sample & reservoir packing + Ouyang et al. 2021 target/Jacobian helpers
-// POS (RGBA32F):
-//   w > 0.0: valid surface hit, xyz = x_s (world pos), w = hit_t
-//   w < 0.0: valid distant sky hit, xyz = wi (unit direction toward sky), w = -1.0
-//   w == 0.0: empty / invalid sample
-// RAD (RGBA32_UINT):
-//   x: packHalf2x16(L_o.rg)
-//   y: bits 0..15 = half(L_o.b), bits 16..30 = M (0..32767), bit 31 = gi_eligible flag
-//   z: floatBitsToUint(W)
-//   w: packSnorm2x16(oct_encode(n_s))
-#define WF_GI_RAD_ELIGIBLE_BIT 0x80000000u
-
-uvec4 wf_gi_pack_rad(vec3 L_o, vec3 n_s, float W, uint M, bool eligible)
+vec3 wf_unpack_bump16(uint b16)
 {
-    vec3 c = (any(isnan(L_o)) || any(isinf(L_o))) ? vec3(0.0) : clamp(L_o, vec3(0.0), vec3(65000.0));
-    float w_clean = (isnan(W) || isinf(W) || !(W > 0.0)) ? 0.0 : W;
-    uint b_lo = packHalf2x16(vec2(c.b, 0.0)) & 0xFFFFu;
-    uint m_hi = (min(M, 32767u) << 16u) | (eligible ? WF_GI_RAD_ELIGIBLE_BIT : 0u);
-    return uvec4(
-        packHalf2x16(c.rg),
-        b_lo | m_hi,
-        floatBitsToUint(w_clean),
-        packSnorm2x16(wf_oct_encode(n_s)));
+    return lt2_unfold(unpackSnorm4x8(b16).xy);
 }
 
-void wf_gi_unpack_rad(uvec4 raw, out vec3 L_o, out vec3 n_s, out float W, out uint M, out bool eligible)
+// ---------- RGB9E5 shared-exponent HDR radiance packing (exact EXT_texture_shared_exponent)
+// 32 bits: bits 0..8 = R mantissa (9b), 9..17 = G (9b), 18..26 = B (9b), 27..31 = shared biased exp (5b, bias 15).
+// Range [0, 65408.0], exact 0.0 and 1.0 round-trip, zero NaN/Inf propagation, SFU-free bit exponent extraction.
+uint wf_pack_rgb9e5(vec3 c)
 {
-    vec2 rg = unpackHalf2x16(raw.x);
-    float b = unpackHalf2x16(raw.y & 0xFFFFu).x;
-    L_o = max(vec3(rg, b), vec3(0.0));
-    M = (raw.y >> 16u) & 0x7FFFu;
-    eligible = (raw.y & WF_GI_RAD_ELIGIBLE_BIT) != 0u;
-    W = uintBitsToFloat(raw.z);
+    if (any(isnan(c)) || any(isinf(c)))
+        return 0u;
+    vec3 v = clamp(c, vec3(0.0), vec3(65408.0));
+    float max_c = max(v.r, max(v.g, v.b));
+    if (!(max_c > 0.0))
+        return 0u;
+    int exp_shared = max(-16, int(floatBitsToUint(max_c) >> 23u) - 127) + 16;
+    float inv_denom = uintBitsToFloat(uint(151 - exp_shared) << 23u);
+    int max_m = int(floor(max_c * inv_denom + 0.5));
+    if (max_m >= 512)
+    {
+        exp_shared += 1;
+        inv_denom *= 0.5;
+    }
+    uvec3 m = min(uvec3(floor(v * inv_denom + 0.5)), uvec3(511u));
+    return m.r | (m.g << 9u) | (m.b << 18u) | (uint(exp_shared) << 27u);
+}
+
+vec3 wf_unpack_rgb9e5(uint p)
+{
+    uint e = p >> 27u;
+    float scale = uintBitsToFloat((e + 103u) << 23u);
+    return vec3(float(p & 0x1FFu), float((p >> 9u) & 0x1FFu), float((p >> 18u) & 0x1FFu)) * scale;
+}
+
+// ---------- Compact ReSTIR GI & Glossy sample & reservoir packing (24 B/px: 16 B POS + 8 B RAD)
+// POS (RGBA32_UINT):
+//   xyz: floatBitsToUint(x_s_or_dir) (full FP32 precision)
+//   w:   bits  0..1  = kind (0 = invalid, 1 = surface hit, 2 = distant sky dir)
+//        bit   2     = eligible (0 or 1)
+//        bits  3..7  = M (0..31)
+//        bits  8..15 = rough8 (0..255 for Spec; 0 for GI)
+//        bits 16..31 = wf_pack_bump16(n_s) (8+8 snorm octahedral normal)
+// RAD (RG32_UINT):
+//   x: wf_pack_rgb9e5(L_o) (shared-exponent HDR RGB9E5)
+//   y: floatBitsToUint(W) (full FP32 weight)
+#define WF_RES_KIND_NONE    0u
+#define WF_RES_KIND_SURFACE 1u
+#define WF_RES_KIND_SKY     2u
+#define WF_RES_ELIGIBLE_BIT 4u
+
+uvec4 wf_res_pack_pos(vec4 pos, vec3 n_s, uint M, float roughness, bool eligible)
+{
+    uint kind = (pos.w > 0.0) ? WF_RES_KIND_SURFACE : ((pos.w < 0.0) ? WF_RES_KIND_SKY : WF_RES_KIND_NONE);
+    uvec3 xyz = uvec3(0u);
+    if (kind != WF_RES_KIND_NONE)
+    {
+        if (any(isnan(pos.xyz)) || any(isinf(pos.xyz)))
+            kind = WF_RES_KIND_NONE;
+        else
+            xyz = floatBitsToUint(pos.xyz);
+    }
+    uint r8 = uint(clamp(round(roughness * 255.0), 0.0, 255.0));
+    uint meta = kind
+        | (eligible ? WF_RES_ELIGIBLE_BIT : 0u)
+        | (min(M, 31u) << 3u)
+        | (r8 << 8u)
+        | (wf_pack_bump16(n_s) << 16u);
+    return uvec4(xyz, meta);
+}
+
+void wf_res_unpack_pos(uvec4 raw, out vec4 pos, out vec3 n_s, out uint M, out float roughness, out bool eligible)
+{
+    uint meta = raw.w;
+    uint kind = meta & 3u;
+    float w = (kind == WF_RES_KIND_SURFACE) ? 1.0 : ((kind == WF_RES_KIND_SKY) ? -1.0 : 0.0);
+    pos = vec4(uintBitsToFloat(raw.xyz), w);
+    eligible = (meta & WF_RES_ELIGIBLE_BIT) != 0u;
+    M = (meta >> 3u) & 31u;
+    roughness = float((meta >> 8u) & 0xFFu) * (1.0 / 255.0);
+    n_s = wf_unpack_bump16(meta >> 16u);
+}
+
+uvec4 wf_res_pack_rad(vec3 L_o, float W)
+{
+    float w_clean = (isnan(W) || isinf(W) || !(W > 0.0)) ? 0.0 : W;
+    return uvec4(wf_pack_rgb9e5(L_o), floatBitsToUint(w_clean), 0u, 0u);
+}
+
+void wf_res_unpack_rad(uvec2 raw, out vec3 L_o, out float W)
+{
+    L_o = wf_unpack_rgb9e5(raw.x);
+    W = uintBitsToFloat(raw.y);
     if (isnan(W) || isinf(W) || !(W > 0.0))
         W = 0.0;
-    n_s = lt2_unfold(unpackSnorm2x16(raw.w));
 }
 
 vec3 wf_gi_clamp_radiance(vec3 L_o, float max_lum)
@@ -610,8 +674,9 @@ void wf_gi_store_init(ivec2 pixel, vec3 x_s_or_dir, float signed_t, vec3 L_o, ve
 {
     float cap = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 6.0 : 24.0;
     vec3 c = wf_gi_clamp_radiance(L_o, cap);
-    imageStore(lt2_float_out[WF_IMG_GI_INIT_POS], pixel, vec4(x_s_or_dir, signed_t));
-    imageStore(lt2_uint_out[WF_IMG_GI_INIT_RAD], pixel, wf_gi_pack_rad(c, n_s, 0.0, 1u, true));
+    imageStore(lt2_uint_out[WF_IMG_GI_INIT_POS], pixel,
+        wf_res_pack_pos(vec4(x_s_or_dir, signed_t), n_s, 1u, 0.0, true));
+    imageStore(lt2_uint_out[WF_IMG_GI_INIT_RAD], pixel, wf_res_pack_rad(c, 0.0));
 }
 
 vec3 wf_prev_pixel_ray(ivec2 prev, uint owner)
@@ -679,55 +744,20 @@ float wf_gi_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s)
     return clamp(J, 0.1, 4.0);
 }
 
-// ---------- ReSTIR Glossy sample & reservoir packing + exact GGX target/VNDF/Jacobian helpers
-// POS (RGBA32F): same convention as ReSTIR GI (w > 0 surface hit_t, w < 0 sky unit dir, w == 0 invalid).
-// RAD (RGBA32_UINT):
-//   x: packHalf2x16(L_o.rg)
-//   y: bits 0..15 = half(L_o.b), bits 16..22 = M (0..127), bit 23 = spec_eligible, bits 24..31 = rough8
-//   z: floatBitsToUint(W)
-//   w: packSnorm2x16(oct_encode(n_s))
-#define WF_SPEC_RAD_ELIGIBLE_BIT 0x00800000u
-
-uvec4 wf_spec_pack_rad(vec3 L_o, vec3 n_s, float W, uint M, float roughness, bool eligible)
-{
-    vec3 c = (any(isnan(L_o)) || any(isinf(L_o))) ? vec3(0.0) : clamp(L_o, vec3(0.0), vec3(65000.0));
-    float w_clean = (isnan(W) || isinf(W) || !(W > 0.0)) ? 0.0 : W;
-    uint b_lo = packHalf2x16(vec2(c.b, 0.0)) & 0xFFFFu;
-    uint r8 = uint(clamp(round(roughness * 255.0), 0.0, 255.0));
-    uint m_hi = (min(M, 127u) << 16u) | (eligible ? WF_SPEC_RAD_ELIGIBLE_BIT : 0u) | (r8 << 24u);
-    return uvec4(
-        packHalf2x16(c.rg),
-        b_lo | m_hi,
-        floatBitsToUint(w_clean),
-        packSnorm2x16(wf_oct_encode(n_s)));
-}
-
-void wf_spec_unpack_rad(uvec4 raw, out vec3 L_o, out vec3 n_s, out float W, out uint M, out float roughness, out bool eligible)
-{
-    vec2 rg = unpackHalf2x16(raw.x);
-    float b = unpackHalf2x16(raw.y & 0xFFFFu).x;
-    L_o = max(vec3(rg, b), vec3(0.0));
-    M = (raw.y >> 16u) & 0x7Fu;
-    eligible = (raw.y & WF_SPEC_RAD_ELIGIBLE_BIT) != 0u;
-    roughness = float((raw.y >> 24u) & 0xFFu) * (1.0 / 255.0);
-    W = uintBitsToFloat(raw.z);
-    if (isnan(W) || isinf(W) || !(W > 0.0))
-        W = 0.0;
-    n_s = lt2_unfold(unpackSnorm2x16(raw.w));
-}
-
+// ---------- ReSTIR Glossy sample store + exact GGX target/VNDF/Jacobian helpers
 void wf_spec_store_init(ivec2 pixel, vec3 x_s_or_dir, float signed_t, vec3 L_o, vec3 n_s)
 {
     float cap = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 8.0 : 32.0;
     vec3 c = wf_gi_clamp_radiance(L_o, cap);
-    imageStore(lt2_float_out[WF_IMG_SPEC_INIT_POS], pixel, vec4(x_s_or_dir, signed_t));
-    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], pixel, wf_spec_pack_rad(c, n_s, 0.0, 1u, 0.0, true));
+    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], pixel,
+        wf_res_pack_pos(vec4(x_s_or_dir, signed_t), n_s, 1u, 0.0, true));
+    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], pixel, wf_res_pack_rad(c, 0.0));
 }
 
 // Pi-scaled GGX VNDF source PDF matching pt_specular()'s E/pi convention:
 //   p_vndf_pi(v, wi) = pi * D(h) * G1(v) / (4 * nv) = alpha^2 / (2 * den^2 * (nv + sv))
 // Uses the same max(v.roughness, 0.10) floor as di_shade.comp's spec_eligible VNDF draw,
-// wf_spec_target(), and lt2_pt_wf_spec_reuse.comp's final shading so low-roughness GGX peaks
+// wf_spec_target(), and lt2_pt_wf_reuse.comp's final shading so low-roughness GGX peaks
 // never mismatch or explode.
 float wf_spec_vndf_pdf_pi(PtVertex v, vec3 wi)
 {
@@ -906,12 +936,12 @@ void wf_result_add(uint ray_idx, vec3 rgb)
                     pw.g > 1.0e-5 ? rgb.g / pw.g : 0.0,
                     pw.b > 1.0e-5 ? rgb.b / pw.b : 0.0);
                 ivec2 ray_pixel = ivec2(int(pf & 0x3FFFu), int((pf >> 14u) & 0x3FFFu));
-                uvec4 pre_rad = lt2_fetch_uint(WF_IMG_SPEC_INIT_RAD, ray_pixel);
-                vec3 n_s = lt2_unfold(unpackSnorm2x16(pre_rad.w));
+                uvec4 pre_pos = lt2_fetch_uint(WF_IMG_SPEC_INIT_POS, ray_pixel);
+                pre_pos.w = (pre_pos.w & 0xFFFF0003u) | WF_RES_ELIGIBLE_BIT | (1u << 3u);
                 float cap = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 8.0 : 32.0;
                 vec3 c = wf_gi_clamp_radiance(lo, cap);
-                imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], ray_pixel,
-                    wf_spec_pack_rad(c, n_s, 0.0, 1u, 0.0, true));
+                imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], ray_pixel, pre_pos);
+                imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], ray_pixel, wf_res_pack_rad(c, 0.0));
                 return;
             }
         }
@@ -1026,6 +1056,27 @@ void wf_hit_model_read(uint hit_idx, out uint ray_idx, out float hit_t, out uint
 #define WF_RAY_BUCKETS       8u
 #define WF_BSP_MAT_BUCKETS   8u
 #define WF_MODEL_MAT_BUCKETS 4u
+
+// 128-bin global cross-platform bounce ray sorting (WF_BUF_COUNTS[16..271] + WF_BUF_RAY_ORDER):
+//   Bit  6:    ray type (0 = specular/glossy, 1 = diffuse)
+//   Bits 2..5: 4x4 octahedral direction grid (16 tight ~45-deg cones)
+//   Bits 0..1: 2x2 coarse screen spatial quadrant ((px >> 8) & 1, (py >> 8) & 1)
+#define WF_RAY_SORT_BINS     128u
+#define WF_SORT_HIST_BASE    16u
+#define WF_SORT_OFF_BASE     144u
+
+uint wf_ray_sort_bin(uint packed_flags, uint dir_oct)
+{
+    uint type_bit = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u ? 0u : 1u;
+    vec2 oct = unpackSnorm2x16(dir_oct);
+    uint u = uint(clamp((oct.x * 0.5 + 0.5) * 4.0, 0.0, 3.0));
+    uint v = uint(clamp((oct.y * 0.5 + 0.5) * 4.0, 0.0, 3.0));
+    uint dir_bin = (v << 2u) | u;
+    uint px = packed_flags & 0x3FFFu;
+    uint py = (packed_flags >> 14u) & 0x3FFFu;
+    uint spatial_bin = ((px >> 8u) & 1u) | (((py >> 8u) & 1u) << 1u);
+    return (type_bit << 6u) | (dir_bin << 2u) | spatial_bin;
+}
 
 uint wf_ray_bucket(bool glossy, bool delta, float roughness, vec3 dir)
 {

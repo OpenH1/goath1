@@ -399,6 +399,7 @@ static struct
     uint8_t border[XGPU_STREAM_TEXTURE_STAGES];
     unsigned int textures_dirty;
     int feedback_bound, uniforms_dirty;
+    unsigned int uniforms_dirty_mask;
     uint32_t textures_serial, color, depth, samples, views, base;
     int hud_group, preparing;
     struct xgpu_vulkan_texture textures[XGPU_STREAM_TEXTURE_STAGES];
@@ -440,6 +441,9 @@ static void contact_shadows_prepare(void) { }
 static void depth_copy_prepare(void) { }
 #define XGPU_VULKAN_CLEAR_COLOR 1
 #define XGPU_VULKAN_CLEAR_ALPHA 2
+#define UNIFORMS_DIRTY_SAMPLERS 1u
+static void coalesced_draw_flush(void) { }
+static void glass_batch_flush(void) { }
 static int xgpu_vulkan_clear_prepare(int parts) { (void)parts; return 1; }
 """ + set_textures + bind + set_targets + r"""
 static void set(struct host_render_texture_stage stages[XGPU_STREAM_TEXTURE_STAGES])

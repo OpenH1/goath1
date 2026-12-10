@@ -25,15 +25,15 @@ void main()
     if (!lt2_pixel(pixel))
         return;
 
-    uvec4 c_rad_raw = lt2_fetch_uint(WF_IMG_SPEC_RES_RAD_CURR, pixel);
-    vec3 c_L, c_ns;
-    float c_W, c_rough;
+    vec4 c_pos;
+    vec3 c_ns;
     uint c_M;
+    float c_rough;
     bool c_elig;
-    wf_spec_unpack_rad(c_rad_raw, c_L, c_ns, c_W, c_M, c_rough, c_elig);
+    wf_res_unpack_pos(lt2_fetch_uint(WF_IMG_SPEC_RES_POS_CURR, pixel), c_pos, c_ns, c_M, c_rough, c_elig);
     if (!c_elig)
     {
-        imageStore(lt2_float_out[WF_IMG_SPEC_RES_POS_PREV], pixel, vec4(0.0));
+        imageStore(lt2_uint_out[WF_IMG_SPEC_RES_POS_PREV], pixel, uvec4(0u));
         imageStore(lt2_uint_out[WF_IMG_SPEC_RES_RAD_PREV], pixel, uvec4(0u));
         return;
     }
@@ -42,14 +42,16 @@ void main()
     uvec4 words, guide;
     if (!wf_primary_vertex_ex(pixel, false, v, words, guide))
     {
-        imageStore(lt2_float_out[WF_IMG_SPEC_RES_POS_PREV], pixel, vec4(0.0));
+        imageStore(lt2_uint_out[WF_IMG_SPEC_RES_POS_PREV], pixel, uvec4(0u));
         imageStore(lt2_uint_out[WF_IMG_SPEC_RES_RAD_PREV], pixel, uvec4(0u));
         return;
     }
 
     float depth0 = uintBitsToFloat(words.z);
     bool center_fp = lt2_first_person(v.owner);
-    vec4 c_pos = lt2_fetch(WF_IMG_SPEC_RES_POS_CURR, pixel);
+    vec3 c_L;
+    float c_W;
+    wf_res_unpack_rad(lt2_fetch_uint(WF_IMG_SPEC_RES_RAD_CURR, pixel).xy, c_L, c_W);
     vec3 c_wi;
     float c_p_hat = (c_W > 0.0 && c_pos.w != 0.0) ? wf_spec_target(v, c_pos, c_ns, c_L, c_wi) : 0.0;
     if (!(c_p_hat > 0.0))
@@ -150,21 +152,25 @@ void main()
         if (abs(dq - depth0) > (center_fp ? 0.05 : 0.03) * max(depth0, 0.001))
             continue;
 
-        uvec4 r_raw = lt2_fetch_uint(WF_IMG_SPEC_RES_RAD_CURR, q);
-        vec3 rL, rns;
-        float rW, rrough;
+        vec4 rpos;
+        vec3 rns;
         uint rM;
+        float rrough;
         bool relig;
-        wf_spec_unpack_rad(r_raw, rL, rns, rW, rM, rrough, relig);
+        wf_res_unpack_pos(lt2_fetch_uint(WF_IMG_SPEC_RES_POS_CURR, q), rpos, rns, rM, rrough, relig);
         if (!relig || rM == 0u || abs(rrough - v.roughness) > 0.12)
             continue;
+
+        vec3 rL;
+        float rW;
+        wf_res_unpack_rad(lt2_fetch_uint(WF_IMG_SPEC_RES_RAD_CURR, q).xy, rL, rW);
 
         n_valid[i] = true;
         n_pos_surf[i] = pq;
         n_nrm[i] = nq;
         n_face[i] = fq;
         n_rough[i] = rrough;
-        n_spos[i] = lt2_fetch(WF_IMG_SPEC_RES_POS_CURR, q);
+        n_spos[i] = rpos;
         n_sL[i] = rL;
         n_sns[i] = rns;
         n_sW[i] = rW;
@@ -263,7 +269,7 @@ void main()
             }
         }
 
-        sel_M = min(c_M + M_nbr, 32u);
+        sel_M = min(c_M + M_nbr, 31u);
         sel_W = (w_sum > 0.0 && sel_p_hat > 0.0 && !isinf(w_sum) && !isnan(w_sum)) ? (w_sum / sel_p_hat) : 0.0;
     }
 
@@ -359,9 +365,9 @@ void main()
         sel_W = 0.0;
 
     // Persist spatially-reused, visibility-validated reservoir into PREV for next frame's temporal pass.
-    imageStore(lt2_float_out[WF_IMG_SPEC_RES_POS_PREV], pixel, sel_W > 0.0 ? sel_pos : vec4(0.0));
-    imageStore(lt2_uint_out[WF_IMG_SPEC_RES_RAD_PREV], pixel,
-        wf_spec_pack_rad(sel_L, sel_ns, sel_W, sel_M, v.roughness, true));
+    imageStore(lt2_uint_out[WF_IMG_SPEC_RES_POS_PREV], pixel,
+        wf_res_pack_pos(sel_W > 0.0 ? sel_pos : vec4(0.0), sel_ns, sel_M, v.roughness, true));
+    imageStore(lt2_uint_out[WF_IMG_SPEC_RES_RAD_PREV], pixel, wf_res_pack_rad(sel_L, sel_W));
 
     // Add glossy reflection radiance into LT2_IMAGE_FINAL's right half.
     ivec2 spec_px = pixel + ivec2(pass.size.x, 0);

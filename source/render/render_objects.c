@@ -507,7 +507,7 @@ void render_object_shadows(
 	/* port: with ray-traced lighting lit live (lt2 / PT), every light's
 	shadows are traced directly; skip the classic shadow atlas, convolve,
 	and receiver pass entirely (port/linux/game/lt_lights.c) */
-	if (lt_lights_pass_on() && lt_lights_real_sky())
+	if (halo_world_rt_compose_owned() || (lt_lights_pass_on() && lt_lights_real_sky()))
 	{
 		rt_shadows_measure(FALSE);
 		profile_exit(render_object_shadows_section);

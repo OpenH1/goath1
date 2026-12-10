@@ -1128,7 +1128,8 @@ void structure_render_reflection_lightmap_masks(
 void structure_render_reflection_mirrors(
 	void)
 {
-	if (structure_render_globals.environment_geometry_valid)
+	/* port: compose owns opaque structure reflections including dynamic mirrors */
+	if (!halo_world_rt_compose_owned() && structure_render_globals.environment_geometry_valid)
 	{
 		rasterizer_environment_reflection_mirrors_begin();
 
@@ -1152,8 +1153,7 @@ void structure_render_reflections(
 {
 	profile_enter(render_structure_reflections_section);
 
-	/* port: compose owns opaque structure reflections (mirrors stay intact
-	in structure_render_reflection_mirrors) */
+	/* port: compose owns opaque structure reflections */
 	if (!halo_world_rt_compose_owned() && structure_render_globals.environment_geometry_valid)
 	{
 		rasterizer_environment_reflections_begin();

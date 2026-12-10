@@ -385,6 +385,12 @@ int xgpu_vulkan_lt2_dispatch(struct xgpu_vulkan_lt2_frame *frame, const char *ke
 as an earlier kernel wrote them (VkDispatchIndirectCommand) */
 int xgpu_vulkan_lt2_dispatch_indirect(struct xgpu_vulkan_lt2_frame *frame, const char *kernel, int buffer_slot,
 	uint32_t offset, const void *own, size_t own_bytes, const int *written, int written_count);
+/* same as above, without emitting a preceding barrier inside the open lt2 section:
+caller guarantees disjoint reads/writes with the preceding overlapped dispatch(es) */
+int xgpu_vulkan_lt2_dispatch_nobarrier(struct xgpu_vulkan_lt2_frame *frame, const char *kernel,
+	const uint32_t groups[3], const void *own, size_t own_bytes, const int *written, int written_count);
+int xgpu_vulkan_lt2_dispatch_indirect_nobarrier(struct xgpu_vulkan_lt2_frame *frame, const char *kernel,
+	int buffer_slot, uint32_t offset, const void *own, size_t own_bytes, const int *written, int written_count);
 /* the piece of outside work lt2's dispatches share (xgpu_vulkan_lt2.c's
 lt2_section) ended now, its barrier after the work recorded: by a caller that
 dispatches between the stream's draws (the glass and water traces,

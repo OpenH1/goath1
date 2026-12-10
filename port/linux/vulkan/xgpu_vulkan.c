@@ -1150,6 +1150,8 @@ struct xgpu_vulkan_buffer
 	last whose main commands wrote into it (which an early copy would
 	come before: not renamed in it) */
 	uint64_t renamed, ordered;
+	/* serial of the last vkCmdCopyBuffer targeting this buffer */
+	uint64_t written;
 	/* a descriptor set made once names it (the draws' set: the enhanced
 	dynamic lights' block, the visibility counts): never renamed, which
 	would leave the set naming the buffer it took the place of, a spare
@@ -1158,6 +1160,7 @@ struct xgpu_vulkan_buffer
 	/* the memory it is made in, buffer_make's host: BUFFER_HOST, or
 	BUFFER_MIRROR for the mirror's segments, BUFFER_DEVICE for lt2's */
 	uint8_t host;
+	uint8_t host_coherent, host_cached;
 	/* what it was made for (a buffer that takes its place, buffer_rename,
 	is made for the same: lt2's indirect dispatches read its device
 	buffers) */
@@ -1456,6 +1459,12 @@ static struct
 	the two it takes (BAR_RING, BAR_MIRROR; HALO_VULKAN_BAR_UPLOADS) */
 	int bar_type;
 	int bar_uploads;
+	/* integrated GPU (unified memory architecture): device-local memory
+	that is also host-visible and coherent is mapped best-effort so idle
+	buffer writes can bypass the staging ring */
+	int uma;
+	/* HALO_VK_DIRECT_BUFFER_WRITE=0: disable direct CPU writes to idle mapped buffers */
+	int no_direct_buffer_write;
 	/* (VK_EXT_memory_budget on the device: the heaps' budgets told, so a
 	buffer that would take bar memory past its heap's budget is in the
 	host's memory instead: xgpu_vulkan_bar_type) */
@@ -2179,13 +2188,18 @@ int xgpu_vulkan_bar_type(VkDeviceSize bytes)
 }
 
 static int buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host, VkBuffer *buffer,
-	struct allocation *memory, void **mapped)
+	struct allocation *memory, void **mapped, VkMemoryPropertyFlags *out_flags)
 {
 	VkBufferCreateInfo info;
 	VkMemoryRequirements requirements;
+	VkMemoryPropertyFlags flags = 0;
 	uint32_t queue_families[2];
-	int type, bar_mapped = 0;
+	int type, chosen_type = -1, bar_mapped = 0;
 
+	if (mapped)
+		*mapped = NULL;
+	if (out_flags)
+		*out_flags = 0;
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	info.size = size;
@@ -2226,7 +2240,10 @@ static int buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host, Vk
 		{
 			memory->size = requirements.size;
 			if (vkMapMemory(vk.device, memory->memory, 0, VK_WHOLE_SIZE, 0, mapped) == VK_SUCCESS)
+			{
 				bar_mapped = 1;
+				chosen_type = type;
+			}
 			else
 				memory_release(memory);
 		}
@@ -2238,21 +2255,40 @@ static int buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host, Vk
 		type = host ? memory_type(requirements.memoryTypeBits,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0) :
 			memory_type(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
-	if (!memory->memory && (type < 0 || !memory_dedicated(requirements.size, (uint32_t)type, memory)))
+	if (!memory->memory)
 	{
-		xgpu_vulkan_fail("no memory for a buffer of %llu bytes", (unsigned long long)requirements.size);
-		vkDestroyBuffer(vk.device, *buffer, NULL);
-		*buffer = VK_NULL_HANDLE;
-		return 0;
+		if (type < 0 || !memory_dedicated(requirements.size, (uint32_t)type, memory))
+		{
+			xgpu_vulkan_fail("no memory for a buffer of %llu bytes", (unsigned long long)requirements.size);
+			vkDestroyBuffer(vk.device, *buffer, NULL);
+			*buffer = VK_NULL_HANDLE;
+			return 0;
+		}
+		chosen_type = type;
 	}
+	if (chosen_type >= 0 && (uint32_t)chosen_type < vk.memory_properties.memoryTypeCount)
+		flags = vk.memory_properties.memoryTypes[chosen_type].propertyFlags;
 	if (!check(vkBindBufferMemory(vk.device, *buffer, memory->memory, 0), "vkBindBufferMemory") ||
 		(host && !bar_mapped && !check(vkMapMemory(vk.device, memory->memory, 0, VK_WHOLE_SIZE, 0, mapped), "vkMapMemory")))
 	{
 		vkDestroyBuffer(vk.device, *buffer, NULL);
 		memory_release(memory);
 		*buffer = VK_NULL_HANDLE;
+		if (mapped)
+			*mapped = NULL;
 		return 0;
 	}
+	/* (UMA: device-local memory that is also host-visible and coherent is
+	mapped best-effort so idle CPU writes skip the staging ring) */
+	if (host == BUFFER_DEVICE && vk.uma && mapped &&
+		(flags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+		(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+	{
+		if (vkMapMemory(vk.device, memory->memory, 0, VK_WHOLE_SIZE, 0, mapped) != VK_SUCCESS)
+			*mapped = NULL;
+	}
+	if (out_flags)
+		*out_flags = flags;
 	return 1;
 }
 
@@ -6754,7 +6790,7 @@ static int readback(struct xgpu_vulkan_image *image, uint32_t layer, VkDeviceSiz
 			vk.readback = VK_NULL_HANDLE;
 		}
 		if (!buffer_make(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, BUFFER_READBACK, &vk.readback, &vk.readback_memory,
-			(void **)&vk.readback_mapped))
+			(void **)&vk.readback_mapped, NULL))
 		{
 			vk.readback_size = 0;
 			return 0;
@@ -6996,7 +7032,7 @@ struct xgpu_vulkan_readback *xgpu_vulkan_readback_begin(struct xgpu_vulkan_image
 			readback->size = 0;
 		}
 		if (!buffer_make(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, BUFFER_READBACK, &readback->buffer, &readback->memory,
-			(void **)&readback->mapped))
+			(void **)&readback->mapped, NULL))
 		{
 			readback->buffer = VK_NULL_HANDLE;
 			xgpu_vulkan_readback_release(readback);
@@ -7108,15 +7144,18 @@ static void readbacks_stop(void)
 static struct xgpu_vulkan_buffer *buffer_create(uint32_t size, int host)
 {
 	struct xgpu_vulkan_buffer *buffer = calloc(1, sizeof(*buffer));
+	VkMemoryPropertyFlags flags = 0;
 
 	if (!buffer)
 		return NULL;
-	if (!buffer_make(size, BUFFER_USAGE, host, &buffer->buffer, &buffer->memory, &buffer->mapped))
+	if (!buffer_make(size, BUFFER_USAGE, host, &buffer->buffer, &buffer->memory, &buffer->mapped, &flags))
 	{
 		free(buffer);
 		return NULL;
 	}
 	buffer->host = (uint8_t)host;
+	buffer->host_coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+	buffer->host_cached = (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
 	buffer->usage = BUFFER_USAGE;
 	buffer->size = size;
 	memset(buffer->mapped, 0, size);
@@ -7129,11 +7168,12 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create(uint32_t size)
 }
 
 /* (lt2's, xgpu_vulkan_lt2.c) a buffer in the device's memory alone, which
-kernels write and indirect dispatches read; not mapped, its words as the GPU
-left them (lt2 clears it before its first read) */
+kernels write and indirect dispatches read; not mapped except best-effort on
+UMA, its words as the GPU left them (lt2 clears it before its first read) */
 struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_device(uint32_t size)
 {
 	struct xgpu_vulkan_buffer *buffer;
+	VkMemoryPropertyFlags flags = 0;
 
 	/* LT2 binds the entire allocation as one storage-buffer descriptor. */
 	if (size > vk.properties.limits.maxStorageBufferRange)
@@ -7142,12 +7182,14 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_device(uint32_t size)
 	if (!buffer)
 		return NULL;
 	if (!buffer_make(size, BUFFER_USAGE | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, BUFFER_DEVICE, &buffer->buffer,
-		&buffer->memory, &buffer->mapped))
+		&buffer->memory, &buffer->mapped, &flags))
 	{
 		free(buffer);
 		return NULL;
 	}
 	buffer->host = BUFFER_DEVICE;
+	buffer->host_coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+	buffer->host_cached = (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
 	buffer->usage = BUFFER_USAGE | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 	buffer->size = size;
 	return buffer;
@@ -7224,6 +7266,7 @@ struct buffer_spare
 	void *mapped;
 	uint32_t size;
 	uint8_t host;
+	uint8_t host_coherent, host_cached;
 	VkBufferUsageFlags usage;
 	/* the last submission that may read it */
 	uint64_t serial;
@@ -7248,9 +7291,16 @@ static int buffer_rename(struct xgpu_vulkan_buffer *buffer)
 			break;
 		}
 	}
-	if (!fresh.buffer && !buffer_make(buffer->size, buffer->usage, buffer->host, &fresh.buffer, &fresh.memory,
-		&fresh.mapped))
-		return 0;
+	if (!fresh.buffer)
+	{
+		VkMemoryPropertyFlags flags = 0;
+
+		if (!buffer_make(buffer->size, buffer->usage, buffer->host, &fresh.buffer, &fresh.memory,
+			&fresh.mapped, &flags))
+			return 0;
+		fresh.host_coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+		fresh.host_cached = (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+	}
 	if (vk.spare_count == vk.spare_capacity)
 	{
 		uint32_t capacity = vk.spare_capacity ? vk.spare_capacity * 2 : 8;
@@ -7276,6 +7326,8 @@ static int buffer_rename(struct xgpu_vulkan_buffer *buffer)
 	old.mapped = buffer->mapped;
 	old.size = buffer->size;
 	old.host = buffer->host;
+	old.host_coherent = buffer->host_coherent;
+	old.host_cached = buffer->host_cached;
 	old.usage = buffer->usage;
 	old.serial = vk.serial;
 	commands = early_commands();
@@ -7286,7 +7338,10 @@ static int buffer_rename(struct xgpu_vulkan_buffer *buffer)
 	buffer->buffer = fresh.buffer;
 	buffer->memory = fresh.memory;
 	buffer->mapped = fresh.mapped;
+	buffer->host_coherent = fresh.host_coherent;
+	buffer->host_cached = fresh.host_cached;
 	buffer->used = 0;
+	buffer->written = 0;
 	buffer->renamed = vk.serial;
 	/* (the spares beyond BUFFER_SPARES let go of, the oldest first, once
 	the GPU has passed them) */
@@ -7320,6 +7375,31 @@ CPU's side, "unused" or not */
 #define BUFFER_WRITE_PIECE (16u * 1024 * 1024)
 #define BUFFER_WRITE_BATCH_COPIES 256u
 
+/* whether the CPU may write directly into buffer->mapped without a staging
+copy: the buffer must be mapped, host-coherent, and completely idle with no
+in-flight reads, renames, staging writes, or async compute work */
+static int buffer_cpu_direct_safe(const struct xgpu_vulkan_buffer *buffer)
+{
+	if (vk.no_direct_buffer_write || !buffer->mapped || !buffer->host_coherent)
+		return 0;
+	if (buffer->host == BUFFER_DEVICE && buffer->host_cached && buffer->used)
+		return 0;
+	if (!serial_passed(buffer->used) || !serial_passed(buffer->renamed) || !serial_passed(buffer->written))
+		return 0;
+	if (vk.async_queue && vk.async_serial > vk.async_completed)
+	{
+		uint64_t value = vk.async_completed;
+
+		if (vk.async_timeline && vkGetSemaphoreCounterValue &&
+			vkGetSemaphoreCounterValue(vk.device, vk.async_timeline, &value) == VK_SUCCESS &&
+			value > vk.async_completed)
+			vk.async_completed = value;
+		if (vk.async_serial > vk.async_completed)
+			return 0;
+	}
+	return 1;
+}
+
 int xgpu_vulkan_buffer_write_ordered_batch(struct xgpu_vulkan_buffer *buffer,
 	const struct xgpu_vulkan_buffer_region *regions, uint32_t count)
 {
@@ -7337,6 +7417,16 @@ int xgpu_vulkan_buffer_write_ordered_batch(struct xgpu_vulkan_buffer *buffer,
 			continue;
 		if (!regions[i].bytes || (uint64_t)regions[i].offset + regions[i].size > buffer->size)
 			return 0;
+	}
+	if (buffer_cpu_direct_safe(buffer))
+	{
+		for (i = 0; i < count; i++)
+		{
+			if (!regions[i].size)
+				continue;
+			memcpy((unsigned char *)buffer->mapped + regions[i].offset, regions[i].bytes, regions[i].size);
+		}
+		return 1;
 	}
 	i = 0;
 	while (i < count)
@@ -7393,6 +7483,7 @@ int xgpu_vulkan_buffer_write_ordered_batch(struct xgpu_vulkan_buffer *buffer,
 			VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 		buffer->used = vk.serial;
 		buffer->ordered = vk.serial;
+		buffer->written = vk.serial;
 		i = j;
 		region_done = done;
 	}
@@ -7419,6 +7510,11 @@ void xgpu_vulkan_buffer_write(struct xgpu_vulkan_buffer *buffer, uint32_t offset
 
 	if (!buffer || !size || (uint64_t)offset + size > buffer->size)
 		return;
+	if (buffer_cpu_direct_safe(buffer))
+	{
+		memcpy((unsigned char *)buffer->mapped + offset, data, size);
+		return;
+	}
 	if (buffer->host == BUFFER_DEVICE)
 	{
 		if (size <= (256u << 10) && vk.bar_type >= 0 && vk.bar_uploads && !vk.pass_active && vk.ring_mapped)
@@ -7447,6 +7543,7 @@ void xgpu_vulkan_buffer_write(struct xgpu_vulkan_buffer *buffer, uint32_t offset
 					VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 				buffer->used = vk.serial;
 				buffer->ordered = vk.serial;
+				buffer->written = vk.serial;
 				return;
 			}
 		}
@@ -7481,6 +7578,7 @@ void xgpu_vulkan_buffer_write(struct xgpu_vulkan_buffer *buffer, uint32_t offset
 	copy.dstOffset = offset;
 	copy.size = size;
 	vkCmdCopyBuffer(commands, range.buffer, buffer->buffer, 1, &copy);
+	buffer->written = vk.serial;
 	transfer_done(commands, 1);
 }
 
@@ -10698,7 +10796,7 @@ uint32_t *xgpu_vulkan_inspect_read(struct xgpu_vulkan_image *image, uint32_t *wi
 			vk.readback = VK_NULL_HANDLE;
 		}
 		if (!buffer_make(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, BUFFER_READBACK, &vk.readback, &vk.readback_memory,
-			(void **)&vk.readback_mapped))
+			(void **)&vk.readback_mapped, NULL))
 		{
 			vk.readback_size = 0;
 			free(ids);
@@ -16340,6 +16438,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		const char *alone = getenv("HALO_VULKAN_CLEAR_ALONE"), *bounds = getenv("HALO_VULKAN_DRAW_BOUNDS");
 		const char *narrow = getenv("HALO_VULKAN_NARROW_BARRIERS"), *pass_transfers = getenv("HALO_VULKAN_PASS_TRANSFERS");
 		const char *own_memory = getenv("HALO_VULKAN_OWN_MEMORY"), *fence_wait = getenv("HALO_VULKAN_FENCE_WAIT");
+		const char *direct_write = getenv("HALO_VK_DIRECT_BUFFER_WRITE");
 		int v3d = vk.properties.vendorID == 0x14e4;
 
 		vk.capabilities.clear_alone = alone && *alone ? atoi(alone) != 0 : v3d;
@@ -16349,6 +16448,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		vk.pass_transfers = !(pass_transfers && *pass_transfers) || atoi(pass_transfers) != 0;
 		vk.own_memory = own_memory && *own_memory ? atoi(own_memory) != 0 : v3d;
 		vk.capabilities.completion_told = !(fence_wait && *fence_wait) || atoi(fence_wait) == 0;
+		vk.no_direct_buffer_write = direct_write && *direct_write && !atoi(direct_write);
 	}
 	/* (bar memory: the ring and the mirror's segments, which the CPU writes
 and the GPU reads every frame (and the ray-traced scene's such buffers,
@@ -16358,6 +16458,7 @@ host's memory isn't the device's already (not an integrated GPU).
 debug.vulkan_bar_uploads, on by default; off, neither) */
 	vk.bar_type = -1;
 	vk.ring_size = RING_SIZE_DEFAULT;
+	vk.uma = vk.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
 	if (options->bar_uploads)
 	{
 		int host = memory_type(~0u, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
@@ -16368,7 +16469,7 @@ debug.vulkan_bar_uploads, on by default; off, neither) */
 		(1% low 122 against 131 fps), and the Steam Deck's is a small carve-out
 		the textures need; RADV lists the host's GTT type first, so the test
 		below on the first host type does not catch it) */
-		int integrated = vk.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+		int integrated = vk.uma;
 
 		vk.bar_uploads = integrated ? 0 : BAR_RING | BAR_MIRROR;
 		for (index = 0; vk.bar_uploads && host >= 0 && index < vk.memory_properties.memoryTypeCount; index++)
@@ -17441,7 +17542,7 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 		/* (the auto exposure's exposure, HALO_RT_AUTO_EXPOSURE=1's, copied by
 		the GPU into the tone map's uniforms: xgpu_vulkan_exposure.c) */
 		VK_BUFFER_USAGE_TRANSFER_DST_BIT, BUFFER_RING, &vk.ring, &vk.ring_memory,
-		(void **)&vk.ring_mapped))
+		(void **)&vk.ring_mapped, NULL))
 		return 0;
 	memset(&queries, 0, sizeof(queries));
 	queries.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;

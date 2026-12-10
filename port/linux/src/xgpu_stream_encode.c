@@ -807,6 +807,8 @@ void xgpu_stream_encode_close(void)
 	if (!stream.open)
 		return;
 	commit(XGPU_STREAM_SUBMIT_SYNC);
+	if (stream.aside_count)
+		asides_free();
 	host_render_stream_close();
 	stream.open = FALSE;
 }
@@ -1469,6 +1471,36 @@ static void world_rt_mesh_kind(unsigned long id, const void *data, unsigned long
 void xgpu_backend_world_ao_mesh_indexed(unsigned long id, const void *data, unsigned long size)
 {
 	world_rt_mesh_kind(id, data, size, XGPU_WORLD_AO_MESH_INDEXED);
+}
+
+void *xgpu_backend_world_ao_mesh_alloc(unsigned long size)
+{
+	if (!stream.open || !size || size > 0x7fffffffUL - XGPU_STREAM_DATA_ALIGNMENT)
+		return NULL;
+	return stream_allocate(XGPU_STREAM_DATA_ALIGNMENT, align_up((uint32_t)size, XGPU_STREAM_DATA_ALIGNMENT));
+}
+
+void xgpu_backend_world_ao_mesh_indexed_owned(unsigned long id, void *data, unsigned long size)
+{
+	const struct xgpu_world_rt_mesh *mesh = data;
+	struct xgpu_stream_world_ao_mesh *record_body;
+
+	if (!data)
+		return;
+	if (!stream.open || !id || id >= XGPU_STREAM_WORLD_AO_MESHES || size < sizeof(*mesh) ||
+		size > 0x7fffffffUL || mesh->triangle_count > XGPU_STREAM_WORLD_AO_MESH_TRIANGLES)
+	{
+		stream_free(data);
+		return;
+	}
+	asides_reserve(1);
+	record_body = record(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body));
+	record_body->id = (uint32_t)id;
+	record_body->count = mesh->triangle_count;
+	record_body->size = (uint32_t)size;
+	record_body->data = aside(data);
+	record_body->kind = XGPU_WORLD_AO_MESH_INDEXED;
+	record_body->pad[0] = record_body->pad[1] = 0;
 }
 
 void xgpu_backend_world_rt_skinned_mesh(unsigned long id, const void *data, unsigned long size)
@@ -2187,6 +2219,19 @@ static void stream_finite(float *values, unsigned long count, const char *what, 
 	}
 }
 
+/* (a 16-byte vec4/uniform piece compared in place as 64-bit words rather
+than by a memcmp call for each) */
+static BOOL piece_equal(const unsigned char *now, const unsigned char *had, uint32_t bytes)
+{
+	uint64_t a[2], b[2];
+
+	if (bytes != 16)
+		return !memcmp(now, had, bytes);
+	__builtin_memcpy(a, now, 16);
+	__builtin_memcpy(b, had, 16);
+	return ((a[0] ^ b[0]) | (a[1] ^ b[1])) == 0;
+}
+
 /* the registers first to end (not included) known to the host, or not */
 static void constants_mark(unsigned long first, unsigned long end, BOOL known)
 {
@@ -2199,14 +2244,9 @@ static void constants_mark(unsigned long first, unsigned long end, BOOL known)
 	}
 }
 
-static BOOL constants_all_known(unsigned long first, unsigned long end)
+static BOOL constant_known(unsigned long reg)
 {
-	for (; first < end; first++)
-	{
-		if (!(stream.constants_known[first >> 6] & (1ull << (first & 63))))
-			return FALSE;
-	}
-	return TRUE;
+	return (stream.constants_known[reg >> 6] & (1ull << (reg & 63))) != 0;
 }
 
 void xgpu_backend_set_constants(unsigned long first, const float (*values)[4], unsigned long count)
@@ -2217,12 +2257,28 @@ void xgpu_backend_set_constants(unsigned long first, const float (*values)[4], u
 		return;
 	if (first < XGPU_STREAM_PREVIOUS_CONSTANTS)
 	{
-		unsigned long end = first + count > XGPU_STREAM_PREVIOUS_CONSTANTS ? XGPU_STREAM_PREVIOUS_CONSTANTS : first + count;
+		unsigned long end;
 
-		/* (the host has them all, the same: nothing to send) */
-		if (first + count <= XGPU_STREAM_PREVIOUS_CONSTANTS && constants_all_known(first, end) &&
-			!memcmp(stream.constants_sent[first], values, count * sizeof(stream.constants_sent[0])))
-			return;
+		/* (trim leading and trailing registers the host already holds unchanged) */
+		if (first + count <= XGPU_STREAM_PREVIOUS_CONSTANTS)
+		{
+			while (count && constant_known(first) &&
+				piece_equal((const unsigned char *)values[0], (const unsigned char *)stream.constants_sent[first], 16))
+			{
+				first++;
+				values++;
+				count--;
+			}
+			if (!count)
+				return;
+			while (count > 1 && constant_known(first + count - 1) &&
+				piece_equal((const unsigned char *)values[count - 1],
+					(const unsigned char *)stream.constants_sent[first + count - 1], 16))
+			{
+				count--;
+			}
+		}
+		end = first + count > XGPU_STREAM_PREVIOUS_CONSTANTS ? XGPU_STREAM_PREVIOUS_CONSTANTS : first + count;
 		memcpy(stream.constants_sent[first], values, (end - first) * sizeof(stream.constants_sent[0]));
 		constants_mark(first, end, TRUE);
 	}
@@ -2399,19 +2455,6 @@ static void dynamic_state_describe(const struct xgpu_dynamic_state *dynamic, str
 	wire->depth_bias[1] = dynamic->depth_bias[1];
 }
 
-/* (a piece of the uniforms: 16 bytes but the last, compared in place
-rather than by a call for each) */
-static BOOL piece_equal(const unsigned char *now, const unsigned char *had, uint32_t bytes)
-{
-	uint64_t a[2], b[2];
-
-	if (bytes != 16)
-		return !memcmp(now, had, bytes);
-	__builtin_memcpy(a, now, 16);
-	__builtin_memcpy(b, had, 16);
-	return ((a[0] ^ b[0]) | (a[1] ^ b[1])) == 0;
-}
-
 void xgpu_backend_draw_state(const struct xgpu_dynamic_state *dynamic, const struct xgpu_draw_uniforms *uniforms,
 	unsigned long uniforms_serial)
 {
@@ -2426,7 +2469,7 @@ void xgpu_backend_draw_state(const struct xgpu_dynamic_state *dynamic, const str
 
 	if (!stream.open)
 		return;
-	memset(&wire, 0, sizeof(wire));
+	/* (dynamic_state_describe writes every field of wire; 68 bytes, no padding) */
 	dynamic_state_describe(dynamic, &wire);
 	if (!stream.dynamic_sent || memcmp(&wire, &stream.dynamic, sizeof(wire)))
 	{
@@ -2465,17 +2508,29 @@ void xgpu_backend_draw_state(const struct xgpu_dynamic_state *dynamic, const str
 		stream.dynamic = wire;
 		stream.dynamic_sent = TRUE;
 	}
-	for (piece = 0; piece < XGPU_STREAM_UNIFORM_PIECES; piece++)
+	if (pieces[0] | pieces[1])
 	{
-		uint32_t offset = piece * 16;
-		uint32_t bytes = sizeof(stream.uniforms) - offset < 16 ? sizeof(stream.uniforms) - offset : 16;
+		uint32_t word;
 
-		if (!(pieces[piece / 32] & (1u << (piece % 32))))
-			continue;
-		memcpy(place, now + offset, bytes);
-		memcpy(had + offset, now + offset, bytes);
-		stream_finite((float *)place, bytes / 4, "draw uniform", piece * 4);
-		place += 16;
+		for (word = 0; word < 2; word++)
+		{
+			uint32_t mask = pieces[word];
+
+			while (mask)
+			{
+				uint32_t bit = (uint32_t)__builtin_ctz(mask);
+				uint32_t offset, bytes;
+
+				mask &= mask - 1u;
+				piece = word * 32u + bit;
+				offset = piece * 16u;
+				bytes = sizeof(stream.uniforms) - offset < 16u ? (uint32_t)(sizeof(stream.uniforms) - offset) : 16u;
+				memcpy(place, now + offset, bytes);
+				memcpy(had + offset, now + offset, bytes);
+				stream_finite((float *)place, bytes / 4u, "draw uniform", piece * 4u);
+				place += 16;
+			}
+		}
 	}
 	if (parts & XGPU_STREAM_DRAW_UNIFORMS)
 	{
@@ -2506,17 +2561,20 @@ void xgpu_backend_mirror_write(unsigned long segment, unsigned long offset, unsi
 values now its */
 static uint32_t attributes_changed(struct attributes *host, const float (*values)[4], uint32_t registers)
 {
+	uint32_t mask = registers & ((1u << XGPU_VERTEX_ATTRIBUTE_COUNT) - 1u);
 	uint32_t changed = 0;
-	int reg;
 
-	for (reg = 0; reg < XGPU_VERTEX_ATTRIBUTE_COUNT; reg++)
+	while (mask)
 	{
-		if (!(registers & (1u << reg)))
-			continue;
-		if (!(host->sent & (1u << reg)) || memcmp(host->values[reg], values[reg], sizeof(values[reg])))
+		uint32_t reg = (uint32_t)__builtin_ctz(mask);
+		uint32_t bit = 1u << reg;
+
+		mask &= mask - 1u;
+		if (!(host->sent & bit) ||
+			!piece_equal((const unsigned char *)host->values[reg], (const unsigned char *)values[reg], 16))
 		{
 			memcpy(host->values[reg], values[reg], sizeof(values[reg]));
-			changed |= 1u << reg;
+			changed |= bit;
 		}
 	}
 	host->sent |= changed;
@@ -2525,15 +2583,15 @@ static uint32_t attributes_changed(struct attributes *host, const float (*values
 
 static void attributes_write(unsigned char *place, const struct attributes *host, uint32_t changed)
 {
-	int reg;
+	uint32_t mask = changed & ((1u << XGPU_VERTEX_ATTRIBUTE_COUNT) - 1u);
 
-	for (reg = 0; reg < XGPU_VERTEX_ATTRIBUTE_COUNT; reg++)
+	while (mask)
 	{
-		if (changed & (1u << reg))
-		{
-			memcpy(place, host->values[reg], sizeof(host->values[reg]));
-			place += sizeof(host->values[reg]);
-		}
+		uint32_t reg = (uint32_t)__builtin_ctz(mask);
+
+		mask &= mask - 1u;
+		memcpy(place, host->values[reg], sizeof(host->values[reg]));
+		place += sizeof(host->values[reg]);
 	}
 }
 
@@ -3055,6 +3113,8 @@ void xgpu_backend_frame_end(void)
 	xgpu_backend_frame_woken_for_step) */
 	frame_step_tell();
 	commit(XGPU_STREAM_SUBMIT_FRAME);
+	if (stream.aside_count)
+		asides_free();
 	frame_step_woken = host_render_stream_step_woken() != 0;
 #ifndef XGPU_STREAM_TEST
 	/* (the deleted images' pixels freed once no frame in flight reads them) */

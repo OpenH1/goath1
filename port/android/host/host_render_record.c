@@ -432,6 +432,54 @@ static void record_memory(const unsigned char *start, uint32_t type, uint32_t si
 			outside(inputs->inputs, inputs->bytes);
 		break;
 	}
+	case XGPU_STREAM_WORLD_AO_MESH:
+	{
+		const struct xgpu_stream_world_ao_mesh *mesh = (const void *)start;
+
+		if (mesh->size)
+			outside(mesh->data, mesh->size);
+		break;
+	}
+	case XGPU_STREAM_WORLD_AO_INSTANCES:
+	{
+		const struct xgpu_stream_world_ao_instances *instances = (const void *)start;
+
+		if (instances->size)
+			outside(instances->data, instances->size);
+		break;
+	}
+	case XGPU_STREAM_WORLD_AO_FIELD:
+	{
+		const struct xgpu_stream_world_ao_field *field = (const void *)start;
+
+		if (field->size)
+			outside(field->data, field->size);
+		break;
+	}
+	case XGPU_STREAM_WORLD_AO_CASCADES:
+	{
+		const struct xgpu_stream_world_ao_cascades *box = (const void *)start;
+
+		if (box->size)
+			outside(box->data, box->size);
+		break;
+	}
+	case XGPU_STREAM_LT_EFFECTS:
+	{
+		const struct xgpu_stream_lt_effects *effects = (const void *)start;
+
+		if (effects->size)
+			outside(effects->data, effects->size);
+		break;
+	}
+	case XGPU_STREAM_LT_MATERIAL_NAMES:
+	{
+		const struct xgpu_stream_lt_material_names *names = (const void *)start;
+
+		if (names->size)
+			outside(names->data, names->size);
+		break;
+	}
 	case XGPU_STREAM_VR_INITIALIZE:
 		outside(((const struct xgpu_stream_reply_record *)start)->reply, sizeof(struct xgpu_stream_vr_info));
 		break;

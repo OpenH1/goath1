@@ -731,5 +731,11 @@ void ragdolls_note_ray_hit(union real_point3d const *origin, union real_vector3d
 	float impulse, long source_object_index);
 void ragdolls_note_area_blast(union real_point3d const *origin, float radius, float falloff_radius,
 	float acceleration, long source_object_index);
+/* zero-copy large RT mesh handoff (port/linux/src/d3d8_device.c,
+xgpu_stream_encode.c): allocate an aligned buffer paired with the command
+stream's aside free, and transfer ownership directly into the stream without
+copying into the ring (id 0 discards/frees data without recording) */
+void *halo_world_ao_mesh_alloc(unsigned long size);
+void halo_world_ao_mesh_indexed_owned(unsigned long id, void *data, unsigned long size);
 
 #endif

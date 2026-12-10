@@ -20,6 +20,54 @@ int xgpu_vulkan_lt2_lights_changing_beams(struct xgpu_vulkan_lt2_volume_spot *ou
 	(void)capacity;
 	return 0;
 }
+int xgpu_vulkan_lt2_lights_changing_point_glows(const float eye[3], const float forward[3],
+	struct xgpu_vulkan_lt2_volume_spot *out, int capacity)
+{
+	(void)eye;
+	(void)forward;
+	(void)out;
+	(void)capacity;
+	return 0;
+}
+int xgpu_vulkan_lt2_bake_volume_spots(const struct xgpu_vulkan_lt2_volume_spot **out)
+{
+	*out = NULL;
+	return 0;
+}
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_buffer(uint32_t bytes) { (void)bytes; return NULL; }
+void xgpu_vulkan_lt2_buffer_free(struct xgpu_vulkan_buffer *buffer) { (void)buffer; }
+void xgpu_vulkan_lt2_set_buffer(struct xgpu_vulkan_lt2_frame *frame, int slot, struct xgpu_vulkan_buffer *buffer)
+{
+	(void)frame;
+	(void)slot;
+	(void)buffer;
+}
+void xgpu_vulkan_buffer_write(struct xgpu_vulkan_buffer *buffer, uint32_t offset, const void *data, uint32_t size,
+	int unused)
+{
+	(void)buffer;
+	(void)offset;
+	(void)data;
+	(void)size;
+	(void)unused;
+}
+void xgpu_vulkan_image_upload(struct xgpu_vulkan_image *image, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
+	uint32_t z, uint32_t width, uint32_t height, uint32_t depth, const void *data, uint32_t bytes_per_row,
+	uint32_t bytes_per_image)
+{
+	(void)image;
+	(void)level;
+	(void)layer;
+	(void)x;
+	(void)y;
+	(void)z;
+	(void)width;
+	(void)height;
+	(void)depth;
+	(void)data;
+	(void)bytes_per_row;
+	(void)bytes_per_image;
+}
 int xgpu_vulkan_pt_on(void) { return 0; }
 
 int xgpu_vulkan_lt_fog_now(const float eye[3], float fog[4][4])

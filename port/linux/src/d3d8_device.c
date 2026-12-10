@@ -1092,6 +1092,20 @@ void halo_world_rt_mesh(unsigned long id, void const *data, unsigned long size)
 		xgpu_backend_world_ao_mesh_indexed(id, data, size);
 }
 
+void *halo_world_ao_mesh_alloc(unsigned long size)
+{
+	if (!xgpu_backend_capabilities.ray_queries)
+		return NULL;
+	return xgpu_backend_world_ao_mesh_alloc(size);
+}
+
+void halo_world_ao_mesh_indexed_owned(unsigned long id, void *data, unsigned long size)
+{
+	if (!data)
+		return;
+	xgpu_backend_world_ao_mesh_indexed_owned(xgpu_backend_capabilities.ray_queries ? id : 0, data, size);
+}
+
 void halo_world_rt_skinned_mesh(unsigned long id, void const *data, unsigned long size)
 {
 	if (xgpu_backend_capabilities.ray_queries)
@@ -5584,13 +5598,16 @@ static void pipeline_state_describe(BOOL has_depth, struct xgpu_pipeline_key *ke
 	}
 }
 /* the uniforms of the latest draws, converted from these inputs; the serial
-counts the conversions. The inputs are the draw's own (its viewport, texture
-scale, screen offset, world object and LOD bias), read for every draw, then
-the render and texture states' (state_hash.uniform), read again only once
-one of them is set (state_hash.uniform_moved): until then they are the ones
-kept, the tables unchanged since */
-#define DRAW_UNIFORM_OWN_COUNT (4 + 4 + 16 + 1 + 4 + 1 + 8)
-#define DRAW_UNIFORM_INPUT_COUNT (DRAW_UNIFORM_OWN_COUNT + 1 + 16 + 2 + 4 + 1 + 7 * D3DTSS_MAXSTAGES)
+counts the conversions. Only raw inputs whose representation differs from
+struct xgpu_draw_uniforms are kept here (screen_offset_word, lod_bias_word,
+then the render and texture states' raw DWORDs, read again only once one of
+them is set: state_hash.uniform_moved); viewport, texture_scale, world_ao and
+material are compared and stored directly in draw_uniforms */
+#define DRAW_UNIFORM_INPUT_SCREEN_OFFSET 0
+#define DRAW_UNIFORM_INPUT_LOD_BIAS 1
+#define DRAW_UNIFORM_OWN_COUNT 2
+#define DRAW_UNIFORM_STATE_COUNT (1 + 16 + 2 + 4 + 1 + 7 * D3DTSS_MAXSTAGES)
+#define DRAW_UNIFORM_INPUT_COUNT (DRAW_UNIFORM_OWN_COUNT + DRAW_UNIFORM_STATE_COUNT)
 
 static DWORD draw_uniform_inputs[DRAW_UNIFORM_INPUT_COUNT];
 /* the engine's material pass (~/dev/rt2-material-pass.md, M1b): the next
@@ -5740,40 +5757,39 @@ static void draw_uniforms_update(const float texture_scale[4][4])
 
 	memcpy(&lod_bias_word, &lod_bias, sizeof(lod_bias_word));
 	if (!need_states && !draw_uniform_own_dirty &&
-		screen_offset_word == draw_uniform_inputs[24] &&
-		lod_bias_word == draw_uniform_inputs[29] &&
-		words_equal(texture_scale, &draw_uniform_inputs[8], 16 * sizeof(DWORD)))
+		screen_offset_word == draw_uniform_inputs[DRAW_UNIFORM_INPUT_SCREEN_OFFSET] &&
+		lod_bias_word == draw_uniform_inputs[DRAW_UNIFORM_INPUT_LOD_BIAS] &&
+		words_equal(texture_scale, converted->texture_scale, sizeof(converted->texture_scale)))
 	{
 		return;
 	}
 	if (!draw_uniforms_serial || (draw_uniform_own_dirty & DRAW_UNIFORM_DIRTY_VIEWPORT))
 	{
-		float viewport_inputs[8];
+		float viewport_offset[4];
 
 		/* (display.temporal_aa: the window's jitter, its draws' pixels moved by
 		it; none without) */
-		memcpy(&viewport_inputs[0], device.viewport_scale, sizeof(device.viewport_scale));
-		viewport_inputs[4] = device.viewport_offset[0] - motion.jitter[0];
-		viewport_inputs[5] = device.viewport_offset[1] - motion.jitter[1];
-		viewport_inputs[6] = device.viewport_offset[2];
-		viewport_inputs[7] = device.viewport_offset[3];
-		if (!draw_uniforms_serial || !words_equal(viewport_inputs, &draw_uniform_inputs[0], sizeof(viewport_inputs)))
+		viewport_offset[0] = device.viewport_offset[0] - motion.jitter[0];
+		viewport_offset[1] = device.viewport_offset[1] - motion.jitter[1];
+		viewport_offset[2] = device.viewport_offset[2];
+		viewport_offset[3] = device.viewport_offset[3];
+		if (!draw_uniforms_serial ||
+			!words_equal(device.viewport_scale, converted->viewport_scale, sizeof(converted->viewport_scale)) ||
+			!words_equal(viewport_offset, converted->viewport_offset, sizeof(converted->viewport_offset)))
 		{
-			memcpy(&draw_uniform_inputs[0], viewport_inputs, sizeof(viewport_inputs));
-			memcpy(converted->viewport_scale, &viewport_inputs[0], sizeof(converted->viewport_scale));
-			memcpy(converted->viewport_offset, &viewport_inputs[4], sizeof(converted->viewport_offset));
+			memcpy(converted->viewport_scale, device.viewport_scale, sizeof(converted->viewport_scale));
+			memcpy(converted->viewport_offset, viewport_offset, sizeof(converted->viewport_offset));
 			changed = TRUE;
 		}
 	}
-	if (!draw_uniforms_serial || !words_equal(texture_scale, &draw_uniform_inputs[8], 16 * sizeof(DWORD)))
+	if (!draw_uniforms_serial || !words_equal(texture_scale, converted->texture_scale, sizeof(converted->texture_scale)))
 	{
-		memcpy(&draw_uniform_inputs[8], texture_scale, 16 * sizeof(DWORD));
 		memcpy(converted->texture_scale, texture_scale, sizeof(converted->texture_scale));
 		changed = TRUE;
 	}
-	if (!draw_uniforms_serial || screen_offset_word != draw_uniform_inputs[24])
+	if (!draw_uniforms_serial || screen_offset_word != draw_uniform_inputs[DRAW_UNIFORM_INPUT_SCREEN_OFFSET])
 	{
-		draw_uniform_inputs[24] = screen_offset_word;
+		draw_uniform_inputs[DRAW_UNIFORM_INPUT_SCREEN_OFFSET] = screen_offset_word;
 		converted->screen_offset = (float)UI_OFFSET;
 		changed = TRUE;
 	}
@@ -5788,27 +5804,22 @@ static void draw_uniforms_update(const float texture_scale[4][4])
 		world_object[1] = world_ao.active ? world_ao.reference : 1.0f;
 		world_object[2] = world_ao.active ? (float)world_ao.rays_owner : 0.0f;
 		world_object[3] = world_ao.active && world_ao.cards ? 1.0f : 0.0f;
-		if (!draw_uniforms_serial || !words_equal(world_object, &draw_uniform_inputs[25], sizeof(world_object)))
+		if (!draw_uniforms_serial || !words_equal(world_object, converted->world_ao, sizeof(converted->world_ao)))
 		{
-			memcpy(&draw_uniform_inputs[25], world_object, sizeof(world_object));
-			converted->world_ao[0] = world_object[0];
-			converted->world_ao[1] = world_object[1];
-			converted->world_ao[2] = world_object[2];
-			converted->world_ao[3] = world_object[3];
+			memcpy(converted->world_ao, world_object, sizeof(converted->world_ao));
 			changed = TRUE;
 		}
 	}
-	if (!draw_uniforms_serial || lod_bias_word != draw_uniform_inputs[29])
+	if (!draw_uniforms_serial || lod_bias_word != draw_uniform_inputs[DRAW_UNIFORM_INPUT_LOD_BIAS])
 	{
-		draw_uniform_inputs[29] = lod_bias_word;
+		draw_uniform_inputs[DRAW_UNIFORM_INPUT_LOD_BIAS] = lod_bias_word;
 		lod_bias_changed = TRUE;
 		changed = TRUE;
 	}
 	if (!draw_uniforms_serial || (draw_uniform_own_dirty & DRAW_UNIFORM_DIRTY_MATERIAL))
 	{
-		if (!draw_uniforms_serial || !words_equal(draw_material, &draw_uniform_inputs[30], sizeof(draw_material)))
+		if (!draw_uniforms_serial || !words_equal(draw_material, converted->material, sizeof(converted->material)))
 		{
-			memcpy(&draw_uniform_inputs[30], draw_material, sizeof(draw_material));
 			memcpy(converted->material, draw_material, sizeof(converted->material));
 			changed = TRUE;
 		}
@@ -5817,7 +5828,7 @@ static void draw_uniforms_update(const float texture_scale[4][4])
 	/* (the states': as kept while none is set; read and compared once one is) */
 	if (need_states)
 	{
-		DWORD states[DRAW_UNIFORM_INPUT_COUNT - DRAW_UNIFORM_OWN_COUNT];
+		DWORD states[DRAW_UNIFORM_STATE_COUNT];
 
 		draw_uniform_states_read_now(states);
 		if (!draw_uniforms_serial || !words_equal(states, &draw_uniform_inputs[DRAW_UNIFORM_OWN_COUNT], sizeof(states)))
@@ -9909,9 +9920,12 @@ static int pt_fast_path_on(void)
 	if (enabled < 0)
 	{
 		const char *fast = getenv("HALO_PT_FAST_PATH");
+		const char *skip = getenv("HALO_LT2_SKIP_CLASSIC_PASSES");
 		const char *send = getenv("HALO_LT_SEND_COMPOSED");
 
-		enabled = !(fast && *fast && atoi(fast) == 0) && !(send && atoi(send) == 1);
+		enabled = !(fast && *fast && atoi(fast) == 0) &&
+			!(skip && *skip && atoi(skip) == 0) &&
+			!(send && atoi(send) == 1);
 	}
 	return enabled;
 }

@@ -307,6 +307,11 @@ struct xgpu_backend_rt_texture
 	unsigned int image;
 };
 void xgpu_backend_world_ao_mesh_indexed(unsigned long id, const void *data, unsigned long size);
+/* ... zero-copy handoff for large indexed meshes: allocate with the stream's
+aside allocator and transfer ownership directly without copying into the ring
+(id 0 frees data without recording) */
+void *xgpu_backend_world_ao_mesh_alloc(unsigned long size);
+void xgpu_backend_world_ao_mesh_indexed_owned(unsigned long id, void *data, unsigned long size);
 /* ... a skinned mesh (the same, its vertices' skinning and its nodes'
 default inverses after it), and the poses that changed this frame
 (xgpu_stream.h's struct xgpu_world_rt_pose) */

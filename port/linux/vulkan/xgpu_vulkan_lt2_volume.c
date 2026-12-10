@@ -243,7 +243,8 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 	memcpy(&own->mode[3], &beam_count_u32, sizeof(beam_count_u32));
 	own->sun[1] = frame->beam_first;
 	own->sun[2] = frame->beam_end;
-	if ((own->sun[0] == 0 || frame->common->lane[LT2_LANE_LIGHTS][0] == 0) && !beam_count)
+	if ((own->sun[0] == 0 || frame->common->lane[LT2_LANE_LIGHTS][0] == 0) &&
+		!beam_count && frame->beam_first >= frame->beam_end)
 		return 0;
 
 	if (beam_count > 0)
