@@ -642,6 +642,7 @@ struct world_rt_water_wake
 void halo_world_rt_water_wakes(const void *wakes, unsigned int count);
 unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsigned int maximum);
 void world_rt_source_water_wakes_reset(void);
+void halo_world_rt_water_impact(float x, float y, float z, float strength, float radius);
 /* unified RT weather state (xgpu_stream.h's XGPU_WORLD_AO_MESH_WEATHER,
 struct xgpu_world_rt_weather): 0=none, 1=rain, 2=snow; flags bit 0 = 1P visor */
 #define WORLD_RT_WEATHER_NONE 0u

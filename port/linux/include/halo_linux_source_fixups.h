@@ -714,5 +714,9 @@ inputs instead), so the lightmap draw's D3D8/shader setup can be skipped
 early while keeping untagged shaders' twins intact
 (port/linux/src/d3d8_device.c) */
 int halo_world_rt_prepass_lightmap_skips(void const *shader, short permutation);
+/* injects a circular expanding water impact ripple into the live RT water wake
+ring buffer for projectile splashes and explosions near/in water
+(port/linux/game/world_rt_game.c); render-only, no-op when RT wakes are off */
+void halo_world_rt_water_impact(float x, float y, float z, float strength, float radius);
 
 #endif

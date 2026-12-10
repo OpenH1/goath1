@@ -1,12 +1,15 @@
 // SKY_PLANET.FRAG
 //
-// 4K procedural atmospheric planets & moons across all levels (F8 #8):
+// 4K procedural atmospheric planets, moons & Halo ring across all levels (F8 #8):
 // Replaces Halo CE's low-resolution 2001 DXT planet/moon billboards & spheres
 // with analytic sub-pixel AA spheres, 5-octave domain-warped gas-giant zonal
 // cloud bands + Rayleigh atmospheric Fresnel rim & outer limb halo (Threshold),
-// and 3-octave 3D Worley impact craters + FBM regolith + Lommel-Seeliger lunar
-// shading (Basis), anchored faithfully to a smooth 4-tap cubic reconstruction
-// of stage0's original color palette, daytime sky veil, and alpha.
+// 3-octave 3D Worley impact craters + FBM regolith + Lommel-Seeliger lunar
+// shading (Basis), and seamless periodic 3D-cylinder procedural Halo ring detail
+// (continents, ridged mountains, alpine snowcaps, ocean bathymetry & glint,
+// multi-octave wispy cloud decks, and Forerunner alloy rim plating), anchored
+// faithfully to a smooth 4-tap cubic reconstruction of stage0's original color
+// palette, daytime atmospheric veil, and alpha.
 // Compiled offline by tools/vulkan_lt_shaders.py; bound by xgpu_vulkan_stream.c.
 #version 460
 
@@ -145,6 +148,22 @@ float fbm3(vec3 p, int octaves)
         sum += amp * vnoise3(p);
         norm += amp;
         p = p * 2.03 + vec3(17.13, 31.41, 11.79);
+        amp *= 0.5;
+    }
+    return sum / max(norm, 1.0e-5);
+}
+
+float ridged_fbm3(vec3 p, int octaves)
+{
+    float sum = 0.0;
+    float amp = 0.5;
+    float norm = 0.0;
+    for (int k = 0; k < octaves; k++)
+    {
+        float n = 1.0 - abs(vnoise3(p) * 2.0 - 1.0);
+        sum += amp * (n * n);
+        norm += amp;
+        p = p * 2.07 + vec3(13.71, 27.19, 9.43);
         amp *= 0.5;
     }
     return sum / max(norm, 1.0e-5);
@@ -367,6 +386,203 @@ vec3 eval_rocky_moon(vec3 N, vec3 sun_dir, float seed, float z, float r,
     return max(col, vec3(0.0));
 }
 
+// 4K procedural Halo ring detail (base_kind == 5u):
+// Uses seamless periodic 3D cylinder coordinates (cos(u*2pi), sin(u*2pi), v) so
+// tiling along the ring circumference NEVER produces a UV seam at u = 0/1.
+// Drives continents/mountains/forests, ocean bathymetry & wave micro-glint,
+// multi-octave wispy cloud decks, and Forerunner metallic rim plating strictly
+// from orig_smooth.rgb's local biome cues while preserving exact alpha and
+// every level's atmospheric haze and lighting.
+vec3 eval_halo_ring(vec2 uv0, vec3 ring_geom, vec4 ring_stats, bool is_space,
+                    vec4 orig_smooth, out float out_alpha)
+{
+    const float TWO_PI = 6.28318530718;
+
+    bool is_vert = (ring_geom.x > 0.5);
+    float band_min = clamp(ring_geom.y, 0.0, 0.90);
+    float band_max = clamp(ring_geom.z, band_min + 0.08, 1.0);
+    float band_span = max(band_max - band_min, 0.08);
+    float aspect = clamp(ring_stats.x, 0.5, 16.0);
+    float mean_lum = clamp(ring_stats.z, 0.06, 0.95);
+    float seed = ring_stats.w;
+
+    float u_along = is_vert ? uv0.y : uv0.x;
+    float v_raw   = is_vert ? uv0.x : uv0.y;
+    float v_unit  = (v_raw >= -0.02 && v_raw <= 1.02) ? clamp(v_raw, 0.0, 1.0) : fract(v_raw);
+    float v_band  = clamp((v_unit - band_min) / band_span, 0.0, 1.0);
+
+    // Continuous unwrapped screen-space derivatives for alias-free distance band-limiting
+    float fw_u = fwidth(u_along) * aspect;
+    float fw_v = fwidth(v_raw) / band_span;
+    float pixel_fp = max(fw_u, fw_v);
+    float detail_mid   = 1.0 - smoothstep(0.015, 0.085, pixel_fp);
+    float detail_fine  = 1.0 - smoothstep(0.004, 0.026, pixel_fp);
+    float detail_micro = 1.0 - smoothstep(0.0014, 0.010, pixel_fp);
+
+    // Seam-free 3D periodic cylinder mapping with isotropic physical ring scale
+    float ang = u_along * TWO_PI;
+    float ca = cos(ang);
+    float sa = sin(ang);
+    float cyl_r = aspect / TWO_PI;
+    vec3 P_cyl = vec3(ca * cyl_r, sa * cyl_r, v_band);
+    vec3 T_u = vec3(-sa, ca, 0.0);
+    vec3 T_v = vec3(0.0, 0.0, 1.0);
+    vec3 seed_off = vec3(seed * 0.37, seed * 0.61, seed * 0.23);
+
+    // Local biome cues strictly derived from orig_smooth.rgb + band edge proximity
+    vec3 base_rgb = orig_smooth.rgb;
+    float orig_lum = dot(base_rgb, vec3(0.2126, 0.7152, 0.0722));
+    float cmax = max(base_rgb.r, max(base_rgb.g, base_rgb.b));
+    float cmin = min(base_rgb.r, min(base_rgb.g, base_rgb.b));
+    float sat = (cmax - cmin) / max(cmax, 1.0e-4);
+
+    float edge_dist = min(v_band, 1.0 - v_band);
+    float edge_rim = 1.0 - smoothstep(0.04, 0.14, edge_dist);
+    float is_achromatic = 1.0 - smoothstep(0.06, 0.24, sat);
+    float is_dark_hull = (1.0 - smoothstep(mean_lum * 0.45, mean_lum * 0.95, orig_lum)) *
+                         (1.0 - smoothstep(0.10, 0.34, sat));
+    float hull_color = clamp(is_achromatic * (1.0 - smoothstep(0.68, 0.88, orig_lum)) +
+                             is_dark_hull * 0.65, 0.0, 1.0);
+    float metal_w = clamp(max(edge_rim * 0.85, hull_color * (is_space ? 0.92 : 0.72)), 0.0, 1.0);
+
+    float bright_rel = smoothstep(max(mean_lum * 0.95, 0.38), max(mean_lum * 1.45, 0.72), orig_lum);
+    float cloud_w = bright_rel * (1.0 - smoothstep(0.14, 0.42, sat)) * (1.0 - edge_rim * 0.85);
+
+    float green_excess = (base_rgb.g - base_rgb.b) / max(cmax, 0.12);
+    float warm_excess  = (max(base_rgb.r, base_rgb.g) - base_rgb.b) / max(cmax, 0.12);
+    float land_cue = smoothstep(-0.04, 0.14, max(green_excess, warm_excess * 0.85));
+    float land_w = land_cue * (1.0 - cloud_w * 0.85) * (1.0 - metal_w * 0.90);
+
+    float blue_excess = (base_rgb.b - base_rgb.r) / max(cmax, 0.12);
+    float blue_over_g = (base_rgb.b - base_rgb.g) / max(cmax, 0.12);
+    float water_cue = smoothstep(0.04, 0.22, blue_excess) *
+                      smoothstep(-0.02, 0.14, blue_over_g + blue_excess * 0.35);
+    float water_w = water_cue * (1.0 - cloud_w * 0.85) * (1.0 - metal_w * 0.90) * (1.0 - land_w);
+
+    float vis_gate = smoothstep(0.015, 0.12, orig_lum) * smoothstep(0.04, 0.30, orig_smooth.a);
+    float contrast_scale = is_space ? 1.0 : 0.84;
+
+    // 1. Continents: domain-warped ridged mountain spines, slope relief, forest canopy & alpine snowcaps
+    vec3 P_land = P_cyl * 4.6 + seed_off;
+    vec3 w_land = vec3(
+        fbm3(P_land * 0.62, 3),
+        fbm3(P_land * 0.62 + vec3(5.3, 2.1, 7.9), 3),
+        fbm3(P_land * 0.62 + vec3(11.4, 8.7, 3.2), 3)
+    ) - 0.5;
+    vec3 P_ridge = P_land * 1.18 + w_land * 0.85;
+    float ridge_macro = ridged_fbm3(P_ridge, 4);
+    float ridge_fine  = ridged_fbm3(P_land * 3.85 + w_land * 0.45, 3);
+    float canopy_micro = fbm3(P_land * 12.5 + vec3(3.1, 7.4, 2.2), 3);
+
+    float slope_u = ridged_fbm3(P_ridge + T_u * 0.035, 3) - ridge_macro;
+    float slope_v = ridged_fbm3(P_ridge + T_v * 0.035, 3) - ridge_macro;
+    float mtn_shade = clamp(1.0 + (slope_u * 1.65 + slope_v * 1.10) * detail_mid, 0.74, 1.30);
+
+    float elev = mix(ridge_macro, ridge_macro * 0.72 + ridge_fine * 0.28, detail_fine);
+    float land_mod = mix(0.84, 1.20, elev) * mix(1.0, mix(0.90, 1.12, canopy_micro), detail_micro) * mtn_shade;
+    vec3 land_tint = mix(vec3(0.94, 1.04, 0.94), vec3(1.06, 1.02, 0.96), smoothstep(0.38, 0.76, elev));
+    vec3 land_col = base_rgb * mix(vec3(1.0), land_mod * land_tint, 0.68 * detail_mid * contrast_scale);
+    // Subtle sunlit alpine snowcaps on sharpest high-elevation mountain crests
+    float snow_cap = smoothstep(0.68, 0.90, elev) * detail_fine * vis_gate * (is_space ? 0.20 : 0.14);
+    vec3 snow_tint = mix(vec3(0.88, 0.93, 1.0), base_rgb * 1.45 + vec3(0.18), 0.35);
+    land_col = mix(land_col, max(land_col, snow_tint * max(orig_lum * 1.45, 0.45)), snow_cap);
+
+    // 2. Oceans: coastal shelf bathymetry & subtle sunlight wave micro-glint
+    float bath = fbm3(P_cyl * 3.4 + seed_off + vec3(4.1, 9.2, 1.7), 3);
+    float swell = fbm3(P_cyl * 10.5 + seed_off + vec3(8.3, 2.7, 5.1), 3);
+    float glint_n = vnoise3(P_cyl * 38.0 + seed_off + vec3(1.9, 6.3, 4.4));
+    float glint = pow(max(clamp(glint_n, 0.0, 1.0), 1.0e-5), 6.0) *
+                  smoothstep(0.45, 0.85, swell) * detail_micro * vis_gate * (is_space ? 0.18 : 0.12);
+    float water_mod = mix(0.88, 1.14, bath * 0.65 + swell * 0.35);
+    vec3 shelf_tint = mix(vec3(0.92, 0.97, 1.06), vec3(0.92, 1.06, 1.04), smoothstep(0.42, 0.78, bath));
+    vec3 water_col = base_rgb * mix(vec3(1.0), water_mod * shelf_tint, 0.52 * detail_mid * contrast_scale);
+    water_col += vec3(0.84, 0.92, 1.0) * glint * max(orig_lum * 1.15, 0.25);
+
+    // 3. Multi-octave wispy cloud decks stretched gently along ring trade winds
+    vec3 P_cloud = vec3(P_cyl.x * 2.6, P_cyl.y * 2.6, P_cyl.z * 5.2) + seed_off * 1.3 + vec3(2.9, 6.1, 1.4);
+    vec3 cw = vec3(
+        fbm3(P_cloud * 0.72, 3),
+        fbm3(P_cloud * 0.72 + vec3(4.7, 1.3, 8.1), 3),
+        fbm3(P_cloud * 0.72 + vec3(9.2, 5.5, 2.6), 3)
+    ) - 0.5;
+    float cloud_macro = fbm3(P_cloud + cw * 1.15, 4);
+    float cloud_wisp  = fbm3(P_cloud * 3.1 + cw * 0.65 + vec3(3.3, 7.1, 5.2), 3);
+    float cloud_shape = mix(cloud_macro, cloud_wisp, 0.36 * detail_fine);
+    float cloud_mod = mix(0.84, 1.18, smoothstep(0.22, 0.82, cloud_shape));
+    vec3 cloud_col = base_rgb * mix(1.0, cloud_mod, 0.64 * detail_mid * contrast_scale);
+    float cloud_crest = smoothstep(0.64, 0.88, cloud_shape) * detail_fine * vis_gate * (is_space ? 0.14 : 0.09);
+    cloud_col += vec3(0.94, 0.97, 1.0) * cloud_crest * max(orig_lum, 0.35);
+
+    // 4. Forerunner metallic rim walls & outer alloy hull plating (integer-periodic in u_along!)
+    float N_u = max(8.0, floor(aspect * 8.0 + 0.5));
+    float N_v = 8.0;
+    float pu = u_along * N_u;
+    float pv = v_band * N_v;
+    float fu = fract(pu);
+    float fv = fract(pv);
+    float seam_u = min(fu, 1.0 - fu);
+    float seam_v = min(fv, 1.0 - fv);
+    float w_u = max(0.032, fwidth(u_along * N_u) * 1.35);
+    float w_v = max(0.032, (fwidth(v_raw) / band_span) * N_v * 1.35);
+    float groove_major = max(1.0 - smoothstep(0.0, w_u, seam_u),
+                             1.0 - smoothstep(0.0, w_v, seam_v)) * detail_mid;
+
+    // Secondary finer Forerunner micro-rib grid
+    float pu2 = u_along * (N_u * 2.0);
+    float pv2 = v_band * (N_v * 2.0);
+    float seam_u2 = min(fract(pu2), 1.0 - fract(pu2));
+    float seam_v2 = min(fract(pv2), 1.0 - fract(pv2));
+    float w_u2 = max(0.040, fwidth(pu2) * 1.35);
+    float w_v2 = max(0.040, (fwidth(v_raw) / band_span) * (N_v * 2.0) * 1.35);
+    float groove_minor = max(1.0 - smoothstep(0.0, w_u2, seam_u2),
+                             1.0 - smoothstep(0.0, w_v2, seam_v2)) * detail_fine * 0.45;
+
+    float cell_u = mod(floor(pu), N_u);
+    float cell_v = floor(pv);
+    float panel_rnd = hash31(vec3(cell_u, cell_v, floor(seed) + 17.0));
+    float titanium_grain = vnoise3(P_cyl * 28.0 + seed_off + vec3(6.7, 2.3, 9.1));
+    float panel_var = mix(0.88, 1.12, panel_rnd) * mix(1.0, mix(0.95, 1.05, titanium_grain), detail_micro);
+    float groove_dark = 1.0 - clamp(groove_major * 0.34 + groove_minor * 0.18, 0.0, 0.46);
+
+    // Subtle Forerunner containment wall bevel along the inner/outer edges of the ribbon
+    float lip_t = (edge_dist - 0.036) / 0.022;
+    float drop_t = (edge_dist - 0.088) / 0.024;
+    float wall_lip = exp(-(lip_t * lip_t)) * detail_mid;
+    float wall_drop = exp(-(drop_t * drop_t)) * detail_mid;
+    float metal_mod = panel_var * groove_dark * (1.0 - wall_drop * 0.16);
+    vec3 alloy_tint = mix(vec3(0.95, 0.98, 1.04), vec3(1.02, 1.03, 1.05), panel_rnd);
+    vec3 metal_col = base_rgb * mix(vec3(1.0), metal_mod * alloy_tint, 0.78 * contrast_scale);
+
+    float panel_spec = (smoothstep(0.62, 0.96, panel_rnd) * (1.0 - groove_major) * 0.09 +
+                        wall_lip * 0.16) * detail_mid * vis_gate * (is_space ? 1.25 : 0.85);
+    metal_col += vec3(0.82, 0.90, 1.0) * panel_spec * max(orig_lum * 1.15, 0.22);
+
+    // Smoothly blend biome responses without hard transitions
+    float bio_grain = fbm3(P_cyl * 7.5 + seed_off + vec3(1.4, 8.9, 4.3), 3);
+    vec3 neutral_col = base_rgb * mix(1.0, mix(0.91, 1.09, bio_grain), 0.55 * detail_mid * contrast_scale);
+
+    float w_sum = land_w + water_w + cloud_w + metal_w;
+    vec3 col;
+    if (w_sum > 1.0)
+    {
+        float inv_w = 1.0 / w_sum;
+        col = (land_col * land_w + water_col * water_w + cloud_col * cloud_w + metal_col * metal_w) * inv_w;
+    }
+    else
+    {
+        col = land_col * land_w + water_col * water_w + cloud_col * cloud_w +
+              metal_col * metal_w + neutral_col * (1.0 - w_sum);
+    }
+
+    // Delicate cirrus wisp feathering across biosphere transitions so DXT cloud edges soften at 4K
+    float cirrus_wisp = smoothstep(0.62, 0.90, cloud_wisp) * (1.0 - metal_w) * (1.0 - cloud_w) *
+                        detail_fine * vis_gate * (is_space ? 0.08 : 0.06);
+    col = mix(col, max(col, mix(base_rgb, vec3(0.92, 0.96, 1.0) * max(orig_lum * 1.35, 0.40), 0.45)), cirrus_wisp);
+
+    out_alpha = clamp(orig_smooth.a, 0.0, 1.0);
+    return max(col, vec3(0.0));
+}
+
 void main()
 {
     uint code = uint(draw.material.x + 0.5);
@@ -381,45 +597,52 @@ void main()
     vec2 uv0 = projected(t0) * sc0;
     vec4 orig_smooth = sample_cubic(stage0, uv0);
 
-    vec2 disc_c = draw.material.yz;
-    float disc_r = max(draw.material.w, 0.05);
-    vec3 sun_dir = normalize(draw.material_view.xyz + vec3(0.0, 0.0, 1.0e-6));
-    float band_or_seed = draw.material_view.w;
-
-    bool is_disc = (base_kind == 1u || base_kind == 2u);
-    bool is_gas = (base_kind == 1u || base_kind == 3u);
-
-    vec2 p_disc = vec2(0.0);
-    float r = 0.0;
-    float z = 1.0;
-    float edge_fade = 1.0;
-    vec3 N;
-
-    if (is_disc)
-    {
-        // Halo sky models can use wrapped/negative UVs (e.g. [-1,0] or [1,2]) with REPEAT sampling
-        vec2 uv_disc = fract(uv0);
-        p_disc = (uv_disc - disc_c) / disc_r;
-        float r2 = dot(p_disc, p_disc);
-        r = sqrt(max(r2, 1.0e-8));
-        z = sqrt(max(0.0, 1.0 - min(r2, 1.0)));
-        N = normalize(vec3(p_disc.x, p_disc.y, max(z, 1.0e-4)));
-        float quad_edge = min(min(uv_disc.x, 1.0 - uv_disc.x), min(uv_disc.y, 1.0 - uv_disc.y));
-        edge_fade = smoothstep(0.0, 0.06, quad_edge);
-    }
-    else
-    {
-        float lon = uv0.x * 6.28318530718;
-        float lat = (0.5 - uv0.y) * 3.14159265359;
-        N = normalize(vec3(cos(lat) * cos(lon), sin(lat), cos(lat) * sin(lon)));
-    }
-
     vec3 col;
     float alpha;
-    if (is_gas)
-        col = eval_gas_giant(N, sun_dir, band_or_seed, z, r, p_disc, is_disc, is_space, edge_fade, orig_smooth, alpha);
+    if (base_kind == 5u)
+    {
+        col = eval_halo_ring(uv0, draw.material.yzw, draw.material_view, is_space, orig_smooth, alpha);
+    }
     else
-        col = eval_rocky_moon(N, sun_dir, band_or_seed, z, r, is_disc, is_space, orig_smooth, alpha);
+    {
+        vec2 disc_c = draw.material.yz;
+        float disc_r = max(draw.material.w, 0.05);
+        vec3 sun_dir = normalize(draw.material_view.xyz + vec3(0.0, 0.0, 1.0e-6));
+        float band_or_seed = draw.material_view.w;
+
+        bool is_disc = (base_kind == 1u || base_kind == 2u);
+        bool is_gas = (base_kind == 1u || base_kind == 3u);
+
+        vec2 p_disc = vec2(0.0);
+        float r = 0.0;
+        float z = 1.0;
+        float edge_fade = 1.0;
+        vec3 N;
+
+        if (is_disc)
+        {
+            // Halo sky models can use wrapped/negative UVs (e.g. [-1,0] or [1,2]) with REPEAT sampling
+            vec2 uv_disc = fract(uv0);
+            p_disc = (uv_disc - disc_c) / disc_r;
+            float r2 = dot(p_disc, p_disc);
+            r = sqrt(max(r2, 1.0e-8));
+            z = sqrt(max(0.0, 1.0 - min(r2, 1.0)));
+            N = normalize(vec3(p_disc.x, p_disc.y, max(z, 1.0e-4)));
+            float quad_edge = min(min(uv_disc.x, 1.0 - uv_disc.x), min(uv_disc.y, 1.0 - uv_disc.y));
+            edge_fade = smoothstep(0.0, 0.06, quad_edge);
+        }
+        else
+        {
+            float lon = uv0.x * 6.28318530718;
+            float lat = (0.5 - uv0.y) * 3.14159265359;
+            N = normalize(vec3(cos(lat) * cos(lon), sin(lat), cos(lat) * sin(lon)));
+        }
+
+        if (is_gas)
+            col = eval_gas_giant(N, sun_dir, band_or_seed, z, r, p_disc, is_disc, is_space, edge_fade, orig_smooth, alpha);
+        else
+            col = eval_rocky_moon(N, sun_dir, band_or_seed, z, r, is_disc, is_space, orig_smooth, alpha);
+    }
 
     // Apply optional stage1 alpha mask (do NOT multiply by d0: Halo sky shaders leave d0 = 0!)
     if (has_stage1)

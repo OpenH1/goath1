@@ -3523,6 +3523,15 @@ int world_rt_source_material_frame(long shader_index, double game_time, struct w
 #define WATER_WAKE_CACHE_SIZE 64u
 #define WATER_WAKE_MAX_AGE 3.5f
 #define WATER_WAKE_RANGE_SQ (64.0f * 64.0f)
+#define WATER_WAKE_KIND_BODY 0u
+#define WATER_WAKE_KIND_IMPACT 1u
+#define WATER_WAKE_KIND_EXPLOSION 2u
+#define WATER_WAKE_MAX_IMPACTS 16u
+#define WATER_WAKE_IMPACT_BURST_CAP 6u
+#define WATER_WAKE_IMPACT_MERGE_DIST_SQ (0.30f * 0.30f)
+#define WATER_WAKE_IMPACT_MERGE_AGE 0.08f
+#define WATER_WAKE_EXPLOSION_MERGE_DIST_SQ (1.20f * 1.20f)
+#define WATER_WAKE_EXPLOSION_MERGE_AGE 0.14f
 
 struct water_wake_tracker
 {
@@ -3534,7 +3543,9 @@ struct water_wake_tracker
 
 static struct water_wake_tracker water_wake_cache[WATER_WAKE_CACHE_SIZE];
 static struct world_rt_water_wake water_wakes[WORLD_RT_WATER_WAKES];
+static unsigned char water_wake_kind[WORLD_RT_WATER_WAKES];
 static unsigned int water_wake_count;
+static unsigned int water_wake_impact_burst_count;
 static int water_wake_initialized;
 static int water_wake_time_valid;
 static double water_wake_last_time;
@@ -3552,45 +3563,239 @@ void world_rt_source_water_wakes_reset(void)
 		water_wake_cache[i].last_time = 0.0;
 		water_wake_cache[i].was_submerged = 0;
 	}
+	memset(water_wake_kind, 0, sizeof(water_wake_kind));
 	water_wake_count = 0;
+	water_wake_impact_burst_count = 0;
 	water_wake_initialized = 1;
 	water_wake_time_valid = 0;
 	water_wake_last_time = 0.0;
 	water_wake_last_identifier = -1;
 }
 
-static void water_wake_emit(float x, float y, float z, float radius_scale, float strength,
-	float wave_speed, float foam_bias)
+static void water_wake_emit_kind(float x, float y, float z, float radius_scale, float strength,
+	float wave_speed, float foam_bias, unsigned char kind, float initial_age)
 {
-	unsigned int target = water_wake_count;
+	unsigned int target = WORLD_RT_WATER_WAKES;
 	unsigned int i;
+	unsigned int impact_count = 0;
 
-	if (target >= WORLD_RT_WATER_WAKES)
+	for (i = 0; i < water_wake_count; i++)
+	{
+		if (water_wake_kind[i] == WATER_WAKE_KIND_IMPACT)
+			impact_count++;
+	}
+
+	if (kind == WATER_WAKE_KIND_IMPACT)
+	{
+		if (impact_count >= WATER_WAKE_MAX_IMPACTS || water_wake_count >= WORLD_RT_WATER_WAKES)
+		{
+			float oldest_age = -1.0f;
+
+			for (i = 0; i < water_wake_count; i++)
+			{
+				if (water_wake_kind[i] == WATER_WAKE_KIND_IMPACT && water_wakes[i].age > oldest_age)
+				{
+					oldest_age = water_wakes[i].age;
+					target = i;
+				}
+			}
+			if (target >= WORLD_RT_WATER_WAKES)
+				return;
+		}
+		else
+		{
+			target = water_wake_count++;
+		}
+	}
+	else if (water_wake_count >= WORLD_RT_WATER_WAKES)
 	{
 		float oldest_age = -1.0f;
 
-		target = 0;
-		for (i = 0; i < WORLD_RT_WATER_WAKES; i++)
+		/* reclaim oldest small projectile impact first so biped, vehicle, and
+		explosion wakes are never starved by gunfire */
+		for (i = 0; i < water_wake_count; i++)
 		{
-			if (water_wakes[i].age > oldest_age)
+			if (water_wake_kind[i] == WATER_WAKE_KIND_IMPACT && water_wakes[i].age > oldest_age)
 			{
 				oldest_age = water_wakes[i].age;
 				target = i;
 			}
 		}
+		if (target >= WORLD_RT_WATER_WAKES)
+		{
+			oldest_age = -1.0f;
+			target = 0;
+			for (i = 0; i < water_wake_count; i++)
+			{
+				if (water_wakes[i].age > oldest_age)
+				{
+					oldest_age = water_wakes[i].age;
+					target = i;
+				}
+			}
+		}
 	}
 	else
 	{
-		water_wake_count++;
+		target = water_wake_count++;
 	}
+
 	water_wakes[target].pos[0] = x;
 	water_wakes[target].pos[1] = y;
 	water_wakes[target].pos[2] = z;
-	water_wakes[target].age = 0.02f;
+	water_wakes[target].age = initial_age;
 	water_wakes[target].radius_scale = radius_scale;
 	water_wakes[target].strength = strength;
 	water_wakes[target].wave_speed = wave_speed;
 	water_wakes[target].foam_bias = foam_bias;
+	water_wake_kind[target] = kind;
+}
+
+static void water_wake_emit(float x, float y, float z, float radius_scale, float strength,
+	float wave_speed, float foam_bias)
+{
+	water_wake_emit_kind(x, y, z, radius_scale, strength, wave_speed, foam_bias,
+		WATER_WAKE_KIND_BODY, 0.02f);
+}
+
+void halo_world_rt_water_impact(float x, float y, float z, float strength, float radius)
+{
+	float cam_dx, cam_dy, cam_dz;
+	float wave_speed, foam_bias;
+	int is_explosion;
+	unsigned char kind;
+	unsigned int i;
+
+	if (!water_wake_initialized || !water_wake_time_valid || !global_structure_bsp_get())
+		return;
+	if (!(strength > 1.0e-3f) || !(radius > 1.0e-3f))
+		return;
+
+	cam_dx = x - render.camera.position.x;
+	cam_dy = y - render.camera.position.y;
+	cam_dz = z - render.camera.position.z;
+	if (cam_dx * cam_dx + cam_dy * cam_dy + cam_dz * cam_dz > WATER_WAKE_RANGE_SQ)
+		return;
+
+	if (radius < 0.35f)
+		radius = 0.35f;
+	if (radius > 2.60f)
+		radius = 2.60f;
+	if (strength < 0.15f)
+		strength = 0.15f;
+	if (strength > 1.60f)
+		strength = 1.60f;
+
+	is_explosion = (radius >= 1.35f || strength >= 0.95f);
+	kind = is_explosion ? WATER_WAKE_KIND_EXPLOSION : WATER_WAKE_KIND_IMPACT;
+
+	wave_speed = 1.25f + 0.85f * radius + 0.30f * strength;
+	if (wave_speed < 1.30f)
+		wave_speed = 1.30f;
+	if (wave_speed > 3.80f)
+		wave_speed = 3.80f;
+
+	foam_bias = 0.75f + 0.75f * strength;
+	if (foam_bias < 0.75f)
+		foam_bias = 0.75f;
+	if (foam_bias > 2.00f)
+		foam_bias = 2.00f;
+
+	if (is_explosion)
+	{
+		for (i = 0; i < water_wake_count; i++)
+		{
+			float dx, dy, dz;
+
+			if (water_wakes[i].age > WATER_WAKE_EXPLOSION_MERGE_AGE)
+				continue;
+			if (water_wake_kind[i] != WATER_WAKE_KIND_EXPLOSION &&
+				water_wake_kind[i] != WATER_WAKE_KIND_IMPACT)
+				continue;
+			dz = z - water_wakes[i].pos[2];
+			if (dz < -0.75f || dz > 0.75f)
+				continue;
+			dx = x - water_wakes[i].pos[0];
+			dy = y - water_wakes[i].pos[1];
+			if (dx * dx + dy * dy > WATER_WAKE_EXPLOSION_MERGE_DIST_SQ)
+				continue;
+
+			if (water_wake_kind[i] == WATER_WAKE_KIND_EXPLOSION)
+			{
+				if (radius > water_wakes[i].radius_scale)
+					water_wakes[i].radius_scale = radius;
+				if (strength > water_wakes[i].strength)
+					water_wakes[i].strength = strength;
+				if (wave_speed > water_wakes[i].wave_speed)
+					water_wakes[i].wave_speed = wave_speed;
+				if (foam_bias > water_wakes[i].foam_bias)
+					water_wakes[i].foam_bias = foam_bias;
+				if (water_wakes[i].age > 0.01f)
+					water_wakes[i].age = 0.01f;
+			}
+			else
+			{
+				/* upgrade fresh projectile entry splash into its explosion shockwave */
+				water_wakes[i].pos[0] = x;
+				water_wakes[i].pos[1] = y;
+				water_wakes[i].pos[2] = z;
+				water_wakes[i].age = 0.01f;
+				water_wakes[i].radius_scale = radius;
+				water_wakes[i].strength = strength;
+				water_wakes[i].wave_speed = wave_speed;
+				water_wakes[i].foam_bias = foam_bias;
+				water_wake_kind[i] = WATER_WAKE_KIND_EXPLOSION;
+			}
+			return;
+		}
+	}
+	else
+	{
+		for (i = 0; i < water_wake_count; i++)
+		{
+			float dx, dy, dz;
+
+			if (water_wakes[i].age > WATER_WAKE_IMPACT_MERGE_AGE)
+				continue;
+			if (water_wake_kind[i] == WATER_WAKE_KIND_BODY)
+				continue;
+			dz = z - water_wakes[i].pos[2];
+			if (dz < -0.75f || dz > 0.75f)
+				continue;
+			dx = x - water_wakes[i].pos[0];
+			dy = y - water_wakes[i].pos[1];
+			if (dx * dx + dy * dy > WATER_WAKE_IMPACT_MERGE_DIST_SQ)
+				continue;
+
+			if (water_wake_kind[i] == WATER_WAKE_KIND_IMPACT)
+			{
+				float merged_strength = water_wakes[i].strength + 0.25f * strength;
+				float merged_foam = water_wakes[i].foam_bias + 0.18f;
+
+				if (merged_strength > 0.75f)
+					merged_strength = 0.75f;
+				if (merged_foam > 1.65f)
+					merged_foam = 1.65f;
+				water_wakes[i].strength = merged_strength;
+				water_wakes[i].foam_bias = merged_foam;
+				if (radius > water_wakes[i].radius_scale)
+					water_wakes[i].radius_scale = radius;
+			}
+			return;
+		}
+
+		if (water_wake_impact_burst_count >= WATER_WAKE_IMPACT_BURST_CAP)
+			return;
+		if (water_wake_impact_burst_count >= 2u)
+		{
+			strength *= 0.80f;
+			if (strength < 0.20f)
+				strength = 0.20f;
+		}
+		water_wake_impact_burst_count++;
+	}
+
+	water_wake_emit_kind(x, y, z, radius, strength, wave_speed, foam_bias, kind, 0.01f);
 }
 
 unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsigned int maximum)
@@ -3642,6 +3847,7 @@ unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsi
 	}
 
 	/* advance active wakes and retire expired rings */
+	water_wake_impact_burst_count = 0;
 	out_count = 0;
 	for (i = 0; i < water_wake_count; i++)
 	{
@@ -3649,14 +3855,17 @@ unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsi
 		if (water_wakes[i].age <= WATER_WAKE_MAX_AGE)
 		{
 			if (out_count != i)
+			{
 				water_wakes[out_count] = water_wakes[i];
+				water_wake_kind[out_count] = water_wake_kind[i];
+			}
 			out_count++;
 		}
 	}
 	water_wake_count = out_count;
 
 	object_iterator_new(&iterator,
-		_object_mask_biped | _object_mask_vehicle | _object_mask_projectile |
+		_object_mask_biped | _object_mask_vehicle |
 		_object_mask_equipment | _object_mask_garbage, 0);
 	while ((obj = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
 	{
