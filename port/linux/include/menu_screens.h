@@ -185,6 +185,14 @@ enum menu_screen_badge
 	MENU_SCREEN_BADGE_CAPSULE
 };
 
+/* a <cards>' size (its size attribute): normal (158 by 240, as Campaign's),
+or large (scaled up to showcase preview pictures) */
+enum menu_screen_cards_size
+{
+	MENU_SCREEN_CARDS_NORMAL,
+	MENU_SCREEN_CARDS_LARGE
+};
+
 /* a <spartan>'s color: the focused <colors> item's, the profile's, or a
 binding's (its value, the block's value: a color's number, random, or none
 for no Spartan) */
@@ -324,12 +332,14 @@ struct menu_screen_block
 	short scale;
 	/* (a table's badges, MENU_SCREEN_BADGE_*) */
 	short badge;
+	/* (a <cards>' size, MENU_SCREEN_CARDS_*) */
+	short cards_size;
 	/* (a <tabs>' marked: the binding naming its marked tabs, their ids split
 	by spaces; NULL, none) */
 	char const *marked;
 	/* (a <dialog>'s words, under its title; a <stick>'s reading) */
 	char const *text;
-	/* (a <stick>'s line under its reading) */
+	/* (a <stick>'s line under its reading; a <card>'s optional badge text) */
 	char const *detail;
 	/* (an <art>'s SVG) */
 	char const *art;

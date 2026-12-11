@@ -192,12 +192,34 @@ words): ITEM_WIDTH wide, this high, this far down the item */
 filling their room) */
 #define CARD_HEIGHT 240
 #define CARD_MARGIN 10
-/* a card's title drawn larger than its font (large_ui's) */
+/* a card's title drawn larger than its font (large_ui's), and its optional
+badge slightly smaller than small_ui's */
 #define CARD_TITLE_SCALE 1.4f
+#define CARD_BADGE_SCALE 0.92f
+/* <cards size="large">: scaled up to showcase preview pictures, clamped to fit
+narrower viewports (4:3 to 16:9), with an optional centered footer hint below */
+#define CARD_LARGE_SCALE_MAX 1.32f
+#define CARD_LARGE_MARGIN_X 24
+#define CARD_LARGE_GAP_MIN 16
+#define CARD_LARGE_GAP_MAX 22
+#define CARD_LARGE_HINT_GAP 14
+#define CARD_LARGE_HINT_HEIGHT 16
+#define CARD_LARGE_HINT_WIDTH 620
+/* vertical slots inside a 158x240 card when its row uses badges (leaving rows
+without badges at blocks.xml's exact positions) */
+#define CARD_BADGE_TITLE_TOP 128
+#define CARD_BADGE_TITLE_BOTTOM 156
+#define CARD_BADGE_TOP 156
+#define CARD_BADGE_BOTTOM 172
+#define CARD_BADGE_SUBTITLE_TOP 175
+#define CARD_BADGE_SUBTITLE_BOTTOM 234
 /* an inner screen's header's room (its picture where the campaign menu's is),
-or the tall layout's band's (port_settings.py's TALL_BAND) */
+or the tall layout's band's (port_settings.py's TALL_BAND), and its detail's
+place at the band's right */
 #define HEADER_ROOM 80
 #define HEADER_ROOM_TALL 40
+#define HEADER_DETAIL_X 300
+#define HEADER_DETAIL_Y 11
 /* the header's words drawn larger than their font (the heading's), as the
 tall layout's titles (TALL_TITLE_SCALE) */
 #define HEADER_TITLE_SCALE 1.4f
@@ -628,6 +650,9 @@ static struct screen_action const screen_actions[] =
 	/* (the first-run graphics preset picker, screens/visual_setup.xml:
 	port/linux/game/visual_setup.c) */
 	{ "visual_setup select", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
+	{ "visual_setup select_pt", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
+	{ "visual_setup select_enhanced", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
+	{ "visual_setup select_classic", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
 	{ "visual_setup skip", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
 	/* (Settings' GAME DATA, screens/game_data.xml (port/linux/src/
 	game_data_page.c): the row's source added, copied again or looked for
@@ -735,7 +760,8 @@ static char const *const screen_action_names[] =
 	"host_ctrl tab players", "host_ctrl tab game", "host_ctrl tab maps", "host_ctrl tab playlist",
 	"host_ctrl tab bans", "host_ctrl tab bots", "host_ctrl row", "host_ctrl left", "host_ctrl right",
 	"host_ctrl act 0", "host_ctrl act 1", "host_ctrl act 2", "host_ctrl act 3", "host_ctrl back",
-	"visual_setup select", "visual_setup skip",
+	"visual_setup select", "visual_setup select_pt", "visual_setup select_enhanced",
+	"visual_setup select_classic", "visual_setup skip",
 };
 
 /* a binding's value: the saved game's mission and difficulty (player 1's
@@ -805,8 +831,11 @@ static char const *const screen_binding_names[] =
 	"host_ctrl.act0", "host_ctrl.act0.label", "host_ctrl.act1", "host_ctrl.act1.label",
 	"host_ctrl.act2", "host_ctrl.act2.label", "host_ctrl.act3", "host_ctrl.act3.label",
 	"photo.available",
-	"visual_setup.gpu", "visual_setup.heading", "visual_setup.status", "visual_setup.description",
-	"visual_setup.can_select",
+	"visual_setup.gpu", "visual_setup.focus",
+	"visual_setup.pt.badge", "visual_setup.pt.subtitle", "visual_setup.pt.disabled",
+	"visual_setup.enhanced.badge", "visual_setup.enhanced.subtitle",
+	"visual_setup.classic.badge", "visual_setup.classic.subtitle",
+	"visual_setup.footer_note",
 };
 
 /* the row sources a table may name (menu_table.h), and their names */
@@ -831,7 +860,6 @@ static struct menu_table_source const *const screen_sources[] =
 	&pc_menu_host_gt_source,
 	&pc_menu_host_setup_source,
 	&pc_menu_host_ctrl_source,
-	&visual_setup_choices_source,
 };
 
 static char const *const screen_source_names[] =
@@ -855,7 +883,6 @@ static char const *const screen_source_names[] =
 	"host_gt.rows",
 	"host_setup.rows",
 	"host_ctrl.rows",
-	"visual_setup.choices",
 };
 
 /* the chats a <chat> may name (menu_table.h), and their names */
@@ -1190,9 +1217,10 @@ struct screen_open
 	long item_count;
 	char back[SCREEN_ACTION_LENGTH];
 	char start[SCREEN_ACTION_LENGTH];
-	/* (its header, and the picture its file names for it, NONE for the
-	block's own) */
+	/* (its header, its band's right-aligned detail, and the picture its file
+	names for it, NONE for the block's own) */
 	struct widget_instance *header;
+	struct widget_instance *header_detail;
 	long header_picture;
 	/* (its <colors>: its items the colors, in order; its <spartan>, and the
 	original picture drawn where no Spartan is) */
@@ -1204,6 +1232,11 @@ struct screen_open
 	card at it, every title of the row the same: 0 for CARD_TITLE_SCALE) */
 	real card_scale;
 	real card_title_scale;
+	boolean card_large;
+	boolean card_has_badges;
+	boolean card_disabled[SCREEN_MAXIMUM_ITEMS];
+	short card_wide_extra;
+	struct widget_instance *cards_hint;
 	/* (its button bar's prompts, each its key, and its place in the 640
 	and its side, which past 16:9 moves it to the screen's edge each frame) */
 	struct widget_instance *prompts[SCREEN_MAXIMUM_BUTTONS];
@@ -1263,7 +1296,7 @@ static struct
 	/* the blocks' tags, as the menus' tags were last built */
 	long prompts_tag;
 	long color_tag, spartan_tag;
-	long title_art_tag, list_tag, item_tag, hint_tag, prompt_left_tag, button_tag, cards_tag, card_tag, card_title_tag, card_art_tag, card_subtitle_tag, header_tag, prompt_tag, header_text_tag;
+	long title_art_tag, list_tag, item_tag, hint_tag, prompt_left_tag, button_tag, cards_tag, card_tag, card_title_tag, card_art_tag, card_subtitle_tag, card_badge_tag, header_tag, prompt_tag, header_text_tag, header_detail_tag;
 	/* (a <box>'s, its <legend>'s and its <objectives>') */
 	long box_left_tag, box_center_tag, box_right_tag, box_list_tag, box_item_tag, legend_tag;
 	long objectives_left_tag, objectives_center_tag, objectives_right_tag, objectives_title_tag, objectives_text_tag;
@@ -1339,9 +1372,11 @@ static boolean screen_blocks_found(void)
 	screens.card_art_tag = screen_block_tag("pc\\screens\\card_art");
 	screens.header_tag = screen_block_tag("pc\\screens\\header");
 	screens.card_subtitle_tag = screen_block_tag("pc\\screens\\card_subtitle");
+	screens.card_badge_tag = screen_block_tag("pc\\screens\\card_badge");
 	screens.prompt_tag = screen_block_tag("pc\\screens\\prompt");
 	screens.prompts_tag = screen_block_tag("pc\\screens\\prompts");
 	screens.header_text_tag = screen_block_tag("pc\\screens\\header_text");
+	screens.header_detail_tag = screen_block_tag("pc\\screens\\header_detail");
 	screens.box_left_tag = screen_block_tag("pc\\screens\\box_left");
 	screens.box_center_tag = screen_block_tag("pc\\screens\\box_center");
 	screens.box_right_tag = screen_block_tag("pc\\screens\\box_right");
@@ -1372,8 +1407,10 @@ static boolean screen_blocks_found(void)
 		screens.hint_tag == NONE || screens.prompt_left_tag == NONE || screens.button_tag == NONE ||
 		screens.cards_tag == NONE || screens.card_tag == NONE || screens.card_title_tag == NONE ||
 		screens.card_art_tag == NONE || screens.header_tag == NONE ||
-		screens.card_subtitle_tag == NONE || screens.prompt_tag == NONE || screens.prompts_tag == NONE ||
-		screens.header_text_tag == NONE || screens.color_tag == NONE || screens.spartan_tag == NONE ||
+		screens.card_subtitle_tag == NONE || screens.card_badge_tag == NONE ||
+		screens.prompt_tag == NONE || screens.prompts_tag == NONE ||
+		screens.header_text_tag == NONE || screens.header_detail_tag == NONE ||
+		screens.color_tag == NONE || screens.spartan_tag == NONE ||
 		screens.box_left_tag == NONE || screens.box_center_tag == NONE || screens.box_right_tag == NONE ||
 		screens.box_list_tag == NONE || screens.box_item_tag == NONE || screens.legend_tag == NONE ||
 		screens.objectives_left_tag == NONE || screens.objectives_center_tag == NONE ||
@@ -1656,12 +1693,76 @@ static void screen_card_title_fit(struct screen_open *open, struct widget_instan
 		open->card_title_scale = scale;
 }
 
+/* large-card row geometry from card count and widescreen width: targets
+CARD_LARGE_SCALE_MAX on 16:9 and clamps cleanly on narrower viewports */
+static void screen_cards_metrics(long count, short wide_extra, boolean large, real *out_scale, short *out_width,
+	short *out_height, short *out_gap)
+{
+	short clamped_extra, avail_w, gap;
+	real max_w_scale, scale;
+
+	if (!large)
+	{
+		*out_scale = 0.0f;
+		*out_width = CARD_WIDTH;
+		*out_height = CARD_HEIGHT;
+		*out_gap = CARD_GAP;
+		return;
+	}
+	clamped_extra = (short)PIN(wide_extra, 0, WIDE_LAYOUT_EXTRA);
+	avail_w = (short)(SCREEN_WIDTH + clamped_extra - 2 * CARD_LARGE_MARGIN_X);
+	gap = (short)(CARD_LARGE_GAP_MIN +
+		(long)(CARD_LARGE_GAP_MAX - CARD_LARGE_GAP_MIN) * clamped_extra / WIDE_LAYOUT_EXTRA);
+	max_w_scale = count > 0 ? (real)(avail_w - (count - 1) * gap) / (real)(count * CARD_WIDTH) : 1.0f;
+	scale = MIN(CARD_LARGE_SCALE_MAX, max_w_scale);
+	if (scale < 1.0f)
+		scale = 1.0f;
+	*out_scale = scale;
+	*out_width = (short)(CARD_WIDTH * scale + 0.5f);
+	*out_height = (short)(CARD_HEIGHT * scale + 0.5f);
+	*out_gap = gap;
+}
+
+/* positions a large <cards> row and its optional footer hint symmetrically
+within the current viewport width and the room between header and footer */
+static void screen_cards_place(struct screen_open *open)
+{
+	real scale;
+	short card_width, card_height, card_gap, x, y, block_height, room_top, room_height;
+	long index;
+
+	if (!open->list || !open->card_large || open->item_count <= 0)
+		return;
+	open->card_wide_extra = ui_widget_port_wide_extra();
+	screen_cards_metrics(open->item_count, open->card_wide_extra, TRUE, &scale, &card_width, &card_height, &card_gap);
+	open->card_scale = scale;
+	room_top = open->header ? (open->header_picture != NONE ? HEADER_ROOM : HEADER_ROOM_TALL) : 0;
+	room_height = (short)(SCREEN_HEIGHT - room_top - (open->prompt_count ? BUTTONS_ROOM : 0));
+	block_height = (short)(card_height + (open->cards_hint ? CARD_LARGE_HINT_GAP + CARD_LARGE_HINT_HEIGHT : 0));
+	y = (short)(room_top + (room_height - block_height) / 2);
+	x = (short)((SCREEN_WIDTH - open->item_count * card_width - (open->item_count - 1) * card_gap) / 2);
+	for (index = 0; index < open->item_count; index++)
+	{
+		open->items[index]->horizontal_offset = (short)(open->list->horizontal_offset + x);
+		open->items[index]->vertical_offset = (short)(open->list->vertical_offset + y);
+		x = (short)(x + card_width + card_gap);
+	}
+	if (open->cards_hint)
+	{
+		open->cards_hint->horizontal_offset = (short)(open->widget->horizontal_offset +
+			(SCREEN_WIDTH - CARD_LARGE_HINT_WIDTH) / 2);
+		open->cards_hint->vertical_offset = (short)(open->widget->vertical_offset + y + card_height +
+			CARD_LARGE_HINT_GAP);
+	}
+}
+
 static boolean screen_build(struct screen_open *open, struct menu_screen const *screen)
 {
 	struct widget_instance *widget = open->widget;
 	struct screen_values values;
 	char label[MENU_SCREEN_MAXIMUM_TEXT];
 	char text[MENU_SCREEN_MAXIMUM_TEXT];
+	char focus_text[SCREEN_ID_LENGTH];
 	boolean shown[MENU_SCREEN_MAXIMUM_BLOCKS];
 	short heights[MENU_SCREEN_MAXIMUM_BLOCKS];
 	char const *focus_id;
@@ -1704,8 +1805,31 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 			heights[index] = TITLE_ART_ROOM;
 			break;
 		case MENU_SCREEN_CARDS:
-			heights[index] = CARDS_ROOM;
+		{
+			if (block->cards_size == MENU_SCREEN_CARDS_LARGE)
+			{
+				long card_index, count = 0;
+				real scale;
+				short card_w, card_h, card_g;
+
+				for (card_index = 0; card_index < screen->block_count; card_index++)
+				{
+					if (screen->blocks[card_index].kind == MENU_SCREEN_CARD &&
+						screen->blocks[card_index].parent == index &&
+						screen_item_shown(&screen->blocks[card_index], &values, label, sizeof(label)))
+					{
+						count++;
+					}
+				}
+				screen_cards_metrics(count > 0 ? count : 1, ui_widget_port_wide_extra(), TRUE, &scale, &card_w,
+					&card_h, &card_g);
+				heights[index] = (short)(card_h + 2 * CARD_MARGIN +
+					(block->hint_count ? CARD_LARGE_HINT_GAP + CARD_LARGE_HINT_HEIGHT : 0));
+			}
+			else
+				heights[index] = CARDS_ROOM;
 			break;
+		}
 		case MENU_SCREEN_HEADER:
 			heights[index] = block->picture ? HEADER_ROOM : HEADER_ROOM_TALL;
 			break;
@@ -1751,6 +1875,15 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 	open->spartan_count = 0;
 	open->stick_count = 0;
 	open->keyboard_area = NULL;
+	open->header = NULL;
+	open->header_detail = NULL;
+	open->header_picture = NONE;
+	open->card_scale = 0.0f;
+	open->card_title_scale = 0.0f;
+	open->card_large = FALSE;
+	open->card_has_badges = FALSE;
+	open->cards_hint = NULL;
+	open->prompt_count = 0;
 	focus_id = screens.focused[place_index][0] ? screens.focused[place_index] : NULL;
 	screen_art_add(open, widget, screen, NONE);
 	top = 0;
@@ -1789,26 +1922,60 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 				menu_screen_text(block->label, screen_value, &values, label, sizeof(label));
 				screen_text_set(header, label);
 			}
+			if (!block->picture && block->empty && screens.header_detail_tag != NONE)
+			{
+				text[0] = 0;
+				menu_screen_text(block->empty, screen_value, &values, text, sizeof(text));
+				if (text[0])
+				{
+					open->header_detail = screen_widget_add(widget, screens.header_detail_tag,
+						(short)(HEADER_DETAIL_X + ui_widget_port_wide_scale(106, ui_widget_port_wide_extra())),
+						(short)(top + HEADER_DETAIL_Y));
+					if (open->header_detail)
+						screen_text_set(open->header_detail, text);
+				}
+			}
 			break;
 		}
 		case MENU_SCREEN_CARDS:
 		{
 			long card_index, count = 0;
-			short x, card_width, card_gap;
+			short x, card_width, card_height, card_gap;
+			real scale;
 
 			for (card_index = 0; card_index < screen->block_count; card_index++)
-				count += screen->blocks[card_index].kind == MENU_SCREEN_CARD &&
-					screen->blocks[card_index].parent == index && shown[card_index];
+			{
+				if (screen->blocks[card_index].kind == MENU_SCREEN_CARD &&
+					screen->blocks[card_index].parent == index && shown[card_index])
+				{
+					count++;
+					if (screen->blocks[card_index].detail)
+						open->card_has_badges = TRUE;
+				}
+			}
 			open->list = screen_widget_add(widget, screens.cards_tag, 0, 0);
 			if (!open->list)
 				break;
-			if (!focus_id)
-				focus_id = block->focus;
-			/* (at their own size: a scale, 0 for none, would draw them larger) */
-			open->card_scale = 0.0f;
+			if (!focus_id && block->focus)
+			{
+				if (strchr(block->focus, '{'))
+				{
+					focus_text[0] = 0;
+					if (menu_screen_text(block->focus, screen_value, &values, focus_text, sizeof(focus_text)) &&
+						focus_text[0])
+					{
+						focus_id = focus_text;
+					}
+				}
+				else
+					focus_id = block->focus;
+			}
+			open->card_large = block->cards_size == MENU_SCREEN_CARDS_LARGE;
+			open->card_wide_extra = ui_widget_port_wide_extra();
 			open->card_title_scale = 0.0f;
-			card_width = CARD_WIDTH;
-			card_gap = CARD_GAP;
+			screen_cards_metrics(count > 0 ? count : 1, open->card_wide_extra, open->card_large, &scale, &card_width,
+				&card_height, &card_gap);
+			open->card_scale = scale;
 			x = (short)((SCREEN_WIDTH - count * card_width - (count - 1) * card_gap) / 2);
 			for (card_index = 0; card_index < screen->block_count; card_index++)
 			{
@@ -1824,10 +1991,12 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 				if (!made)
 					break;
 				open->card_pictures[open->item_count] = NONE;
+				open->card_disabled[open->item_count] = card->dim &&
+					screen_value(&values, card->dim, text, sizeof(text)) ? TRUE : FALSE;
 				/* (its place: its parts' are in it) */
 				made->horizontal_offset = (short)(open->list->horizontal_offset + x);
 				made->vertical_offset = (short)(open->list->vertical_offset + top - shrink + CARD_MARGIN);
-				/* (its parts: the picture, the title, the subtitle) */
+				/* (its parts: the picture, the title, the subtitle, the optional badge) */
 				part = made->child;
 				if (part)
 				{
@@ -1851,6 +2020,15 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 					if (card->hint_count)
 						menu_screen_text(card->hints[0], screen_value, &values, text, sizeof(text));
 					screen_text_set(part, text);
+					part = part->next;
+				}
+				if (part)
+				{
+					text[0] = 0;
+					if (card->detail)
+						menu_screen_text(card->detail, screen_value, &values, text, sizeof(text));
+					screen_text_set(part, text);
+					part->visible = text[0] != 0;
 				}
 				open->items[open->item_count] = made;
 				open->hints[open->item_count] = NULL;
@@ -1865,6 +2043,19 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 				}
 				open->item_count++;
 				x = (short)(x + card_width + card_gap);
+			}
+			if (block->hint_count)
+			{
+				text[0] = 0;
+				menu_screen_text(block->hints[0], screen_value, &values, text, sizeof(text));
+				if (text[0])
+				{
+					open->cards_hint = screen_widget_add(widget, screens.hint_tag,
+						(short)((SCREEN_WIDTH - CARD_LARGE_HINT_WIDTH) / 2),
+						(short)(top - shrink + CARD_MARGIN + card_height + CARD_LARGE_HINT_GAP));
+					if (open->cards_hint)
+						screen_text_set(open->cards_hint, text);
+				}
 			}
 			break;
 		}
@@ -2059,6 +2250,9 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 		}
 		top = (short)(top + height);
 	}
+	/* (a large <cards> row placed once header and buttons are known) */
+	if (open->card_large)
+		screen_cards_place(open);
 	/* (the focus: the item focused last, else the list's focus, else its
 	first) */
 	if (open->list && focus)
@@ -2670,6 +2864,8 @@ boolean menu_screen_opened(struct widget_instance *widget)
 		pc_menu_coop_opened();
 	if (!strcmp(place->screen, "coop_who"))
 		snprintf(screens.focused[place - screen_places], SCREEN_ID_LENGTH, "%s", pc_menu_coop_who_word());
+	if (!strcmp(place->screen, "visual_setup"))
+		screens.focused[place - screen_places][0] = 0;
 	for (index = 0; index < SCREEN_MAXIMUM_OPEN; index++)
 	{
 		struct screen_open *open = &screens.open[index];
@@ -2699,6 +2895,8 @@ void menu_screen_closed(struct widget_instance *widget)
 
 	if (!open)
 		return;
+	if (!strcmp(open->place->screen, "visual_setup"))
+		visual_setup_video_close();
 	if (tall_of(open))
 	{
 		struct screen_tall *tall = tall_of(open);
@@ -3192,6 +3390,8 @@ void menu_screen_frame(struct widget_instance *widget)
 
 	if (!open)
 		return;
+	if (!strcmp(open->place->screen, "visual_setup"))
+		visual_setup_video_frame();
 	screen_game_data_poll();
 	/* (its file read again: made again, the focus on the same item) */
 	menu_screens_poll(ui_widget_port_milliseconds());
@@ -3229,6 +3429,13 @@ void menu_screen_frame(struct widget_instance *widget)
 	edges, as the tall layout's titles and footer's prompts) */
 	if (open->header && open->header_picture == NONE)
 		open->header->horizontal_offset = (short)(widget->horizontal_offset - ui_widget_port_past_move() / 2);
+	if (open->header_detail)
+	{
+		open->header_detail->horizontal_offset = (short)(widget->horizontal_offset + HEADER_DETAIL_X +
+			ui_widget_port_wide_scale(106, ui_widget_port_wide_extra()) + ui_widget_port_past_move() / 2);
+	}
+	if (open->card_large && open->card_wide_extra != ui_widget_port_wide_extra())
+		screen_cards_place(open);
 	for (index = 0; index < open->prompt_count; index++)
 	{
 		open->prompts[index]->horizontal_offset = (short)(open->prompt_x[index] +
@@ -3774,7 +3981,7 @@ boolean menu_screen_text_scale(long definition_index, short wide_extra, real *sc
 		return TRUE;
 	}
 	if (screens.blocks_found && (definition_index == screens.card_title_tag ||
-		definition_index == screens.card_subtitle_tag))
+		definition_index == screens.card_subtitle_tag || definition_index == screens.card_badge_tag))
 	{
 		real card_scale = 1.0f, title_scale = CARD_TITLE_SCALE;
 		long open_index;
@@ -3787,7 +3994,8 @@ boolean menu_screen_text_scale(long definition_index, short wide_extra, real *sc
 			if (screens.open[open_index].widget && screens.open[open_index].card_title_scale > 0.0f)
 				title_scale = screens.open[open_index].card_title_scale;
 		}
-		*scale = (definition_index == screens.card_title_tag ? title_scale : 1.0f) * card_scale;
+		*scale = (definition_index == screens.card_title_tag ? title_scale :
+			definition_index == screens.card_badge_tag ? CARD_BADGE_SCALE : 1.0f) * card_scale;
 		return TRUE;
 	}
 	if (!screens.blocks_found || definition_index != screens.item_tag)
@@ -3827,6 +4035,56 @@ boolean menu_screen_text_color(struct widget_instance const *widget, real_argb_c
 					color->blue = MAX(rgb.blue, 0.3f);
 					return TRUE;
 				}
+			}
+		}
+		return FALSE;
+	}
+	if (screens.blocks_found && widget->parent && (widget->definition_tag_index == screens.card_title_tag ||
+		widget->definition_tag_index == screens.card_badge_tag ||
+		widget->definition_tag_index == screens.card_subtitle_tag))
+	{
+		long open_index, index;
+		struct widget_instance const *card = widget->parent;
+
+		for (open_index = 0; open_index < SCREEN_MAXIMUM_OPEN; open_index++)
+		{
+			struct screen_open const *open = &screens.open[open_index];
+
+			for (index = 0; open->widget && index < open->item_count; index++)
+			{
+				if (open->items[index] != card)
+					continue;
+				if (open->card_disabled[index])
+				{
+					if (widget->definition_tag_index == screens.card_badge_tag)
+					{
+						color->red = 0.78f;
+						color->green = 0.58f;
+						color->blue = 0.44f;
+					}
+					else if (widget->definition_tag_index == screens.card_title_tag)
+					{
+						color->red = 0.50f;
+						color->green = 0.58f;
+						color->blue = 0.68f;
+					}
+					else
+					{
+						color->red = 0.44f;
+						color->green = 0.51f;
+						color->blue = 0.60f;
+					}
+					return TRUE;
+				}
+				if (widget->definition_tag_index == screens.card_badge_tag && card->parent &&
+					card->parent->focused_child == card)
+				{
+					color->red = 0.68f;
+					color->green = 0.93f;
+					color->blue = 1.0f;
+					return TRUE;
+				}
+				return FALSE;
 			}
 		}
 		return FALSE;
@@ -3894,11 +4152,27 @@ boolean menu_screen_item_picture(struct widget_instance const *widget, long *bit
 		}
 		return FALSE;
 	}
+	/* (a <cards>' optional footer hint: widened to hold a GPU name + tip cleanly) */
+	if (screens.blocks_found && widget->definition_tag_index == screens.hint_tag)
+	{
+		for (open_index = 0; open_index < SCREEN_MAXIMUM_OPEN; open_index++)
+		{
+			struct screen_open const *open = &screens.open[open_index];
+
+			if (open->widget && open->cards_hint == widget)
+			{
+				*bitmap_tag = NONE;
+				bounds->x1 = (short)(bounds->x0 + CARD_LARGE_HINT_WIDTH);
+				return TRUE;
+			}
+		}
+	}
 	/* (a card and its parts: scaled to the cards' room, from the card's
 	corner; its picture part, its card's picture where its file names one) */
 	if (screens.blocks_found && widget->parent && (widget->definition_tag_index == screens.card_tag ||
 		widget->definition_tag_index == screens.card_art_tag || widget->definition_tag_index == screens.card_title_tag ||
-		widget->definition_tag_index == screens.card_subtitle_tag))
+		widget->definition_tag_index == screens.card_subtitle_tag ||
+		widget->definition_tag_index == screens.card_badge_tag))
 	{
 		struct widget_instance const *card = widget->definition_tag_index == screens.card_tag ? widget : widget->parent;
 
@@ -3913,6 +4187,24 @@ boolean menu_screen_item_picture(struct widget_instance const *widget, long *bit
 				if (open->items[index] != card)
 					continue;
 				*bitmap_tag = widget->definition_tag_index == screens.card_art_tag ? open->card_pictures[index] : NONE;
+				if (open->card_has_badges)
+				{
+					if (widget->definition_tag_index == screens.card_title_tag)
+					{
+						bounds->y0 = CARD_BADGE_TITLE_TOP;
+						bounds->y1 = CARD_BADGE_TITLE_BOTTOM;
+					}
+					else if (widget->definition_tag_index == screens.card_badge_tag)
+					{
+						bounds->y0 = CARD_BADGE_TOP;
+						bounds->y1 = CARD_BADGE_BOTTOM;
+					}
+					else if (widget->definition_tag_index == screens.card_subtitle_tag)
+					{
+						bounds->y0 = CARD_BADGE_SUBTITLE_TOP;
+						bounds->y1 = CARD_BADGE_SUBTITLE_BOTTOM;
+					}
+				}
 				if (scale > 0.0f)
 				{
 					bounds->x0 = (short)(bounds->x0 * scale);
@@ -3920,7 +4212,7 @@ boolean menu_screen_item_picture(struct widget_instance const *widget, long *bit
 					bounds->x1 = (short)(bounds->x1 * scale + 0.5f);
 					bounds->y1 = (short)(bounds->y1 * scale + 0.5f);
 				}
-				return scale > 0.0f || *bitmap_tag != NONE;
+				return scale > 0.0f || open->card_has_badges || *bitmap_tag != NONE;
 			}
 		}
 		return FALSE;
