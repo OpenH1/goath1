@@ -165,14 +165,14 @@ int visual_setup_value(char const *name, char *value, unsigned long size)
 		if (rt_rec)
 			snprintf(value, size, "RECOMMENDED");
 		else if (rt)
-			snprintf(value, size, "8 GB+ RT GPUS");
+			snprintf(value, size, "HEAVY \xC2\xB7 8 GB+ RT GPU");
 		else
 			snprintf(value, size, "REQUIRES RT GPU");
 	}
 	else if (!strcmp(name, "visual_setup.pt.subtitle"))
 	{
 		snprintf(value, size,
-			"Real-time path-traced lighting, shadows & reflections with DLSS/FSR.");
+			"Path-traced lighting, shadows & reflections with auto DLSS/FSR.");
 	}
 	else if (!strcmp(name, "visual_setup.pt.disabled"))
 	{
@@ -183,19 +183,21 @@ int visual_setup_value(char const *name, char *value, unsigned long size)
 	{
 		if (!rt_rec)
 			snprintf(value, size, "RECOMMENDED");
+		else
+			snprintf(value, size, "HIGHEST FPS");
 	}
 	else if (!strcmp(name, "visual_setup.enhanced.subtitle"))
 	{
 		snprintf(value, size,
-			"Modern high-res visuals, per-pixel lighting, shadows, and sharp HUD.");
+			"Modern high-res visuals, per-pixel lighting, and maximum frame rates.");
 	}
 	else if (!strcmp(name, "visual_setup.classic.badge"))
 	{
-		snprintf(value, size, "2001 XBOX");
+		snprintf(value, size, "2001 XBOX \xC2\xB7 ANY PC");
 	}
 	else if (!strcmp(name, "visual_setup.classic.subtitle"))
 	{
-		snprintf(value, size, "Faithful original 2001 Xbox Halo look and feel.");
+		snprintf(value, size, "Original 2001 Xbox look and lighting. Runs smoothly on anything.");
 	}
 	else if (!strcmp(name, "visual_setup.footer_note"))
 	{
