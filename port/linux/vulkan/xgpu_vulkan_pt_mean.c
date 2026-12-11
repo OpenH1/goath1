@@ -62,3 +62,60 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_mean(struct xgpu_vulkan_lt2_frame *fram
 	expected_image = light[next];
 	return light[next];
 }
+
+/* Photo Mode progressive Welford running-mean accumulation (dedicated ping-pong
+RGBA32F images, independent of replay's held-play state). */
+static struct xgpu_vulkan_image *photo_light[2];
+static uint32_t photo_width, photo_height, photo_last;
+static int32_t photo_rectangle[4];
+
+struct xgpu_vulkan_image *xgpu_vulkan_pt_mean_photo(struct xgpu_vulkan_lt2_frame *frame,
+	struct xgpu_vulkan_image *raw, uint32_t sample_index)
+{
+	struct xgpu_vulkan_image *materials[3];
+	uint32_t play, next, groups[3];
+	int output = LT2_IMAGE_OWN_VIS + 2;
+
+	if (!frame || !raw || !sample_index)
+		return NULL;
+	if (!xgpu_vulkan_stream_material_targets(materials))
+		return NULL;
+	play = sample_index;
+	if (play != 1u && (play != photo_last + 1u || photo_width != frame->width || photo_height != frame->height ||
+		memcmp(photo_rectangle, frame->rectangle, sizeof(photo_rectangle)) || !photo_light[(play & 1u) ^ 1u]))
+		play = 1u;
+	next = play & 1u;
+	photo_light[next] = xgpu_vulkan_lt2_image(photo_light[next], XGPU_VULKAN_FORMAT_RGBA32F,
+		frame->width * 2, frame->height + 1);
+	if (!photo_light[next])
+		return NULL;
+	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_VIS, play > 1u ? photo_light[next ^ 1u] : NULL);
+	xgpu_vulkan_lt2_set_image(frame, output, photo_light[next]);
+	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_FINAL, raw);
+	groups[0] = (uint32_t)(frame->rectangle[2] - frame->rectangle[0] + 7) / 8;
+	groups[1] = (uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8;
+	groups[2] = 1;
+	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_mean.comp", groups, &play, sizeof(play), &output, 1))
+		return NULL;
+	photo_width = frame->width;
+	photo_height = frame->height;
+	memcpy(photo_rectangle, frame->rectangle, sizeof(photo_rectangle));
+	photo_last = play;
+	return photo_light[next];
+}
+
+void xgpu_vulkan_pt_mean_photo_free(void)
+{
+	int k;
+
+	for (k = 0; k < 2; k++)
+	{
+		struct xgpu_vulkan_image *image = photo_light[k];
+
+		photo_light[k] = NULL;
+		if (image)
+			xgpu_vulkan_lt2_image_free(image);
+	}
+	photo_width = photo_height = photo_last = 0;
+	memset(photo_rectangle, 0, sizeof(photo_rectangle));
+}

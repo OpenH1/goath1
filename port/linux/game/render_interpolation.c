@@ -2969,6 +2969,298 @@ boolean render_interpolation_object_node_matrices_ro(
 	return TRUE;
 }
 
+/* Blend a single node's TRS between two tick snapshots into a row-major 3x4
+affine transform (matching world_proxies_source_node_transforms_ro and
+rt_bone_interp.comp identically). */
+static void render_interpolation_trs_mat3x4(
+	real_matrix4x3 const *a,
+	real_matrix4x3 const *b,
+	struct interpolation_quaternion const *qa,
+	struct interpolation_quaternion const *qb_in,
+	real t,
+	boolean use_latest,
+	real const pos_offset[3],
+	float out[3][4])
+{
+	struct interpolation_quaternion q;
+	real s, px, py, pz;
+	real ii, jj, kk, ij, ik, jk, wi, wj, wk;
+
+	if (use_latest)
+	{
+		q = *qb_in;
+		s = b->scale;
+		px = b->position.x + pos_offset[0];
+		py = b->position.y + pos_offset[1];
+		pz = b->position.z + pos_offset[2];
+	}
+	else
+	{
+		struct interpolation_quaternion qb = *qb_in;
+		real len;
+
+		if (qa->i * qb.i + qa->j * qb.j + qa->k * qb.k + qa->w * qb.w < 0.0f)
+		{
+			qb.i = -qb.i;
+			qb.j = -qb.j;
+			qb.k = -qb.k;
+			qb.w = -qb.w;
+		}
+		q.i = lerp(qa->i, qb.i, t);
+		q.j = lerp(qa->j, qb.j, t);
+		q.k = lerp(qa->k, qb.k, t);
+		q.w = lerp(qa->w, qb.w, t);
+		len = sqrtf(q.i * q.i + q.j * q.j + q.k * q.k + q.w * q.w);
+		if (len > 1e-6f)
+		{
+			q.i /= len;
+			q.j /= len;
+			q.k /= len;
+			q.w /= len;
+		}
+		else
+		{
+			q = *qb_in;
+		}
+		s = lerp(a->scale, b->scale, t);
+		px = lerp(a->position.x, b->position.x, t) + pos_offset[0];
+		py = lerp(a->position.y, b->position.y, t) + pos_offset[1];
+		pz = lerp(a->position.z, b->position.z, t) + pos_offset[2];
+	}
+	ii = q.i * q.i;
+	jj = q.j * q.j;
+	kk = q.k * q.k;
+	ij = q.i * q.j;
+	ik = q.i * q.k;
+	jk = q.j * q.k;
+	wi = q.w * q.i;
+	wj = q.w * q.j;
+	wk = q.w * q.k;
+	out[0][0] = (float)(s * (1.0f - 2.0f * (jj + kk)));
+	out[0][1] = (float)(s * (2.0f * (ij - wk)));
+	out[0][2] = (float)(s * (2.0f * (ik + wj)));
+	out[0][3] = (float)px;
+	out[1][0] = (float)(s * (2.0f * (ij + wk)));
+	out[1][1] = (float)(s * (1.0f - 2.0f * (ii + kk)));
+	out[1][2] = (float)(s * (2.0f * (jk - wi)));
+	out[1][3] = (float)py;
+	out[2][0] = (float)(s * (2.0f * (ik - wj)));
+	out[2][1] = (float)(s * (2.0f * (jk + wi)));
+	out[2][2] = (float)(s * (1.0f - 2.0f * (ii + jj)));
+	out[2][3] = (float)pz;
+}
+
+/* Extract 30 Hz TRS keyframes and per-frame interpolation parameters for GPU
+bone interpolation (world_rt.c, XGPU_STREAM_WORLD_RT_KEYFRAMES). Returns TRUE
+when the object can be evaluated identically on the GPU; returns FALSE to fall
+back cleanly to CPU-posed XGPU_STREAM_WORLD_RT_POSES (ragdolls, projectiles,
+framed vehicle sub-steps, non-rotation bases, or inactive interpolation).
+When force_upload is non-zero or record->tick != last_sent_tick, fills
+out_prev_trs and out_curr_trs (each 8 floats: q.i,q.j,q.k,q.w,pos.x,y,z,scale)
+and sets *out_uploaded = 1. */
+int render_interpolation_object_rt_keyframes(
+	long object_index,
+	short expected_nodes,
+	unsigned long last_sent_tick,
+	int force_upload,
+	unsigned long *out_tick,
+	float *out_t_frac,
+	unsigned int *out_flags,
+	float out_pos_offset[3],
+	float out_root_transform[3][4],
+	int *out_uploaded,
+	float (*out_prev_trs)[8],
+	float (*out_curr_trs)[8],
+	unsigned char const *extra_nodes,
+	int extra_count,
+	float (*extra_out)[3][4])
+{
+	struct object_datum const *object;
+	struct interpolated_object *record;
+	real_matrix4x3 const *previous;
+	real_matrix4x3 const *latest;
+	struct interpolation_rotation *previous_rotations;
+	struct interpolation_rotation *latest_rotations;
+	real_matrix4x3 const *frames[2];
+	real_matrix4x3 const *frame;
+	real_vector3d newest_correction;
+	real_vector3d offset;
+	real *moves;
+	real const *moves_before;
+	real pos_offset[3];
+	long absolute_index;
+	short node_index, snapshot;
+	boolean jumped, snap, steady, use_latest;
+	int do_upload, extra_index;
+
+	if (out_uploaded)
+		*out_uploaded = 0;
+	if (!interpolation_rendering || !interpolated_objects || object_index == NONE ||
+		expected_nodes <= 0 || expected_nodes > MAXIMUM_INTERPOLATED_NODES)
+		return 0;
+	object = (struct object_datum const *)object_try_and_get(object_index);
+	if (!object || object->object.type == _object_type_projectile)
+		return 0;
+#ifdef HALO_PORT_RAGDOLLS
+	if (frame_ragdolls && ragdolls_drawn_pose(object_index))
+		return 0;
+#endif
+	if (object_index == interpolation_from.object_index)
+		return 0;
+	absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index);
+	if (absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)
+		return 0;
+	record = &interpolated_objects[absolute_index];
+	if (record->object_index != object_index || record->tick != interpolation_tick || !record->has_previous ||
+		record->node_count < expected_nodes)
+		return 0;
+
+	previous = record->nodes + (record->latest ^ 1) * record->node_capacity;
+	latest = record->nodes + record->latest * record->node_capacity;
+	jumped = !(distance_squared(&previous[0].position, &latest[0].position) <=
+		OBJECT_SNAP_DISTANCE * OBJECT_SNAP_DISTANCE);
+	snap = jumped;
+	moves = record->node_moves + (interpolation_tick & 1) * record->node_capacity;
+	moves_before = record->node_moves + ((interpolation_tick - 1) & 1) * record->node_capacity;
+	steady = record->node_moves_tick[(interpolation_tick - 1) & 1] == interpolation_tick - 1;
+	if (record->node_moves_tick[interpolation_tick & 1] == interpolation_tick)
+	{
+		if (record->node_snap)
+			snap = TRUE;
+	}
+	else
+	{
+		record->node_unchanged = memcmp(previous, latest,
+			(size_t)record->node_count * sizeof(real_matrix4x3)) == 0;
+		if (record->node_unchanged)
+		{
+			if (record->node_count > 1)
+				memset(moves + 1, 0, (size_t)(record->node_count - 1) * sizeof(real));
+			record->node_snap = FALSE;
+			record->node_moves_tick[interpolation_tick & 1] = interpolation_tick;
+		}
+		else
+		{
+			for (node_index = 1; node_index < record->node_count; node_index++)
+			{
+				real_point3d previous_local, latest_local;
+				real moved;
+
+				matrix4x3_inverse_transform_point(&previous[0], &previous[node_index].position, &previous_local);
+				matrix4x3_inverse_transform_point(&latest[0], &latest[node_index].position, &latest_local);
+				moved = sqrtf(distance_squared(&previous_local, &latest_local));
+				if (!(moved <= NODE_SNAP_DISTANCE + (steady ? NODE_STEADY_GROWTH * moves_before[node_index] : 0.0f)))
+					snap = TRUE;
+				moves[node_index] = moved < OBJECT_SNAP_DISTANCE ? moved : OBJECT_SNAP_DISTANCE;
+			}
+			record->node_snap = snap;
+			record->node_moves_tick[interpolation_tick & 1] = interpolation_tick;
+		}
+	}
+
+	/* Vehicles with rotating sub-step frames or newest-step prediction blend in
+	the vehicle frame rather than linear world TRS: fall back to CPU poses. */
+	if (!jumped && (render_interpolation_newest_frame(object_index, frames, &frame, &newest_correction) ||
+		render_interpolation_substep_frame(object_index, frames, &frame)))
+		return 0;
+
+	/* Lazily cache snapshot quaternions once per tick (same as render_interpolation_object_between). */
+	for (snapshot = 0; snapshot < 2; snapshot++)
+	{
+		if (!record->rotations_valid[snapshot])
+		{
+			real_matrix4x3 const *nodes = record->nodes + snapshot * record->node_capacity;
+			struct interpolation_rotation *rotations = record->rotations + snapshot * record->node_capacity;
+
+			for (node_index = 0; node_index < record->node_count; node_index++)
+				rotation_from_matrix(&nodes[node_index], &rotations[node_index]);
+			record->rotations_valid[snapshot] = TRUE;
+		}
+	}
+	previous_rotations = record->rotations + (record->latest ^ 1) * record->node_capacity;
+	latest_rotations = record->rotations + record->latest * record->node_capacity;
+	for (node_index = 0; node_index < expected_nodes; node_index++)
+	{
+		if (!previous_rotations[node_index].is_rotation || !latest_rotations[node_index].is_rotation)
+			return 0;
+	}
+
+	pos_offset[0] = pos_offset[1] = pos_offset[2] = 0.0f;
+	if (!jumped && render_interpolation_substep_offset(object_index, snap, &offset))
+	{
+		pos_offset[0] += offset.i;
+		pos_offset[1] += offset.j;
+		pos_offset[2] += offset.k;
+	}
+	if (correction_significant(&record->correction) || correction_significant(&record->correction_pending))
+	{
+		real_vector3d drawn;
+
+		correction_drawn(&record->correction, &record->correction_pending, &drawn);
+		pos_offset[0] += drawn.i;
+		pos_offset[1] += drawn.j;
+		pos_offset[2] += drawn.k;
+	}
+
+	use_latest = snap || record->node_unchanged;
+	*out_tick = (unsigned long)record->tick;
+	*out_flags = (snap ? 2u : 0u) | (record->node_unchanged ? 4u : 0u);
+	*out_t_frac = use_latest ? 1.0f : (float)interpolation_fraction;
+	out_pos_offset[0] = (float)pos_offset[0];
+	out_pos_offset[1] = (float)pos_offset[1];
+	out_pos_offset[2] = (float)pos_offset[2];
+
+	/* Blend root bone (node 0) for CPU instance transform so TLAS and GPU root_transform match identically. */
+	render_interpolation_trs_mat3x4(&previous[0], &latest[0],
+		&previous_rotations[0].quaternion, &latest_rotations[0].quaternion,
+		interpolation_fraction, use_latest, pos_offset, out_root_transform);
+
+	/* Blend any extra glow-attachment nodes requested by world_rt.c. */
+	for (extra_index = 0; extra_index < extra_count; extra_index++)
+	{
+		unsigned char node = extra_nodes[extra_index];
+
+		if ((short)node < expected_nodes)
+		{
+			render_interpolation_trs_mat3x4(&previous[node], &latest[node],
+				&previous_rotations[node].quaternion, &latest_rotations[node].quaternion,
+				interpolation_fraction, use_latest, pos_offset, extra_out[extra_index]);
+		}
+		else
+		{
+			memcpy(extra_out[extra_index], out_root_transform, sizeof(extra_out[extra_index]));
+		}
+	}
+
+	do_upload = force_upload || (unsigned long)record->tick != last_sent_tick;
+	if (do_upload && out_prev_trs && out_curr_trs)
+	{
+		for (node_index = 0; node_index < expected_nodes; node_index++)
+		{
+			out_prev_trs[node_index][0] = (float)previous_rotations[node_index].quaternion.i;
+			out_prev_trs[node_index][1] = (float)previous_rotations[node_index].quaternion.j;
+			out_prev_trs[node_index][2] = (float)previous_rotations[node_index].quaternion.k;
+			out_prev_trs[node_index][3] = (float)previous_rotations[node_index].quaternion.w;
+			out_prev_trs[node_index][4] = (float)previous[node_index].position.x;
+			out_prev_trs[node_index][5] = (float)previous[node_index].position.y;
+			out_prev_trs[node_index][6] = (float)previous[node_index].position.z;
+			out_prev_trs[node_index][7] = (float)previous[node_index].scale;
+
+			out_curr_trs[node_index][0] = (float)latest_rotations[node_index].quaternion.i;
+			out_curr_trs[node_index][1] = (float)latest_rotations[node_index].quaternion.j;
+			out_curr_trs[node_index][2] = (float)latest_rotations[node_index].quaternion.k;
+			out_curr_trs[node_index][3] = (float)latest_rotations[node_index].quaternion.w;
+			out_curr_trs[node_index][4] = (float)latest[node_index].position.x;
+			out_curr_trs[node_index][5] = (float)latest[node_index].position.y;
+			out_curr_trs[node_index][6] = (float)latest[node_index].position.z;
+			out_curr_trs[node_index][7] = (float)latest[node_index].scale;
+		}
+		if (out_uploaded)
+			*out_uploaded = 1;
+	}
+	return 1;
+}
+
 real const *render_interpolation_object_function_values(long object_index)
 {
 	struct interpolated_object *record = render_interpolation_object_values(object_index);

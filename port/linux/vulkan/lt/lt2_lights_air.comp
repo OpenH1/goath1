@@ -426,7 +426,9 @@ void main()
     // as any tap is sky/1P or farther than ray_z, which is mathematically identical and skips 8 fetches on ~95% of cells.)
     float ray_z = length_ray * z;
     float farthest = 0.0;
+    bool center_present = false;
     bool every = true;
+    bool any_deeper_surface = false;
     const ivec2 clamp_offs[9] = ivec2[9](
         ivec2(0, 0), ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1),
         ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1));
@@ -435,20 +437,29 @@ void main()
         vec2 at_screen = screen + vec2(clamp_offs[k]) / vec2(AIR_WIDTH, AIR_HEIGHT);
         ivec2 at = clamp(ivec2(low + (at_screen + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
         uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, at);
-        if ((words.y & LT2_INPUT_PRESENT) == 0u || lt2_first_person(words.w))
+        bool present = (words.y & LT2_INPUT_PRESENT) != 0u && !lt2_first_person(words.w);
+        if (k == 0)
+            center_present = present;
+        if (!present)
         {
             every = false;
-            break;
+            if (k == 0)
+                break;
+            continue;
         }
         float d = uintBitsToFloat(words.z);
         if (d >= ray_z)
         {
             every = false;
+            any_deeper_surface = true;
             break;
         }
         farthest = max(farthest, d);
     }
-    if (every && ray_z > farthest)
+    // Clamp in front of solid geometry when all 9 taps are closer OR when the froxel straddles a
+    // cliff-vs-sky silhouette (center on cliff, no deeper solid surface behind it). Prevents p from
+    // jumping inside cliff rock during camera pans and collapsing the 9-ray sky_vis probe from 1 to 0.
+    if ((every || (center_present && !any_deeper_surface)) && farthest > 0.0 && ray_z > farthest)
         p = eye + unit * max(farthest - (0.05 + 0.002 * farthest), 0.0);
     vec3 e0_still = vec3(0.0), e1_still = vec3(0.0);
     float lamps_still = 0.0;
@@ -700,19 +711,26 @@ void main()
         }
     }
     // Live changing lights evaluated at unjittered p AFTER the temporal EMA blend (zero ghost trails on plasma bolts,
-    // explosions, muzzle flashes, and the player's flashlight)
+    // explosions, muzzle flashes, and the player's flashlight). Smoothly attenuate non-first-person combat lights out
+    // of far atmospheric froxels (z > 14..42 wu, where lt2_volume_sun.comp's shadowed point glows handle them per-pixel)
+    // so crowded firefights (e.g. 53-player Blood Gulch) never flash distant canyon fog columns or leak saturated
+    // Needler/plasma chroma into lt2_volume_grid.comp's sky/open ratio.
     vec3 e0_dyn = vec3(0.0), e1_dyn = vec3(0.0);
     float lamps_dyn = 0.0;
+    float far_dyn_fade = 1.0 - smoothstep(14.0, 42.0, z);
     uvec2 range = lt2_lights_at(p);
     LT2_DONT_UNROLL for (uint i = range.x; i < range.x + min(range.y, AIR_LIGHTS); i++)
     {
         uint light_row = lt2_light_row(i);
         Lt2Light l = lt2_light_record(light_row);
         Lt2LightMore m = lt2_light_more(light_row);
+        bool is_fp_light = (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u;
+        if (!is_fp_light && far_dyn_fade <= 1.0e-4)
+            continue;
         // (a spot's beam is lt2_volume_sun.comp's, per pixel and shadowed, in the clear air and the fog alike: from
         // here, unshadowed over a cell's breadth, a headlight lit the whole fog in front of it, a haze over half the
         // view in b30's shade. The view's own flashlight stays here)
-        if (int(l.axis.w + 0.5) == LT2_LIGHT_SPOT && l.extent.y != 0.0 && (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) == 0u)
+        if (int(l.axis.w + 0.5) == LT2_LIGHT_SPOT && l.extent.y != 0.0 && !is_fp_light)
             continue;
         // (a line's from its segment's point nearest p)
         vec3 from = int(l.axis.w + 0.5) == LT2_LIGHT_LINE ? lt2_light_nearest(l, p) : lt2_light_centre(l, m, true);
@@ -722,9 +740,11 @@ void main()
             continue;
         vec3 d = to * inversesqrt(d2);
         vec3 power = lt2_light_unshadowed(l, m, from, p, d, d);
+        if (!is_fp_light)
+            power *= far_dyn_fade;
         // In pure PT, shadow the player's flashlight in the air grid so snow/smoke behind
         // walls and pillars does not catch the flashlight beam.
-        if ((own.air.y & 1u) != 0u && (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u &&
+        if ((own.air.y & 1u) != 0u && is_fp_light &&
             lt2_luminance(power) > 0.005)
         {
             float dist = sqrt(d2);
@@ -733,6 +753,29 @@ void main()
         }
         air_add(e0_dyn, e1_dyn, power, d);
         lamps_dyn += 0.25 * lt2_luminance(max(power, vec3(0.0)));
+    }
+    // Softly curb mid-range dynamic light spikes and extreme chroma excess so saturated plasma/Needler/rocket
+    // bursts cannot blow out lt2_volume_grid.comp's (e0 * (1 - lamps/lum)) / open fog lighting ratio.
+    float dyn_peak = max(e0_dyn.r, max(e0_dyn.g, e0_dyn.b));
+    if (dyn_peak > 1.0e-4)
+    {
+        float mid_t = smoothstep(6.0, 20.0, z);
+        float dyn_lum = lt2_luminance(max(e0_dyn, vec3(0.0)));
+        float max_ratio = mix(6.0, 2.2, mid_t);
+        if (dyn_peak > dyn_lum * max_ratio + 0.02)
+        {
+            e0_dyn = max(mix(e0_dyn, vec3(dyn_lum), clamp(mid_t * 0.65, 0.0, 0.65)), vec3(0.0));
+            dyn_lum = lt2_luminance(e0_dyn);
+        }
+        float dyn_knee = mix(4.0, 0.65, mid_t);
+        if (dyn_lum > dyn_knee)
+        {
+            float mapped = dyn_knee + dyn_knee * 0.5 * (dyn_lum - dyn_knee) / (dyn_lum - dyn_knee + dyn_knee * 0.5);
+            float sc = mapped / dyn_lum;
+            e0_dyn *= sc;
+            e1_dyn *= sc;
+            lamps_dyn *= sc;
+        }
     }
     imageStore(lt2_float_out[AIR_IMAGE], texel, vec4(max(e0_still + e0_dyn, vec3(0.0)), 1.0));
     imageStore(lt2_float_out[AIR_IMAGE], texel + ivec2(AIR_WIDTH, 0), vec4(e1_still + e1_dyn, max(lamps_still + lamps_dyn, 0.0)));

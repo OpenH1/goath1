@@ -25,6 +25,15 @@
 #define WF_FLAG_LIGHT_CDF        4096u
 #define WF_FLAG_RAY_SORT         8192u
 #define WF_FLAG_ROUGH_SPEC_FOLD  16384u
+#define WF_FLAG_UNIFIED_DI       32768u
+
+// ---------- Unified ReSTIR DI reservoir classes & flags (WF_IMG_DI_RES_{CURR,PREV})
+#define WF_DI_CLASS_NONE         0u
+#define WF_DI_CLASS_STATIC       1u
+#define WF_DI_CLASS_CHANGING     2u
+#define WF_DI_CLASS_SUN          3u
+#define WF_DI_RES_FLAG_TRANSIENT 0x20000000u
+#define WF_DI_RES_FLAG_VERIFIED  0x40000000u
 
 // ---------- image slots (unused in PT)
 #define WF_IMG_DI_RES_PREV       (LT2_IMAGE_OWN_DIRECT + 0)
@@ -63,6 +72,8 @@
 #define WF_BUF_HITS_MODEL    (LT2_BUFFER_OWN_REFLECT + 0)
 #define WF_BUF_RESULTS       (LT2_BUFFER_OWN_EFFECTS + 3)
 #define WF_BUF_RAY_ORDER     (LT2_BUFFER_OWN_STILL + 2)
+#define WF_BUF_LIGHT_ID_LUT  (LT2_BUFFER_OWN_LIGHTS + 1)
+#define WF_LIGHT_ID_LUT_MASK 4095u
 
 // 2-level cascaded 3D world-space static-lamp near grid in one 36 MiB buffer (stride 64 when WF_FLAG_LIGHT_CDF,
 // else legacy stride 32 in the first 18 MiB):
@@ -932,14 +943,40 @@ float wf_spec_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s)
     return clamp(J, 0.20, 2.5);
 }
 
-// ---------- WF_IMG_DI_SURF validation
-// Surface texel layout: uvec4(words.x, words.z, words.w, (guide.z & 0xFFFFu) | (bump16 << 16u))
+// ---------- WF_IMG_DI_SURF packing & validation
+// Surface texel layout (RGBA32_UINT):
+//   x: words.x (geometric face normal, snorm16x2 octahedral)
+//   y: words.z (linear depth floatBits)
+//   z: words.w (owner)
+//   w: bits  0..6  = 7-bit material key tag ((guide.z ^ (guide.z >> 7)) & 0x7F)
+//      bits  7..14 = 8-bit Toksvig-AA'd + weather roughness (0..255, preserves exact 0.0 mirror)
+//      bit  15     = two_sided ((words.y & LT2_INPUT_CARDS) != 0)
+//      bits 16..31 = wf_pack_bump16(v.n) (8+8 snorm octahedral bump/rippled normal)
+uvec4 wf_surf_pack(uvec4 words, uvec4 guide, PtVertex v)
+{
+    uint mat_tag = (guide.z ^ (guide.z >> 7u)) & 0x7Fu;
+    uint rough8 = uint(clamp(round(v.roughness * 255.0), 0.0, 255.0));
+    uint two_sided = (words.y & LT2_INPUT_CARDS) != 0u ? 0x8000u : 0u;
+    return uvec4(words.x, words.z, words.w,
+        mat_tag | (rough8 << 7u) | two_sided | (wf_pack_bump16(v.n) << 16u));
+}
+
+float wf_surf_roughness(uvec4 surf)
+{
+    return float((surf.w >> 7u) & 0xFFu) * (1.0 / 255.0);
+}
+
+bool wf_surf_two_sided(uvec4 surf)
+{
+    return (surf.w & 0x8000u) != 0u;
+}
+
 bool wf_di_surf_match(uvec4 curr, uvec4 other, float expected_depth, float rough0)
 {
     float other_depth = uintBitsToFloat(other.y);
     if (!(other_depth > 0.0) || isinf(other_depth) || isnan(other_depth))
         return false;
-    if (curr.z != other.z || (curr.w & 0x3fffu) != (other.w & 0x3fffu))
+    if (curr.z != other.z || (curr.w & 0x7Fu) != (other.w & 0x7Fu))
         return false;
     if (abs(other_depth - expected_depth) > 0.05 * max(expected_depth, 0.001))
         return false;
@@ -951,6 +988,89 @@ bool wf_di_surf_match(uvec4 curr, uvec4 other, float expected_depth, float rough
     vec3 nb1 = lt2_unfold(unpackSnorm4x8(other.w >> 16u).xy);
     return dot(nb0, nb1) >= (rough0 < 0.35 ? 0.90 : 0.82);
 }
+
+#ifdef LT2_MATERIAL_GLSL
+// Decode primary camera surface vertex using WF_IMG_DI_SURF_CURR written by lt2_pt_wf_di.comp,
+// skipping the redundant 4-tap neighbor INPUTS/GUIDES Toksvig AA fetches.
+bool wf_primary_vertex_cached(ivec2 pixel, out PtVertex v, out uvec4 words, out uvec4 guide, out uvec4 surf)
+{
+    surf = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
+    words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
+    guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
+    bool present = (words.y & LT2_INPUT_PRESENT) != 0u &&
+        all(greaterThanEqual(pixel, pass.corners.xy)) &&
+        all(lessThan(pixel, pass.corners.zw));
+    if (!present)
+        return false;
+    v.face = lt2_unfold(unpackSnorm2x16(words.x));
+    v.n = lt2_unfold(unpackSnorm2x16(guide.x));
+    if (dot(v.n, v.n) < 0.5 || dot(v.n, v.face) < 0.0)
+        v.n = v.face;
+    v.owner = words.w;
+    float depth = uintBitsToFloat(words.z);
+    v.p = pass.camera[0].xyz + lt2_pixel_ray(pixel, v.owner) * depth;
+    v.v = normalize(pass.camera[0].xyz - v.p);
+    bool two_sided = (words.y & LT2_INPUT_CARDS) != 0u;
+    float fv = dot(v.face, v.v);
+    if (fv < 0.0)
+        v.face = two_sided ? -v.face : normalize(v.face + v.v * (0.02 - fv));
+    float nv = dot(v.n, v.v);
+    if (nv <= 0.0)
+        v.n = normalize(v.n + v.v * (0.02 - nv));
+    if (dot(v.n, v.face) <= 0.0)
+        v.n = v.face;
+    uint key = guide.z & 0x3fffu;
+    bool has_key = (guide.z & 0x8000u) != 0u && key != 0u;
+    uint material;
+    if (!has_key)
+    {
+        Lt2Vis vis = lt2_vis_read(pixel);
+        v.instance = vis.kind != LT2_VIS_KIND_NONE ? vis.instance : 0xffffffffu;
+        v.triangle = vis.kind == LT2_VIS_KIND_STRUCTURE ? vis.triangle : LT2_BAKE_NO_TRIANGLE;
+        material = lt2_surface_material(guide.z, vis);
+    }
+    else
+    {
+        v.instance = 0xffffffffu;
+        v.triangle = LT2_BAKE_NO_TRIANGLE;
+        material = key - 1u;
+    }
+    vec4 spec_tex = lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel);
+    lt2_pt_guide_reflectance(material, guide, spec_tex, v.f0, v.f90);
+    float cached_rough = wf_surf_roughness(surf);
+    v.roughness = cached_rough;
+    if (material < LT2_MATERIALS_MOST)
+    {
+        uint ev_at = HIT_EVALS + material * 32u;
+        uint cube = table.words[ev_at + 8u];
+        if ((table.words[ev_at + 1u] & 15u) == EVAL_CLASS_MODEL && cube > 0u && cube < HIT_TEXTURES)
+        {
+            vec4 ct = unpackUnorm4x8(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[HIT_TEXTURES + cube]);
+            if (ct.a > 0.0)
+            {
+                vec3 refl = max(v.f0, v.f90);
+                float r_mx = max(refl.r, max(refl.g, refl.b));
+                float r_mn = min(refl.r, min(refl.g, refl.b));
+                float existing_sat = r_mx > 1.0e-4 ? (r_mx - r_mn) / r_mx : 0.0;
+                float tint_w = ct.a * (1.0 - smoothstep(0.15, 0.45, existing_sat));
+                v.f0 *= mix(vec3(1.0), ct.rgb, tint_w * 0.65);
+                v.f90 *= mix(vec3(1.0), ct.rgb, tint_w * 0.50);
+            }
+        }
+    }
+    if (pass.weather_params.x > 0.5 && pass.weather_params.x < 1.5 && pass.weather_params.z > 0.0)
+    {
+        float dummy_r = cached_rough;
+        lt2_weather_apply_surface(v.p, v.face, v.owner, v.n, dummy_r, v.f0, v.f90);
+        if (dot(v.n, v.v) <= 0.0)
+            v.n = v.face;
+    }
+    v.diffuse = vec3(1.0);
+    v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
+    v.foliage = wf_is_foliage_material(material);
+    return true;
+}
+#endif
 
 // ---------- WF_BUF_RAYS (8 uints = 32 B per ray, SoA layout for 100% coalesced 128B warp transactions)
 void wf_ray_write_packed(uint ray_idx, uint ox, uint oy, uint oz, uvec4 r, uint w1)
@@ -2418,6 +2538,337 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
     uint row = lt2_sample_changing_fast(range_ex, wf_next(h), probability);
     if (row != 0xffffffffu && probability > 0.0)
         wf_eval_changing_light(v, origin, row, 1.0 / probability, false, true, h, diffuse, specular, weapon_light);
+}
+#endif
+
+// ---------- Unified ReSTIR DI (static lamps + changing/combat lights + suns in one reservoir)
+#ifdef WF_NEED_UNIFIED_DI
+#define WF_UEV_FLAG_ALLOW_SPEC    1u
+#define WF_UEV_FLAG_TRANSIENT     2u
+#define WF_UEV_FLAG_BACK_FOLIAGE  4u
+#define WF_UEV_FLAG_FP_SELF       8u
+#define WF_UEV_FLAG_STILL_LAMP    16u
+#define WF_UEV_FLAG_HAS_EMITTER   32u
+
+struct WfUnifiedEval
+{
+    vec3 e;          // unshadowed E / pi at v.p (identical units across all 3 light classes)
+    vec3 l_dir;      // unit direction from v.p toward emitter
+    vec3 y_or_dir;   // world point y (STATIC/CHANGING) or unit ray direction (SUN)
+    float target;    // RIS target p_hat = lum(e * BRDF_ris)
+    float bound;     // irradiance bound in E/pi units for firefly capping
+    float reach;     // CHANGING: <0 means full distance d, >=0 means emitter radius; SUN: sun reach
+    uvec3 skip;      // shadow ray skip owners (CHANGING)
+    uint emitter;    // shadow ray emitter skip (CHANGING)
+    uint flags;      // WF_UEV_FLAG_*
+};
+
+WfUnifiedEval wf_unified_eval_zero()
+{
+    WfUnifiedEval ev;
+    ev.e = vec3(0.0);
+    ev.l_dir = vec3(0.0);
+    ev.y_or_dir = vec3(0.0);
+    ev.target = 0.0;
+    ev.bound = 0.0;
+    ev.reach = 0.0;
+    ev.skip = uvec3(0u);
+    ev.emitter = 0u;
+    ev.flags = 0u;
+    return ev;
+}
+
+uint wf_changing_id_key(uint raw_id)
+{
+    return (raw_id & 0x1FFFFFFFu) + 1u;
+}
+
+uint wf_changing_id_to_row(uint key)
+{
+    if (key == 0u || pass.lane[LT2_LANE_LIGHTS].y == 0u)
+        return 0xffffffffu;
+    uint h = key;
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    uint idx = h & WF_LIGHT_ID_LUT_MASK;
+    for (uint probe = 0u; probe < 16u; ++probe)
+    {
+        uint slot = (idx + probe) & WF_LIGHT_ID_LUT_MASK;
+        uint k = lt2_buffers[WF_BUF_LIGHT_ID_LUT].words[slot * 2u];
+        if (k == key)
+            return lt2_buffers[WF_BUF_LIGHT_ID_LUT].words[slot * 2u + 1u];
+        if (k == 0u)
+            return 0xffffffffu;
+    }
+    return 0xffffffffu;
+}
+
+float wf_unified_target(PtVertex v, vec3 e, vec3 l_dir, bool allow_spec, bool back_foliage)
+{
+    vec3 response = v.diffuse * pt_diffuse_share(v, back_foliage ? -l_dir : l_dir);
+    if (allow_spec && !back_foliage)
+    {
+        PtVertex vs = v;
+        vs.roughness = max(v.roughness, 0.15);
+        response += pt_specular(vs, l_dir);
+    }
+    return wf_luminance(e * response);
+}
+
+// Evaluate a static lamp k in exact E/pi units (area-integrated so shift Jacobian in u_uv is 1.0).
+bool wf_unified_eval_static(PtVertex v, uint k, uint lamp_count, vec2 u_uv, out WfUnifiedEval ev)
+{
+    ev.e = vec3(0.0);
+    ev.l_dir = vec3(0.0);
+    ev.y_or_dir = vec3(0.0);
+    ev.target = 0.0;
+    ev.bound = 0.0;
+    ev.reach = 0.0;
+    ev.skip = uvec3(0u);
+    ev.emitter = 0u;
+    ev.flags = 0u;
+    if (k >= lamp_count)
+        return false;
+    vec3 y;
+    float density, bound;
+    vec3 f = pt_wf_lamp_fast(k, v.p, v.n, v.face, u_uv, y, density, bound);
+    if (!(density > 0.0) || !(wf_luminance(f) > 0.0))
+        return false;
+    vec3 to_l = y - v.p;
+    float d2 = dot(to_l, to_l);
+    if (!(d2 > 1.0e-12))
+        return false;
+    vec3 e = f / density;
+    vec3 l_dir = to_l * inversesqrt(d2);
+    uint kind = wf_lamp_word(LT2_BAKE_LAMPS_AT + k * 16u + 3u) & 255u;
+    bool is_still = (kind & LT2_BAKE_LAMP_BASE_MASK) == LT2_BAKE_LAMP_STILL;
+    bool allow_spec = !pt_mirror(v) || is_still;
+    float t = wf_unified_target(v, e, l_dir, allow_spec, false);
+    if (!(t > 0.0) || isnan(t) || isinf(t))
+        return false;
+    ev.e = e;
+    ev.l_dir = l_dir;
+    ev.y_or_dir = y;
+    ev.target = t;
+    ev.bound = bound;
+    ev.flags = (allow_spec ? WF_UEV_FLAG_ALLOW_SPEC : 0u) | (is_still ? WF_UEV_FLAG_STILL_LAMP : 0u);
+    return true;
+}
+
+// Evaluate a changing light row in exact E/pi units.
+bool wf_unified_eval_changing(PtVertex v, uint row, uint exclude_flashlight, vec2 u_uv,
+    out WfUnifiedEval ev, out uint out_id_key)
+{
+    ev.e = vec3(0.0);
+    ev.l_dir = vec3(0.0);
+    ev.y_or_dir = vec3(0.0);
+    ev.target = 0.0;
+    ev.bound = 0.0;
+    ev.reach = 0.0;
+    ev.skip = uvec3(0u);
+    ev.emitter = 0u;
+    ev.flags = 0u;
+    out_id_key = 0u;
+    if (row == 0xffffffffu || row == exclude_flashlight)
+        return false;
+    Lt2Light l = lt2_light_record(row);
+    int shape = int(l.axis.w + 0.5);
+    if (shape == LT2_LIGHT_SUN)
+        return false;
+    if (l.position.w > 0.0)
+    {
+        vec3 dl = v.p - l.position.xyz;
+        float max_r = l.position.w + max(l.extent.x, 0.0) +
+            (shape == LT2_LIGHT_LINE ? max(l.extent.z, 0.0) : 0.0);
+        if (dot(dl, dl) >= max_r * max_r)
+            return false;
+    }
+    Lt2LightMore m = lt2_light_more(row);
+    if ((m.unlit != 0u && m.unlit == v.owner) || (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
+        return false;
+#ifdef WF_NO_PRIMARY_VIS
+    if (m.emitter != 0u && v.owner != 0u)
+    {
+        uint em_inst = min(m.emitter - 1u, SCENE_INSTANCES_MOST - 1u);
+        uint em_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+            em_inst * SCENE_INSTANCE_WORDS + SCENE_INSTANCE_OBJECT;
+        uint em_obj = table.words[em_at];
+        if (em_obj != 0xffffffffu && (em_obj & 0xFFFFu) + 1u == v.owner)
+            return false;
+    }
+#else
+    if (m.emitter != 0u && m.emitter == v.instance + 1u)
+        return false;
+#endif
+    vec3 q = lt2_light_point(l, m, l.position.xyz, v.p, u_uv);
+    bool glowing = (m.flags & LT2_LIGHT_FLAG_GLOWING) != 0u;
+    if (glowing)
+    {
+        float h_above = dot(v.face, q - v.p);
+        float min_h = min(max(l.extent.x * 0.35, 0.06), 0.35);
+        if (h_above < min_h)
+        {
+            float c_above = dot(v.face, l.position.xyz - v.p);
+            if (c_above + max(l.extent.x, 0.15) > 0.0)
+                q += v.face * (min_h - h_above);
+        }
+    }
+    vec3 e = lt2_light_unshadowed(l, m, q, v.p, v.face, v.n);
+    if (glowing && !(wf_luminance(e) > 0.0))
+    {
+        vec3 to_q = q - v.p;
+        float dq2 = dot(to_q, to_q);
+        if (dq2 > 1.0e-8 && dot(v.face, to_q) > 0.0)
+        {
+            vec3 dq = to_q * inversesqrt(dq2);
+            float wrap_nd = clamp((dot(v.n, dq) + 0.35) / 1.35, 0.0, 1.0);
+            if (wrap_nd > 0.0)
+            {
+                vec3 n_wrap = normalize(mix(v.n, dq, 0.35));
+                e = lt2_light_unshadowed(l, m, q, v.p, v.face, n_wrap) * wrap_nd;
+            }
+        }
+    }
+    float e_lum = wf_luminance(e);
+    vec3 to_l = q - v.p;
+    float d2 = dot(to_l, to_l);
+    if (!(e_lum > 0.0) || !(d2 > 1.0e-12))
+        return false;
+    vec3 l_dir = to_l * inversesqrt(d2);
+    bool allow_spec = (m.flags & LT2_LIGHT_FLAG_NO_SPECULAR) == 0u && (!pt_mirror(v) || m.emitter == 0u);
+    float t = wf_unified_target(v, e, l_dir, allow_spec, false);
+    if (!(t > 0.0) || isnan(t) || isinf(t))
+        return false;
+
+    bool carried = m.carrier != 0u && m.emitter == 0u &&
+        (m.flags & (LT2_LIGHT_FLAG_FLASHLIGHT | LT2_LIGHT_FLAG_FIRST_PERSON)) == 0u;
+    bool projectile = (m.flags & LT2_LIGHT_FLAG_PROJECTILE) != 0u;
+    bool fp_self_light = lt2_first_person(v.owner) &&
+        (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u &&
+        (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) == 0u;
+    bool is_transient = glowing || projectile;
+
+    ev.e = e;
+    ev.l_dir = l_dir;
+    ev.y_or_dir = q;
+    ev.target = t;
+    ev.bound = is_transient ? max(e_lum * 2.0, 0.5) : max(e_lum * 1.5, 0.15);
+    ev.reach = (m.emitter != 0u || carried || projectile) ? -1.0 : max(l.extent.x, 0.0);
+    ev.skip = carried ? uvec3(0u) : uvec3(m.owner, m.carrier, fp_self_light ? v.owner : 0u);
+    ev.emitter = carried ? (WF_EMITTER_OBJECT | m.carrier) : m.emitter;
+    ev.flags = (allow_spec ? WF_UEV_FLAG_ALLOW_SPEC : 0u) |
+               (is_transient ? WF_UEV_FLAG_TRANSIENT : 0u) |
+               (fp_self_light ? WF_UEV_FLAG_FP_SELF : 0u) |
+               (m.emitter != 0u ? WF_UEV_FLAG_HAS_EMITTER : 0u);
+    out_id_key = wf_changing_id_key(m.id);
+    return true;
+}
+
+// Evaluate a sun s in exact E/pi units.
+bool wf_unified_eval_sun(PtVertex v, uint s, vec2 u_uv, out WfUnifiedEval ev)
+{
+    ev.e = vec3(0.0);
+    ev.l_dir = vec3(0.0);
+    ev.y_or_dir = vec3(0.0);
+    ev.target = 0.0;
+    ev.bound = 0.0;
+    ev.reach = 0.0;
+    ev.skip = uvec3(0u);
+    ev.emitter = 0u;
+    ev.flags = 0u;
+    if (s >= uint(max(lt2_sun_count(), 0)))
+        return false;
+    Lt2Light sun = lt2_sun(int(s));
+    vec3 sun_axis = normalize(sun.axis.xyz);
+    vec3 l_raw = lt2_sun_direction(int(s), u_uv);
+    float grazing_sun = min(dot(v.face, sun_axis), dot(v.n, sun_axis));
+    float disk_w = smoothstep(0.02, 0.22, grazing_sun);
+    vec3 l_dir = disk_w < 1.0 ? normalize(mix(sun_axis, l_raw, disk_w)) : l_raw;
+    float nl = dot(v.n, l_dir);
+    float fl = dot(v.face, l_dir);
+    vec3 e = vec3(0.0);
+    bool back_foliage = false;
+    if (nl > 0.0 && fl > 0.0)
+    {
+        e = sun.colour.rgb * nl;
+    }
+    else if (v.foliage && nl < 0.0 && fl < 0.0)
+    {
+        e = sun.colour.rgb * (-nl * 0.35);
+        back_foliage = true;
+    }
+    else
+        return false;
+    if (!(wf_luminance(e) > 0.0))
+        return false;
+    bool allow_spec = !back_foliage;
+    float t = wf_unified_target(v, e, l_dir, allow_spec, back_foliage);
+    if (!(t > 0.0) || isnan(t) || isinf(t))
+        return false;
+    ev.e = e;
+    ev.l_dir = l_dir;
+    ev.y_or_dir = l_dir;
+    ev.target = t;
+    ev.bound = max(wf_luminance(sun.colour.rgb), 1.0);
+    ev.reach = lt2_sun_reach(sun);
+    ev.flags = (allow_spec ? WF_UEV_FLAG_ALLOW_SPEC : 0u) |
+               (back_foliage ? WF_UEV_FLAG_BACK_FOLIAGE : 0u);
+    return true;
+}
+
+bool wf_unified_eval(PtVertex v, uint cls, uint idx_or_row, uint lamp_count, uint exclude_flashlight,
+    vec2 u_uv, out WfUnifiedEval ev)
+{
+    if (cls == WF_DI_CLASS_STATIC)
+        return wf_unified_eval_static(v, idx_or_row, lamp_count, u_uv, ev);
+    if (cls == WF_DI_CLASS_CHANGING)
+    {
+        uint unused_key;
+        return wf_unified_eval_changing(v, idx_or_row, exclude_flashlight, u_uv, ev, unused_key);
+    }
+    if (cls == WF_DI_CLASS_SUN)
+        return wf_unified_eval_sun(v, idx_or_row, u_uv, ev);
+    ev.e = vec3(0.0);
+    ev.l_dir = vec3(0.0);
+    ev.y_or_dir = vec3(0.0);
+    ev.target = 0.0;
+    ev.bound = 0.0;
+    ev.reach = 0.0;
+    ev.skip = uvec3(0u);
+    ev.emitter = 0u;
+    ev.flags = 0u;
+    return false;
+}
+
+// Single visibility ray for any unified light class (strictly 1 live rayQueryEXT via LT2_RAY_WALK).
+vec3 wf_unified_visible(PtVertex v, vec3 origin, uint cls, WfUnifiedEval ev)
+{
+    if (cls == WF_DI_CLASS_SUN)
+    {
+        float cam_dist = length(pass.camera[0].xyz - v.p);
+        vec3 sun_origin = (ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u
+            ? (v.p - v.face * wf_lift(v.p))
+            : (lt2_first_person(v.owner)
+                ? origin
+                : (v.p + v.face * max(v.owner == 0u ? 0.0015 : wf_lift(v.p), min(0.0008 * cam_dist, 0.12))));
+        return wf_visible(sun_origin, ev.y_or_dir, ev.reach, v.cone);
+    }
+    vec3 to = ev.y_or_dir - origin;
+    float d = length(to);
+    if (!(d > 0.0))
+        return vec3(0.0);
+    if (cls == WF_DI_CLASS_STATIC)
+        return wf_visible(origin, to / d, d, v.cone);
+    float reach = ev.reach < 0.0 ? d : (d - ev.reach);
+    if (!(reach > 0.0))
+        return vec3(1.0);
+    uint saved_mask = wf_ray_mask;
+    if ((ev.flags & WF_UEV_FLAG_FP_SELF) != 0u)
+        wf_ray_mask &= ~LT2_PATH_MASK_FIRST_PERSON;
+    vec3 through = wf_path_visible(origin, to / d, reach, v.cone, ev.skip, ev.emitter);
+    wf_ray_mask = saved_mask;
+    return through;
 }
 #endif
 

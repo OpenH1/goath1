@@ -44,6 +44,7 @@ feed's, or a multisampled view (the front end's).
 
 #include "lt_lights.h"
 #include "motion_vectors.h"
+#include "photo_mode.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -116,6 +117,9 @@ static struct
 int motion_vectors_technique(void)
 {
 	unsigned long changes = halo_gpu_settings_taken();
+
+	if (photo_mode_pt_native())
+		return 0;
 
 	if (!motion_vectors.read || motion_vectors.read_at != changes)
 	{

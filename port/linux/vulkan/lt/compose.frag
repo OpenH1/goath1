@@ -125,7 +125,16 @@ float fog_eye_share_given(Fog fog, vec3 eye)
 // fog_cells reads it. 1 in the open air and with lane V's light off; less in a shadow, more by a lamp
 vec3 fog_light_ratio(float z)
 {
-    return max(fog_cells(z, 2).rgb, vec3(0.0));
+    vec3 r = max(fog_cells(z, 2).rgb, vec3(0.0));
+    // Soft knee above 1.15 keeps sunlit outdoor atmospheric fog (e.g. Blood Gulch) from clipping
+    // distant canyon cliffs into washed-out flat beige when phase + combat lights stack.
+    float peak = max(r.r, max(r.g, r.b));
+    if (peak > 1.15)
+    {
+        float mapped = 1.15 + 0.45 * (peak - 1.15) / (peak - 1.15 + 0.45);
+        r *= mapped / peak;
+    }
+    return r;
 }
 
 // a fog screen layer's coverage n at the window's point at (x, y, 0, 1), d its change a pixel across and down: its

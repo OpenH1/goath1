@@ -1544,6 +1544,68 @@ void xgpu_backend_world_rt_poses(const struct xgpu_world_rt_pose *poses, unsigne
 	record_body->pad[0] = record_body->pad[1] = 0;
 }
 
+void xgpu_backend_world_rt_keyframes(const struct xgpu_world_rt_keyframe_header *headers, unsigned long count,
+	const struct xgpu_world_rt_trs *trs, unsigned long trs_count)
+{
+	struct xgpu_stream_world_rt_keyframes *record_body;
+	unsigned char *place;
+	uint32_t header_bytes, trs_bytes, total_bytes;
+	uint32_t data_address;
+
+	if (!stream.open || !headers || !count)
+		return;
+	if (count > XGPU_WORLD_RT_POSES)
+		count = XGPU_WORLD_RT_POSES;
+	if (!trs)
+		trs_count = 0;
+	if (trs_count > XGPU_WORLD_RT_POSES * XGPU_WORLD_RT_POSE_NODES * 2u)
+		trs_count = XGPU_WORLD_RT_POSES * XGPU_WORLD_RT_POSE_NODES * 2u;
+	header_bytes = (uint32_t)(count * sizeof(*headers));
+	trs_bytes = (uint32_t)(trs_count * sizeof(*trs));
+	total_bytes = header_bytes + trs_bytes;
+	if (total_bytes <= stream.inline_limit)
+	{
+		record_body = record_data(XGPU_STREAM_WORLD_RT_KEYFRAMES, sizeof(*record_body), total_bytes, &place);
+		memcpy(place, headers, header_bytes);
+		if (trs_bytes)
+			memcpy(place + header_bytes, trs, trs_bytes);
+		data_address = STREAM_ADDRESS(place);
+	}
+	else
+	{
+		unsigned char *copy;
+
+		asides_reserve(1);
+		copy = stream_allocate(XGPU_STREAM_DATA_ALIGNMENT, align_up(total_bytes, XGPU_STREAM_DATA_ALIGNMENT));
+		if (!copy)
+			return;
+		memcpy(copy, headers, header_bytes);
+		if (trs_bytes)
+			memcpy(copy + header_bytes, trs, trs_bytes);
+		record_body = record_data(XGPU_STREAM_WORLD_RT_KEYFRAMES, sizeof(*record_body), 0, &place);
+		data_address = aside(copy);
+	}
+	record_body->count = (uint32_t)count;
+	record_body->trs_count = (uint32_t)trs_count;
+	record_body->data = data_address;
+	record_body->size = total_bytes;
+	record_body->pad = 0;
+}
+
+void xgpu_backend_photo_mode(unsigned int active, unsigned int sample_index, unsigned int bounces, unsigned int flags)
+{
+	struct xgpu_stream_photo_mode *record_body;
+
+	if (!stream.open)
+		return;
+	record_body = record(XGPU_STREAM_PHOTO_MODE, sizeof(*record_body));
+	record_body->active = active ? 1u : 0u;
+	record_body->sample_index = (uint32_t)sample_index;
+	record_body->bounces = (uint32_t)bounces;
+	record_body->flags = (uint32_t)flags;
+	record_body->pad = 0u;
+}
+
 static void world_rt_mesh_kind(unsigned long id, const void *data, unsigned long size, uint32_t kind)
 {
 	const struct xgpu_world_rt_mesh *mesh = data;

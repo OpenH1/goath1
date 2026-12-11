@@ -1064,8 +1064,8 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 			picture->when = values[5];
 			picture->box_height = 120;
 			if (!picture->picture || (strcmp(picture->picture, "maps") && strcmp(picture->picture, "missions") &&
-				strcmp(picture->picture, "checkpoint")))
-				reader_problem(reader, "a <picture>'s set is maps, missions or checkpoint: \"%s\"", picture->picture ?
+				strcmp(picture->picture, "checkpoint") && strcmp(picture->picture, "gametypes")))
+				reader_problem(reader, "a <picture>'s set is maps, missions, checkpoint or gametypes: \"%s\"", picture->picture ?
 					picture->picture : "");
 			else if (!picture->value)
 				reader_problem(reader, "<picture> has no frame", NULL);

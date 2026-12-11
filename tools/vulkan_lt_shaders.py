@@ -65,7 +65,9 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
            # (the ray-traced scene's instances written on the GPU: xgpu_vulkan_rt.c's rt_instances_*)
            ("lt_instances_spirv", "instances.comp", []),
            # (the emitters' list: xgpu_vulkan_rt.c's rt_emitters_gpu_make)
-           ("lt_emitters_spirv", "emitters.comp", [])]
+           ("lt_emitters_spirv", "emitters.comp", []),
+           # (GPU bone interpolation for skinned meshes: xgpu_vulkan_rt.c's rt_skin)
+           ("lt_rt_bone_interp_spirv", "rt_bone_interp.comp", [])]
 # (the new lighting pipeline's kernels, lt2 (xgpu_vulkan_lt2.h, docs/lt2.md): every lt/lt2_*.frag and .comp, found
 # by name so that a lane adds a kernel without editing this list; built in as lt2_kernels[], which
 # xgpu_vulkan_lt2_kernel looks up by its source's name)

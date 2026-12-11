@@ -385,6 +385,8 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "instances.comp", lt_instances_spirv, sizeof(lt_instances_spirv) / sizeof(uint32_t) },
 		/* (the emitters' list: xgpu_vulkan_rt.c's rt_emitters_gpu_make) */
 		{ "emitters.comp", lt_emitters_spirv, sizeof(lt_emitters_spirv) / sizeof(uint32_t) },
+		/* (GPU bone interpolation for skinned meshes: xgpu_vulkan_rt.c's rt_skin) */
+		{ "rt_bone_interp.comp", lt_rt_bone_interp_spirv, sizeof(lt_rt_bone_interp_spirv) / sizeof(uint32_t) },
 	};
 	size_t index;
 

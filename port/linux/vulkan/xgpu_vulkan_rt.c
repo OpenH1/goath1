@@ -83,6 +83,7 @@ Render thread alone, as the core.
 #include "xgpu_spirv.h"
 #include "xgpu_stream.h"
 #include "xgpu_vulkan.h"
+#include "xgpu_vulkan_rt.h"
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_textures.h"
 #include "host.h"
@@ -221,6 +222,24 @@ hundred thousand) */
 #define RT_RESTS_COPIES 8u
 #define RT_SKIN_FRAME_WORDS (XGPU_WORLD_RT_POSES * 4u + (1u << 19))
 #define RT_SKIN_LOGGED 600u
+/* GPU bone interpolation buffers (rt_bone_interp.comp): persistent per-mesh
+inverse-bind matrices (uploaded once per skinned mesh) and hazard-free
+keyframe slots (2 * 64 TRS entries = 4096 B each, updated once per 30 Hz tick) */
+#define RT_INV_BIND_WORDS (1u << 19)
+#define RT_KF_SLOTS 1024u
+#define RT_KF_SLOT_WORDS (2u * XGPU_WORLD_RT_POSE_NODES * 8u)
+#define RT_INTERP_JOB_WORDS 12u
+/* previous-frame instance motion history table (SCENE_INSTANCE_PREV) */
+#define RT_PREV_INST_HASH 8192u
+struct rt_prev_inst
+{
+	uint32_t object;
+	uint32_t mesh;
+	uint32_t ordinal;
+	uint32_t skinned;
+	float transform[3][4];
+	uint8_t used;
+};
 /* the scene's memory is logged every so many frames (rt_memory_log) */
 #define RT_MEMORY_LOGGED 1800u
 /* the new textures found a frame at most (each may be read from the guest) */
@@ -319,6 +338,7 @@ struct rt_mesh
 	default inverses (the model's space into each node's) */
 	int skinned;
 	uint32_t rest_at;
+	uint32_t inv_bind_at;
 	struct rt_buffer corners;
 	uint32_t node_count;
 	float (*inverses)[3][4];
@@ -380,6 +400,20 @@ struct rt_skinned
 	uint32_t frame_count;
 	float last[XGPU_WORLD_RT_POSE_NODES][3][4];
 	uint32_t node_count;
+	/* GPU bone interpolation state (XGPU_STREAM_WORLD_RT_KEYFRAMES) */
+	int gpu_interp;
+	int in_frustum;
+	uint32_t kf_slot;
+	uint64_t kf_used_serial;
+	uint64_t kf_generation, last_kf_generation;
+	float kf_t_frac, last_kf_t_frac;
+	uint32_t kf_flags, last_kf_flags;
+	float kf_pos_offset[3];
+	struct xgpu_world_rt_trs root_prev_trs, root_curr_trs;
+	float root_transform[3][4];
+	/* double-buffered skinning output sync tracking (rt.outs[0] / rt.outs[1]) */
+	uint64_t skin_version;
+	uint64_t out_buf_version[2];
 };
 
 struct rt_scene
@@ -570,8 +604,8 @@ static struct
 	/* (bindless UPDATE_AFTER_BIND state: active SSBO bindings on hit_current,
 	whether all bindless sets have been seeded with stand-ins, and per-slot
 	dirty lists for 2D textures and cube gels) */
-	VkBuffer hit_bound_table, hit_bound_skinned;
-	VkDeviceSize hit_bound_table_size, hit_bound_skinned_size;
+	VkBuffer hit_bound_table, hit_bound_skinned, hit_bound_skinned_prev;
+	VkDeviceSize hit_bound_table_size, hit_bound_skinned_size, hit_bound_skinned_prev_size;
 	uint64_t hit_ssbo_generation, hit_bound_ssbo_gen;
 	int hit_bindless_seeded, hit_bindless_sync_all;
 	unsigned char tex_dirty[RT_TEXTURE_SLOTS];
@@ -625,7 +659,26 @@ static struct
 	VkDescriptorSet skin_sets[RT_SKIN_FRAMES];
 	struct rt_buffer skin_frames[RT_SKIN_FRAMES];
 	uint64_t skin_frame_used[RT_SKIN_FRAMES];
-	struct rt_buffer rests, outs, skin_scratch;
+	/* GPU bone interpolation pipeline & persistent buffers (rt_bone_interp.comp) */
+	int interp_failed;
+	VkDescriptorSetLayout interp_layout;
+	VkPipelineLayout interp_pipeline_layout;
+	VkPipeline interp_pipeline;
+	VkDescriptorPool interp_pool;
+	VkDescriptorSet interp_sets[RT_SKIN_FRAMES];
+	struct rt_buffer interp_jobs[RT_SKIN_FRAMES];
+	struct rt_buffer interp_roots[RT_SKIN_FRAMES];
+	struct rt_buffer inv_binds;
+	uint32_t inv_binds_used;
+	struct rt_buffer keyframes;
+	uint32_t kf_slots_used;
+	struct { uint32_t slot; uint64_t serial; } kf_free[RT_KF_SLOTS];
+	uint32_t kf_free_count;
+	struct rt_buffer rests, outs[2], skin_scratch;
+	uint32_t outs_parity;
+	uint64_t outs_parity_serial;
+	uint64_t outs_sync_serial;
+	uint64_t skin_ver_counter;
 	/* (the hit sets' skinning output until it is made: rt_hit_set) */
 	struct rt_buffer skin_stand_in;
 	uint32_t rests_used, outs_used, outs_wanted;
@@ -640,9 +693,16 @@ static struct
 	uint16_t skinned_hash[RT_SKINNED_HASH];
 	/* (some object's pose is yet to be skinned: the scene built again) */
 	int skin_due;
-	/* (camera eye cached for distance-adaptive skinning skip/cadence) */
+	/* (camera eye and frustum basis cached for frustum-aware skinning cadence) */
 	float eye[3];
 	int eye_valid;
+	float cam_eye[3], cam_fwd[3], cam_rx[3], cam_ry[3];
+	float cam_tan_x, cam_tan_y, cam_off_x, cam_off_y, cam_sec_x, cam_sec_y;
+	int camera_valid;
+	/* (previous-frame instance motion history keyed by (object, mesh, ordinal)) */
+	struct rt_prev_inst *prev_inst[2];
+	uint32_t prev_inst_cur;
+	uint64_t prev_inst_serial;
 	/* (sleeping skinned BLAS rebuild: last frame serial checked for sleep,
 	and last frame serial + count of budgeted one-shot full rebuilds) */
 	uint64_t skin_sleep_serial, skin_rebuild_serial;
@@ -1246,7 +1306,8 @@ static void rt_memory_log(const char *when)
 		"%.2f MB of storage), top levels %.2f MB, hit table %.2f MB (%.2f MB used), skinning %.2f MB", when,
 		(double)rt.live_most / 1048576.0, (double)rt.live_bytes / 1048576.0, (double)chunks / 1048576.0,
 		(double)scenes / 1048576.0, (double)rt.hit_buffer.size / 1048576.0, (double)rt.hit_used * 4.0 / 1048576.0,
-		(double)(rt.rests.size + rt.outs.size + rt.skin_scratch.size) / 1048576.0);
+		(double)(rt.rests.size + rt.outs[0].size + rt.outs[1].size + rt.skin_scratch.size +
+			rt.inv_binds.size + rt.keyframes.size) / 1048576.0);
 }
 
 static void rt_meshes_release(void)
@@ -1291,12 +1352,29 @@ static void rt_meshes_release(void)
 	rt.rests_copy_count = 0;
 	if (rt.rests.buffer)
 		rt_garbage_add(&rt.rests, VK_NULL_HANDLE);
-	if (rt.outs.buffer)
-		rt_garbage_add(&rt.outs, VK_NULL_HANDLE);
+	if (rt.outs[0].buffer)
+		rt_garbage_add(&rt.outs[0], VK_NULL_HANDLE);
+	if (rt.outs[1].buffer)
+		rt_garbage_add(&rt.outs[1], VK_NULL_HANDLE);
+	if (rt.inv_binds.buffer)
+		rt_garbage_add(&rt.inv_binds, VK_NULL_HANDLE);
+	if (rt.keyframes.buffer)
+		rt_garbage_add(&rt.keyframes, VK_NULL_HANDLE);
 	memset(&rt.rests, 0, sizeof(rt.rests));
-	memset(&rt.outs, 0, sizeof(rt.outs));
+	memset(rt.outs, 0, sizeof(rt.outs));
+	memset(&rt.inv_binds, 0, sizeof(rt.inv_binds));
+	memset(&rt.keyframes, 0, sizeof(rt.keyframes));
 	rt.rests_used = rt.outs_used = rt.outs_wanted = 0;
+	rt.inv_binds_used = rt.kf_slots_used = rt.kf_free_count = 0;
+	rt.outs_parity = 0;
+	rt.outs_parity_serial = 0;
+	rt.outs_sync_serial = 0;
 	rt.skin_due = 0;
+	if (rt.prev_inst[0])
+		memset(rt.prev_inst[0], 0, RT_PREV_INST_HASH * sizeof(*rt.prev_inst[0]));
+	if (rt.prev_inst[1])
+		memset(rt.prev_inst[1], 0, RT_PREV_INST_HASH * sizeof(*rt.prev_inst[1]));
+	rt.prev_inst_serial = 0;
 	rt_store_forget();
 	/* (a new hit table: the GPU may still read the old) */
 	if (rt.hit_buffer.buffer)
@@ -5331,7 +5409,7 @@ static void rt_emitter_slot_words(uint32_t *words)
 			const struct rt_skinned *object = rt_skinned_find(given->pad);
 
 			if (object && object->mesh == given->mesh && object->built && object->out_at != RT_NO_OUT &&
-				rt.outs.buffer)
+				rt.outs[rt.outs_parity].buffer)
 				words[(uint32_t)slot * RT_EMITTER_SLOT_WORDS + 13u] = object->out_at;
 			else
 				words[(uint32_t)slot * RT_EMITTER_SLOT_WORDS + 12u] = RT_NOT_BUILT;
@@ -5371,6 +5449,81 @@ void xgpu_vulkan_rt_set_eye(const float eye[3])
 	rt.eye[1] = eye[1];
 	rt.eye[2] = eye[2];
 	rt.eye_valid = 1;
+}
+
+void xgpu_vulkan_rt_set_camera(const float camera[4][4])
+{
+	float rr, dd, aa, off_x, off_y, ax[3], rx_len, ry_len, ax_len;
+	int k;
+
+	if (!camera)
+		return;
+	xgpu_vulkan_rt_set_eye(camera[0]);
+	for (k = 0; k < 4; k++)
+	{
+		if (!isfinite(camera[k][0]) || !isfinite(camera[k][1]) || !isfinite(camera[k][2]))
+			return;
+	}
+	rr = camera[2][0] * camera[2][0] + camera[2][1] * camera[2][1] + camera[2][2] * camera[2][2];
+	dd = camera[3][0] * camera[3][0] + camera[3][1] * camera[3][1] + camera[3][2] * camera[3][2];
+	if (!(rr > 1.0e-12f) || !(dd > 1.0e-12f))
+		return;
+	off_x = (camera[1][0] * camera[2][0] + camera[1][1] * camera[2][1] + camera[1][2] * camera[2][2]) / rr;
+	off_y = (camera[1][0] * camera[3][0] + camera[1][1] * camera[3][1] + camera[1][2] * camera[3][2]) / dd;
+	for (k = 0; k < 3; k++)
+		ax[k] = camera[1][k] - off_x * camera[2][k] - off_y * camera[3][k];
+	aa = ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2];
+	if (!(aa > 1.0e-12f))
+		return;
+	ax_len = sqrtf(aa);
+	rx_len = sqrtf(rr);
+	ry_len = sqrtf(dd);
+	for (k = 0; k < 3; k++)
+	{
+		rt.cam_eye[k] = camera[0][k];
+		rt.cam_fwd[k] = ax[k] / ax_len;
+		rt.cam_rx[k] = camera[2][k] / rx_len;
+		rt.cam_ry[k] = camera[3][k] / ry_len;
+	}
+	rt.cam_tan_x = (rx_len / ax_len) * 1.15f;
+	rt.cam_tan_y = (ry_len / ax_len) * 1.15f;
+	rt.cam_off_x = off_x * (rx_len / ax_len);
+	rt.cam_off_y = off_y * (ry_len / ax_len);
+	rt.cam_sec_x = sqrtf(1.0f + rt.cam_tan_x * rt.cam_tan_x);
+	rt.cam_sec_y = sqrtf(1.0f + rt.cam_tan_y * rt.cam_tan_y);
+	rt.camera_valid = 1;
+}
+
+static int rt_object_in_frustum(const struct rt_mesh *mesh, const float transform[3][4])
+{
+	float world_c[3], w[3], z, x, y, r, s0, s1, s2, smax, z_pos;
+	int k;
+
+	if (!rt.camera_valid)
+		return 1;
+	for (k = 0; k < 3; k++)
+	{
+		world_c[k] = transform[k][0] * mesh->centre[0] + transform[k][1] * mesh->centre[1] +
+			transform[k][2] * mesh->centre[2] + transform[k][3];
+		w[k] = world_c[k] - rt.cam_eye[k];
+	}
+	s0 = transform[0][0] * transform[0][0] + transform[1][0] * transform[1][0] + transform[2][0] * transform[2][0];
+	s1 = transform[0][1] * transform[0][1] + transform[1][1] * transform[1][1] + transform[2][1] * transform[2][1];
+	s2 = transform[0][2] * transform[0][2] + transform[1][2] * transform[1][2] + transform[2][2] * transform[2][2];
+	smax = s0 > s1 ? (s0 > s2 ? s0 : s2) : (s1 > s2 ? s1 : s2);
+	/* (generous 1.5x radius margin + 0.5 WU slack for animated limbs) */
+	r = mesh->radius * sqrtf(smax > 1.0f ? smax : 1.0f) * 1.5f + 0.5f;
+	z = w[0] * rt.cam_fwd[0] + w[1] * rt.cam_fwd[1] + w[2] * rt.cam_fwd[2];
+	if (z < -r)
+		return 0;
+	z_pos = z > 0.0f ? z : 0.0f;
+	x = (w[0] * rt.cam_rx[0] + w[1] * rt.cam_rx[1] + w[2] * rt.cam_rx[2]) - rt.cam_off_x * z_pos;
+	if (fabsf(x) > z_pos * rt.cam_tan_x + r * rt.cam_sec_x)
+		return 0;
+	y = (w[0] * rt.cam_ry[0] + w[1] * rt.cam_ry[1] + w[2] * rt.cam_ry[2]) - rt.cam_off_y * z_pos;
+	if (fabsf(y) > z_pos * rt.cam_tan_y + r * rt.cam_sec_y)
+		return 0;
+	return 1;
 }
 
 int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_GLOW_JOB_WORDS], int most)
@@ -5723,11 +5876,11 @@ static void rt_hit_set_bindless_seed(VkImageView stand_in, VkImageView cube_stan
 }
 
 static void rt_hit_set_bindless_sync_all(VkDescriptorSet dst, VkBuffer table_buf, VkBuffer skinned_buf,
-	VkImageView stand_in, VkImageView cube_stand_in, int write_ssbos)
+	VkBuffer skinned_prev_buf, VkImageView stand_in, VkImageView cube_stand_in, int write_ssbos)
 {
-	VkDescriptorBufferInfo table, skinned;
+	VkDescriptorBufferInfo table, skinned, skinned_prev;
 	VkDescriptorImageInfo images[RT_TEXTURE_SLOTS], gels[XGPU_VULKAN_RT_GELS];
-	VkWriteDescriptorSet writes[4];
+	VkWriteDescriptorSet writes[5];
 	uint32_t slot, count = 0;
 
 	memset(writes, 0, sizeof(writes));
@@ -5753,6 +5906,17 @@ static void rt_hit_set_bindless_sync_all(VkDescriptorSet dst, VkBuffer table_buf
 		writes[count].descriptorCount = 1;
 		writes[count].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 		writes[count].pBufferInfo = &skinned;
+		count++;
+
+		memset(&skinned_prev, 0, sizeof(skinned_prev));
+		skinned_prev.buffer = skinned_prev_buf;
+		skinned_prev.range = VK_WHOLE_SIZE;
+		writes[count].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[count].dstSet = dst;
+		writes[count].dstBinding = 3;
+		writes[count].descriptorCount = 1;
+		writes[count].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		writes[count].pBufferInfo = &skinned_prev;
 		count++;
 	}
 	for (slot = 0; slot < RT_TEXTURE_SLOTS; slot++)
@@ -5885,10 +6049,13 @@ static void rt_hit_set_bindless_flush_dirty(VkDescriptorSet dst, VkImageView sta
 
 static VkDescriptorSet rt_hit_set_bindless(uint64_t serial, VkImageView stand_in, VkImageView cube_stand_in)
 {
+	uint32_t p = rt.outs_parity, prev_p = p ^ 1u;
 	VkBuffer table_buf = rt.hit_buffer.buffer;
 	VkDeviceSize table_size = rt.hit_buffer.size;
-	VkBuffer skinned_buf = rt.outs.buffer ? rt.outs.buffer : rt.skin_stand_in.buffer;
-	VkDeviceSize skinned_size = rt.outs.buffer ? rt.outs.size : rt.skin_stand_in.size;
+	VkBuffer skinned_buf = rt.outs[p].buffer ? rt.outs[p].buffer : rt.skin_stand_in.buffer;
+	VkDeviceSize skinned_size = rt.outs[p].buffer ? rt.outs[p].size : rt.skin_stand_in.size;
+	VkBuffer skinned_prev_buf = rt.outs[prev_p].buffer ? rt.outs[prev_p].buffer : rt.skin_stand_in.buffer;
+	VkDeviceSize skinned_prev_size = rt.outs[prev_p].buffer ? rt.outs[prev_p].size : rt.skin_stand_in.size;
 	int ssbo_changed;
 
 	if (!rt.hit_bindless_seeded)
@@ -5896,7 +6063,8 @@ static VkDescriptorSet rt_hit_set_bindless(uint64_t serial, VkImageView stand_in
 
 	ssbo_changed = rt.hit_current < 0 || rt.hit_bound_ssbo_gen != rt.hit_ssbo_generation ||
 		table_buf != rt.hit_bound_table || table_size != rt.hit_bound_table_size ||
-		skinned_buf != rt.hit_bound_skinned || skinned_size != rt.hit_bound_skinned_size;
+		skinned_buf != rt.hit_bound_skinned || skinned_size != rt.hit_bound_skinned_size ||
+		skinned_prev_buf != rt.hit_bound_skinned_prev || skinned_prev_size != rt.hit_bound_skinned_prev_size;
 	if (!ssbo_changed)
 	{
 		int needs_update = rt.hit_bindless_sync_all || rt.dirty_tex_count || rt.dirty_gel_count;
@@ -5917,7 +6085,7 @@ static VkDescriptorSet rt_hit_set_bindless(uint64_t serial, VkImageView stand_in
 		{
 			if (rt.hit_bindless_sync_all)
 				rt_hit_set_bindless_sync_all(rt.hit_sets[rt.hit_current], table_buf, skinned_buf,
-					stand_in, cube_stand_in, 0);
+					skinned_prev_buf, stand_in, cube_stand_in, 0);
 			else
 				rt_hit_set_bindless_flush_dirty(rt.hit_sets[rt.hit_current], stand_in, cube_stand_in);
 			rt.hit_set_versions[rt.hit_current] = rt.hit_version;
@@ -5957,11 +6125,14 @@ static VkDescriptorSet rt_hit_set_bindless(uint64_t serial, VkImageView stand_in
 			xgpu_vulkan_wait(rt.hit_set_used[oldest]);
 			which = oldest;
 		}
-		rt_hit_set_bindless_sync_all(rt.hit_sets[which], table_buf, skinned_buf, stand_in, cube_stand_in, 1);
+		rt_hit_set_bindless_sync_all(rt.hit_sets[which], table_buf, skinned_buf, skinned_prev_buf,
+			stand_in, cube_stand_in, 1);
 		rt.hit_bound_table = table_buf;
 		rt.hit_bound_table_size = table_size;
 		rt.hit_bound_skinned = skinned_buf;
 		rt.hit_bound_skinned_size = skinned_size;
+		rt.hit_bound_skinned_prev = skinned_prev_buf;
+		rt.hit_bound_skinned_prev_size = skinned_prev_size;
 		rt.hit_bound_ssbo_gen = rt.hit_ssbo_generation;
 		rt.hit_set_versions[which] = rt.hit_version;
 		rt.hit_set_used[which] = serial;
@@ -5972,11 +6143,12 @@ static VkDescriptorSet rt_hit_set_bindless(uint64_t serial, VkImageView stand_in
 
 static VkDescriptorSet rt_hit_set_legacy(uint64_t serial, VkImageView stand_in, VkImageView cube_stand_in)
 {
-	VkDescriptorBufferInfo table, skinned;
+	uint32_t p = rt.outs_parity, prev_p = p ^ 1u;
+	VkDescriptorBufferInfo table, skinned, skinned_prev;
 	VkDescriptorImageInfo images[RT_TEXTURE_SLOTS], gels[XGPU_VULKAN_RT_GELS];
 	/* (the buffers' and the gels' writes, then a run of changed texture
 	slots each: at most every other slot) */
-	VkWriteDescriptorSet writes[3 + (RT_TEXTURE_SLOTS + 1u) / 2u];
+	VkWriteDescriptorSet writes[4 + (RT_TEXTURE_SLOTS + 1u) / 2u];
 	uint64_t done, since;
 	uint32_t which, slot, count;
 
@@ -6048,12 +6220,18 @@ static VkDescriptorSet rt_hit_set_legacy(uint64_t serial, VkImageView stand_in, 
 	lt/hit_skinned.glsl reads it only for an instance its scene record
 	names skinned) */
 	memset(&skinned, 0, sizeof(skinned));
-	skinned.buffer = rt.outs.buffer ? rt.outs.buffer : rt.skin_stand_in.buffer;
+	skinned.buffer = rt.outs[p].buffer ? rt.outs[p].buffer : rt.skin_stand_in.buffer;
 	skinned.range = VK_WHOLE_SIZE;
 	writes[2] = writes[0];
 	writes[2].dstBinding = 2;
 	writes[2].pBufferInfo = &skinned;
-	count = 3;
+	memset(&skinned_prev, 0, sizeof(skinned_prev));
+	skinned_prev.buffer = rt.outs[prev_p].buffer ? rt.outs[prev_p].buffer : rt.skin_stand_in.buffer;
+	skinned_prev.range = VK_WHOLE_SIZE;
+	writes[3] = writes[0];
+	writes[3].dstBinding = 3;
+	writes[3].pBufferInfo = &skinned_prev;
+	count = 4;
 	/* (the textures' array: only the slots whose view changed since this
 	set was last written, each run of them one write; a set never written
 	(version 0), or written before every slot changed, all of them. The
@@ -6066,7 +6244,7 @@ static VkDescriptorSet rt_hit_set_legacy(uint64_t serial, VkImageView stand_in, 
 		images[slot].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		if (since && since >= rt.textures_all_version && since >= rt.texture_versions[slot])
 			continue;
-		if (count > 3 && writes[count - 1].dstArrayElement + writes[count - 1].descriptorCount == slot)
+		if (count > 4 && writes[count - 1].dstArrayElement + writes[count - 1].descriptorCount == slot)
 		{
 			writes[count - 1].descriptorCount++;
 			continue;
@@ -6101,7 +6279,7 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 		return VK_NULL_HANDLE;
 	if (!rt_stand_in_make())
 		return VK_NULL_HANDLE;
-	if (!rt.outs.buffer && !rt.skin_stand_in.buffer &&
+	if ((!rt.outs[0].buffer || !rt.outs[1].buffer) && !rt.skin_stand_in.buffer &&
 		!rt_buffer_make(256u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &rt.skin_stand_in))
 		return VK_NULL_HANDLE;
 	stand_in = xgpu_vulkan_image_view(rt.stand_in);
@@ -6116,8 +6294,8 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 /* the hit sets' layout, pool and sets (FALSE: none can be made) */
 static int rt_hit_sets_make(void)
 {
-	VkDescriptorSetLayoutBinding bindings[4];
-	VkDescriptorBindingFlags binding_flags[4];
+	VkDescriptorSetLayoutBinding bindings[5];
+	VkDescriptorBindingFlags binding_flags[5];
 	VkDescriptorSetLayoutBindingFlagsCreateInfo binding_flags_info;
 	VkDescriptorSetLayoutCreateInfo layout;
 	VkDescriptorPoolSize sizes[2];
@@ -6144,12 +6322,15 @@ static int rt_hit_sets_make(void)
 	bindings[2] = bindings[1];
 	bindings[2].binding = 4;
 	bindings[2].descriptorCount = XGPU_VULKAN_RT_GELS;
-	/* (the skinning's output: a skinned hit's corners, lt/hit_skinned.glsl) */
+	/* (the skinning's output: current frame skinned vertices, lt/hit_skinned.glsl) */
 	bindings[3] = bindings[0];
 	bindings[3].binding = 2;
+	/* (previous frame skinned vertices for motion vectors: hit_skinned_prev, binding 3) */
+	bindings[4] = bindings[0];
+	bindings[4].binding = 3;
 	memset(&layout, 0, sizeof(layout));
 	layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	layout.bindingCount = 4;
+	layout.bindingCount = 5;
 	layout.pBindings = bindings;
 	if (rt.update_after_bind)
 	{
@@ -6157,9 +6338,10 @@ static int rt_hit_sets_make(void)
 		binding_flags[1] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
 		binding_flags[2] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
 		binding_flags[3] = 0;
+		binding_flags[4] = 0;
 		memset(&binding_flags_info, 0, sizeof(binding_flags_info));
 		binding_flags_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
-		binding_flags_info.bindingCount = 4;
+		binding_flags_info.bindingCount = 5;
 		binding_flags_info.pBindingFlags = binding_flags;
 		layout.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
 		layout.pNext = &binding_flags_info;
@@ -6170,7 +6352,7 @@ static int rt_hit_sets_make(void)
 		return 0;
 	}
 	sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	sizes[0].descriptorCount = set_count * 2u;
+	sizes[0].descriptorCount = set_count * 3u;
 	sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	sizes[1].descriptorCount = set_count * (RT_TEXTURE_SLOTS + XGPU_VULKAN_RT_GELS);
 	memset(&pool, 0, sizeof(pool));
@@ -6318,6 +6500,19 @@ static int rt_skinned_mesh_keep(struct rt_mesh *mesh, const float *positions, co
 	}
 	memcpy(mesh->inverses, inverses, (size_t)node_count * 48u);
 	mesh->node_count = node_count;
+	mesh->inv_bind_at = RT_NO_OUT;
+	/* (upload inverse-bind matrices ONCE into persistent GPU SSBO for rt_bone_interp.comp) */
+	if (!rt.inv_binds.buffer)
+	{
+		(void)rt_buffer_make((VkDeviceSize)RT_INV_BIND_WORDS * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+			RT_HOST_NEAR, &rt.inv_binds);
+	}
+	if (rt.inv_binds.buffer && rt.inv_binds.mapped && rt.inv_binds_used + node_count * 12u <= RT_INV_BIND_WORDS)
+	{
+		mesh->inv_bind_at = rt.inv_binds_used;
+		memcpy((uint32_t *)rt.inv_binds.mapped + mesh->inv_bind_at, inverses, (size_t)node_count * 48u);
+		rt.inv_binds_used += node_count * 12u;
+	}
 	memcpy(mesh->corners.mapped, indices, (size_t)mesh->count * 12u);
 	/* (pack into a small cached stack batch and stream sequentially into
 	write-combined rest memory) */
@@ -6389,7 +6584,220 @@ void xgpu_vulkan_rt_poses(const struct xgpu_world_rt_pose *poses, uint32_t count
 		if (!object)
 			continue;
 		memcpy(object->frames, pose->transforms, pose->node_count * 48u);
+		memcpy(object->root_transform, pose->transforms[0], sizeof(object->root_transform));
 		object->frame_count = pose->node_count;
+		object->gpu_interp = 0;
+		object->due = 1;
+		rt.skin_due = 1;
+	}
+}
+
+/* Blend a single TRS pair + pos_offset into a row-major 3x4 affine transform
+(identical to rt_bone_interp.comp lane 0, used to keep object->root_transform
+current on the host for frustum checks and Stage 3 getters without GPU readback). */
+static void rt_trs_to_mat3x4(const struct xgpu_world_rt_trs *a, const struct xgpu_world_rt_trs *b,
+	float t, uint32_t flags, const float pos_offset[3], float out[3][4])
+{
+	float q[4], pos[3], sc;
+	float ii, jj, kk, ij, ik, jk, wi, wj, wk;
+
+	if ((flags & (XGPU_WORLD_RT_KEYFRAME_SNAP | XGPU_WORLD_RT_KEYFRAME_STILL)) != 0u)
+	{
+		memcpy(q, b->q, sizeof(q));
+		pos[0] = b->pos[0] + pos_offset[0];
+		pos[1] = b->pos[1] + pos_offset[1];
+		pos[2] = b->pos[2] + pos_offset[2];
+		sc = b->scale;
+	}
+	else
+	{
+		float qb[4], dot, len;
+		int k;
+
+		dot = a->q[0] * b->q[0] + a->q[1] * b->q[1] + a->q[2] * b->q[2] + a->q[3] * b->q[3];
+		for (k = 0; k < 4; k++)
+		{
+			qb[k] = dot < 0.0f ? -b->q[k] : b->q[k];
+			q[k] = a->q[k] + (qb[k] - a->q[k]) * t;
+		}
+		len = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+		if (len > 1.0e-6f)
+		{
+			for (k = 0; k < 4; k++)
+				q[k] /= len;
+		}
+		else
+		{
+			memcpy(q, b->q, sizeof(q));
+		}
+		for (k = 0; k < 3; k++)
+			pos[k] = a->pos[k] + (b->pos[k] - a->pos[k]) * t + pos_offset[k];
+		sc = a->scale + (b->scale - a->scale) * t;
+	}
+	ii = q[0] * q[0];
+	jj = q[1] * q[1];
+	kk = q[2] * q[2];
+	ij = q[0] * q[1];
+	ik = q[0] * q[2];
+	jk = q[1] * q[2];
+	wi = q[3] * q[0];
+	wj = q[3] * q[1];
+	wk = q[3] * q[2];
+	out[0][0] = sc * (1.0f - 2.0f * (jj + kk));
+	out[0][1] = sc * (2.0f * (ij - wk));
+	out[0][2] = sc * (2.0f * (ik + wj));
+	out[0][3] = pos[0];
+	out[1][0] = sc * (2.0f * (ij + wk));
+	out[1][1] = sc * (1.0f - 2.0f * (ii + kk));
+	out[1][2] = sc * (2.0f * (jk - wi));
+	out[1][3] = pos[1];
+	out[2][0] = sc * (2.0f * (ik - wj));
+	out[2][1] = sc * (2.0f * (jk + wi));
+	out[2][2] = sc * (1.0f - 2.0f * (ii + jj));
+	out[2][3] = pos[2];
+}
+
+static void rt_kf_slot_free_push(uint32_t slot, uint64_t used_serial)
+{
+	if (slot == RT_NO_OUT || rt.kf_free_count >= RT_KF_SLOTS)
+		return;
+	rt.kf_free[rt.kf_free_count].slot = slot;
+	rt.kf_free[rt.kf_free_count].serial = used_serial;
+	rt.kf_free_count++;
+}
+
+/* Hazard-free keyframe SSBO slot acquisition: never overwrites a slot that an
+in-flight GPU submission is still reading. */
+static uint32_t rt_kf_slot_acquire(struct rt_skinned *object)
+{
+	uint64_t done = xgpu_vulkan_completed();
+	uint32_t i, best;
+
+	if (!rt.keyframes.buffer)
+	{
+		if (!rt_buffer_make((VkDeviceSize)RT_KF_SLOTS * RT_KF_SLOT_WORDS * 4u,
+			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, RT_HOST_NEAR, &rt.keyframes))
+			return RT_NO_OUT;
+	}
+	/* Reuse the object's own slot in-place if the GPU is already done with it. */
+	if (object->kf_slot != RT_NO_OUT && object->kf_used_serial <= done)
+		return object->kf_slot;
+	/* Otherwise defer-release the old slot and find a completed free slot. */
+	if (object->kf_slot != RT_NO_OUT)
+	{
+		rt_kf_slot_free_push(object->kf_slot, object->kf_used_serial);
+		object->kf_slot = RT_NO_OUT;
+	}
+	for (i = 0; i < rt.kf_free_count; i++)
+	{
+		if (rt.kf_free[i].serial <= done)
+		{
+			uint32_t slot = rt.kf_free[i].slot;
+
+			rt.kf_free[i] = rt.kf_free[--rt.kf_free_count];
+			object->kf_slot = slot;
+			object->kf_used_serial = 0;
+			return slot;
+		}
+	}
+	if (rt.kf_slots_used < RT_KF_SLOTS)
+	{
+		uint32_t slot = rt.kf_slots_used++;
+
+		object->kf_slot = slot;
+		object->kf_used_serial = 0;
+		return slot;
+	}
+	if (rt.kf_free_count > 0)
+	{
+		best = 0;
+		for (i = 1; i < rt.kf_free_count; i++)
+		{
+			if (rt.kf_free[i].serial < rt.kf_free[best].serial)
+				best = i;
+		}
+		xgpu_vulkan_wait(rt.kf_free[best].serial);
+		object->kf_slot = rt.kf_free[best].slot;
+		object->kf_used_serial = 0;
+		rt.kf_free[best] = rt.kf_free[--rt.kf_free_count];
+		return object->kf_slot;
+	}
+	return RT_NO_OUT;
+}
+
+void xgpu_vulkan_rt_keyframes(const struct xgpu_world_rt_keyframe_header *headers, uint32_t count,
+	const struct xgpu_world_rt_trs *trs, uint32_t trs_count)
+{
+	uint32_t i, node, c;
+
+	if (!rt.ready || !headers || !count)
+		return;
+	if (count > XGPU_WORLD_RT_POSES)
+		count = XGPU_WORLD_RT_POSES;
+	for (i = 0; i < count; i++)
+	{
+		const struct xgpu_world_rt_keyframe_header *hdr = &headers[i];
+		const struct rt_mesh *mesh = hdr->mesh < XGPU_STREAM_WORLD_AO_MESHES ? rt.meshes[hdr->mesh] : NULL;
+		struct rt_skinned *object;
+
+		if (!mesh || !mesh->skinned || !hdr->key || !hdr->node_count ||
+			hdr->node_count > XGPU_WORLD_RT_POSE_NODES || hdr->node_count > mesh->node_count ||
+			hdr->owner >= XGPU_WORLD_AO_INSTANCE_OWNERS ||
+			!isfinite(hdr->t_frac) || !isfinite(hdr->pos_offset[0]) ||
+			!isfinite(hdr->pos_offset[1]) || !isfinite(hdr->pos_offset[2]))
+			continue;
+		object = rt_skinned_of(hdr->key, hdr->mesh);
+		if (!object)
+			continue;
+		if (hdr->flags & XGPU_WORLD_RT_KEYFRAME_UPLOAD)
+		{
+			const struct xgpu_world_rt_trs *prev_src, *curr_src;
+			uint32_t slot;
+			float *dst;
+			int bad = 0;
+
+			if (!trs || (uint64_t)hdr->trs_offset + (uint64_t)hdr->node_count * 2u > trs_count)
+				continue;
+			prev_src = trs + hdr->trs_offset;
+			curr_src = prev_src + hdr->node_count;
+			for (node = 0; node < hdr->node_count && !bad; node++)
+			{
+				const float *pf = &prev_src[node].q[0];
+				const float *cf = &curr_src[node].q[0];
+
+				for (c = 0; c < 8u; c++)
+				{
+					if (!isfinite(pf[c]) || fabsf(pf[c]) > 1.0e6f ||
+						!isfinite(cf[c]) || fabsf(cf[c]) > 1.0e6f)
+					{
+						bad = 1;
+						break;
+					}
+				}
+			}
+			if (bad)
+				continue;
+			slot = rt_kf_slot_acquire(object);
+			if (slot == RT_NO_OUT || !rt.keyframes.mapped)
+				continue;
+			dst = (float *)rt.keyframes.mapped + (size_t)slot * RT_KF_SLOT_WORDS;
+			memcpy(dst, prev_src, (size_t)hdr->node_count * sizeof(*prev_src));
+			memcpy(dst + XGPU_WORLD_RT_POSE_NODES * 8u, curr_src, (size_t)hdr->node_count * sizeof(*curr_src));
+			object->root_prev_trs = prev_src[0];
+			object->root_curr_trs = curr_src[0];
+			object->kf_generation++;
+		}
+		if (object->kf_slot == RT_NO_OUT)
+			continue;
+		object->frame_count = hdr->node_count;
+		object->kf_t_frac = hdr->t_frac;
+		object->kf_flags = hdr->flags & ~XGPU_WORLD_RT_KEYFRAME_UPLOAD;
+		object->kf_pos_offset[0] = hdr->pos_offset[0];
+		object->kf_pos_offset[1] = hdr->pos_offset[1];
+		object->kf_pos_offset[2] = hdr->pos_offset[2];
+		rt_trs_to_mat3x4(&object->root_prev_trs, &object->root_curr_trs,
+			object->kf_t_frac, object->kf_flags, object->kf_pos_offset, object->root_transform);
+		object->gpu_interp = 1;
 		object->due = 1;
 		rt.skin_due = 1;
 	}
@@ -6557,6 +6965,93 @@ done:
 	return made;
 }
 
+/* GPU bone interpolation compute pipeline (lt/rt_bone_interp.comp):
+5 storage buffers (jobs, inv_binds, keyframes, skin_frame, root_transforms). */
+static int rt_bone_interp_pipeline_make(void)
+{
+	VkShaderModule module;
+	VkDescriptorSetLayoutBinding bindings[5];
+	VkDescriptorSetLayoutCreateInfo layout;
+	VkPipelineLayoutCreateInfo pipeline_layout;
+	VkComputePipelineCreateInfo pipeline;
+	VkDescriptorPoolSize size;
+	VkDescriptorPoolCreateInfo pool;
+	VkDescriptorSetLayout layouts[RT_SKIN_FRAMES];
+	VkDescriptorSetAllocateInfo allocate;
+	uint32_t which;
+	int made = 0;
+
+	if (rt.interp_pipeline)
+		return 1;
+	if (rt.interp_failed || !rt.create_layout || !rt.create_pipeline_layout || !rt.create_compute ||
+		!rt.create_pool || !rt.allocate_sets || !rt.bind_pipeline || !rt.bind_sets || !rt.dispatch ||
+		!(module = xgpu_vulkan_lt_kernel("rt_bone_interp.comp")))
+	{
+		rt.interp_failed = 1;
+		return 0;
+	}
+	memset(bindings, 0, sizeof(bindings));
+	for (which = 0; which < 5u; which++)
+	{
+		bindings[which].binding = which;
+		bindings[which].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		bindings[which].descriptorCount = 1;
+		bindings[which].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	}
+	memset(&layout, 0, sizeof(layout));
+	layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	layout.bindingCount = 5;
+	layout.pBindings = bindings;
+	if (rt.create_layout(rt.device, &layout, NULL, &rt.interp_layout) != VK_SUCCESS)
+		goto done;
+	memset(&pipeline_layout, 0, sizeof(pipeline_layout));
+	pipeline_layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	pipeline_layout.setLayoutCount = 1;
+	pipeline_layout.pSetLayouts = &rt.interp_layout;
+	if (rt.create_pipeline_layout(rt.device, &pipeline_layout, NULL, &rt.interp_pipeline_layout) != VK_SUCCESS)
+		goto done;
+	memset(&pipeline, 0, sizeof(pipeline));
+	pipeline.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+	pipeline.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	pipeline.stage.module = module;
+	pipeline.stage.pName = "main";
+	pipeline.layout = rt.interp_pipeline_layout;
+	if (rt.create_compute(rt.device, xgpu_vulkan_pipeline_cache(), 1, &pipeline, NULL, &rt.interp_pipeline) != VK_SUCCESS)
+	{
+		rt.interp_pipeline = VK_NULL_HANDLE;
+		goto done;
+	}
+	xgpu_vulkan_pipeline_cache_grew(1);
+	size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	size.descriptorCount = RT_SKIN_FRAMES * 5u;
+	memset(&pool, 0, sizeof(pool));
+	pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+	pool.maxSets = RT_SKIN_FRAMES;
+	pool.poolSizeCount = 1;
+	pool.pPoolSizes = &size;
+	if (rt.create_pool(rt.device, &pool, NULL, &rt.interp_pool) != VK_SUCCESS)
+		goto done;
+	for (which = 0; which < RT_SKIN_FRAMES; which++)
+		layouts[which] = rt.interp_layout;
+	memset(&allocate, 0, sizeof(allocate));
+	allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	allocate.descriptorPool = rt.interp_pool;
+	allocate.descriptorSetCount = RT_SKIN_FRAMES;
+	allocate.pSetLayouts = layouts;
+	made = rt.allocate_sets(rt.device, &allocate, rt.interp_sets) == VK_SUCCESS;
+done:
+	if (!made)
+	{
+		rt.interp_failed = 1;
+		host_logf(HOST_LOG_WARN, "vulkan: GPU bone interpolation pipeline unavailable: falling back to CPU pose blending");
+		if (rt.interp_pipeline)
+			rt.destroy_pipeline(rt.device, rt.interp_pipeline, NULL);
+		rt.interp_pipeline = VK_NULL_HANDLE;
+	}
+	return made;
+}
+
 static uint32_t rt_skinned_hash_slot(uint32_t key)
 {
 	uint32_t h = key * 0x9e3779b1u;
@@ -6635,6 +7130,8 @@ static void rt_skinned_release(uint32_t index)
 	else if (object->own.buffer)
 		rt_garbage_add(&object->own, VK_NULL_HANDLE);
 	rt_live_bytes(0, object->bytes);
+	if (object->kf_slot != RT_NO_OUT)
+		rt_kf_slot_free_push(object->kf_slot, object->kf_used_serial);
 	if (object->out_at != RT_NO_OUT && rt.free_out_count < RT_SKINNED)
 	{
 		rt.free_outs[rt.free_out_count].at = object->out_at;
@@ -6698,6 +7195,8 @@ static struct rt_skinned *rt_skinned_of(uint32_t key, uint32_t mesh_id)
 	object->owner = key;
 	object->mesh = mesh_id;
 	object->out_at = RT_NO_OUT;
+	object->kf_slot = RT_NO_OUT;
+	object->in_frustum = 1;
 	object->named = 1;
 	rt.skinned[rt.skinned_count] = object;
 	rt_skinned_hash_insert(key, rt.skinned_count);
@@ -6721,7 +7220,7 @@ static int rt_skinned_out(struct rt_skinned *object, const struct rt_mesh *mesh)
 		object->out_at = rt.free_outs[slot].at;
 		rt.free_outs[slot] = rt.free_outs[--rt.free_out_count];
 	}
-	else if ((uint64_t)rt.outs_used + (uint64_t)mesh->vertex_count * XGPU_SPIRV_RT_SKIN_OUT_WORDS <= rt.outs.size / 4u)
+	else if ((uint64_t)rt.outs_used + (uint64_t)mesh->vertex_count * XGPU_SPIRV_RT_SKIN_OUT_WORDS <= rt.outs[0].size / 4u)
 	{
 		object->out_at = rt.outs_used;
 		rt.outs_used += mesh->vertex_count * XGPU_SPIRV_RT_SKIN_OUT_WORDS;
@@ -6763,7 +7262,7 @@ static void rt_skinned_geometry(const struct rt_mesh *mesh, const struct rt_skin
 		geometries[index].geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
 		geometries[index].geometry.triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
 		geometries[index].geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-		geometries[index].geometry.triangles.vertexData.deviceAddress = rt.outs.address + (VkDeviceSize)object->out_at * 4u;
+		geometries[index].geometry.triangles.vertexData.deviceAddress = rt.outs[rt.outs_parity].address + (VkDeviceSize)object->out_at * 4u;
 		/* (each vertex's position first, its normal and tangent after it) */
 		geometries[index].geometry.triangles.vertexStride = XGPU_SPIRV_RT_SKIN_OUT_WORDS * 4u;
 		geometries[index].geometry.triangles.maxVertex = mesh->vertex_count - 1;
@@ -6848,14 +7347,18 @@ static void rt_skin(VkCommandBuffer commands)
 	int job_built[XGPU_WORLD_RT_POSES];
 	uint32_t job_refits[XGPU_WORLD_RT_POSES];
 	uint8_t job_needs_rebuild[XGPU_WORLD_RT_POSES];
-	uint32_t jobs = 0, most = 0, matrices_at = XGPU_WORLD_RT_POSES * 4u, frame_slot, index, posed = 0;
-	uint32_t *words;
+	uint8_t job_first_frame[XGPU_WORLD_RT_POSES];
+	VkBufferCopy sync_copies[RT_SKINNED], init_copies[XGPU_WORLD_RT_POSES];
+	uint32_t sync_copy_count = 0, init_copy_count = 0;
+	uint32_t jobs = 0, interp_count = 0, most = 0, matrices_at = XGPU_WORLD_RT_POSES * 4u, frame_slot, index, posed = 0;
+	uint32_t *words, *interp_words = NULL;
+	uint32_t parity = rt.outs_parity, prev_parity = parity ^ 1u;
 	uint64_t serial = xgpu_vulkan_serial(), done = xgpu_vulkan_completed();
 	VkMemoryBarrier barrier;
-	int timed = 0;
+	int timed = 0, interp_ready = 0;
 
 	rt_skin_time_read();
-	if (!rt.skin_due || !rt_skin_pipeline_make())
+	if ((!rt.skin_due && !(rt.outs_sync_serial && rt.outs_sync_serial < serial)) || !rt_skin_pipeline_make())
 		return;
 	rt.skin_due = 0;
 	if (rt.skin_rebuild_serial != serial)
@@ -6863,24 +7366,31 @@ static void rt_skin(VkCommandBuffer commands)
 		rt.skin_rebuild_serial = serial;
 		rt.skin_rebuild_count = 0;
 	}
-	/* (the output made, or made larger for the objects that found no room:
-	nothing of the old is copied, as an object's positions are read only by
-	the refit that follows its skinning in the same frame; the old let go of
-	once the GPU is done with it) */
-	if (!rt.outs.buffer || (VkDeviceSize)rt.outs_wanted * 4u > rt.outs.size)
+	/* (double-buffered unified skinning outputs rt.outs[0..1], made or grown
+	together with VERTEX_BUFFER_BIT for Stage 3 unified raster/VisBuf/PT plus
+	TRANSFER bits for first-frame init & stationary buffer sync copies) */
+	if (!rt.outs[0].buffer || !rt.outs[1].buffer || (VkDeviceSize)rt.outs_wanted * 4u > rt.outs[0].size)
 	{
-		uint32_t words = rt_skin_words(rt.outs_wanted, 0, RT_SKIN_OUTS);
-		struct rt_buffer grown;
+		uint32_t out_words = rt_skin_words(rt.outs_wanted, 0, RT_SKIN_OUTS);
+		VkBufferUsageFlags out_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+			VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+			VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+			VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+			VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		struct rt_buffer grown0, grown1;
 
-		if (words && rt_buffer_make((VkDeviceSize)words * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-			VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, 0, &grown))
+		memset(&grown0, 0, sizeof(grown0));
+		memset(&grown1, 0, sizeof(grown1));
+		if (out_words &&
+			rt_buffer_make((VkDeviceSize)out_words * 4u, out_usage, 0, &grown0) &&
+			rt_buffer_make((VkDeviceSize)out_words * 4u, out_usage, 0, &grown1))
 		{
-			if (rt.outs.buffer)
-				rt_garbage_add(&rt.outs, VK_NULL_HANDLE);
-			rt.outs = grown;
-			/* (the hit sets name it: the light tree's skinned emitters read
-			every object's positions, so each one skinned already is skinned
-			again into the new one) */
+			if (rt.outs[0].buffer)
+				rt_garbage_add(&rt.outs[0], VK_NULL_HANDLE);
+			if (rt.outs[1].buffer)
+				rt_garbage_add(&rt.outs[1], VK_NULL_HANDLE);
+			rt.outs[0] = grown0;
+			rt.outs[1] = grown1;
 			rt.hit_ssbo_generation++;
 			rt.hit_version++;
 			for (index = 0; index < rt.skinned_count; index++)
@@ -6888,13 +7398,23 @@ static void rt_skin(VkCommandBuffer commands)
 				if (rt.skinned[index]->out_at != RT_NO_OUT)
 				{
 					rt.skinned[index]->node_count = 0;
+					rt.skinned[index]->last_kf_generation = 0;
 					rt.skinned[index]->last_skin_serial = 0;
+					rt.skinned[index]->out_buf_version[0] = 0;
+					rt.skinned[index]->out_buf_version[1] = 0;
 					rt.skinned[index]->due = 1;
 				}
 			}
 		}
+		else
+		{
+			if (grown0.buffer)
+				rt_buffer_free(&grown0);
+			if (grown1.buffer)
+				rt_buffer_free(&grown1);
+		}
 		rt.outs_wanted = 0;
-		if (!rt.outs.buffer)
+		if (!rt.outs[0].buffer || !rt.outs[1].buffer)
 		{
 			rt.skin_due = 1;
 			return;
@@ -6929,6 +7449,22 @@ static void rt_skin(VkCommandBuffer commands)
 		return;
 	}
 	words = rt.skin_frames[frame_slot].mapped;
+	/* Lazily ensure GPU bone interp pipeline & per-frame job/root buffers when keyframes exist. */
+	if (rt.keyframes.buffer && rt.inv_binds.buffer && rt_bone_interp_pipeline_make())
+	{
+		if (!rt.interp_jobs[frame_slot].buffer)
+			(void)rt_buffer_make((VkDeviceSize)XGPU_WORLD_RT_POSES * RT_INTERP_JOB_WORDS * 4u,
+				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, RT_HOST_NEAR, &rt.interp_jobs[frame_slot]);
+		if (!rt.interp_roots[frame_slot].buffer)
+			(void)rt_buffer_make((VkDeviceSize)XGPU_WORLD_RT_POSES * 12u * 4u,
+				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, RT_HOST_NEAR, &rt.interp_roots[frame_slot]);
+		if (rt.interp_jobs[frame_slot].buffer && rt.interp_jobs[frame_slot].mapped &&
+			rt.interp_roots[frame_slot].buffer)
+		{
+			interp_words = rt.interp_jobs[frame_slot].mapped;
+			interp_ready = 1;
+		}
+	}
 	for (index = 0; index < rt.skinned_count; index++)
 	{
 		struct rt_skinned *object = rt.skinned[index];
@@ -6937,28 +7473,34 @@ static void rt_skin(VkCommandBuffer commands)
 		float transforms[XGPU_WORLD_RT_POSE_NODES][3][4];
 		float rot_eps = 1.5e-3f, pos_eps = 1.0e-3f;
 		VkAccelerationStructureBuildSizesInfoKHR sizes;
-		int full_rebuild = 0;
+		int full_rebuild = 0, use_gpu_interp = 0, skinned_this_frame = 0;
 
-		if ((!object->due && !object->needs_rebuild) || !mesh || !mesh->skinned || !mesh->inverses)
+		if (!mesh || !mesh->skinned || !mesh->inverses)
 			continue;
+		object->in_frustum = (object->first_person || !rt.camera_valid) ? 1 :
+			rt_object_in_frustum(mesh, object->root_transform);
+		if (!object->due && !object->needs_rebuild)
+			goto check_sync_copy;
 		if (!object->due)
 		{
 			/* (budget sleeping-BLAS full rebuilds per frame; any remaining
 			stay queued via needs_rebuild for the next frame's check) */
 			if (rt.skin_rebuild_count >= RT_SKIN_REBUILD_BUDGET)
-				continue;
+				goto check_sync_copy;
 			full_rebuild = 1;
 		}
 		if (jobs >= XGPU_WORLD_RT_POSES || matrices_at + XGPU_WORLD_RT_POSE_NODES * 12u > RT_SKIN_FRAME_WORDS)
 		{
 			rt.skin_due = 1;
-			break;
+			goto check_sync_copy;
 		}
-		if (rt.eye_valid && !object->first_person && object->frame_count > 0u)
+		/* Frustum-visible skinned objects always run at cadence = 1 (every frame);
+		distance-adaptive cadence 2/4 applies ONLY to off-screen shadow/GI casters. */
+		if (!object->in_frustum && rt.eye_valid && !object->first_person && object->frame_count > 0u)
 		{
-			float dx = object->frames[0][0][3] - rt.eye[0];
-			float dy = object->frames[0][1][3] - rt.eye[1];
-			float dz = object->frames[0][2][3] - rt.eye[2];
+			float dx = object->root_transform[0][3] - rt.eye[0];
+			float dy = object->root_transform[1][3] - rt.eye[1];
+			float dz = object->root_transform[2][3] - rt.eye[2];
 			float d2 = dx * dx + dy * dy + dz * dz;
 
 			if (d2 >= 28.0f * 28.0f)
@@ -6975,27 +7517,67 @@ static void rt_skin(VkCommandBuffer commands)
 			}
 		}
 		posed++;
-		rt_skinning(mesh, object, transforms);
-		/* (in the skinning it was last skinned in within epsilon: keep object->last
-		unchanged so slow drift accumulates cleanly, unless doing a one-shot
-		sleeping BLAS rebuild) */
-		if (object->built && object->node_count == object->frame_count &&
-			rt_skinning_same(object->last, transforms, object->frame_count, rot_eps, pos_eps))
+		use_gpu_interp = object->gpu_interp && object->kf_slot != RT_NO_OUT &&
+			mesh->inv_bind_at != RT_NO_OUT && interp_ready;
+		if (use_gpu_interp)
 		{
-			object->due = 0;
-			if (!object->needs_rebuild)
-				continue;
-			if (rt.skin_rebuild_count >= RT_SKIN_REBUILD_BUDGET)
-				continue;
-			full_rebuild = 1;
+			int kf_same = object->built && object->out_buf_version[parity] != 0 &&
+				object->kf_generation == object->last_kf_generation &&
+				((object->kf_flags & (XGPU_WORLD_RT_KEYFRAME_SNAP | XGPU_WORLD_RT_KEYFRAME_STILL)) != 0u ||
+				fabsf(object->kf_t_frac - object->last_kf_t_frac) < 1.0e-5f);
+
+			if (kf_same)
+			{
+				object->due = 0;
+				if (!object->needs_rebuild || rt.skin_rebuild_count >= RT_SKIN_REBUILD_BUDGET)
+					goto check_sync_copy;
+				full_rebuild = 1;
+			}
+			else if (object->built && !full_rebuild && cadence > 1u &&
+				(uint32_t)(object->owner & (cadence - 1u)) != (uint32_t)(serial & (cadence - 1u)) &&
+				serial >= object->last_skin_serial && (serial - object->last_skin_serial) < (uint64_t)cadence)
+			{
+				object->due = 1;
+				rt.skin_due = 1;
+				goto check_sync_copy;
+			}
 		}
-		else if (object->built && object->node_count == object->frame_count && !full_rebuild && cadence > 1u &&
-			(uint32_t)(object->owner & (cadence - 1u)) != (uint32_t)(serial & (cadence - 1u)) &&
-			serial >= object->last_skin_serial && (serial - object->last_skin_serial) < (uint64_t)cadence)
+		else
 		{
-			object->due = 1;
-			rt.skin_due = 1;
-			continue;
+			/* If keyframes arrived on this object but GPU interp shader/buffer is
+			unavailable, blend TRS on CPU into object->frames as a graceful fallback. */
+			if (object->gpu_interp && object->kf_slot != RT_NO_OUT && rt.keyframes.mapped)
+			{
+				const struct xgpu_world_rt_trs *slot_trs = (const struct xgpu_world_rt_trs *)
+					((const uint32_t *)rt.keyframes.mapped + (size_t)object->kf_slot * RT_KF_SLOT_WORDS);
+
+				for (node = 0; node < object->frame_count; node++)
+				{
+					rt_trs_to_mat3x4(&slot_trs[node], &slot_trs[XGPU_WORLD_RT_POSE_NODES + node],
+						object->kf_t_frac, object->kf_flags, object->kf_pos_offset, object->frames[node]);
+				}
+			}
+			rt_skinning(mesh, object, transforms);
+			/* (in the skinning it was last skinned in within epsilon: keep object->last
+			unchanged so slow drift accumulates cleanly, unless doing a one-shot
+			sleeping BLAS rebuild) */
+			if (object->built && object->out_buf_version[parity] != 0 &&
+				object->node_count == object->frame_count &&
+				rt_skinning_same(object->last, transforms, object->frame_count, rot_eps, pos_eps))
+			{
+				object->due = 0;
+				if (!object->needs_rebuild || rt.skin_rebuild_count >= RT_SKIN_REBUILD_BUDGET)
+					goto check_sync_copy;
+				full_rebuild = 1;
+			}
+			else if (object->built && object->node_count == object->frame_count && !full_rebuild && cadence > 1u &&
+				(uint32_t)(object->owner & (cadence - 1u)) != (uint32_t)(serial & (cadence - 1u)) &&
+				serial >= object->last_skin_serial && (serial - object->last_skin_serial) < (uint64_t)cadence)
+			{
+				object->due = 1;
+				rt.skin_due = 1;
+				goto check_sync_copy;
+			}
 		}
 		if (!rt_skinned_out(object, mesh))
 		{
@@ -7058,19 +7640,44 @@ static void rt_skin(VkCommandBuffer commands)
 		scratch_bytes += (((object->built && !full_rebuild) ? sizes.updateScratchSize : sizes.buildScratchSize) +
 			rt.scratch_alignment - 1) & ~(VkDeviceSize)(rt.scratch_alignment - 1);
 		range_pointers[jobs] = ranges[jobs];
-		/* its job and matrices (every node's to the most a pose has: unused
-		ones never read past a vertex's nodes, which were checked) */
+		/* Skinning job header in skin_frames[frame_slot] (shared by both GPU-interp and CPU-posed jobs). */
 		words[jobs * 4u] = mesh->rest_at;
 		words[jobs * 4u + 1u] = mesh->vertex_count;
 		words[jobs * 4u + 2u] = matrices_at;
 		words[jobs * 4u + 3u] = object->out_at;
-		memset(&words[matrices_at], 0, XGPU_WORLD_RT_POSE_NODES * 48u);
-		memcpy(&words[matrices_at], transforms, object->frame_count * 48u);
-		for (node = object->frame_count; node < XGPU_WORLD_RT_POSE_NODES; node++)
-			memcpy(&words[matrices_at + node * 12u], transforms[0], 48u);
+		if (use_gpu_interp)
+		{
+			uint32_t *jb = &interp_words[interp_count * RT_INTERP_JOB_WORDS];
+
+			jb[0] = mesh->inv_bind_at;
+			jb[1] = object->kf_slot * RT_KF_SLOT_WORDS;
+			jb[2] = matrices_at;
+			jb[3] = interp_count * 12u;
+			jb[4] = object->frame_count;
+			jb[5] = object->kf_flags;
+			memcpy(&jb[6], &object->kf_t_frac, 4);
+			memcpy(&jb[7], &object->kf_pos_offset[0], 4);
+			memcpy(&jb[8], &object->kf_pos_offset[1], 4);
+			memcpy(&jb[9], &object->kf_pos_offset[2], 4);
+			jb[10] = 0u;
+			jb[11] = 0u;
+			interp_count++;
+			object->kf_used_serial = serial;
+			object->last_kf_generation = object->kf_generation;
+			object->last_kf_t_frac = object->kf_t_frac;
+			object->last_kf_flags = object->kf_flags;
+			object->node_count = object->frame_count;
+		}
+		else
+		{
+			memset(&words[matrices_at], 0, XGPU_WORLD_RT_POSE_NODES * 48u);
+			memcpy(&words[matrices_at], transforms, object->frame_count * 48u);
+			for (node = object->frame_count; node < XGPU_WORLD_RT_POSE_NODES; node++)
+				memcpy(&words[matrices_at + node * 12u], transforms[0], 48u);
+			memcpy(object->last, transforms, object->frame_count * 48u);
+			object->node_count = object->frame_count;
+		}
 		matrices_at += XGPU_WORLD_RT_POSE_NODES * 12u;
-		memcpy(object->last, transforms, object->frame_count * 48u);
-		object->node_count = object->frame_count;
 		object->last_skin_serial = serial;
 		object->due = 0;
 		if (mesh->vertex_count > most)
@@ -7082,6 +7689,9 @@ static void rt_skin(VkCommandBuffer commands)
 		job_built[jobs] = object->built;
 		job_refits[jobs] = object->refit_count;
 		job_needs_rebuild[jobs] = object->needs_rebuild;
+		/* First frame of a new object (or after outs growth): copy outs[parity] -> outs[prev_parity]
+		after skinning so newly created objects never emit garbage motion vectors. */
+		job_first_frame[jobs] = (!object->built || object->out_buf_version[prev_parity] == 0) ? 1u : 0u;
 		if (full_rebuild)
 		{
 			object->refit_count = 0;
@@ -7105,11 +7715,52 @@ static void rt_skin(VkCommandBuffer commands)
 		if (!object->built)
 			rt.instances_serial++;
 		object->built = 1;
+		object->skin_version = ++rt.skin_ver_counter;
+		object->out_buf_version[parity] = object->skin_version;
+		skinned_this_frame = 1;
 		jobs++;
+
+	check_sync_copy:
+		/* If this object was NOT skinned this frame, ensure rt.outs[parity] holds
+		its current vertices (copied from rt.outs[prev_parity] once when transitioning
+		from moving to stationary, zero work on subsequent stationary frames). */
+		if (!skinned_this_frame && object->built && object->out_at != RT_NO_OUT &&
+			object->out_buf_version[parity] != object->skin_version &&
+			object->out_buf_version[prev_parity] == object->skin_version &&
+			sync_copy_count < RT_SKINNED)
+		{
+			sync_copies[sync_copy_count].srcOffset = (VkDeviceSize)object->out_at * 4u;
+			sync_copies[sync_copy_count].dstOffset = (VkDeviceSize)object->out_at * 4u;
+			sync_copies[sync_copy_count].size = (VkDeviceSize)object->vertex_count * XGPU_SPIRV_RT_SKIN_OUT_WORDS * 4u;
+			sync_copy_count++;
+			object->out_buf_version[parity] = object->skin_version;
+		}
 	}
 	rt.skin_objects += posed;
 	rt.skin_refits += jobs;
 	rt.skin_counted++;
+	/* (any newly skinned object will need a 1-shot sync on the next frame serial if it stops moving) */
+	rt.outs_sync_serial = jobs > 0 ? serial : 0;
+	if (!jobs && !sync_copy_count)
+		return;
+	if (sync_copy_count > 0)
+	{
+		memset(&barrier, 0, sizeof(barrier));
+		barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+			VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+		barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		rt.barrier(commands, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+			VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+		rt.copy_buffer(commands, rt.outs[prev_parity].buffer, rt.outs[parity].buffer, sync_copy_count, sync_copies);
+		barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+			VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+		rt.barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+			VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+	}
 	if (!jobs)
 		return;
 	/* (none of them traced where its build cannot be recorded) */
@@ -7133,6 +7784,8 @@ static void rt_skin(VkCommandBuffer commands)
 				job_objects[index]->refit_count = job_refits[index];
 				job_objects[index]->needs_rebuild = job_needs_rebuild[index];
 				job_objects[index]->node_count = 0;
+				job_objects[index]->last_kf_generation = 0;
+				job_objects[index]->out_buf_version[parity] = 0;
 				job_objects[index]->last_skin_serial = 0;
 				job_objects[index]->due = 1;
 			}
@@ -7150,27 +7803,6 @@ static void rt_skin(VkCommandBuffer commands)
 		rt.reset_queries(commands, rt.skin_times, 0, 2);
 		rt.timestamp(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, rt.skin_times, 0);
 		timed = 1;
-	}
-	/* the skinning: its set (this frame's jobs) written, a group of
-	vertices of each job */
-	{
-		VkDescriptorBufferInfo buffers[3];
-		VkWriteDescriptorSet write;
-
-		memset(buffers, 0, sizeof(buffers));
-		buffers[0].buffer = rt.rests.buffer;
-		buffers[1].buffer = rt.skin_frames[frame_slot].buffer;
-		buffers[2].buffer = rt.outs.buffer;
-		for (index = 0; index < 3; index++)
-			buffers[index].range = VK_WHOLE_SIZE;
-		memset(&write, 0, sizeof(write));
-		write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		write.dstSet = rt.skin_sets[frame_slot];
-		write.dstBinding = 0;
-		write.descriptorCount = 3;
-		write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-		write.pBufferInfo = buffers;
-		rt.update_sets(rt.device, 1, &write, 0, NULL);
 	}
 	/* (flush any pending GPU copies from earlier rest buffer growths into
 	the current rt.rests before the skinning compute pass reads it) */
@@ -7206,24 +7838,103 @@ static void rt_skin(VkCommandBuffer commands)
 	memset(&barrier, 0, sizeof(barrier));
 	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 	barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR |
-		VK_ACCESS_SHADER_READ_BIT;
+		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
 	barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
 	rt.barrier(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
 		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &barrier, 0, NULL,
 		0, NULL);
+	/* Pass 1: GPU bone interpolation (rt_bone_interp.comp) writes skin_local matrices
+	directly into skin_frames[frame_slot] for all GPU-interpolated jobs. */
+	if (interp_count > 0)
+	{
+		VkDescriptorBufferInfo ibufs[5];
+		VkWriteDescriptorSet iwrite;
+
+		memset(ibufs, 0, sizeof(ibufs));
+		ibufs[0].buffer = rt.interp_jobs[frame_slot].buffer;
+		ibufs[1].buffer = rt.inv_binds.buffer;
+		ibufs[2].buffer = rt.keyframes.buffer;
+		ibufs[3].buffer = rt.skin_frames[frame_slot].buffer;
+		ibufs[4].buffer = rt.interp_roots[frame_slot].buffer;
+		for (index = 0; index < 5u; index++)
+			ibufs[index].range = VK_WHOLE_SIZE;
+		memset(&iwrite, 0, sizeof(iwrite));
+		iwrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		iwrite.dstSet = rt.interp_sets[frame_slot];
+		iwrite.dstBinding = 0;
+		iwrite.descriptorCount = 5;
+		iwrite.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		iwrite.pBufferInfo = ibufs;
+		rt.update_sets(rt.device, 1, &iwrite, 0, NULL);
+		rt.bind_pipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.interp_pipeline);
+		rt.bind_sets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.interp_pipeline_layout, 0, 1,
+			&rt.interp_sets[frame_slot], 0, NULL);
+		rt.dispatch(commands, 1, interp_count, 1);
+		/* Ensure bone-interp writes to skin_frames[frame_slot] are visible to rt_skin. */
+		memset(&barrier, 0, sizeof(barrier));
+		barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+		barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+		rt.barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			0, 1, &barrier, 0, NULL, 0, NULL);
+	}
+	/* Pass 2: Unified GPU vertex skinning (xgpu_spirv_rt_skin) into rt.outs[parity]. */
+	{
+		VkDescriptorBufferInfo buffers[3];
+		VkWriteDescriptorSet write;
+
+		memset(buffers, 0, sizeof(buffers));
+		buffers[0].buffer = rt.rests.buffer;
+		buffers[1].buffer = rt.skin_frames[frame_slot].buffer;
+		buffers[2].buffer = rt.outs[parity].buffer;
+		for (index = 0; index < 3; index++)
+			buffers[index].range = VK_WHOLE_SIZE;
+		memset(&write, 0, sizeof(write));
+		write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		write.dstSet = rt.skin_sets[frame_slot];
+		write.dstBinding = 0;
+		write.descriptorCount = 3;
+		write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		write.pBufferInfo = buffers;
+		rt.update_sets(rt.device, 1, &write, 0, NULL);
+	}
 	rt.bind_pipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.skin_pipeline);
 	rt.bind_sets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.skin_pipeline_layout, 0, 1, &rt.skin_sets[frame_slot], 0,
 		NULL);
 	rt.dispatch(commands, (most + XGPU_VULKAN_RT_SKIN_GROUP - 1) / XGPU_VULKAN_RT_SKIN_GROUP, jobs, 1);
 	rt.skin_frame_used[frame_slot] = serial;
-	/* (skinned before the builds read the positions) */
+	/* (skinned before the builds, shaders, vertex input, or first-frame init copies read them) */
+	memset(&barrier, 0, sizeof(barrier));
+	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-	/* (and before the light pass's draws and kernels read them: a hit's
-	corners, lt/hit_skinned.glsl) */
+	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+		VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
 	rt.barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
-		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+		VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+	/* Initialize rt.outs[prev_parity] for brand-new objects so frame 0 produces zero motion vectors. */
+	for (index = 0; index < jobs; index++)
+	{
+		if (job_first_frame[index])
+		{
+			struct rt_skinned *object = job_objects[index];
+
+			init_copies[init_copy_count].srcOffset = (VkDeviceSize)object->out_at * 4u;
+			init_copies[init_copy_count].dstOffset = (VkDeviceSize)object->out_at * 4u;
+			init_copies[init_copy_count].size = (VkDeviceSize)object->vertex_count * XGPU_SPIRV_RT_SKIN_OUT_WORDS * 4u;
+			init_copy_count++;
+			object->out_buf_version[prev_parity] = object->skin_version;
+		}
+	}
+	if (init_copy_count > 0)
+	{
+		rt.copy_buffer(commands, rt.outs[parity].buffer, rt.outs[prev_parity].buffer, init_copy_count, init_copies);
+		barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+		rt.barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+	}
 	rt.build(commands, jobs, infos, range_pointers);
 	/* (built before the scene that names them) */
 	barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
@@ -8882,21 +9593,88 @@ uint32_t xgpu_vulkan_rt_instance_flags(uint32_t given, uint32_t *object)
 	return flags;
 }
 
+static uint32_t rt_prev_inst_hash(uint32_t object, uint32_t mesh, uint32_t ordinal)
+{
+	uint32_t h = (object * 2654435761u) ^ (mesh * 40503u) ^ (ordinal * 2246822519u);
+
+	h ^= h >> 16;
+	return h & (RT_PREV_INST_HASH - 1u);
+}
+
+static const struct rt_prev_inst *rt_prev_inst_find(const struct rt_prev_inst *table,
+	uint32_t object, uint32_t mesh, uint32_t ordinal)
+{
+	uint32_t slot, steps;
+
+	if (!table)
+		return NULL;
+	slot = rt_prev_inst_hash(object, mesh, ordinal);
+	for (steps = 0; steps < RT_PREV_INST_HASH && table[slot].used; steps++)
+	{
+		if (table[slot].object == object && table[slot].mesh == mesh && table[slot].ordinal == ordinal)
+			return &table[slot];
+		slot = (slot + 1u) & (RT_PREV_INST_HASH - 1u);
+	}
+	return NULL;
+}
+
+static void rt_prev_inst_put(struct rt_prev_inst *table, uint32_t object, uint32_t mesh, uint32_t ordinal,
+	const float transform[3][4], uint32_t skinned)
+{
+	uint32_t slot, steps;
+
+	if (!table)
+		return;
+	slot = rt_prev_inst_hash(object, mesh, ordinal);
+	for (steps = 0; steps < RT_PREV_INST_HASH; steps++)
+	{
+		if (!table[slot].used ||
+			(table[slot].object == object && table[slot].mesh == mesh && table[slot].ordinal == ordinal))
+		{
+			table[slot].object = object;
+			table[slot].mesh = mesh;
+			table[slot].ordinal = ordinal;
+			table[slot].skinned = skinned;
+			memcpy(table[slot].transform, transform, sizeof(table[slot].transform));
+			table[slot].used = 1;
+			return;
+		}
+		slot = (slot + 1u) & (RT_PREV_INST_HASH - 1u);
+	}
+}
+
 /* (rt_scene_make, with the light-transport pass on) the scene's copy of the
-instances' records (SCENE_INSTANCE: transform, object, flags; the cluster
-not known), by the built instance's id. Made again with each build: its
+instances' records (SCENE_INSTANCE: transform, object, flags; and
+SCENE_INSTANCE_PREV: previous-frame transform + skinned offset for motion
+vectors), by the built instance's id. Made again with each build: its
 transforms are the build's */
 static void rt_scene_records(const struct rt_scene *scene)
 {
 	uint32_t which = (uint32_t)(scene - rt.scenes), at = SCENE_INSTANCE_AT + which * SCENE_INSTANCE_COPY, index;
-	uint32_t record[SCENE_INSTANCE_WORDS];
+	uint32_t prev_base = at + SCENE_INSTANCE_PREV_LOCAL_OFFSET;
+	uint32_t record[SCENE_INSTANCE_WORDS], prev_record[SCENE_INSTANCE_PREV_WORDS];
+	uint64_t serial = xgpu_vulkan_serial();
+	struct rt_prev_inst *prev_table, *curr_table;
 
 	if (!rt.hit_words || which >= RT_SCENES)
 		return;
+	if (!rt.prev_inst[0])
+		rt.prev_inst[0] = calloc(RT_PREV_INST_HASH, sizeof(*rt.prev_inst[0]));
+	if (!rt.prev_inst[1])
+		rt.prev_inst[1] = calloc(RT_PREV_INST_HASH, sizeof(*rt.prev_inst[1]));
+	if (rt.prev_inst[0] && rt.prev_inst[1] && rt.prev_inst_serial != serial)
+	{
+		rt.prev_inst_cur ^= 1u;
+		memset(rt.prev_inst[rt.prev_inst_cur], 0, RT_PREV_INST_HASH * sizeof(*rt.prev_inst[0]));
+		rt.prev_inst_serial = serial;
+	}
+	curr_table = rt.prev_inst[rt.prev_inst_cur];
+	prev_table = rt.prev_inst[rt.prev_inst_cur ^ 1u];
 	for (index = 0; index < rt.given_count && index < XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM; index++)
 	{
-		uint32_t built = rt.built_of[index];
+		uint32_t built = rt.built_of[index], obj_key, ordinal = 0u;
 		const struct rt_mesh *mesh;
+		const struct rt_prev_inst *prev_entry;
 
 		if (built >= SCENE_INSTANCES_MOST)
 			continue;
@@ -8928,6 +9706,42 @@ static void rt_scene_records(const struct rt_scene *scene)
 		object's record stays, never sent over the bus again) */
 		if (memcmp(rt.hit_words + at + built * SCENE_INSTANCE_WORDS, record, sizeof(record)))
 			rt_hit_write(at + built * SCENE_INSTANCE_WORDS, record, SCENE_INSTANCE_WORDS);
+
+		/* SCENE_INSTANCE_PREV: match by (object_key, mesh, ordinal) against previous frame.
+		For first-person / non-datum instances, synthesize a stable owner key; for structure,
+		prev == curr (identity). New objects initialize prev == curr so motion = 0 on frame 0. */
+		memset(prev_record, 0, sizeof(prev_record));
+		if (rt.given[index].kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE)
+		{
+			memcpy(prev_record + SCENE_INSTANCE_PREV_TRANSFORM, rt.given[index].transform, 12u * 4u);
+			prev_record[SCENE_INSTANCE_PREV_SKINNED] = 0u;
+			prev_record[SCENE_INSTANCE_PREV_FLAGS] = SCENE_INSTANCE_PREV_VALID_BIT;
+		}
+		else
+		{
+			obj_key = record[SCENE_INSTANCE_OBJECT] != 0xFFFFFFFFu ? record[SCENE_INSTANCE_OBJECT] :
+				(0x80000000u | (rt.given[index].owner & 0x7FFFFFFFu));
+			/* Disambiguate multiple instances of the same (obj_key, mesh) within the frame. */
+			while (curr_table && rt_prev_inst_find(curr_table, obj_key, rt.given[index].mesh, ordinal))
+				ordinal++;
+			prev_entry = rt_prev_inst_find(prev_table, obj_key, rt.given[index].mesh, ordinal);
+			if (prev_entry)
+			{
+				memcpy(prev_record + SCENE_INSTANCE_PREV_TRANSFORM, prev_entry->transform, 12u * 4u);
+				prev_record[SCENE_INSTANCE_PREV_SKINNED] = prev_entry->skinned;
+				prev_record[SCENE_INSTANCE_PREV_FLAGS] = SCENE_INSTANCE_PREV_VALID_BIT;
+			}
+			else
+			{
+				memcpy(prev_record + SCENE_INSTANCE_PREV_TRANSFORM, rt.given[index].transform, 12u * 4u);
+				prev_record[SCENE_INSTANCE_PREV_SKINNED] = record[SCENE_INSTANCE_SKINNED];
+				prev_record[SCENE_INSTANCE_PREV_FLAGS] = 0u;
+			}
+			rt_prev_inst_put(curr_table, obj_key, rt.given[index].mesh, ordinal,
+				rt.given[index].transform, record[SCENE_INSTANCE_SKINNED]);
+		}
+		if (memcmp(rt.hit_words + prev_base + built * SCENE_INSTANCE_PREV_WORDS, prev_record, sizeof(prev_record)))
+			rt_hit_write(prev_base + built * SCENE_INSTANCE_PREV_WORDS, prev_record, SCENE_INSTANCE_PREV_WORDS);
 	}
 }
 
@@ -8977,6 +9791,11 @@ static void rt_facts_forget(void)
 	rt.facts_known = 0;
 	rt.facts_next_count = -1;
 	rt_facts_said = 0;
+	if (rt.prev_inst[0])
+		memset(rt.prev_inst[0], 0, RT_PREV_INST_HASH * sizeof(*rt.prev_inst[0]));
+	if (rt.prev_inst[1])
+		memset(rt.prev_inst[1], 0, RT_PREV_INST_HASH * sizeof(*rt.prev_inst[1]));
+	rt.prev_inst_serial = 0;
 	if (rt.hit_words)
 		rt_hit_write(SCENE_TEXTURE_AT, none, SCENE_TEXTURE_SLOTS * SCENE_TEXTURE_WORDS);
 }
@@ -9900,6 +10719,7 @@ void xgpu_vulkan_rt_prepare(void)
 	(void)rt_instances_pipeline_make();
 	(void)rt_emitters_pipeline_make();
 	(void)rt_skin_pipeline_make();
+	(void)rt_bone_interp_pipeline_make();
 	if (rt.micromaps)
 		(void)rt_omm_pipeline_make();
 }
@@ -10032,10 +10852,24 @@ int xgpu_vulkan_rt_build(void)
 			}
 		}
 	}
-	/* (nothing moved, no mesh to build, no pose to skin, no micromap to
-	make: the scene as it is) */
-	if (!rt.given_new && !rt.pending && !rt.skin_due && !rt_omm_due())
-		return rt.current >= 0;
+	/* (nothing moved, no mesh to build, no pose to skin, no double-buffered
+	skinning output sync needed, no micromap to make: the scene as it is) */
+	{
+		int sync_needed = rt.outs_sync_serial != 0 && rt.outs_sync_serial < serial;
+
+		if (!rt.given_new && !rt.pending && !rt.skin_due && !sync_needed && !rt_omm_due())
+			return rt.current >= 0;
+		/* Advance double-buffered skinning output parity at most once per frame serial
+		when skinning or stationary buffer catch-up will run this frame. */
+		if (rt.outs[0].buffer && rt.outs[1].buffer && rt.outs_parity_serial != serial &&
+			(rt.skin_due || sync_needed))
+		{
+			rt.outs_parity ^= 1u;
+			rt.outs_parity_serial = serial;
+			rt.hit_ssbo_generation++;
+			rt.hit_version++;
+		}
+	}
 	/* (its memory, every RT_MEMORY_LOGGED frames' instances, with meshes) */
 	if (rt.live_bytes && ++rt.memory_frames >= RT_MEMORY_LOGGED)
 	{
@@ -10180,6 +11014,49 @@ VkAccelerationStructureKHR xgpu_vulkan_rt_scene_candidates(void)
 int xgpu_vulkan_rt_ready(void)
 {
 	return rt.ready;
+}
+
+int xgpu_vulkan_rt_skinned_buffers(struct xgpu_vulkan_rt_skinned_buffers *out)
+{
+	uint32_t p, prev_p;
+
+	if (!out)
+		return 0;
+	memset(out, 0, sizeof(*out));
+	if (!rt.ready || !rt.outs[0].buffer || !rt.outs[1].buffer)
+		return 0;
+	p = rt.outs_parity;
+	prev_p = p ^ 1u;
+	out->current = rt.outs[p].buffer;
+	out->previous = rt.outs[prev_p].buffer;
+	out->current_size = rt.outs[p].size;
+	out->previous_size = rt.outs[prev_p].size;
+	out->parity = p;
+	return 1;
+}
+
+int xgpu_vulkan_rt_skinned_object(uint32_t key, struct xgpu_vulkan_rt_skinned_object *out)
+{
+	const struct rt_skinned *object;
+	uint32_t prev_p;
+
+	if (!out)
+		return 0;
+	memset(out, 0, sizeof(*out));
+	if (!rt.ready || !key)
+		return 0;
+	object = rt_skinned_find(key);
+	if (!object || !object->built || object->out_at == RT_NO_OUT)
+		return 0;
+	prev_p = rt.outs_parity ^ 1u;
+	out->key = object->owner;
+	out->mesh = object->mesh;
+	out->out_at = object->out_at;
+	out->vertex_count = object->vertex_count;
+	out->in_frustum = object->in_frustum;
+	out->prev_valid = object->out_buf_version[prev_p] != 0 ? 1 : 0;
+	memcpy(out->root_transform, object->root_transform, sizeof(out->root_transform));
+	return 1;
 }
 
 /* ---------- the start and end */
@@ -10350,11 +11227,28 @@ void xgpu_vulkan_rt_destroy(void)
 	}
 	memset(rt.skinned_hash, 0, sizeof(rt.skinned_hash));
 	for (which = 0; which < (int)RT_SKIN_FRAMES; which++)
+	{
 		rt_buffer_free(&rt.skin_frames[which]);
+		rt_buffer_free(&rt.interp_jobs[which]);
+		rt_buffer_free(&rt.interp_roots[which]);
+	}
 	rt_buffer_free(&rt.rests);
-	rt_buffer_free(&rt.outs);
+	rt_buffer_free(&rt.outs[0]);
+	rt_buffer_free(&rt.outs[1]);
+	rt_buffer_free(&rt.inv_binds);
+	rt_buffer_free(&rt.keyframes);
 	rt_buffer_free(&rt.skin_stand_in);
 	rt_buffer_free(&rt.skin_scratch);
+	if (rt.interp_pipeline)
+		rt.destroy_pipeline(rt.device, rt.interp_pipeline, NULL);
+	if (rt.interp_pipeline_layout)
+		rt.destroy_pipeline_layout(rt.device, rt.interp_pipeline_layout, NULL);
+	if (rt.interp_pool)
+		rt.destroy_pool(rt.device, rt.interp_pool, NULL);
+	if (rt.interp_layout)
+		rt.destroy_layout(rt.device, rt.interp_layout, NULL);
+	free(rt.prev_inst[0]);
+	free(rt.prev_inst[1]);
 	if (rt.skin_times)
 		rt.destroy_queries(rt.device, rt.skin_times, NULL);
 	if (rt.omm_pipeline)

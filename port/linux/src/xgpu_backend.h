@@ -323,8 +323,12 @@ void xgpu_backend_world_ao_mesh_indexed_owned(unsigned long id, void *data, unsi
 default inverses after it), and the poses that changed this frame
 (xgpu_stream.h's struct xgpu_world_rt_pose) */
 struct xgpu_world_rt_pose;
+struct xgpu_world_rt_keyframe_header;
+struct xgpu_world_rt_trs;
 void xgpu_backend_world_rt_skinned_mesh(unsigned long id, const void *data, unsigned long size);
 void xgpu_backend_world_rt_poses(const struct xgpu_world_rt_pose *poses, unsigned long count);
+void xgpu_backend_world_rt_keyframes(const struct xgpu_world_rt_keyframe_header *headers, unsigned long count,
+	const struct xgpu_world_rt_trs *trs, unsigned long trs_count);
 struct xgpu_world_rt_material_eval;
 struct xgpu_world_rt_material_frame;
 /* the materials' evaluations, and the frame's animated values (xgpu_stream.h's
@@ -1050,6 +1054,11 @@ void xgpu_backend_lt_lights(const void *lights, int count, int window, unsigned 
 /* whether the level's first tick has run, before the frame's lists
 (xgpu_stream.h's LT_LEVEL_STARTED) */
 void xgpu_backend_lt_level_started(BOOL started);
+/* Path Tracing Photo Mode (port/linux/game/photo_mode.c; xgpu_stream.h's
+PHOTO_MODE): active (1 while in Photo Mode, 0 otherwise), sample_index (0
+interactive preview, 1..N progressive unbiased PT accumulation), bounces (1..4
+bounce depth), flags (reserved, 0) */
+void xgpu_backend_photo_mode(unsigned int active, unsigned int sample_index, unsigned int bounces, unsigned int flags);
 /* a window's fog for the light pass's medium (xgpu_stream.h's FOG: its
 plane, atmospheric, planar and colours rows), before the window's draws,
 and the share of it lit physically on the level (lt_fog_levels.c: 0

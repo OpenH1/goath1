@@ -237,6 +237,8 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen)
             {
                 vec3 cell_light = volume_sun_cells(base.xy, f.xy, s, stamp);
                 difference = relative * (pixel_light - cell_light) * edge_w;
+                if (any(isnan(difference)) || any(isinf(difference)))
+                    difference = vec3(0.0);
             }
         }
         before = after;
@@ -415,13 +417,42 @@ bool beam_ray_cone_intersect(vec3 eye, vec3 unit, vec3 apex, vec3 axis, float ou
     return t1 > t0;
 }
 
-// the fog's transmittance from the eye to its ray's point at t
+// the fog's transmittance from the eye to its ray's point at t (full: atmospheric + planar)
 float beam_fog_transmittance(Fog fog, vec3 eye, vec3 unit, float t)
 {
     vec3 x = eye + unit * max(t, 0.0);
     float z;
     camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, x - eye, 1.0, z);
     return fog_transmittance(fog, eye, x, max(z, 0.0));
+}
+
+// atmospheric-only transmittance (excludes underwater/pit planar fog sheets when both eye & lamp are in open air)
+float beam_atm_transmittance(Fog fog, vec3 eye, vec3 unit, float t)
+{
+    vec3 x = eye + unit * max(t, 0.0);
+    float z;
+    camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, x - eye, 1.0, z);
+    return 1.0 - fog_coverage(fog, eye, x, max(z, 0.0)).x;
+}
+
+// Local fog scattering density sigma_fog along unit at t, capped to avoid IGN aliasing across sharp planar sheets.
+// Planar fog only contributes scattering when the eye or lamp is inside the planar fog medium (e.g. c10 swamp mist);
+// when both are in open air above a water/chasm fog plane (e.g. b30 beach headlights over ocean), planar fog is
+// underwater murk, not air aerosol, and must not explode dry-air headlight beams into bright dotted sheets.
+float beam_fog_sigma(Fog fog, vec3 eye, vec3 unit, float t, float t_lo, float t_hi, bool use_planar)
+{
+    float dt = min(BEAM_FOG_STEP, 0.5 * max(t_hi - t_lo, 0.02));
+    float a = max(t - dt, t_lo);
+    float b = min(t + dt, t_hi);
+    if (!(b > a + 1.0e-4))
+    {
+        a = t_lo;
+        b = max(t_hi, t_lo + 1.0e-3);
+    }
+    float t_before = use_planar ? beam_fog_transmittance(fog, eye, unit, a) : beam_atm_transmittance(fog, eye, unit, a);
+    float t_after = use_planar ? beam_fog_transmittance(fog, eye, unit, b) : beam_atm_transmittance(fog, eye, unit, b);
+    float sigma_fog = max(log(max(t_before, 1.0e-6)) - log(max(t_after, 1.0e-6)), 0.0) / max(b - a, 1.0e-3);
+    return min(sigma_fog, 0.08);
 }
 
 // Workgroup 8x8 tile culling: lock-free 64-bit bitmask against the tile's conservative ray cone
@@ -559,16 +590,23 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
                 continue;
             if (is_flashlight)
                 win *= smoothstep(0.55, 1.8, t_mid);
+            else
+            {
+                // Taper distant combat point-light air glows across open outdoor valleys so 24
+                // simultaneous firefights (e.g. 53-player Blood Gulch) do not flash distant fogged cliffs.
+                win *= 1.0 - smoothstep(28.0, 78.0, t_mid);
+                if (!(win > 1.0e-4))
+                    continue;
+            }
             float sigma = LT2_BEAM_AIR * 2.4 * dens_scale;
             float transmittance = 1.0;
             if (fogged)
             {
-                float before = max(t_mid - BEAM_FOG_STEP, pt0), after = min(t_mid + BEAM_FOG_STEP, pt1);
-                float t_before = beam_fog_transmittance(fog, eye, unit, before);
-                float t_after = beam_fog_transmittance(fog, eye, unit, after);
-                transmittance = beam_fog_transmittance(fog, eye, unit, t_mid);
-                sigma += max(log(max(t_before, 1.0e-6)) - log(max(t_after, 1.0e-6)), 0.0) / max(after - before, 1.0e-3) *
-                    (0.55 * dens_scale);
+                bool use_planar = (fog.planar.y > 0.0) &&
+                    ((fog.plane.w - dot(fog.plane.xyz, eye)) > 0.0 || (fog.plane.w - dot(fog.plane.xyz, lamp)) > 0.0);
+                transmittance = use_planar ? beam_fog_transmittance(fog, eye, unit, t_mid) :
+                    beam_atm_transmittance(fog, eye, unit, t_mid);
+                sigma += beam_fog_sigma(fog, eye, unit, t_mid, pt0, pt1, use_planar) * (0.55 * dens_scale);
             }
             vec3 through = vec3(1.0);
             float shadow_d = max(d_mid - max(radius * 1.25, 0.12), 0.0);
@@ -648,15 +686,15 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
             float sigma = LT2_BEAM_AIR * dens_scale, transmittance = 1.0;
             if (fogged)
             {
+                bool use_planar = (fog.planar.y > 0.0) &&
+                    ((fog.plane.w - dot(fog.plane.xyz, eye)) > 0.0 || (fog.plane.w - dot(fog.plane.xyz, lamp)) > 0.0);
                 float ang_lo = mix(a0, a1, float(k) / float(steps));
                 float ang_hi = mix(a0, a1, float(k + 1) / float(steps));
                 float t_lo = clamp(tc + h * tan(ang_lo), t0, t1);
                 float t_hi = clamp(tc + h * tan(ang_hi), t0, t1);
-                float t_before = beam_fog_transmittance(fog, eye, unit, t_lo);
-                float t_after = beam_fog_transmittance(fog, eye, unit, t_hi);
-                transmittance = beam_fog_transmittance(fog, eye, unit, t);
-                float sigma_fog = max(log(max(t_before, 1.0e-6)) - log(max(t_after, 1.0e-6)), 0.0) /
-                    max(t_hi - t_lo, 1.0e-3);
+                transmittance = use_planar ? beam_fog_transmittance(fog, eye, unit, t) :
+                    beam_atm_transmittance(fog, eye, unit, t);
+                float sigma_fog = beam_fog_sigma(fog, eye, unit, t, t_lo, t_hi, use_planar);
                 sigma += sigma_fog * (is_flashlight ? 0.65 : (has_gel ? 1.0 : 0.45 * dens_scale));
             }
             // Forward-biased aerosol scattering with gentle isotropic floor so side-viewed beams read cleanly.

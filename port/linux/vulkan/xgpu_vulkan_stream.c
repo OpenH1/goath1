@@ -57,6 +57,7 @@ its swapchain.
 #include "xgpu_shader.h"
 #include "xgpu_spirv.h"
 #include "xgpu_vulkan.h"
+#include "xgpu_vulkan_rt.h"
 #include "xgpu_vulkan_contact_shadows.h"
 #include "xgpu_vulkan_effects.h"
 #include "xgpu_vulkan_lt2_effects.h"
@@ -8647,6 +8648,31 @@ static void stream_world_ao_instances(void *context, const struct xgpu_stream_wo
 	xgpu_vulkan_rt_instances(record->size ? host_pointer(record->data) : NULL, record->count);
 }
 
+static void stream_world_rt_keyframes(void *context, const struct xgpu_stream_world_rt_keyframes *record)
+{
+	const unsigned char *payload;
+	const struct xgpu_world_rt_keyframe_header *headers;
+	const struct xgpu_world_rt_trs *trs;
+
+	(void)context;
+	glass_batch_flush();
+	coalesced_draw_flush();
+	lights_restart();
+	if (!record->count || !record->size)
+		return;
+	payload = host_pointer(record->data);
+	headers = (const struct xgpu_world_rt_keyframe_header *)payload;
+	trs = record->trs_count ? (const struct xgpu_world_rt_trs *)(payload +
+		(size_t)record->count * sizeof(*headers)) : NULL;
+	xgpu_vulkan_rt_keyframes(headers, record->count, trs, record->trs_count);
+}
+
+static void stream_photo_mode(void *context, const struct xgpu_stream_photo_mode *record)
+{
+	(void)context;
+	xgpu_vulkan_lt2_photo_mode(record->active, record->sample_index, record->bounces, record->flags);
+}
+
 /* ---------- display.temporal_aa's motion (xgpu_stream.h's MOTION)
 
 A window's objects draw their motion beside their colour: the targets' pass
@@ -10509,6 +10535,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 				prepass.drawn_offset, prepass.drawn_screen_offset, prepass.drawn_viewport, drawn);
 			xgpu_vulkan_lt_drawn_pass(&lt_pass, drawn);
 		}
+		xgpu_vulkan_rt_set_camera(xgpu_vulkan_lt_mode() ? lt_pass.camera : record->pass.camera);
 
 		if (!xgpu_vulkan_lt_mode())
 			prepass_draw_occlusion(&record->pass);
@@ -11432,6 +11459,8 @@ const struct host_render_backend *xgpu_vulkan_stream_backend(void)
 		ray queries */
 		backend.world_ao_mesh = stream_world_ao_mesh;
 		backend.world_ao_instances = stream_world_ao_instances;
+		backend.world_rt_keyframes = stream_world_rt_keyframes;
+		backend.photo_mode = stream_photo_mode;
 #ifdef HALO_VR
 		host_vulkan_vr_backend(&backend);
 #endif

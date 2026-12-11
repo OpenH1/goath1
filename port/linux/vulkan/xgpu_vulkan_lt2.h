@@ -146,6 +146,8 @@ buffer is destroyed so recycled VkImageView/VkBuffer handles never alias freed
 VRAM inside cached compute descriptor sets */
 void xgpu_vulkan_lt2_cache_forget(void);
 void xgpu_vulkan_lt2_image_destroyed(const struct xgpu_vulkan_image *image);
+/* Path Tracing Photo Mode state from XGPU_STREAM_PHOTO_MODE */
+void xgpu_vulkan_lt2_photo_mode(uint32_t active, uint32_t sample_index, uint32_t bounces, uint32_t flags);
 
 /* THE LIGHTING SCALE. Source-lit PT lights the view at the raster render
 resolution by default. The hybrid lanes divide it by the smallest whole
@@ -307,7 +309,7 @@ enum
 	LT2_BUFFER_PT_SECONDARY_READ = LT2_BUFFER_OWN_VIS,
 	LT2_BUFFER_PT_SECONDARY_WRITE = LT2_BUFFER_OWN_VIS + 1,
 	LT2_BUFFER_OWN_STILL = 3,    /* 3: the bake's texels among them */
-	LT2_BUFFER_OWN_LIGHTS = 6,   /* 3 */
+	LT2_BUFFER_OWN_LIGHTS = 6,   /* 3: +0 air/grid_meta, +1 glows (transient) then PT light ID LUT, +2 lists */
 	LT2_BUFFER_OWN_DIRECT = 9,   /* 3 */
 	LT2_BUFFER_OWN_MOVERS = 12,  /* 2 */
 	LT2_BUFFER_OWN_REFLECT = 14, /* 2 */

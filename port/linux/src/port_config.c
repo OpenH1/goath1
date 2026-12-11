@@ -1812,6 +1812,9 @@ static const struct config_setting config_settings[] =
 		"Hide HUD: the HUD, the reticle and the clock hidden or shown again, for\n"
 		"clean footage and screenshots (display.hide_hud). Not while the menu\n"
 		"studio is on (debug.menu_studio), whose F3 is its own.", _scope_keyboard },
+	{ "controls.photo_mode", _config_string, "\"F4\"", "HALO_KEY_PHOTO_MODE", _environment_value, _platform_all,
+		"Path Tracing Photo Mode: freeze the world and fly a free camera with\n"
+		"progressive unbiased path tracing (campaign solo and demo playback only).", _scope_keyboard },
 
 	{ "game.console_log", _config_string, "\"important\"", "HALO_CONSOLE_LOG", _environment_value, _platform_all,
 		"What the game's console shows on screen of what it logs: \"important\"\n"

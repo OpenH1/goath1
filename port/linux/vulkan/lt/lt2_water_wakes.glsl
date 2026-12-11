@@ -93,8 +93,11 @@ void lt2_water_wakes_eval(vec3 p_water, out vec2 grad_xy, out float foam)
         float lead_ring = exp(-(dr * dr) / max(0.095 * radius_scale * radius_scale, 1.0e-4));
         float fresh_foam = smoothstep(0.0, 0.025, age) * exp(-age * 1.65);
         float steep = smoothstep(0.16, 0.75, amp * (0.65 + 0.35 * abs(slope)));
-        float breakup = 0.65 + 0.35 * sin(p_water.x * 19.0 + p_water.y * 13.0) *
-            cos(p_water.y * 23.0 - p_water.x * 17.0);
+        // Organic 3-angle non-orthogonal froth breakup (avoids periodic 2D Cartesian dot grids).
+        float b1 = sin(p_water.x * 11.3 + p_water.y * 6.7);
+        float b2 = sin(-p_water.x * 8.9 + p_water.y * 13.1 + 1.7);
+        float b3 = sin(p_water.x * 5.2 - p_water.y * 15.7 - 0.9);
+        float breakup = clamp(0.66 + 0.14 * (b1 + b2 + b3), 0.25, 1.0);
         foam += foam_bias * strength * fresh_foam * spread * inner_fade * outer_fade * z_fade *
             steep * breakup * crest_peak * (0.55 * env_packet + 0.40 * lead_ring);
     }

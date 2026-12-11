@@ -35,23 +35,26 @@ shared uint s_blk_state[8][8];
 shared float s_blk_lum[8][8];
 
 // Height-independent far-distance open-ocean horizon extinction OR'd with grazing extinction,
-// matching lt2_pt_water_under.comp so open ocean converges smoothly well before the finite mesh edge.
-float water_horizon_ext(float px_dist, float ndv_px)
+// matching lt2_pt_water_under.comp so open ocean converges smoothly well before the finite mesh edge
+// without washing out mid-distance ocean ripples.
+float water_horizon_ext(float px_dist, float ndv_px, float open_gate)
 {
-    float far_ext = smoothstep(85.0, 155.0, px_dist);
-    float dist_ext = smoothstep(50.0, 145.0, px_dist) * (1.0 - smoothstep(0.02, 0.18, ndv_px));
-    float graz_ext = (1.0 - smoothstep(0.006, 0.055, ndv_px)) * smoothstep(25.0, 70.0, px_dist);
-    float h = clamp(max(far_ext, max(dist_ext, graz_ext)), 0.0, 1.0);
+    float far_ext = smoothstep(115.0, 260.0, px_dist);
+    float dist_ext = smoothstep(75.0, 210.0, px_dist) * (1.0 - smoothstep(0.015, 0.14, ndv_px));
+    float graz_ext = (1.0 - smoothstep(0.005, 0.042, ndv_px)) * smoothstep(45.0, 120.0, px_dist);
+    float h = clamp(max(far_ext, max(dist_ext, graz_ext)), 0.0, 1.0) * open_gate;
     return h * h * (3.0 - 2.0 * h);
 }
 
-// Exact captured skybox radiance along view_px (with upper-horizon fallback if skybox has no skirt).
+// Smooth upper-horizon atmospheric sky radiance just above the octahedral equator (z = +0.018,
+// filtered at mip 1.5) so far ocean converges to the exact skybox colour visible immediately above
+// the horizon instead of the darker lower-hemisphere skybox skirt or z=0 equator discontinuity.
 vec3 water_sky_horizon_rad(vec3 view_px)
 {
-    vec3 rad = lt2_sky_radiance_lod(view_px, 0.0);
-    if (lt2_luminance(rad) < 1.0e-3)
-        rad = lt2_sky_radiance_lod(normalize(vec3(view_px.x, view_px.y, max(-view_px.z, 0.008))), 0.0);
-    return rad;
+    vec2 hxy = view_px.xy;
+    float hlen = length(hxy);
+    vec3 hdir = hlen > 1.0e-5 ? normalize(vec3(hxy / hlen, 0.018)) : vec3(0.0, 0.0, 1.0);
+    return lt2_sky_radiance_lod(hdir, 1.5);
 }
 
 // Hardware trilinear-prefiltered sky lookup via LT2_IMAGE_SKY_MIP (lt2_sky_lobe).
@@ -75,32 +78,67 @@ vec3 water_clamp_radiance(vec3 rad)
     return rad;
 }
 
-// Estimate shallow-shoreline / cliff-intersection damping (0 at depth ~0, 1 in deeper water)
-// from LT2_IMAGE_FULL_INPUTS when available, so wake slopes don't flip cliff-edge reflections.
-float water_shore_depth_damp(ivec2 px, ivec2 layer_size, ivec2 inputs_size, vec3 p_px, vec3 eye)
+// Smooth 2x2 bilinear seabed depth estimate from LT2_IMAGE_FULL_INPUTS:
+// returns shore_damp in [0, 1] (0 at waterline, 1 in deeper water) and open_gate in [0, 1]
+// (0 in shallow coastal water/ponds, smoothly ramping to 1 in deep ocean >= 2.5 wu or open skybox
+// so crossing b30's seabed termination edge never produces a hard horizontal brightness band).
+void water_depth_metrics(ivec2 px, ivec2 layer_size, ivec2 inputs_size, vec3 p_px, vec3 eye,
+    out float shore_damp, out float open_gate)
 {
+    shore_damp = 1.0;
+    open_gate = 0.0;
     if (inputs_size.x <= 1 || inputs_size.y <= 1)
-        return 1.0;
-    ivec2 in_at = clamp(ivec2((vec2(px) + 0.5) * vec2(inputs_size) / vec2(max(layer_size, ivec2(1)))),
-        ivec2(0), inputs_size - 1);
-    uvec4 in_w = texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], in_at, 0);
-    if ((in_w.y & LT2_INPUT_PRESENT) == 0u || lt2_first_person(in_w.w))
-        return 1.0;
-    float t_seabed = uintBitsToFloat(in_w.z);
+        return;
+    vec2 inputs_f = (vec2(px) + 0.5) * vec2(inputs_size) / vec2(max(layer_size, ivec2(1)));
+    ivec2 base = clamp(ivec2(floor(inputs_f - 0.5)), ivec2(0), max(inputs_size - 2, ivec2(0)));
     float t_water = length(p_px - eye);
-    float depth_ray = max(t_seabed - t_water, 0.0);
-    return smoothstep(0.01, 0.14, depth_ray);
+    float open_w = 0.0;
+    float sub_w = 0.0;
+    float sub_depth_sum = 0.0;
+    for (int dy = 0; dy < 2; ++dy)
+    {
+        for (int dx = 0; dx < 2; ++dx)
+        {
+            ivec2 tap = clamp(base + ivec2(dx, dy), ivec2(0), inputs_size - 1);
+            uvec4 w = texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], tap, 0);
+            vec2 dpx = (vec2(tap) + 0.5) - inputs_f;
+            vec2 b2 = clamp(vec2(1.0) - abs(dpx), vec2(0.0), vec2(1.0));
+            float bw = max(b2.x * b2.y, 1.0e-3);
+            if ((w.y & LT2_INPUT_PRESENT) == 0u)
+            {
+                open_w += bw;
+                continue;
+            }
+            if (lt2_first_person(w.w))
+                continue;
+            float t_tap = uintBitsToFloat(w.z);
+            if (t_tap >= t_water - 0.06)
+            {
+                sub_w += bw;
+                sub_depth_sum += max(t_tap - t_water, 0.0) * bw;
+            }
+        }
+    }
+    if (sub_w <= 1.0e-4)
+    {
+        shore_damp = 1.0;
+        open_gate = open_w > 1.0e-4 ? 1.0 : 0.0;
+        return;
+    }
+    float open_frac = open_w / max(open_w + sub_w, 1.0e-4);
+    float depth_ray = mix(sub_depth_sum / sub_w, 10.0, smoothstep(0.15, 0.85, open_frac));
+    shore_damp = smoothstep(0.01, 0.14, depth_ray);
+    // Estimate effective depth (vertical/optical blend matching lt2_pt_water_under.comp) for smooth horizon gating.
+    float ndv = t_water > 1.0e-5 ? abs(eye.z - p_px.z) / t_water : 1.0;
+    float water_depth = max(depth_ray * ndv, depth_ray * 0.35);
+    open_gate = smoothstep(0.6, 2.5, water_depth);
 }
 
-// True when no opaque seabed/cliff surface exists behind this water pixel (open ocean over skybox).
-bool water_is_open_ocean(ivec2 px, ivec2 layer_size, ivec2 inputs_size)
+float water_shore_depth_damp(ivec2 px, ivec2 layer_size, ivec2 inputs_size, vec3 p_px, vec3 eye)
 {
-    if (inputs_size.x <= 1 || inputs_size.y <= 1)
-        return false;
-    ivec2 in_at = clamp(ivec2((vec2(px) + 0.5) * vec2(inputs_size) / vec2(max(layer_size, ivec2(1)))),
-        ivec2(0), inputs_size - 1);
-    uvec4 in_w = texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], in_at, 0);
-    return (in_w.y & LT2_INPUT_PRESENT) == 0u;
+    float shore_damp, open_gate;
+    water_depth_metrics(px, layer_size, inputs_size, p_px, eye, shore_damp, open_gate);
+    return shore_damp;
 }
 
 // Bend a water pixel's reflection direction by live interactive wake slopes, damped near
@@ -382,9 +420,11 @@ void main()
         }
         return;
     }
-    // Detect reflected cliff-meets-sky or high-contrast silhouette boundary blocks across the 8x8
-    // workgroup (only ~1-3% of water blocks) and upgrade them to native 1x1 per-pixel rays so
-    // ripples across reflected cliff silhouettes never produce a 2x2 / 4x4 halftone checkerboard.
+    // Detect reflected cliff/rock/vehicle silhouette boundary blocks across the 8x8 workgroup
+    // and upgrade them to native 1x1 per-pixel rays so ripples across reflected geometry edges
+    // never produce 2x2 block tiles. Never trigger on pure sky-vs-sky bright cloud/ring patches
+    // (which already evaluate per-pixel sky with zero BVH rays and would otherwise truncate at
+    // 8x8 workgroup borders).
     bool silhouette_block = false;
     if (side > 1 && has_sky && dist_eye < 130.0)
     {
@@ -417,12 +457,17 @@ void main()
                 }
             }
         }
-        silhouette_block = (has_sky_nbr && has_hit_nbr) ||
-            ((max_lum - min_lum) > 0.10 && max_lum > min_lum * 2.5) ||
-            (edge_frac > 0.0 && count > 1.0);
+        bool geom_contrast = has_hit_nbr &&
+            (has_sky_nbr || ((max_lum - min_lum) > 0.10 && max_lum > min_lum * 2.5));
+        bool rippled_hit = (blk_state == 2u && dist_eye < 85.0 && lt2_reflect_alpha > 0.03);
+        silhouette_block = geom_contrast || rippled_hit || (edge_frac > 0.0 && count > 1.0);
     }
     float blk_alpha = lt2_reflect_alpha;
-    float far_blend = mix(0.55 * smoothstep(25.0, 110.0, dist_eye), 1.0, max(edge_far, 1.0 - grazing_fade));
+    float edge_w_blk = edge_frac * mix(0.45, 1.0, dist_aa);
+    // Smooth, block-invariant sky filter lobe & direction blend shared identically by both
+    // silhouette_block and non-silhouette paths so adjacent 2x2 blocks and 8x8 workgroups never
+    // pop mip levels or exhibit a dot/grid pattern on bright cloud/Halo-ring reflections.
+    float far_blend = mix(0.45 * smoothstep(30.0, 120.0, dist_eye), 0.90, max(edge_far, 1.0 - grazing_fade));
     for (int y = first.y; y < last.y; y++)
         for (int x = first.x; x < last.x; x++)
         {
@@ -441,27 +486,30 @@ void main()
                 float px_dist = length(to_w);
                 vec3 view_px = px_dist > 1.0e-5 ? (to_w / px_dist) : vec3(0.0, 0.0, -1.0);
                 float ndv_px = abs(view_px.z);
-                bool open_ocean = water_is_open_ocean(ivec2(x, y), layer_size, inputs_size);
-                // Real world-space atmospheric horizon extinction at the finite ocean mesh boundary:
-                // height-independent far ramp OR'd with grazing ramp ensures far open ocean converges
-                // cleanly to the exact drawn skybox horizon colour well before the mesh terminates.
+                float px_depth_damp, open_gate;
+                water_depth_metrics(ivec2(x, y), layer_size, inputs_size, p_wpx, eye, px_depth_damp, open_gate);
+                // Smooth depth-gated atmospheric horizon extinction on deep ocean: converges cleanly
+                // to the upper-horizon skybox colour well before the finite ocean mesh ends, with
+                // zero step across b30's seabed termination edge.
                 float horizon_ext = 0.0;
-                if (open_ocean && eye.z >= p_wpx.z && has_sky)
-                    horizon_ext = water_horizon_ext(px_dist, ndv_px);
+                if (open_gate > 1.0e-4 && eye.z >= p_wpx.z && has_sky)
+                    horizon_ext = water_horizon_ext(px_dist, ndv_px, open_gate);
+                float px_dist_aa = smoothstep(18.0, 110.0, px_dist);
+                float smooth_sky_a = clamp(0.015 + 0.13 * px_dist_aa + 0.08 * edge_w_blk, 0.015, 0.26);
+                float smooth_sky_c = clamp(px_ang * 0.75 + smooth_sky_a * 0.45 + 0.025 * px_dist_aa, 0.0, 0.20);
                 if (silhouette_block && horizon_ext < 0.99)
                 {
                     vec3 l_base_px = lt2_unfold(unpackSnorm2x16(words.w));
-                    float px_depth_damp = water_shore_depth_damp(ivec2(x, y), layer_size, inputs_size, p_wpx, eye);
                     if (has_wakes)
                         l_base_px = water_wake_perturb_dir(p_wpx, l_base_px, eye, px_depth_damp);
                     if (has_rain)
                         l_base_px = water_rain_perturb_dir(p_wpx, l_base_px, eye);
                     l_base_px = water_damp_grazing_dir(p_wpx, l_base_px, eye);
-                    vec3 l_px = normalize(mix(l_base_px, l, far_blend * 0.45));
-                    float px_alpha = clamp(0.10 * dist_aa, 0.0, 0.20);
+                    vec3 l_px = normalize(mix(l_base_px, l, far_blend));
+                    float px_alpha = smooth_sky_a;
                     lt2_reflect_alpha = px_alpha;
                     float px_wide = px_ang * px_dist;
-                    float px_cone_ang = clamp(px_ang * 0.75 + px_alpha * 0.45 + 0.025 * dist_aa, 0.0, 0.18);
+                    float px_cone_ang = smooth_sky_c;
                     vec2 px_refl_cone = vec2(px_wide, px_ang + 2.0 * px_alpha);
                     vec3 px_origin = p_wpx + l_px * lt2_ray_lift(px_wide);
                     float px_met = 0.0, px_t_hit = LT2_REFLECT_REACH;
@@ -482,7 +530,7 @@ void main()
                         float sky_c = mix(px_cone_ang, 0.01, horizon_ext);
                         if (eye.z >= p_wpx.z)
                         {
-                            float min_sky_z = mix(max(0.015, sky_a * 0.14), 0.008, horizon_ext);
+                            float min_sky_z = mix(max(0.015, sky_a * 0.14), 0.012, horizon_ext);
                             if (l_sky.z < min_sky_z)
                             {
                                 l_sky.z = min_sky_z;
@@ -510,9 +558,14 @@ void main()
                         float px_foot_damp = (1.0 - smoothstep(0.15, 1.0, px_t_hit)) *
                             (1.0 - smoothstep(0.35, 1.25, px_foot_dist));
                         float px_seam = (1.0 - smoothstep(0.08, 0.50, px_t_hit)) *
-                            max(px_horiz_graz, px_shallow);
-                        float px_sky_mix = clamp(max(px_horiz_graz * 0.38, max(px_seam * 0.65, px_foot_damp * 0.75)),
-                            0.0, 0.85);
+                            max(edge_frac, max(px_horiz_graz, px_shallow));
+                        float px_sil = max(edge_far * 0.60, edge_frac * (1.0 - grazing_fade * 0.40) * 0.70);
+                        float px_max_mix = (px_horiz_graz > 0.5 || edge_far > 0.25) ? 1.0 : 0.85;
+                        float px_horiz_blend = max(px_horiz_graz * (0.38 + 0.45 * edge_frac),
+                            smoothstep(0.5, 0.95, px_horiz_graz));
+                        float px_far_edge = max(px_sil, smoothstep(0.25, 0.75, edge_far));
+                        float px_sky_mix = clamp(max(max(px_far_edge, px_horiz_blend),
+                            max(px_seam * 0.70, px_foot_damp * 0.75)), 0.0, px_max_mix);
                         if (px_sky_mix > 0.01 && px_met > 0.5)
                         {
                             vec3 l_sky = l_px;
@@ -531,32 +584,31 @@ void main()
                         vec3 horizon_sky = water_sky_horizon_rad(view_px);
                         final_rad = mix(final_rad, horizon_sky, horizon_ext);
                         if (have_screen)
-                            final_rad *= (1.0 - smoothstep(0.85, 1.0, horizon_ext));
+                            final_rad *= (1.0 - horizon_ext);
                     }
                     out_light = vec4(water_clamp_radiance(final_rad), max(px_met, horizon_ext > 0.005 ? 1.0 : 0.0));
                 }
                 else if (sky_miss || hit_sky_mix > 0.01 || horizon_ext > 0.005)
                 {
-                    lt2_reflect_alpha = blk_alpha;
+                    lt2_reflect_alpha = smooth_sky_a;
                     // Per-pixel sky evaluation eliminates 2x2 block quantization speckles and
                     // smooths grazing cliff-meets-sea transitions while preserving 1 BVH ray/block.
                     vec3 l_base_px = lt2_unfold(unpackSnorm2x16(words.w));
-                    float px_depth_damp = water_shore_depth_damp(ivec2(x, y), layer_size, inputs_size, p_wpx, eye);
                     if (has_wakes)
                         l_base_px = water_wake_perturb_dir(p_wpx, l_base_px, eye, px_depth_damp);
                     if (has_rain)
                         l_base_px = water_rain_perturb_dir(p_wpx, l_base_px, eye);
                     l_base_px = water_damp_grazing_dir(p_wpx, l_base_px, eye);
                     vec3 l_px = normalize(mix(l_base_px, l, far_blend));
-                    float sky_a = sky_miss ? blk_alpha : max(blk_alpha, 0.20);
-                    float sky_c = sky_miss ? cone_ang : max(cone_ang, 0.12);
+                    float sky_a = sky_miss ? smooth_sky_a : max(blk_alpha, 0.20);
+                    float sky_c = sky_miss ? smooth_sky_c : max(cone_ang, 0.12);
                     // Narrow sky filter lobe gently near the ocean horizon so boundary blocks never
                     // jump to coarse zenith/sun mips and form a bright 1px white horizon line.
                     sky_a = mix(sky_a, 0.02, horizon_ext);
                     sky_c = mix(sky_c, 0.01, horizon_ext);
                     if (eye.z >= p_wpx.z)
                     {
-                        float min_sky_z = mix(max(0.015, sky_a * 0.14), 0.008, horizon_ext);
+                        float min_sky_z = mix(max(0.015, sky_a * 0.14), 0.012, horizon_ext);
                         if (l_px.z < min_sky_z)
                         {
                             l_px.z = min_sky_z;
@@ -584,7 +636,7 @@ void main()
                         vec3 horizon_sky = water_sky_horizon_rad(view_px);
                         final_rad = mix(final_rad, horizon_sky, horizon_ext);
                         if (have_screen)
-                            final_rad *= (1.0 - smoothstep(0.85, 1.0, horizon_ext));
+                            final_rad *= (1.0 - horizon_ext);
                     }
                     out_light = vec4(water_clamp_radiance(final_rad), max(met, horizon_ext > 0.005 ? 1.0 : 0.0));
                 }

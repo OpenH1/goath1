@@ -523,6 +523,8 @@ static const uint32_t record_minimum[XGPU_STREAM_RECORD_TYPES] =
 	[XGPU_STREAM_VR_SKY] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_VR_EYE_FEED] = sizeof(struct xgpu_stream_vr_values) + 7 * sizeof(float),
 	[XGPU_STREAM_VR_EYE_TINT] = sizeof(struct xgpu_stream_vr_values) + 3 * sizeof(float),
+	[XGPU_STREAM_WORLD_RT_KEYFRAMES] = sizeof(struct xgpu_stream_world_rt_keyframes),
+	[XGPU_STREAM_PHOTO_MODE] = sizeof(struct xgpu_stream_photo_mode),
 };
 
 struct host_render_decoder *host_render_decoder_new(const struct host_render_backend *backend,
@@ -1270,6 +1272,25 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		CALL(world_ao_instances, instances);
 		break;
 	}
+	case XGPU_STREAM_WORLD_RT_KEYFRAMES:
+	{
+		const struct xgpu_stream_world_rt_keyframes *kf = (const void *)start;
+		uint64_t expected;
+
+		if (kf->count > XGPU_WORLD_RT_POSES ||
+			kf->trs_count > XGPU_WORLD_RT_POSES * XGPU_WORLD_RT_POSE_NODES * 2u)
+			return XGPU_STREAM_ERROR_BOUNDS;
+		expected = (uint64_t)kf->count * sizeof(struct xgpu_world_rt_keyframe_header) +
+			(uint64_t)kf->trs_count * sizeof(struct xgpu_world_rt_trs);
+		if (expected != kf->size ||
+			(kf->size && !data_inside(decoder, start, size, kf->data, kf->size)))
+			return XGPU_STREAM_ERROR_BOUNDS;
+		CALL(world_rt_keyframes, kf);
+		break;
+	}
+	case XGPU_STREAM_PHOTO_MODE:
+		CALL(photo_mode, (const void *)start);
+		break;
 	case XGPU_STREAM_TARGET_CREATE:
 		CALL(target_create, (const void *)start);
 		break;

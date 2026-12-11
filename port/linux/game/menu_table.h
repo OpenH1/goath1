@@ -134,7 +134,9 @@ enum
 	MENU_TABLE_OPENS_LIST,
 	/* (a change it lets go of: its words, an open-loop arrow at the
 	place's right) */
-	MENU_TABLE_OPENS_REVERT
+	MENU_TABLE_OPENS_REVERT,
+	/* (plain right-aligned text in a control column: no arrows or spin) */
+	MENU_TABLE_OPENS_PLAIN
 };
 
 /* a control cell's controls (menu_table_cell's control) */
@@ -336,6 +338,35 @@ void pc_menu_host_map_search_set(char const *text);
 slot, NONE for the chosen one): FALSE if it did nothing */
 int pc_menu_host_map_action(struct widget_instance *widget, struct event_record *event, char const *name, short row,
 	int *deleted);
+
+/* ---------- Host gametype select's (host_gametype_select_menu.inc):
+in place of gametype_select_screen_wrapper in the new menu engine */
+
+extern struct menu_table_source const pc_menu_host_gt_source;
+int pc_menu_host_gt_value(char const *name, char *value, unsigned long size);
+void pc_menu_host_gt_search_set(char const *text);
+int pc_menu_host_gt_action(struct widget_instance *widget, struct event_record *event, char const *name, short row,
+	int *deleted);
+
+/* ---------- Host server setup's (host_server_setup_menu.inc):
+in place of server_settings_screen in the new menu engine */
+
+extern struct menu_table_source const pc_menu_host_setup_source;
+int pc_menu_host_setup_value(char const *name, char *value, unsigned long size);
+int pc_menu_host_setup_action(struct widget_instance *widget, struct event_record *event, char const *name, short row,
+	int *deleted);
+
+/* ---------- Host controls' (host_controls_tall.inc):
+in place of host_controls_screen in the new menu engine */
+
+extern struct menu_table_source const pc_menu_host_ctrl_source;
+int pc_menu_host_ctrl_value(char const *name, char *value, unsigned long size);
+int pc_menu_host_ctrl_action(struct widget_instance *widget, struct event_record *event, char const *name, short row,
+	int *deleted);
+
+/* (menu_screen.c's) tall screen panel focus helpers for host_controls */
+int menu_screen_tall_focus_panel(struct widget_instance *widget);
+int menu_screen_tall_panel_focused(struct widget_instance *widget);
 
 /* (menu_screen.c's) whether the hand-written screen of the name is ready
 to open (the new menus, its file read), and it opened from the widget as a

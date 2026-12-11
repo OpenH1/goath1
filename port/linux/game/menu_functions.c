@@ -5975,9 +5975,9 @@ static struct
 	/* (COMMUNICATION's last row, after PING: the HUD's Spartan link,
 	spartan_link.c) */
 	{ "controls.spartan_link", L"SPARTAN LINK", 3, FALSE },
-	/* (ACTIONS' last row, after CLIP: the HUD hidden, source/interface/
-	hud.c) */
+	/* (ACTIONS' last rows, after CLIP: Hide HUD and Photo Mode) */
 	{ "controls.hide_hud", L"HIDE HUD", 2, FALSE },
+	{ "controls.photo_mode", L"PHOTO MODE", 2, FALSE },
 	/* (WEAPONS' last rows, after SWITCH GRENADE: MCC's steps of the zoom, in
 	and out, beside its cycle, player_control.c) */
 	{ "controls.zoom_in", L"ZOOM IN", 1, FALSE },
@@ -17056,6 +17056,12 @@ boolean pc_menu_campaign_saved(char *level, char *difficulty, long size)
 #include "goat_settings.inc"
 /* (Host map select: screens/host_map_select.xml) */
 #include "host_map_select_menu.inc"
+/* (Host gametype select: screens/host_gametype_select.xml) */
+#include "host_gametype_select_menu.inc"
+/* (Host server setup: screens/host_server_setup.xml) */
+#include "host_server_setup_menu.inc"
+/* (Host controls: screens/host_controls.xml) */
+#include "host_controls_tall.inc"
 
 /* ---------- public code */
 

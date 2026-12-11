@@ -61,9 +61,14 @@
 
 // ---------- SCENE_INSTANCE: one a built instance (rayQueryGet...InstanceIdEXT, the scene's built order), 16 words
 // at SCENE_INSTANCE_OFFSET + copy * SCENE_INSTANCE_COPY + id * SCENE_INSTANCE_WORDS; the current copy's start a
-// pass's uniform, as the colours' is.
+// pass's uniform, as the colours' is. Immediately following the SCENE_INSTANCES_MOST current records inside each copy
+// is SCENE_INSTANCE_PREV (16 words per built instance) holding previous-frame transform + skinned offset for motion
+// vectors (offsets 0..15 of SCENE_INSTANCE are unchanged for 100% backwards compatibility).
 #define SCENE_INSTANCE_WORDS 16u
-#define SCENE_INSTANCE_COPY (SCENE_INSTANCES_MOST * SCENE_INSTANCE_WORDS)
+#define SCENE_INSTANCE_PREV_WORDS 16u
+#define SCENE_INSTANCE_CURR_WORDS (SCENE_INSTANCES_MOST * SCENE_INSTANCE_WORDS)
+#define SCENE_INSTANCE_PREV_LOCAL_OFFSET SCENE_INSTANCE_CURR_WORDS
+#define SCENE_INSTANCE_COPY (SCENE_INSTANCE_CURR_WORDS + SCENE_INSTANCES_MOST * SCENE_INSTANCE_PREV_WORDS)
 #define SCENE_INSTANCE_OFFSET (SCENE_MESH_OFFSET + SCENE_MESHES * SCENE_MESH_WORDS)
 // words 0-11: its object-to-world transform this frame, row-major 3x4, as given (bindless lane: the bounce's
 // reorder carries an instance id instead of to_world)
@@ -81,6 +86,22 @@
 // rt_skinned's out_at; lt/hit_skinned.glsl reads a hit's corners there), 0 any other instance (its mesh's own
 // positions, normals and tangents in the hit table, which a skinned mesh's are at rest)
 #define SCENE_INSTANCE_SKINNED 15u
+
+// ---------- SCENE_INSTANCE_PREV: per-built-instance previous-frame motion history inside each scene copy at
+// SCENE_INSTANCE_OFFSET + copy * SCENE_INSTANCE_COPY + SCENE_INSTANCE_PREV_LOCAL_OFFSET + id * SCENE_INSTANCE_PREV_WORDS.
+// Previous-frame skinned vertices live in the double-buffered hit set SSBO at set 1, binding 3 (hit_skinned_prev)
+// at offset (SCENE_INSTANCE_PREV_SKINNED - 1u).
+// words 0-11: previous-frame object-to-world transform, row-major 3x4 (equals current transform on first frame)
+#define SCENE_INSTANCE_PREV_TRANSFORM 0u
+// word 12: previous-frame skinned output word offset plus 1 in hit_skinned_prev (set 1, binding 3), or 0 if rigid
+#define SCENE_INSTANCE_PREV_SKINNED 12u
+// word 13: previous-frame flags (SCENE_INSTANCE_PREV_*_BIT)
+#define SCENE_INSTANCE_PREV_FLAGS 13u
+// words 14-15: reserved (0)
+#define SCENE_INSTANCE_PREV_RESERVED0 14u
+#define SCENE_INSTANCE_PREV_RESERVED1 15u
+// bit 0: instance matched a previous-frame entry by SCENE_INSTANCE_OBJECT (0 on first frame, where prev == curr)
+#define SCENE_INSTANCE_PREV_VALID_BIT 1u
 
 // its flags:
 // (engine-still) its nodes can never move, from the tags: structure; scenery, sound scenery or a light fixture with

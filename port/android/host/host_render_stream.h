@@ -161,6 +161,9 @@ struct host_render_backend
 	meshes and owners); NULL where the backend has no ray queries */
 	void (*world_ao_mesh)(void *context, const struct xgpu_stream_world_ao_mesh *record);
 	void (*world_ao_instances)(void *context, const struct xgpu_stream_world_ao_instances *record);
+	void (*world_rt_keyframes)(void *context, const struct xgpu_stream_world_rt_keyframes *record);
+	/* Path Tracing Photo Mode (xgpu_stream.h's PHOTO_MODE); NULL where unsupported */
+	void (*photo_mode)(void *context, const struct xgpu_stream_photo_mode *record);
 
 	void (*target_create)(void *context, const struct xgpu_stream_target_create *record);
 	void (*target_delete)(void *context, uint32_t target);

@@ -50,6 +50,58 @@ nodes move; the instances' colours only as they change.
 #include "render_workers.h"
 #endif
 
+#ifndef HARNESS_H
+#define XGPU_WORLD_RT_KEYFRAME_UPLOAD 1u
+#define XGPU_WORLD_RT_KEYFRAME_SNAP 2u
+#define XGPU_WORLD_RT_KEYFRAME_STILL 4u
+struct xgpu_world_rt_trs
+{
+	float q[4];
+	float pos[3];
+	float scale;
+};
+struct xgpu_world_rt_keyframe_header
+{
+	unsigned int key;
+	unsigned int mesh;
+	unsigned int owner;
+	unsigned int node_count;
+	float t_frac;
+	unsigned int flags;
+	float pos_offset[3];
+	unsigned int trs_offset;
+};
+void xgpu_backend_world_rt_keyframes(struct xgpu_world_rt_keyframe_header const *headers, unsigned long count,
+	struct xgpu_world_rt_trs const *trs, unsigned long trs_count);
+int render_interpolation_object_rt_keyframes(
+	long object_index,
+	short expected_nodes,
+	unsigned long last_sent_tick,
+	int force_upload,
+	unsigned long *out_tick,
+	float *out_t_frac,
+	unsigned int *out_flags,
+	float out_pos_offset[3],
+	float out_root_transform[3][4],
+	int *out_uploaded,
+	float (*out_prev_trs)[8],
+	float (*out_curr_trs)[8],
+	unsigned char const *extra_nodes,
+	int extra_count,
+	float (*extra_out)[3][4]);
+
+struct world_rt_kf_sent
+{
+	unsigned int key;
+	unsigned int mesh;
+	unsigned int node_count;
+	unsigned long tick;
+	float last_t_frac;
+	unsigned int last_flags;
+	float last_pos_offset[3];
+};
+#endif
+
 /* (port/linux/game/lt_lights.c: the ray-traced lighting on) */
 int lt_lights_pass_on(void);
 /* (port/linux/game/world_proxies_game.c: a static placement the lightmaps hold, world_proxies.h) */
@@ -432,6 +484,14 @@ this map, world_rt_material_of) */
 	struct world_ao_instance_move *moves;
 	struct world_rt_pose *sent_poses, *pose_changes;
 	long sent_pose_count;
+#ifndef HARNESS_H
+	int gpu_bone_interp;
+	struct xgpu_world_rt_keyframe_header *kf_headers;
+	struct xgpu_world_rt_trs *kf_trs;
+	struct world_rt_kf_sent *kf_sent, *kf_next;
+	unsigned char *kf_inst_node;
+	long kf_sent_count;
+#endif
 	unsigned int *sent_colours;
 	unsigned long sent_colour_count;
 	int colours_sent;
@@ -4054,6 +4114,10 @@ void world_rt_frame(unsigned long frame)
 	long job_count = 0;
 	long player_pose_idx = -1;
 #endif
+#ifndef HARNESS_H
+	int gpu_interp_on = 0;
+	long kf_count = 0, kf_trs_count = 0, kf_next_count = 0;
+#endif
 
 	if (world_rt.framed && world_rt.frame == frame)
 		return;
@@ -4061,6 +4125,30 @@ void world_rt_frame(unsigned long frame)
 	world_rt.frame = frame;
 	if (!world_rt.counts_wanted)
 		world_rt.counts_wanted = getenv("HALO_WORLD_AO_COUNTS") ? 1 : -1;
+#ifndef HARNESS_H
+	if (!world_rt.gpu_bone_interp)
+	{
+		char const *env = getenv("HALO_GPU_BONE_INTERP");
+
+		world_rt.gpu_bone_interp = (env && *env && atoi(env) == 0) ? -1 : 1;
+	}
+	if (world_rt.gpu_bone_interp > 0)
+	{
+		if (!world_rt.kf_headers)
+			world_rt.kf_headers = malloc(sizeof(*world_rt.kf_headers) * WORLD_RT_POSES);
+		if (!world_rt.kf_trs)
+			world_rt.kf_trs = malloc(sizeof(*world_rt.kf_trs) * WORLD_RT_POSES * WORLD_RT_NODES * 2);
+		if (!world_rt.kf_sent)
+			world_rt.kf_sent = malloc(sizeof(*world_rt.kf_sent) * WORLD_RT_POSES);
+		if (!world_rt.kf_next)
+			world_rt.kf_next = malloc(sizeof(*world_rt.kf_next) * WORLD_RT_POSES);
+		if (!world_rt.kf_inst_node)
+			world_rt.kf_inst_node = malloc(WORLD_RT_INSTANCES);
+		if (world_rt.kf_headers && world_rt.kf_trs && world_rt.kf_sent &&
+			world_rt.kf_next && world_rt.kf_inst_node)
+			gpu_interp_on = 1;
+	}
+#endif
 	world_rt_render_mode();
 	world_rt.skinned_bytes = 0;
 	if (!world_rt.instances)
@@ -4144,6 +4232,7 @@ void world_rt_frame(unsigned long frame)
 
 		short node_count, node_index, permutation_count;
 		int fixture_lit, sky;
+		int deferred_nodes = 0;
 #if defined(HALO_GUEST) && !defined(HARNESS_H)
 		long first_inst;
 #endif
@@ -4200,6 +4289,16 @@ void world_rt_frame(unsigned long frame)
 		}
 		else
 #endif
+#ifndef HARNESS_H
+		if (gpu_interp_on && definition->skinned)
+		{
+			node_count = world_proxies_source_node_count(object->id);
+			if (node_count > WORLD_RT_NODES)
+				node_count = WORLD_RT_NODES;
+			deferred_nodes = 1;
+		}
+		else
+#endif
 			node_count = world_proxies_source_nodes(object->id, world_rt.frames, WORLD_RT_NODES);
 		if (node_count <= 0)
 			continue;
@@ -4250,6 +4349,13 @@ void world_rt_frame(unsigned long frame)
 		{
 			struct world_rt_definition *fallback = (struct world_rt_definition *)definition;
 
+			if (deferred_nodes)
+			{
+				node_count = world_proxies_source_nodes(object->id, world_rt.frames, WORLD_RT_NODES);
+				deferred_nodes = 0;
+				if (node_count <= 0)
+					continue;
+			}
 #if defined(HALO_GUEST) && !defined(HARNESS_H)
 			first_inst = count;
 #endif
@@ -4293,8 +4399,121 @@ void world_rt_frame(unsigned long frame)
 		if (definition->skinned)
 		{
 			struct world_ao_instance *instance;
+			long skinned_first_inst = count;
 
-			if (pose_count >= WORLD_RT_POSES || node_count < definition->node_count)
+			if (node_count < definition->node_count)
+				continue;
+#ifndef HARNESS_H
+			if (gpu_interp_on && kf_next_count < WORLD_RT_POSES && definition->node_count <= WORLD_RT_NODES)
+			{
+				unsigned int obj_key = (unsigned int)object->id;
+				struct world_rt_kf_sent const *prev_kf = NULL;
+				unsigned long tick = 0, last_tick = 0;
+				float t_frac = 1.0f;
+				unsigned int kf_flags = 0;
+				float pos_offset[3];
+				int uploaded = 0, force_upload = 1, extra_count = 0, k;
+				unsigned char extra_nodes[64];
+				float extra_out[64][3][4];
+				long search;
+
+				instance = world_rt_instance_add(&count, definition->meshes[0], owner, kind);
+				if (instance)
+				{
+					long glow_save = world_rt.glow_count;
+
+					if (definition->glow_count > 0 && !sky &&
+						!dynamic_lights_fixture_lit(object->id) && lt_lights_pass_on())
+						world_rt_glows_add(definition, object->id, owner, node_count, &count,
+							world_rt.kf_inst_node);
+					extra_count = (int)(count - (skinned_first_inst + 1));
+					if (extra_count > 64)
+						extra_count = 64;
+					for (k = 0; k < extra_count; k++)
+						extra_nodes[k] = world_rt.kf_inst_node[skinned_first_inst + 1 + k];
+					if (kf_next_count < world_rt.kf_sent_count &&
+						world_rt.kf_sent[kf_next_count].key == obj_key)
+						prev_kf = &world_rt.kf_sent[kf_next_count];
+					for (search = 0; !prev_kf && search < world_rt.kf_sent_count; search++)
+					{
+						if (world_rt.kf_sent[search].key == obj_key)
+							prev_kf = &world_rt.kf_sent[search];
+					}
+					if (prev_kf && prev_kf->mesh == definition->meshes[0] &&
+						prev_kf->node_count == (unsigned int)definition->node_count)
+					{
+						force_upload = 0;
+						last_tick = prev_kf->tick;
+					}
+					if ((count - (skinned_first_inst + 1)) <= 64 &&
+						kf_trs_count + 2 * definition->node_count <= WORLD_RT_POSES * WORLD_RT_NODES * 2 &&
+						render_interpolation_object_rt_keyframes(
+							object->id, definition->node_count, last_tick, force_upload,
+							&tick, &t_frac, &kf_flags, pos_offset, instance->transform,
+							&uploaded,
+							(float (*)[8])&world_rt.kf_trs[kf_trs_count],
+							(float (*)[8])&world_rt.kf_trs[kf_trs_count + definition->node_count],
+							extra_nodes, extra_count, extra_out))
+					{
+						int changed;
+						struct world_rt_kf_sent *next_entry = &world_rt.kf_next[kf_next_count++];
+
+						world_rt.skinned_bytes += (unsigned long long)definition->triangles * WORLD_RT_TRIANGLE_BYTES;
+						instance->pad = obj_key;
+						if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && !sky && definition->drawn)
+							world_rt.instance_glows[skinned_first_inst] = 1;
+						for (k = 0; k < extra_count; k++)
+							memcpy(world_rt.instances[skinned_first_inst + 1 + k].transform,
+								extra_out[k], sizeof(extra_out[k]));
+						changed = uploaded || force_upload || !prev_kf ||
+							fabsf(t_frac - prev_kf->last_t_frac) > 1e-6f ||
+							kf_flags != prev_kf->last_flags ||
+							fabsf(pos_offset[0] - prev_kf->last_pos_offset[0]) > 1e-6f ||
+							fabsf(pos_offset[1] - prev_kf->last_pos_offset[1]) > 1e-6f ||
+							fabsf(pos_offset[2] - prev_kf->last_pos_offset[2]) > 1e-6f;
+						if (changed && kf_count < WORLD_RT_POSES)
+						{
+							struct xgpu_world_rt_keyframe_header *hdr = &world_rt.kf_headers[kf_count++];
+
+							hdr->key = obj_key;
+							hdr->mesh = definition->meshes[0];
+							hdr->owner = (unsigned int)owner;
+							hdr->node_count = (unsigned int)definition->node_count;
+							hdr->t_frac = t_frac;
+							hdr->flags = kf_flags | (uploaded ? XGPU_WORLD_RT_KEYFRAME_UPLOAD : 0u);
+							hdr->pos_offset[0] = pos_offset[0];
+							hdr->pos_offset[1] = pos_offset[1];
+							hdr->pos_offset[2] = pos_offset[2];
+							hdr->trs_offset = uploaded ? (unsigned int)kf_trs_count : 0u;
+							if (uploaded)
+								kf_trs_count += 2 * definition->node_count;
+						}
+						next_entry->key = obj_key;
+						next_entry->mesh = definition->meshes[0];
+						next_entry->node_count = (unsigned int)definition->node_count;
+						next_entry->tick = tick;
+						next_entry->last_t_frac = t_frac;
+						next_entry->last_flags = kf_flags;
+						next_entry->last_pos_offset[0] = pos_offset[0];
+						next_entry->last_pos_offset[1] = pos_offset[1];
+						next_entry->last_pos_offset[2] = pos_offset[2];
+						continue;
+					}
+					/* GPU bone interpolation declined (ragdoll / framed substep / non-rotation / inactive):
+					roll back tentative instance & glows and fall through to CPU XGPU_STREAM_WORLD_RT_POSES. */
+					count = skinned_first_inst;
+					world_rt.glow_count = glow_save;
+				}
+			}
+#endif
+			if (deferred_nodes)
+			{
+				node_count = world_proxies_source_nodes(object->id, world_rt.frames, WORLD_RT_NODES);
+				deferred_nodes = 0;
+				if (node_count < definition->node_count)
+					continue;
+			}
+			if (pose_count >= WORLD_RT_POSES)
 				continue;
 			world_rt.skinned_bytes += (unsigned long long)definition->triangles * WORLD_RT_TRIANGLE_BYTES;
 #if defined(HALO_GUEST) && !defined(HARNESS_H)
@@ -4544,6 +4763,24 @@ void world_rt_frame(unsigned long frame)
 	}
 	world_rt_alpha_textures_flush();
 	world_rt_poses_send(pose_count);
+#ifndef HARNESS_H
+	if (gpu_interp_on)
+	{
+		struct world_rt_kf_sent *kf_swap;
+
+		if (kf_count > 0)
+			xgpu_backend_world_rt_keyframes(world_rt.kf_headers, (unsigned long)kf_count,
+				kf_trs_count > 0 ? world_rt.kf_trs : NULL, (unsigned long)kf_trs_count);
+		kf_swap = world_rt.kf_sent;
+		world_rt.kf_sent = world_rt.kf_next;
+		world_rt.kf_next = kf_swap;
+		world_rt.kf_sent_count = kf_next_count;
+	}
+	else
+	{
+		world_rt.kf_sent_count = 0;
+	}
+#endif
 	world_rt_material_evals_frame();
 	count = world_rt_stable_remap(count, static_end);
 	world_rt_instance_colours(count);
@@ -4666,6 +4903,9 @@ void world_rt_map_unloaded(void)
 	world_rt.framed = 0;
 	world_rt.instances_sent = world_rt.colours_sent = 0;
 	world_rt.sent_count = world_rt.sent_pose_count = 0;
+#ifndef HARNESS_H
+	world_rt.kf_sent_count = 0;
+#endif
 	world_rt.sent_colour_count = 0;
 #if defined(HALO_GUEST) && !defined(HARNESS_H)
 	world_rt.pose_diff_ready = 0;

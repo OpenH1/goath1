@@ -207,6 +207,7 @@ static int anti_aliasing_samples;
 
 static void anti_aliasing_prepare(void);
 int lt_lights_pass_on(void); /* port/linux/game/lt_lights.h */
+int photo_mode_pt_native(void); /* port/linux/game/photo_mode.h */
 
 /* display.anti_aliasing's value (none of them: the first, off) */
 static void anti_aliasing_read(void)
@@ -470,7 +471,11 @@ static float render_scale_configured(void)
 where that is lower */
 static float render_scale_wanted(void)
 {
-	float factor = render_scale_configured();
+	float factor;
+
+	if (photo_mode_pt_native())
+		return 1.0f;
+	factor = render_scale_configured();
 
 #ifdef SUPERSAMPLING
 	if (render_scale_dynamic < factor)
@@ -676,6 +681,7 @@ unsigned long halo_gpu_settings_taken(void);
 static BOOL journal_playing;
 
 int lt_lights_pass_on(void); /* port/linux/game/lt_lights.h */
+int photo_mode_pt_native(void); /* port/linux/game/photo_mode.h */
 void lt_lights_update(void);
 
 static int rt_reflections_wanted(void)
@@ -10289,6 +10295,8 @@ int halo_motion_window(int on, float jitter_x, float jitter_y)
 
 int halo_motion_ray_reconstructed(void)
 {
+	if (photo_mode_pt_native())
+		return 0;
 	return xgpu_backend_capabilities.ray_reconstruction && lt_lights_pass_on();
 }
 
@@ -10296,6 +10304,9 @@ int halo_motion_post_opaque_upscale(void)
 {
 	static int enabled = -1;
 	const char *env, *pt, *rr, *ref;
+
+	if (photo_mode_pt_native())
+		return 0;
 
 	if (enabled < 0)
 	{

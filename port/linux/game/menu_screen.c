@@ -49,6 +49,7 @@ kept on the item of the same id.
 #include "../src/licenses_page.h" /* port: port/linux/src/licenses_page.c */
 #include "custom_edition_maps.h"
 #include "mcc_maps.h"
+#include "photo_mode.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -351,6 +352,8 @@ static boolean screen_call_lobby(struct widget_instance *widget, struct event_re
 	boolean *deleted);
 static boolean screen_call_close(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
+static boolean screen_call_photo_mode(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted);
 static boolean screen_call_edit(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
 static boolean screen_call_coop(struct widget_instance *widget, struct event_record *event, char const *name,
@@ -370,6 +373,12 @@ static boolean screen_call_checkpoints(struct widget_instance *widget, struct ev
 static boolean screen_call_licenses(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
 static boolean screen_call_host_map(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted);
+static boolean screen_call_host_gt(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted);
+static boolean screen_call_host_setup(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted);
+static boolean screen_call_host_ctrl(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
 /* the row of the table an action is run for (0 up, on the table), NONE for
 none (a key's, a button's) */
@@ -540,6 +549,7 @@ static struct screen_action const screen_actions[] =
 	RESTART LEVEL, each its question first, and SAVE AND QUIT) */
 	{ "close", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_close },
 	{ "close all", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_close },
+	{ "pause photo mode", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_photo_mode },
 	{ "pause leave", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_close },
 	{ "open host controls", NULL, NULL, "port host open", NULL, "main_menu/host_controls/host_controls_screen", NULL },
 	{ "pause end game", NULL, NULL, "port pause end game", NULL, NULL, NULL },
@@ -639,6 +649,42 @@ static struct screen_action const screen_actions[] =
 	{ "host_map tab campaign", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_map },
 	{ "host_map tab custom_sp", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_map },
 	{ "host_map tab mcc_sp", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_map },
+	/* (Host gametype select's, screens/host_gametype_select.xml) */
+	{ "host_gt select", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_gt },
+	{ "host_gt back", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_gt },
+	{ "host_gt tab standard", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_gt },
+	{ "host_gt tab goath1", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_gt },
+	{ "host_gt tab custom", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_gt },
+	/* (Host server setup's, screens/host_server_setup.xml) */
+	{ "host_setup tab server", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup tab voice", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup tab map_share", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup tab coop", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup tab rules", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup tab player", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup tab items", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup tab vehicles", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup tab team", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup row", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup left", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup right", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup start", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup back", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	/* (Host controls', screens/host_controls.xml) */
+	{ "host_ctrl tab players", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl tab game", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl tab maps", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl tab playlist", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl tab bans", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl tab bots", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl row", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl left", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl right", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl act 0", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl act 1", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl act 2", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl act 3", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl back", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
 };
 
 static char const *const screen_action_names[] =
@@ -658,7 +704,7 @@ static char const *const screen_action_names[] =
 	"lobby chat", "lobby card", "lobby card friend", "lobby card mute", "lobby card kick", "lobby friends",
 	"lobby friend left", "lobby friend right", "lobby friend invite", "lobby close",
 	"add player done", "add player back",
-	"close", "close all", "pause leave", "open host controls", "pause end game", "pause chapters",
+	"close", "close all", "pause photo mode", "pause leave", "open host controls", "pause end game", "pause chapters",
 	"pause friendly fire", "pause revert", "pause restart", "pause quit",
 	"layout name", "layout legend", "layout clear", "layout shape left", "layout shape right", "layout color left",
 	"layout color right", "layout bindings use", "dlss accept", "dlss remove", "dlss restart", "dlss page up",
@@ -674,6 +720,14 @@ static char const *const screen_action_names[] =
 	"goat tab pinned", "goat pin", "goat restart",
 	"host_map select", "host_map back", "host_map tab multiplayer", "host_map tab custom_mp", "host_map tab mcc_mp",
 	"host_map tab campaign", "host_map tab custom_sp", "host_map tab mcc_sp",
+	"host_gt select", "host_gt back", "host_gt tab standard", "host_gt tab goath1", "host_gt tab custom",
+	"host_setup tab server", "host_setup tab voice", "host_setup tab map_share", "host_setup tab coop",
+	"host_setup tab rules", "host_setup tab player", "host_setup tab items", "host_setup tab vehicles",
+	"host_setup tab team", "host_setup row", "host_setup left", "host_setup right", "host_setup start",
+	"host_setup back",
+	"host_ctrl tab players", "host_ctrl tab game", "host_ctrl tab maps", "host_ctrl tab playlist",
+	"host_ctrl tab bans", "host_ctrl tab bots", "host_ctrl row", "host_ctrl left", "host_ctrl right",
+	"host_ctrl act 0", "host_ctrl act 1", "host_ctrl act 2", "host_ctrl act 3", "host_ctrl back",
 };
 
 /* a binding's value: the saved game's mission and difficulty (player 1's
@@ -734,6 +788,15 @@ static char const *const screen_binding_names[] =
 	"host_map.has_custom_sp", "host_map.has_mcc_sp", "host_map.empty", "host_map.picture.map",
 	"host_map.picture.mission", "host_map.panel.name", "host_map.panel.meta", "host_map.panel.description",
 	"host_map.accept", "host_map.can_select",
+	"host_gt.count", "host_gt.search", "host_gt.searched", "host_gt.tab", "host_gt.has_custom", "host_gt.empty",
+	"host_gt.can_select", "host_gt.picture", "host_gt.panel.name", "host_gt.panel.meta", "host_gt.panel.rules",
+	"host_setup.detail", "host_setup.tab", "host_setup.network", "host_setup.coop", "host_setup.mp",
+	"host_setup.empty", "host_setup.panel.title", "host_setup.panel.meta", "host_setup.panel.help",
+	"host_ctrl.title", "host_ctrl.detail", "host_ctrl.tab", "host_ctrl.has_bots", "host_ctrl.empty",
+	"host_ctrl.panel.title", "host_ctrl.panel.where", "host_ctrl.panel.status",
+	"host_ctrl.act0", "host_ctrl.act0.label", "host_ctrl.act1", "host_ctrl.act1.label",
+	"host_ctrl.act2", "host_ctrl.act2.label", "host_ctrl.act3", "host_ctrl.act3.label",
+	"photo.available",
 };
 
 /* the row sources a table may name (menu_table.h), and their names */
@@ -755,6 +818,9 @@ static struct menu_table_source const *const screen_sources[] =
 	&pc_menu_goat_changes_source,
 	&pc_menu_goat_choices_source,
 	&pc_menu_host_map_source,
+	&pc_menu_host_gt_source,
+	&pc_menu_host_setup_source,
+	&pc_menu_host_ctrl_source,
 };
 
 static char const *const screen_source_names[] =
@@ -775,6 +841,9 @@ static char const *const screen_source_names[] =
 	"goat.changes",
 	"goat.choices",
 	"host_map.rows",
+	"host_gt.rows",
+	"host_setup.rows",
+	"host_ctrl.rows",
 };
 
 /* the chats a <chat> may name (menu_table.h), and their names */
@@ -834,6 +903,15 @@ static int screen_value(void *context, char const *name, char *value, unsigned l
 	/* (Host map select's: host_map_select_menu.inc) */
 	if (!strncmp(name, "host_map.", 9))
 		return pc_menu_host_map_value(name, value, size);
+	/* (Host gametype select's: host_gametype_select_menu.inc) */
+	if (!strncmp(name, "host_gt.", 8))
+		return pc_menu_host_gt_value(name, value, size);
+	/* (Host server setup's: host_server_setup_menu.inc) */
+	if (!strncmp(name, "host_setup.", 11))
+		return pc_menu_host_setup_value(name, value, size);
+	/* (Host controls': host_controls_tall.inc) */
+	if (!strncmp(name, "host_ctrl.", 10))
+		return pc_menu_host_ctrl_value(name, value, size);
 	/* (CONTINUE FROM...'s: checkpoint_menu.inc) */
 	if (!strncmp(name, "checkpoints.", 12))
 		return pc_menu_checkpoint_value(name, value, size);
@@ -843,6 +921,14 @@ static int screen_value(void *context, char const *name, char *value, unsigned l
 	/* (Stick Test's: the sticks' readings and drift, stick_test_menu.inc) */
 	if (!strncmp(name, "stick.", 6))
 		return pc_menu_stick_value(name, value, size);
+	/* (Path Tracing Photo Mode availability in pause menus) */
+	if (!strcmp(name, "photo.available"))
+	{
+		if (!photo_mode_available())
+			return 0;
+		snprintf(value, size, "yes");
+		return 1;
+	}
 	/* (the pause menu's: the rows this machine's has for the screen's local
 	player, as menu_tags.c adds them to the map's, the host's for its first
 	local player alone; FRIENDLY FIRE's words, this machine's choice) */
@@ -884,6 +970,9 @@ static void screen_value_set(char const *name, char const *text)
 	/* (Host map select's search: host_map_select_menu.inc's) */
 	else if (name && !strcmp(name, "host_map.search"))
 		pc_menu_host_map_search_set(text);
+	/* (Host gametype select's search: host_gametype_select_menu.inc's) */
+	else if (name && !strcmp(name, "host_gt.search"))
+		pc_menu_host_gt_search_set(text);
 }
 
 static struct menu_screen_names const screen_names =
@@ -1029,6 +1118,12 @@ static struct screen_place const screen_places[] =
 	/* (Host map select, in place of connected_map_select_wrapper in the new
 	menu engine: host_map_select_menu.inc) */
 	{ "host_map_select", "main_menu\\multiplayer_type_select\\connected\\connected_map_select_wrapper", NULL, NULL },
+	/* (Host gametype select, in place of gametype_select_screen_wrapper) */
+	{ "host_gametype_select", "main_menu\\multiplayer_type_select\\connected\\gametype_select_screen_wrapper", NULL, NULL },
+	/* (Host server setup, in place of server_settings_screen) */
+	{ "host_server_setup", "main_menu\\multiplayer_type_select\\server_settings\\server_settings_screen", NULL, NULL },
+	/* (Host controls, in place of host_controls_screen) */
+	{ "host_controls", "main_menu\\host_controls\\host_controls_screen", NULL, NULL },
 };
 
 /* ---------- the screens open */
@@ -2487,6 +2582,21 @@ static boolean screen_call_close(struct widget_instance *widget, struct event_re
 	return TRUE;
 }
 
+static boolean screen_call_photo_mode(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted)
+{
+	(void)widget;
+	(void)event;
+	(void)name;
+	*deleted = FALSE;
+	if (!photo_mode_available())
+		return FALSE;
+	ui_widgets_close_all();
+	photo_mode_enter();
+	*deleted = TRUE;
+	return TRUE;
+}
+
 /* the screen the pause menu opens as, for the game's (name: the map's
 pause screen): under the menu engine, the hand-written one in its place, a
 campaign's or a multiplayer game's, pausing the game as the map's does or
@@ -3290,6 +3400,36 @@ static boolean screen_call_host_map(struct widget_instance *widget, struct event
 	return result;
 }
 
+static boolean screen_call_host_gt(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted)
+{
+	int host_gt_deleted = FALSE;
+	boolean result = pc_menu_host_gt_action(widget, event, name, screen_action_row, &host_gt_deleted) != 0;
+
+	*deleted = host_gt_deleted != 0;
+	return result;
+}
+
+static boolean screen_call_host_setup(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted)
+{
+	int host_setup_deleted = FALSE;
+	boolean result = pc_menu_host_setup_action(widget, event, name, screen_action_row, &host_setup_deleted) != 0;
+
+	*deleted = host_setup_deleted != 0;
+	return result;
+}
+
+static boolean screen_call_host_ctrl(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted)
+{
+	int host_ctrl_deleted = FALSE;
+	boolean result = pc_menu_host_ctrl_action(widget, event, name, screen_action_row, &host_ctrl_deleted) != 0;
+
+	*deleted = host_ctrl_deleted != 0;
+	return result;
+}
+
 /* Controller Layout's actions (menu_functions.c's controller_layout_menu.inc),
 the row given */
 static boolean screen_call_layout(struct widget_instance *widget, struct event_record *event, char const *name,
@@ -3577,7 +3717,6 @@ boolean menu_screen_back(struct widget_instance *widget, struct event_record *ev
 		return TRUE;
 	}
 	/* (a tall screen's keys: its buttons' and its tabs') */
-	if (open && tall_of(open) && event->type == SCREEN_EVENT_BUTTON) platform_log("GMSDEBUG back button %d value %d", (int)event->data.button.index, (int)event->data.button.value);
 	if (open && tall_of(open) && tall_key(open, widget, event, deleted))
 		return TRUE;
 	if (!open || !open->back[0] || event->type != SCREEN_EVENT_BUTTON || event->data.button.value != 1 ||
@@ -3775,6 +3914,56 @@ boolean menu_screen_item_picture(struct widget_instance const *widget, long *bit
 				return TRUE;
 			}
 		}
+	}
+	return FALSE;
+}
+
+int menu_screen_tall_focus_panel(struct widget_instance *widget)
+{
+	struct screen_open *open = widget ? screen_open_of(widget_instance_get_topmost_parent(widget)) : NULL;
+	struct screen_tall *tall = open ? tall_of(open) : NULL;
+	short panel_index;
+	struct screen_panel *panel;
+	struct widget_instance *first;
+	long button;
+
+	if (!tall || !tall->body || !tall->panel_count)
+		return FALSE;
+	panel_index = tall->panel_shown != NONE && tall->panel_shown < tall->panel_count ? tall->panel_shown : 0;
+	panel = &tall->panels[panel_index];
+	for (button = 0; button < panel->button_count; button++)
+	{
+		boolean shown = tall_shown(tall, panel->buttons[button].block);
+
+		if (panel->bars[button])
+		{
+			panel->bars[button]->visible = shown;
+			panel->bars[button]->disabled = !shown;
+		}
+	}
+	first = tall_panel_first(tall, panel_index);
+	if (!first)
+		return FALSE;
+	tall_focus(tall->body, first);
+	return TRUE;
+}
+
+int menu_screen_tall_panel_focused(struct widget_instance *widget)
+{
+	struct screen_open *open = widget ? screen_open_of(widget_instance_get_topmost_parent(widget)) : NULL;
+	struct screen_tall *tall = open ? tall_of(open) : NULL;
+	short panel_index;
+	struct screen_panel *panel;
+	long button;
+
+	if (!tall || !tall->body || !tall->body->focused_child || !tall->panel_count)
+		return FALSE;
+	panel_index = tall->panel_shown != NONE && tall->panel_shown < tall->panel_count ? tall->panel_shown : 0;
+	panel = &tall->panels[panel_index];
+	for (button = 0; button < panel->button_count; button++)
+	{
+		if (panel->bars[button] && tall->body->focused_child == panel->bars[button])
+			return TRUE;
 	}
 	return FALSE;
 }

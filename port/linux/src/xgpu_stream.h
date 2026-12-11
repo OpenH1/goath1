@@ -450,6 +450,13 @@ enum
 	those, and lt2's bake waits for one after it (xgpu_vulkan_lt2_bake.c's
 	lt2_bake_inputs_whole) */
 	XGPU_STREAM_LT_LEVEL_STARTED,
+	/* GPU bone interpolation keyframes for ray-traced / unified skinned
+	objects (xgpu_stream_world_rt_keyframes): per-tick 32 B/bone TRS
+	uploads plus compact per-frame interpolation headers */
+	XGPU_STREAM_WORLD_RT_KEYFRAMES,
+	/* Path Tracing Photo Mode state (xgpu_stream_photo_mode): emitted once
+	per frame before the window draws (xgpu_backend_photo_mode) */
+	XGPU_STREAM_PHOTO_MODE,
 	XGPU_STREAM_RECORD_TYPES,
 };
 /* (BAKE_HOLD's reply: the bake not settled; and of it, whole (made, or its
@@ -2638,6 +2645,54 @@ struct xgpu_world_rt_pose
 	uint32_t mesh, owner, node_count, key;
 	float transforms[XGPU_WORLD_RT_POSE_NODES][3][4];
 };
+/* GPU bone interpolation keyframes (XGPU_STREAM_WORLD_RT_KEYFRAMES):
+each bone's 30 Hz tick keyframe as 32-byte TRS (unit quaternion (i,j,k,w),
+world position, uniform scale), uploaded once per tick when changed; every
+render frame sends only the 40-byte per-object header carrying t_frac and
+pos_offset (correction + substep offset). */
+#define XGPU_WORLD_RT_KEYFRAME_UPLOAD 1u
+#define XGPU_WORLD_RT_KEYFRAME_SNAP 2u
+#define XGPU_WORLD_RT_KEYFRAME_STILL 4u
+struct xgpu_world_rt_trs
+{
+	float q[4];
+	float pos[3];
+	float scale;
+};
+struct xgpu_world_rt_keyframe_header
+{
+	uint32_t key;
+	uint32_t mesh;
+	uint32_t owner;
+	uint32_t node_count;
+	float t_frac;
+	uint32_t flags;
+	float pos_offset[3];
+	uint32_t trs_offset;
+};
+/* packed payload at data (size bytes): headers[count] followed directly by
+trs[trs_count] (each 8-byte aligned: 40 B headers, 32 B TRS entries). */
+struct xgpu_stream_world_rt_keyframes
+{
+	uint32_t header;
+	uint32_t count;
+	uint32_t trs_count;
+	uint32_t data;
+	uint32_t size;
+	uint32_t pad;
+};
+/* Path Tracing Photo Mode state (XGPU_STREAM_PHOTO_MODE, 24 bytes, 8-byte aligned):
+active (1 while in Photo Mode, 0 otherwise), sample_index (0 interactive preview,
+1..N progressive unbiased PT accumulation), bounces (1..4 bounce depth), flags */
+struct xgpu_stream_photo_mode
+{
+	uint32_t header;
+	uint32_t active;
+	uint32_t sample_index;
+	uint32_t bounces;
+	uint32_t flags;
+	uint32_t pad;
+};
 /* a glow (384 bytes, 96 words, read so by the old light tree's tree_glow):
 a transparent generic or chicago shader drawn adding (an object's additive
 part: a Pelican's bay lights, a Banshee's exhaust) as its object's draw
@@ -2779,6 +2834,10 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_texture, 80);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material_eval, 128);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material_frame, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_pose, 16 + 64 * 48);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_trs, 32);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_keyframe_header, 40);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_rt_keyframes, 24);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_photo_mode, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_glow, XGPU_WORLD_RT_GLOW_WORDS * 4u);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_blast, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance, 64);
