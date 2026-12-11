@@ -263,7 +263,7 @@ struct pt_wf_args
 
 static struct
 {
-	int enabled, reference, bounces, samples, no_materials, replay_views;
+	int enabled, reference, rr, bounces, samples, no_materials, replay_views;
 	int wavefront, wavefront_logged, sharc_on, sharc_valid, restir_gi_on, gi_valid, restir_spec_on, spec_valid,
 		light_cdf_on, ray_sort_on, rough_spec_fold_on, unified_di_on, lamp_grid_valid, lamp_grid_slice;
 	int lamp_grid_c0_valid, lamp_grid_c0_building, lamp_grid_c0_slice, lamp_grid_fast;
@@ -350,6 +350,7 @@ int xgpu_vulkan_pt_on(void)
 	{
 		const char *mode = getenv("HALO_PT");
 		const char *reference = getenv("HALO_PT_REFERENCE");
+		const char *rr = getenv("HALO_PT_RR");
 		const char *samples = getenv("HALO_PT_SPP");
 		const char *feedback = getenv("HALO_PT_FEEDBACK");
 		const char *secondary = getenv("HALO_PT_SECONDARY");
@@ -364,14 +365,20 @@ int xgpu_vulkan_pt_on(void)
 		const char *wf_stripe = getenv("HALO_PT_WAVEFRONT_STRIPE");
 		int new_light_cdf;
 
-		pt.enabled = mode && !strcmp(mode, "1");
+		pt.enabled = !(mode && !strcmp(mode, "0"));
 		pt.logged_width = 0;
 		pt.reference = reference && !strcmp(reference, "1");
+		pt.rr = pt.enabled && !pt.reference && !(rr && !strcmp(rr, "0"));
 		pt.secondary_mode = PT_SECONDARY_OFF;
 		pt.secondary_force = 0;
-		if (pt.enabled && !pt.reference && secondary)
+		if (pt.enabled && !pt.reference)
 		{
-			if (!strcmp(secondary, "1")) pt.secondary_mode = PT_SECONDARY_GUIDED;
+			if (!secondary || !*secondary)
+			{
+				if (!feedback || !*feedback || !strcmp(feedback, "0"))
+					pt.secondary_mode = PT_SECONDARY_GUIDED;
+			}
+			else if (!strcmp(secondary, "1")) pt.secondary_mode = PT_SECONDARY_GUIDED;
 			else if (!strcmp(secondary, "force")) { pt.secondary_mode = PT_SECONDARY_GUIDED; pt.secondary_force = 1; }
 			else if (!strcmp(secondary, "control")) pt.secondary_mode = PT_SECONDARY_CONTROL;
 			else if (!strcmp(secondary, "budget")) pt.secondary_mode = PT_SECONDARY_BUDGET;
@@ -2567,7 +2574,7 @@ void xgpu_vulkan_lt2_prepare(void)
 		}
 		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_resolve.comp");
 		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_mean.comp");
-		if (!pt.reference && getenv("HALO_PT_RR") && !strcmp(getenv("HALO_PT_RR"), "1"))
+		if (pt.rr)
 		{
 			if (!pt.wavefront)
 			{
@@ -4021,7 +4028,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		int async_on = xgpu_vulkan_async_compute_available();
 		int weather_roof_async = 0, weather_wet_pending = 0;
 		int air_deferred = path_traced && async_on && xgpu_vulkan_lt2_bake_lattice();
-		int pt_rr = path_traced && !pt.reference && !photo_active &&
+		int pt_rr = path_traced && pt.rr && !photo_active &&
 			xgpu_vulkan_dlss_pt_enabled(pass->corners, frame.full_width, frame.full_height);
 
 		if (async_on)

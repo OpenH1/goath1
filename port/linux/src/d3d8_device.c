@@ -357,23 +357,20 @@ screen_mode_choose), for render_scale_dlss_auto */
 static double render_scale_output_pixels;
 #ifdef SUPERSAMPLING
 
-/* display.render_scale's 0 (a computer's default) while NVIDIA DLSS
-upscales the ray-traced lighting (display.temporal_aa "dlss": its Ray
-Reconstruction reconstructing the view, halo_motion_ray_reconstructed, or
-its Super Resolution upscaling it, as with lt2's light, which needs no
-reconstruction: NVIDIA's Auto mode is both techniques'):
-NVIDIA's DLSS Auto mode, the default mode for the output's resolution
-(NVIDIA RTX UI Developer Guidelines, "Default DLSS Mode"; the DLSS
-Programming Guide 310.6.0, 3.2.1): below 1920x1080 none (1, DLAA here),
-up to 2560x1440 Quality (2/3 each way), up to 3840x2160 Performance (1/2),
-above it Ultra Performance (1/3). The quality mode NGX then runs is the one
-whose range holds the ratio (openh1_dlss.c's mode_choose). 0 where it does
-not apply */
+/* display.render_scale's 0 (a computer's default) while NVIDIA DLSS or
+AMD FSR upscales Path Tracing (display.temporal_aa "dlss" or "fsr"):
+the automatic mode for the output's resolution (NVIDIA RTX UI Developer
+Guidelines, "Default DLSS Mode"; DLSS Programming Guide 310.6.0, 3.2.1):
+below 1920x1080 none (1.0, DLAA / Native), up to 2560x1440 Quality (2/3
+each way), up to 3840x2160 Performance (1/2), above it Ultra Performance
+(1/3). The quality mode NGX then runs is the one whose range holds the
+ratio (openh1_dlss.c's mode_choose). 0 where it does not apply */
 static float render_scale_dlss_auto(void)
 {
 	double pixels = render_scale_output_pixels;
+	int technique = motion_vectors_technique();
 
-	if (motion_vectors_technique() != 2 || !temporal_upscaling() || !lt_lights_pass_on() || !(pixels > 0.0))
+	if ((technique != 1 && technique != 2) || !temporal_upscaling() || !lt_lights_pass_on() || !(pixels > 0.0))
 	{
 		return 0.0f;
 	}
@@ -405,20 +402,25 @@ static float render_scale_configured(void)
 				platform_log("render scale: %g", factor);
 		}
 	}
-	/* (0, a computer's default: NVIDIA's DLSS Auto mode while DLSS
-	upscales the ray-traced lighting, as it comes and goes with the
-	settings and the output's size) */
+	/* (0, a computer's default: automatic resolution scale while NVIDIA DLSS
+	or AMD FSR upscales Path Tracing, as it comes and goes with the settings
+	and the output's size) */
 	if (setting == 0.0f)
 	{
 		static float said = -1.0f;
+		static int said_technique = -1;
+		int technique = motion_vectors_technique();
 		float automatic = render_scale_dlss_auto();
 
-		if (automatic != said)
+		if (automatic != said || (automatic > 0.0f && technique != said_technique))
 		{
 			said = automatic;
+			said_technique = automatic > 0.0f ? technique : -1;
 			if (automatic > 0.0f)
-				platform_log("render scale: %.2f (NVIDIA DLSS's Auto mode: %s at %.0f pixels)", automatic,
-					automatic >= 1.0f ? "DLAA" : automatic > 0.6f ? "Quality" : automatic >= 0.5f ? "Performance" :
+				platform_log("render scale: %.2f (%s Auto mode: %s at %.0f pixels)", automatic,
+					technique == 2 ? "NVIDIA DLSS" : "AMD FSR",
+					automatic >= 1.0f ? (technique == 2 ? "DLAA" : "Native") :
+					automatic > 0.6f ? "Quality" : automatic >= 0.5f ? "Performance" :
 					"Ultra Performance", render_scale_output_pixels);
 		}
 		if (automatic > 0.0f)
@@ -2949,6 +2951,19 @@ static void device_backend_ready(void)
 	xgpu_backend_initialize();
 	/* (display.ray_tracing "auto": on where the backend has ray queries) */
 	config_ray_queries_set(xgpu_backend_capabilities.ray_queries);
+	if (config_boolean("display.dlss_auto_enable"))
+	{
+		if (xgpu_backend_capabilities.temporal_dlss)
+		{
+			config_write("display.temporal_aa", "dlss");
+			config_write_boolean("display.dlss_auto_enable", 0);
+			platform_log("dlss: auto-enabled display.temporal_aa \"dlss\" after add-on install");
+		}
+		else if (!config_boolean("display.ray_traced_lighting"))
+		{
+			config_write_boolean("display.dlss_auto_enable", 0);
+		}
+	}
 	memory_watch_initialize();
 	mirror_page_size_set(memory_watch_page_size());
 	debug_settings.skip_vertex_shaders = config_string("debug.gpu_skip_vertex_shaders");
@@ -7130,6 +7145,30 @@ int halo_dlss_gpu(void)
 	return xgpu_backend_capabilities.dlss_gpu != 0;
 }
 
+int halo_rt_supported(void)
+{
+	return xgpu_backend_capabilities.ray_queries != 0;
+}
+
+unsigned long halo_rt_budget_mb(void)
+{
+	return xgpu_backend_capabilities.rt_budget;
+}
+
+const char *halo_gpu_name(void)
+{
+	int index, count = xgpu_backend_gpu_count();
+	const char *name;
+
+	for (index = 0; index < count; index++)
+	{
+		if (xgpu_backend_gpus(index, NULL, &name) == 1 && name && *name)
+			return name;
+	}
+	name = xgpu_backend_device();
+	return name ? name : "";
+}
+
 int halo_temporal_metalfx_drawn(void)
 {
 	return xgpu_backend_capabilities.temporal_metalfx != 0;
@@ -10059,7 +10098,7 @@ int halo_world_rt_pt_opaque_lit(void)
 		!world_rt_material_pass_on() || !compose_lights())
 		return 0;
 	pt = getenv("HALO_PT");
-	if (!pt || strcmp(pt, "1") != 0)
+	if (pt && strcmp(pt, "0") == 0)
 		return 0;
 	color = render_target_get(device.render_target);
 	if (!color)
@@ -10320,7 +10359,7 @@ int halo_motion_post_opaque_upscale(void)
 	pt = getenv("HALO_PT");
 	rr = getenv("HALO_PT_RR");
 	ref = getenv("HALO_PT_REFERENCE");
-	return pt && !strcmp(pt, "1") && rr && !strcmp(rr, "1") && !(ref && !strcmp(ref, "1"));
+	return (!pt || strcmp(pt, "0") != 0) && (!rr || strcmp(rr, "0") != 0) && !(ref && !strcmp(ref, "1"));
 }
 
 int halo_motion_jitter_phases(void)

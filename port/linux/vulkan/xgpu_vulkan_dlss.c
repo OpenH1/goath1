@@ -300,7 +300,7 @@ int xgpu_vulkan_dlss_create(const struct xgpu_vulkan_dlss_device *device)
 		device->get_device_proc_addr, device->data_folder, module_log))
 		return 0;
 	dlss.ready = 1;
-	if (getenv("HALO_PT_RR") && !strcmp(getenv("HALO_PT_RR"), "1"))
+	if (!(getenv("HALO_PT_RR") && !strcmp(getenv("HALO_PT_RR"), "0")))
 	{
 		dlss.rr.ready = calls->abi >= 2 && calls->rr_available(dlss.rr.version, sizeof(dlss.rr.version));
 		host_logf(HOST_LOG_INFO, "vulkan: PT Ray Reconstruction %s", dlss.rr.ready ?

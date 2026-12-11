@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- First-run graphics preset picker (port/linux/game/visual_setup.c; stand-in screens/visual_setup).
+Opened once over the main menu on the first run when display.setup_completed is false. Offers PATH TRACING,
+ENHANCED and CLASSIC (2001 XBOX), dynamically marking and focusing the recommended choice for the detected GPU.
+B / ESC dismisses and marks display.setup_completed true while keeping current settings. -->
+<screen name="visual_setup" back="visual_setup skip" background="tall" band="40">
+	<header title="CHOOSE YOUR GRAPHICS" detail="{visual_setup.gpu}" glow="ce" indent="14"/>
+	<table source="visual_setup.choices" style="plate" badge="capsule" rest="none" fill="plasma" join="panel" do="visual_setup select">
+		<column id="name" label="EXPERIENCE" kind="strong" width="228" grow="88" touch="12 7 220 0 88"/>
+		<column id="note" width="140" gap="8" grow="56" align="right" touch="240 7 120 88 56"/>
+	</table>
+	<panel style="plate" fill="plasma" scale="0.875">
+		<heading text="{visual_setup.heading}" lines="2"/>
+		<text text="{visual_setup.status}" lines="2" if="visual_setup.status"/>
+		<text text="{visual_setup.description}" lines="6"/>
+		<text text="GPU: {visual_setup.gpu}" lines="2" if="visual_setup.gpu"/>
+		<text text="You can change this anytime in Settings &gt; Graphics." lines="2"/>
+	</panel>
+	<buttons style="frame">
+		<button key="accept" label="SELECT" side="right" if="visual_setup.can_select" do="visual_setup select"/>
+		<button key="back" label="SKIP" side="right" do="visual_setup skip"/>
+	</buttons>
+</screen>

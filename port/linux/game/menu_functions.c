@@ -6932,6 +6932,24 @@ int pc_menu_benchmark_results_open(void)
 	return main_menu_question_open("pc\\screens\\benchmark");
 }
 
+/* visual_setup.c's: the first-run "Choose Your Graphics" modal
+(screens/visual_setup.xml), over the main menu; classic menus skip it */
+int pc_menu_visual_setup_open(void)
+{
+	if (!menu_screen_open_ready("visual_setup"))
+		return 1;
+	return main_menu_question_open("pc\\screens\\visual_setup");
+}
+
+/* visual_setup.c's: NVIDIA DLSS add-on screen opened over the main menu right
+after Path Tracing is picked on an NVIDIA RTX GPU without DLSS installed */
+int pc_menu_dlss_addon_open(void)
+{
+	if (!menu_screen_open_ready("dlss_addon"))
+		return 1;
+	return main_menu_question_open("pc\\screens\\dlss_addon");
+}
+
 /* updater.c's, the macOS app's: 1 while a game is played (its pause menu
 too), 0 at the main menu, where the app's updater may show its window
 (port/macos/host_app.m) */

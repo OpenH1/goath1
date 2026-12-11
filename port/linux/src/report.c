@@ -2494,6 +2494,11 @@ void report_crash_answer(int report)
 	report_requested = 1;
 }
 
+int report_question_pending(void)
+{
+	return (report_crash.found && !report_crash.asked) || (report_safe.ask && !report_safe.asked);
+}
+
 /* ---------- the issue */
 
 #define REPORT_ISSUES "https://github.com/OpenH1/goath1/issues/new"

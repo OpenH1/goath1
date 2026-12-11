@@ -125,10 +125,11 @@ int world_ao_window_on(void)
 	return world_ao_mode() != 0 || lt_lights_pass_on();
 }
 
-/* whether pure path tracing (HALO_PT=1, xgpu_vulkan_lt2.c's xgpu_vulkan_pt_on)
-is active: the movers lane does not run, so the window's analytic proxy shapes,
-proxy grid cells, and owner lighting points are unused (only world_ao.grid[0].xyz,
-the camera position, is read by material_draw.frag) */
+/* whether pure path tracing (default for display.ray_traced_lighting unless
+HALO_PT=0, xgpu_vulkan_lt2.c's xgpu_vulkan_pt_on) is active: the movers lane
+does not run, so the window's analytic proxy shapes, proxy grid cells, and owner
+lighting points are unused (only world_ao.grid[0].xyz, the camera position, is
+read by material_draw.frag) */
 static int world_ao_pt_on(void)
 {
 	char const *mode;
@@ -136,7 +137,7 @@ static int world_ao_pt_on(void)
 	if (!lt_lights_pass_on())
 		return 0;
 	mode = getenv("HALO_PT");
-	return mode && !strcmp(mode, "1");
+	return !mode || strcmp(mode, "0") != 0;
 }
 
 /* (display.shadows "ray_traced" where this setting is not: the scene of the

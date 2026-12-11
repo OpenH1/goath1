@@ -258,10 +258,11 @@ static const struct config_setting config_settings[] =
 		"on another iPhone, 1.0 on an iPad; on Android 0.8, or about 1080 rows\n"
 		"where 0.8 would draw more. Read at start on a phone or tablet. On a\n"
 		"computer 1.0 draws all the display's pixels, and so does 0 but on a Mac\n"
-		"and while NVIDIA DLSS upscales the ray-traced lighting (display.temporal_aa\n"
-		"\"dlss\"): then 0 is NVIDIA's Auto mode, by the output's resolution: 1.0\n"
-		"below 1920x1080, 0.67 (Quality) to 2560x1440, 0.5 (Performance) to\n"
-		"3840x2160, 0.33 (Ultra Performance) above. The\n"
+		"and while NVIDIA DLSS or AMD FSR upscales Path Tracing\n"
+		"(display.temporal_aa \"dlss\" or \"fsr\"): then 0 chooses the scale\n"
+		"automatically by the output's resolution: 1.0 below 1920x1080, 0.67\n"
+		"(Quality) to 2560x1440, 0.5 (Performance) to 3840x2160, 0.33 (Ultra\n"
+		"Performance) above. The\n"
 		"HUD and menus are drawn at the display's always. Vulkan scales up\n"
 		"sharply (whole multiples of the pixels, then smoothed), and it\n"
 		"multiplies display.supersampling." },
@@ -608,13 +609,19 @@ static const struct config_setting config_settings[] =
 		"\"enhanced\", off elsewhere (Metal, Android, older GPUs, the VR mode)." },
 	{ "display.ray_traced_lighting", _config_boolean, "false", "HALO_RAY_TRACED_LIGHTING", _environment_value,
 		_platform_all,
-		"Experimental: the level's lights, the flashlight and the sun traced on\n"
-		"the GPU, with the enhanced dynamic lights' newer light model: the still\n"
-		"world's light baked once as a level loads (kept in the cache folder for\n"
-		"its next load), what moves or changes traced each frame (docs/lt2.md).\n"
-		"Still in progress: expect visual bugs and a lower frame rate. Vulkan\n"
-		"where the GPU has ray queries, with display.dynamic_lights \"enhanced\";\n"
-		"off elsewhere. Off, nothing of it runs (port/linux/game/lt_lights.h)." },
+		"Path Tracing: full real-time path-traced lighting, shadows, and\n"
+		"reflections on the GPU (wavefront path tracing with ReSTIR DI/GI,\n"
+		"SHaRC radiance cache, and DLSS Ray Reconstruction where available).\n"
+		"Requires a Vulkan GPU with hardware ray queries and\n"
+		"display.dynamic_lights \"enhanced\"; off elsewhere." },
+	{ "display.setup_completed", _config_boolean, "false", "HALO_SETUP_COMPLETED", _environment_value,
+		_platform_all,
+		"Whether the first-run visual experience setup has been completed." },
+	{ "display.dlss_auto_enable", _config_boolean, "false", "HALO_DLSS_AUTO_ENABLE", _environment_value,
+		_platform_all,
+		"One-shot flag set when installing the NVIDIA DLSS add-on from first-run\n"
+		"setup so display.temporal_aa switches to \"dlss\" automatically on the\n"
+		"next launch once DLSS is available." },
 	{ "display.shadows", _config_string, "\"classic\"", "HALO_SHADOWS", _environment_value, _platform_all,
 		"The objects' shadows on the level: \"classic\" as the game draws them\n"
 		"(each drawn into a map, blurred and laid over the ground under it), or\n"

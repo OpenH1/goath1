@@ -138,7 +138,7 @@ static boolean lt2_bake_hold_sources_only(
 		char const *views = getenv("HALO_LT2_VIEWS");
 		char const *audit = getenv("HALO_LT2_AUDIT");
 
-		cached = (pt && !strcmp(pt, "1")) &&
+		cached = (!pt || strcmp(pt, "0") != 0) &&
 			!(views && !strcmp(views, "1")) &&
 			!(audit && *audit);
 	}
@@ -221,9 +221,11 @@ static void lt2_bake_hold_switch_frame(
 
 		percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
 		if (seconds_left > 0)
-			snprintf(caption, sizeof(caption), "BAKING LIGHT %d%%, ABOUT %lu SECONDS LEFT", percent, seconds_left);
+			snprintf(caption, sizeof(caption), "PREPARING LIGHTING %d%% (ONE TIME), ABOUT %lu SECONDS LEFT", percent, seconds_left);
+		else if (percent > 0)
+			snprintf(caption, sizeof(caption), "PREPARING LIGHTING %d%% (ONE TIME)", percent);
 		else
-			snprintf(caption, sizeof(caption), "BAKING LIGHT %d%%", percent);
+			snprintf(caption, sizeof(caption), "PREPARING LIGHTING");
 		halo_loading_screen_progress(progress < 0.99f ? progress : 0.99f, caption);
 	}
 }
@@ -259,7 +261,15 @@ int lt2_bake_hold_frame(
 				lt2_bake_hold.connection == _game_connection_film_playback ?
 				"the game's clock stopped meanwhile" : "a network game: its clock runs on");
 		}
-		halo_loading_bake(progress, seconds_left);
+		if (lt2_bake_hold_sources_only())
+		{
+			if (SDL_GetTicksNS() - lt2_bake_hold.began >= 500000000ULL)
+				halo_loading_bake(-1.0f, 0);
+		}
+		else
+		{
+			halo_loading_bake(progress, seconds_left);
+		}
 		return TRUE;
 	}
 	if (lt2_bake_hold.held)

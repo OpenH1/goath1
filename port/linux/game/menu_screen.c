@@ -43,6 +43,7 @@ kept on the item of the same id.
 #include "galaxy_sky.h"
 #include "network_host_controls.h"
 #include "benchmark.h" /* port: port/linux/game/benchmark.c */
+#include "visual_setup.h" /* port: port/linux/game/visual_setup.c */
 #include "keyboard.h" /* port: port/linux/game/keyboard.c */
 #include "../src/dlss_addon.h" /* port: port/linux/src/dlss_addon.c */
 #include "../src/game_data_page.h" /* port: port/linux/src/game_data_page.c */
@@ -364,6 +365,8 @@ static boolean screen_call_layout(struct widget_instance *widget, struct event_r
 	boolean *deleted);
 static boolean screen_call_dlss(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
+static boolean screen_call_visual_setup(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted);
 static boolean screen_call_game_data(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
 static boolean screen_call_goat(struct widget_instance *widget, struct event_record *event, char const *name,
@@ -622,6 +625,10 @@ static struct screen_action const screen_actions[] =
 	{ "dlss restart", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_dlss },
 	{ "dlss page up", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_dlss },
 	{ "dlss page down", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_dlss },
+	/* (the first-run graphics preset picker, screens/visual_setup.xml:
+	port/linux/game/visual_setup.c) */
+	{ "visual_setup select", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
+	{ "visual_setup skip", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
 	/* (Settings' GAME DATA, screens/game_data.xml (port/linux/src/
 	game_data_page.c): the row's source added, copied again or looked for
 	again; its folder shown on the desktop) */
@@ -728,6 +735,7 @@ static char const *const screen_action_names[] =
 	"host_ctrl tab players", "host_ctrl tab game", "host_ctrl tab maps", "host_ctrl tab playlist",
 	"host_ctrl tab bans", "host_ctrl tab bots", "host_ctrl row", "host_ctrl left", "host_ctrl right",
 	"host_ctrl act 0", "host_ctrl act 1", "host_ctrl act 2", "host_ctrl act 3", "host_ctrl back",
+	"visual_setup select", "visual_setup skip",
 };
 
 /* a binding's value: the saved game's mission and difficulty (player 1's
@@ -797,6 +805,8 @@ static char const *const screen_binding_names[] =
 	"host_ctrl.act0", "host_ctrl.act0.label", "host_ctrl.act1", "host_ctrl.act1.label",
 	"host_ctrl.act2", "host_ctrl.act2.label", "host_ctrl.act3", "host_ctrl.act3.label",
 	"photo.available",
+	"visual_setup.gpu", "visual_setup.heading", "visual_setup.status", "visual_setup.description",
+	"visual_setup.can_select",
 };
 
 /* the row sources a table may name (menu_table.h), and their names */
@@ -821,6 +831,7 @@ static struct menu_table_source const *const screen_sources[] =
 	&pc_menu_host_gt_source,
 	&pc_menu_host_setup_source,
 	&pc_menu_host_ctrl_source,
+	&visual_setup_choices_source,
 };
 
 static char const *const screen_source_names[] =
@@ -844,6 +855,7 @@ static char const *const screen_source_names[] =
 	"host_gt.rows",
 	"host_setup.rows",
 	"host_ctrl.rows",
+	"visual_setup.choices",
 };
 
 /* the chats a <chat> may name (menu_table.h), and their names */
@@ -894,6 +906,9 @@ static int screen_value(void *context, char const *name, char *value, unsigned l
 	/* (the NVIDIA DLSS add-on's: port/linux/src/dlss_addon.c) */
 	if (!strncmp(name, "dlss.", 5))
 		return dlss_addon_value(name, value, size);
+	/* (the first-run graphics preset picker's: port/linux/game/visual_setup.c) */
+	if (!strncmp(name, "visual_setup.", 13))
+		return visual_setup_value(name, value, size);
 	/* (Settings' GAME DATA's: port/linux/src/game_data_page.c) */
 	if (!strncmp(name, "data.", 5))
 		return game_data_page_value(name, value, size);
@@ -1082,6 +1097,9 @@ static struct screen_place const screen_places[] =
 	/* (the NVIDIA DLSS add-on, as Frame Rate & Sync's NVIDIA DLSS rows open
 	it: NVIDIA's license, the download, the removal: dlss_addon.c) */
 	{ "dlss_addon", "screens\\dlss_addon", NULL, NULL },
+	/* (the first-run graphics preset picker, over the main menu on a fresh
+	install: visual_setup.c) */
+	{ "visual_setup", "screens\\visual_setup", NULL, NULL },
 	/* (Settings' GAME DATA, as Mods' GAME DATA › opens it: the sources of
 	the maps, their copies: game_data_page.c; the maps the lists have, told
 	each frame) */
@@ -3452,6 +3470,17 @@ static boolean screen_call_dlss(struct widget_instance *widget, struct event_rec
 	(void)event;
 	*deleted = FALSE;
 	return dlss_addon_action(name) != 0;
+}
+
+/* the first-run graphics preset picker's actions (port/linux/game/visual_setup.c) */
+static boolean screen_call_visual_setup(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted)
+{
+	int setup_deleted = FALSE;
+	boolean result = visual_setup_action(widget, event, name, screen_action_row, &setup_deleted) != 0;
+
+	*deleted = setup_deleted != 0;
+	return result;
 }
 
 /* Settings' GAME DATA's actions (port/linux/src/game_data_page.c), the row

@@ -1726,9 +1726,11 @@ static void lt2d_lights_draw_core(struct xgpu_vulkan_lt2_frame *frame, int run_a
 		lt2d.lights = NULL;
 	}
 	if (!lt2d.lights)
+	{
 		xgpu_vulkan_image_async_hint(1);
 		lt2d.lights = lt2d_image(XGPU_VULKAN_FORMAT_RGBA32F, LT2_LIGHT_TEXELS, (uint32_t)lt2_lights.rows_capacity, 0u);
 		xgpu_vulkan_image_async_hint(0);
+	}
 	if (!lt2d.grid)
 	{
 		lt2d.grid = lt2d_image(XGPU_VULKAN_FORMAT_RGBA32_UINT, LT2_GRID_WIDTH, LT2_GRID_HEIGHT,

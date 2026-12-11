@@ -1216,7 +1216,7 @@ static int lt_sun_k_async_wanted(void)
 		char const *views = getenv("HALO_LT2_VIEWS");
 		char const *audit = getenv("HALO_LT2_AUDIT");
 
-		pt_mode = (pt && !strcmp(pt, "1")) &&
+		pt_mode = (!pt || strcmp(pt, "0") != 0) &&
 			!(views && !strcmp(views, "1")) &&
 			!(audit && *audit);
 	}

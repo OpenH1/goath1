@@ -3201,8 +3201,9 @@ boolean lt_lights_sun_shadow(long object_index)
 	return FALSE;
 }
 
-/* In pure PT (HALO_PT=1), real ray-traced shadowed volumetric spotlight cones replace
- * Halo's flat unshadowed 2D billboard cone meshes (b40_foglamp, b40_volumelight, etc.).
+/* In pure PT (default for display.ray_traced_lighting unless HALO_PT=0), real
+ * ray-traced shadowed volumetric spotlight cones replace Halo's flat unshadowed
+ * 2D billboard cone meshes (b40_foglamp, b40_volumelight, etc.).
  * Cached once per map so per-draw checks are O(1) pointer comparisons. */
 int lt_lights_skip_fake_volume_cone(void const *shader)
 {
@@ -3219,7 +3220,7 @@ int lt_lights_skip_fake_volume_cone(void const *shader)
 		char const *pt = getenv("HALO_PT");
 		char const *spots = getenv("HALO_PT_VOLUME_SPOTS");
 
-		pt_state = (pt && pt[0] == '1' && pt[1] == '\0' && (!spots || spots[0] != '0')) ? 1 : -1;
+		pt_state = ((!pt || strcmp(pt, "0") != 0) && (!spots || spots[0] != '0')) ? 1 : -1;
 	}
 	if (pt_state < 0)
 		return 0;
