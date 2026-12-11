@@ -1386,6 +1386,23 @@ static void lt2_cache_forget(void)
 	lt2.bound_set0 = VK_NULL_HANDLE;
 }
 
+static int lt2_named(const struct xgpu_vulkan_image *image);
+
+void xgpu_vulkan_lt2_cache_forget(void)
+{
+	if (lt2.made)
+		lt2_cache_forget();
+}
+
+void xgpu_vulkan_lt2_image_destroyed(const struct xgpu_vulkan_image *image)
+{
+	if (!lt2.made)
+		return;
+	lt2_cache_forget();
+	if (lt2.open && image && lt2_named(image))
+		lt2_section_close();
+}
+
 static void lt2_set_write(struct xgpu_vulkan_lt2_frame *frame, VkDescriptorSet set, VkAccelerationStructureKHR structure);
 static VkDescriptorSet lt2_set_once_ex(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure,
 	struct lt2_async_set_ref *async_ref);

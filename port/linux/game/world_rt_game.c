@@ -3877,6 +3877,10 @@ unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsi
 		float cam_dx, cam_dy, cam_dz;
 		float water_depth, water_z;
 		float fwd_x = 1.0f, fwd_y = 0.0f, left_x = 0.0f, left_y = 1.0f;
+		float wheel_x[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		float wheel_y[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		int wheel_sub[4] = { 0, 0, 0, 0 };
+		int sub_wheels = 0;
 		int submerged = 0;
 		short type;
 		struct water_wake_tracker *entry;
@@ -3903,11 +3907,12 @@ unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsi
 			real_vector3d fwd = obj->object.forward;
 			real_vector3d up = obj->object.up;
 			real_vector3d left;
-			float flen, llen;
+			real_point3d hull_p;
+			float flen, llen, drop_z, center_wd;
 			float best_depth, best_z;
 			int wi;
-			static const float wheel_f[4] = { 0.75f, 0.75f, -0.75f, -0.75f };
-			static const float wheel_l[4] = { 0.55f, -0.55f, 0.55f, -0.55f };
+			static const float wheel_f[4] = { 0.72f, 0.72f, -0.72f, -0.72f };
+			static const float wheel_l[4] = { 0.52f, -0.52f, 0.52f, -0.52f };
 
 			flen = sqrtf(fwd.i * fwd.i + fwd.j * fwd.j + fwd.k * fwd.k);
 			if (flen > 1.0e-4f)
@@ -3943,8 +3948,17 @@ unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsi
 			left_x = left.i;
 			left_y = left.j;
 
-			best_depth = scenario_location_water_depth(&obj->object.location, &pos);
-			best_z = pos.z + best_depth;
+			/* Probe at actual tire/hull waterline height (~0.42 wu below chassis COM, always downward
+			even if flipped) so Warthogs in ankle-to-knee-deep beach water register submerged while
+			dry-beach vehicles remain cleanly unsubmerged. */
+			drop_z = up.k >= 0.0f ? (0.42f * up.k) : (-0.42f * up.k);
+			if (drop_z < 0.28f)
+				drop_z = 0.28f;
+			hull_p = pos;
+			hull_p.z -= drop_z * 0.85f;
+			center_wd = scenario_location_water_depth(&obj->object.location, &hull_p);
+			best_depth = center_wd;
+			best_z = hull_p.z + center_wd;
 			for (wi = 0; wi < 4; wi++)
 			{
 				real_point3d wp;
@@ -3952,17 +3966,24 @@ unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsi
 
 				wp.x = pos.x + wheel_f[wi] * fwd.i + wheel_l[wi] * left.i;
 				wp.y = pos.y + wheel_f[wi] * fwd.j + wheel_l[wi] * left.j;
-				wp.z = pos.z + wheel_f[wi] * fwd.k + wheel_l[wi] * left.k;
+				wp.z = pos.z + wheel_f[wi] * fwd.k + wheel_l[wi] * left.k - drop_z;
+				wheel_x[wi] = wp.x;
+				wheel_y[wi] = wp.y;
 				wd = scenario_location_water_depth(&obj->object.location, &wp);
-				if (wd > best_depth)
+				if (wd > 0.0f && wd < 2.2f)
 				{
-					best_depth = wd;
-					best_z = wp.z + wd;
+					wheel_sub[wi] = 1;
+					sub_wheels++;
+					if (wd > best_depth || !(best_depth > 0.0f && best_depth < 2.2f))
+					{
+						best_depth = wd;
+						best_z = wp.z + wd;
+					}
 				}
 			}
 			water_depth = best_depth;
 			water_z = best_z;
-			submerged = (water_depth > -0.30f && water_depth < 2.2f);
+			submerged = (sub_wheels > 0) || (center_wd > 0.0f && center_wd < 2.2f);
 		}
 		else
 		{
@@ -4055,7 +4076,7 @@ unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsi
 					if (strength > 1.05f)
 						strength = 1.05f;
 					wave_speed = 1.15f + 0.35f * speed_t;
-					foam_bias = 0.28f + 0.22f * speed_t;
+					foam_bias = 0.18f + 0.16f * speed_t;
 
 					water_wake_emit(foot_x, foot_y, water_z, radius, strength, wave_speed, foam_bias);
 					entry->last_pos[0] = pos.x;
@@ -4064,7 +4085,7 @@ unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsi
 				}
 				else if (dt_obj >= 0.65f)
 				{
-					water_wake_emit(pos.x, pos.y, water_z, 0.32f, 0.18f, 0.85f, 0.04f);
+					water_wake_emit(pos.x, pos.y, water_z, 0.32f, 0.18f, 0.85f, 0.03f);
 					entry->last_pos[0] = pos.x;
 					entry->last_pos[1] = pos.y;
 					entry->last_time = now;
@@ -4080,13 +4101,11 @@ unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsi
 		{
 			if (submerged)
 			{
-				if (v_xy > 0.15f && (!entry->was_submerged || (dist_xy >= 0.32f && dt_obj >= 0.055f) || dt_obj >= 0.09f))
+				if (v_xy > 0.08f && (!entry->was_submerged || (dist_xy >= 0.28f && dt_obj >= 0.050f) || dt_obj >= 0.085f))
 				{
-					float lx = pos.x - 0.65f * fwd_x + 0.58f * left_x;
-					float ly = pos.y - 0.65f * fwd_y + 0.58f * left_y;
-					float rx = pos.x - 0.65f * fwd_x - 0.58f * left_x;
-					float ry = pos.y - 0.65f * fwd_y - 0.58f * left_y;
-					float v_norm = v_xy / 4.5f;
+					int parity = entry->step_parity++;
+					int li = -1, ri = -1;
+					float v_norm = v_xy / 4.2f;
 					float radius, wave_speed, foam_bias;
 
 					if (v_norm < 0.0f)
@@ -4094,24 +4113,51 @@ unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsi
 					if (v_norm > 1.0f)
 						v_norm = 1.0f;
 
-					radius = 0.58f + 0.38f * v_norm;
-					strength = 0.60f + 0.55f * v_xy;
-					if (strength < 0.60f)
-						strength = 0.60f;
-					if (strength > 1.65f)
-						strength = 1.65f;
-					wave_speed = 1.65f + 0.95f * v_norm;
-					foam_bias = 0.65f + 0.65f * v_norm;
+					radius = 0.54f + 0.36f * v_norm;
+					strength = 0.65f + 0.58f * v_xy;
+					if (strength < 0.65f)
+						strength = 0.65f;
+					if (strength > 1.75f)
+						strength = 1.75f;
+					wave_speed = 1.55f + 0.95f * v_norm;
+					foam_bias = 0.80f + 0.85f * v_norm;
 
-					water_wake_emit(lx, ly, water_z, radius, strength, wave_speed, foam_bias);
-					water_wake_emit(rx, ry, water_z, radius, strength, wave_speed, foam_bias);
-					if (v_xy > 1.2f && ((entry->step_parity++ & 1) == 0))
+					/* Alternate between rear and front submerged tire pairs so all submerged wheels
+					churn visible twin V-wakes; fall back to twin stern wakes for hull/hover craft. */
+					if ((parity & 1) == 0)
 					{
-						float bx = pos.x + 0.65f * fwd_x;
-						float by = pos.y + 0.65f * fwd_y;
+						li = wheel_sub[2] ? 2 : (wheel_sub[0] ? 0 : -1);
+						ri = wheel_sub[3] ? 3 : (wheel_sub[1] ? 1 : -1);
+					}
+					else
+					{
+						li = wheel_sub[0] ? 0 : (wheel_sub[2] ? 2 : -1);
+						ri = wheel_sub[1] ? 1 : (wheel_sub[3] ? 3 : -1);
+					}
+					if (li >= 0 || ri >= 0)
+					{
+						if (li >= 0)
+							water_wake_emit(wheel_x[li], wheel_y[li], water_z, radius, strength, wave_speed, foam_bias);
+						if (ri >= 0)
+							water_wake_emit(wheel_x[ri], wheel_y[ri], water_z, radius, strength, wave_speed, foam_bias);
+					}
+					else
+					{
+						float lx = pos.x - 0.60f * fwd_x + 0.52f * left_x;
+						float ly = pos.y - 0.60f * fwd_y + 0.52f * left_y;
+						float rx = pos.x - 0.60f * fwd_x - 0.52f * left_x;
+						float ry = pos.y - 0.60f * fwd_y - 0.52f * left_y;
 
-						water_wake_emit(bx, by, water_z, 0.48f, strength * 0.55f,
-							wave_speed * 0.95f, foam_bias * 0.75f);
+						water_wake_emit(lx, ly, water_z, radius, strength, wave_speed, foam_bias);
+						water_wake_emit(rx, ry, water_z, radius, strength, wave_speed, foam_bias);
+					}
+					if (v_xy > 0.85f && ((parity & 1) == 0))
+					{
+						float bx = pos.x + 0.78f * fwd_x;
+						float by = pos.y + 0.78f * fwd_y;
+
+						water_wake_emit(bx, by, water_z, 0.46f + 0.16f * v_norm, strength * 0.65f,
+							wave_speed * 0.95f, foam_bias * 0.85f);
 					}
 					entry->last_pos[0] = pos.x;
 					entry->last_pos[1] = pos.y;
@@ -4119,7 +4165,32 @@ unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsi
 				}
 				else if (!entry->was_submerged)
 				{
-					water_wake_emit(pos.x, pos.y, water_z, 0.95f, 1.35f, 2.35f, 1.15f);
+					water_wake_emit(pos.x, pos.y, water_z, 0.90f, 1.25f, 2.25f, 1.05f);
+					entry->last_pos[0] = pos.x;
+					entry->last_pos[1] = pos.y;
+					entry->last_time = now;
+				}
+				else if (dt_obj >= 0.42f)
+				{
+					/* Gentle meniscus contact ripples lapping around submerged tires/hull while idling. */
+					float rx = pos.x;
+					float ry = pos.y;
+					int k, pick = entry->step_parity++;
+
+					if (sub_wheels > 0)
+					{
+						for (k = 0; k < 4; k++)
+						{
+							int wi = (pick + k) & 3;
+							if (wheel_sub[wi])
+							{
+								rx = wheel_x[wi];
+								ry = wheel_y[wi];
+								break;
+							}
+						}
+					}
+					water_wake_emit(rx, ry, water_z, 0.40f, 0.32f, 0.82f, 0.06f);
 					entry->last_pos[0] = pos.x;
 					entry->last_pos[1] = pos.y;
 					entry->last_time = now;

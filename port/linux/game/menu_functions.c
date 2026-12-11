@@ -17054,6 +17054,8 @@ boolean pc_menu_campaign_saved(char *level, char *difficulty, long size)
 #include "settings_search_menu.inc"
 /* (GOAT Settings, display.goat_menus: screens/goat_settings.xml) */
 #include "goat_settings.inc"
+/* (Host map select: screens/host_map_select.xml) */
+#include "host_map_select_menu.inc"
 
 /* ---------- public code */
 

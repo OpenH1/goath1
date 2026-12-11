@@ -2026,6 +2026,8 @@ bool wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weig
             PtVertex vs = v;
             if (!primary)
                 vs.roughness = max(v.roughness, 0.25);
+            else if (sampled && sample_weight > 1.0 && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness > 0.0)
+                vs.roughness = max(v.roughness, lt2_first_person(v.owner) ? 0.12 : 0.18);
             dynamic_s = e * pt_specular(vs, to / d) * emitter_spec;
         }
     }
@@ -2048,9 +2050,11 @@ bool wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weig
                 float ddlum = wf_luminance(dynamic_d);
                 if (ddlum > 16.0)
                     dynamic_d *= 16.0 / ddlum;
+                float rough_t = smoothstep(0.10, 0.30, v.roughness);
+                float tail_s_cap = clamp(max(mix(2.6, 1.4, rough_t), ddlum * 2.5), 0.08, 4.0);
                 float dslum = wf_luminance(dynamic_s);
-                if (dslum > 8.0)
-                    dynamic_s *= 8.0 / dslum;
+                if (dslum > tail_s_cap)
+                    dynamic_s *= tail_s_cap / dslum;
             }
             if (lt2_first_person(v.owner))
             {

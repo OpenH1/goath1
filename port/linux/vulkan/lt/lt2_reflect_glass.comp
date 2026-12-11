@@ -72,7 +72,87 @@ float glass_border_fade(ivec2 pixel, float glass_dist)
     return border_fade;
 }
 
-void glass_store_pixel(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, float met)
+// Fast 0-ray direct dynamic-light evaluation (flashlight, nearby combat lights) on glass panes:
+// combines crisp two-pane Fresnel GGX specular glint (with sphere-area roughness broadening)
+// and subtle frosted/dust scatter scaled by the glass's roughness/frostedness.
+vec3 glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, float glass_alpha, uvec2 range)
+{
+    if (range.y == 0u)
+        return vec3(0.0);
+    float ndv = max(dot(n, view_dir), 1.0e-4);
+    float base_alpha = clamp(max(glass_alpha, 0.065), 0.065, 0.45);
+    float dust_albedo = mix(0.035, 0.18, smoothstep(0.015, 0.25, glass_alpha));
+    vec3 sum_glint = vec3(0.0);
+    vec3 sum_dust = vec3(0.0);
+    uint count = min(range.y, 8u);
+    for (uint i = 0u; i < count; ++i)
+    {
+        uint row = lt2_light_row(range.x + i);
+        Lt2Light lt = lt2_light_record(row);
+        int shape = int(lt.axis.w + 0.5);
+        if (shape == LT2_LIGHT_SUN)
+            continue;
+        if (lt.position.w > 0.0)
+        {
+            vec3 dl = p - lt.position.xyz;
+            float max_r = lt.position.w + max(lt.extent.x, 0.0) +
+                (shape == LT2_LIGHT_LINE ? max(lt.extent.z, 0.0) : 0.0);
+            if (dot(dl, dl) >= max_r * max_r)
+                continue;
+        }
+        Lt2LightMore lm = lt2_light_more(row);
+        if ((lm.flags & LT2_LIGHT_FLAG_NO_SPECULAR) != 0u)
+            continue;
+        vec3 q = lt2_light_nearest(lt, p);
+        vec3 e = lt2_light_unshadowed(lt, lm, q, p, n, n);
+        if (!(lt2_luminance(e) > 1.0e-5))
+            continue;
+        vec3 to_l = q - p;
+        float d2 = dot(to_l, to_l);
+        if (!(d2 > 1.0e-8))
+            continue;
+        float inv_d = inversesqrt(d2);
+        vec3 L = to_l * inv_d;
+        float ndl = max(dot(n, L), 1.0e-4);
+        float d = d2 * inv_d;
+        float alpha_eff = clamp(base_alpha + max(lt.extent.x, 0.0) / (2.0 * d + 0.25), 0.065, 0.55);
+        vec3 H_sum = view_dir + L;
+        float h2 = dot(H_sum, H_sum);
+        vec3 H = h2 > 1.0e-12 ? (H_sum * inversesqrt(h2)) : n;
+        float ndh = max(dot(n, H), 0.0);
+        float vdh = clamp(dot(view_dir, H), 0.0, 1.0);
+        float a2 = alpha_eff * alpha_eff;
+        float den = (1.0 - ndh * ndh) + ndh * ndh * a2;
+        float sv = sqrt(a2 + (1.0 - a2) * ndv * ndv);
+        float sl = sqrt(a2 + (1.0 - a2) * ndl * ndl);
+        float vis = 0.5 / max(ndl * sv + ndv * sl, 1.0e-6);
+        float f_h = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * pow(1.0 - vdh, 5.0);
+        float f_pane = 2.0 * f_h / (1.0 + f_h);
+        bool is_flashlight = (lm.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u;
+        vec3 glint = e * (f_pane * a2 * vis / max(den * den, 1.0e-10));
+        sum_glint += glint * (is_flashlight ? 1.0 : 0.65);
+        sum_dust += e * (dust_albedo * (is_flashlight ? 1.0 : 0.45));
+    }
+    if (any(isnan(sum_glint)) || any(isinf(sum_glint)))
+        sum_glint = vec3(0.0);
+    if (any(isnan(sum_dust)) || any(isinf(sum_dust)))
+        sum_dust = vec3(0.0);
+    sum_glint = max(sum_glint, vec3(0.0));
+    sum_dust = max(sum_dust, vec3(0.0));
+    float glint_lum = lt2_luminance(sum_glint);
+    if (glint_lum > 2.0)
+        sum_glint *= 2.0 / glint_lum;
+    float dust_lum = lt2_luminance(sum_dust);
+    if (dust_lum > 0.55)
+        sum_dust *= 0.55 / dust_lum;
+    vec3 total = sum_glint + sum_dust;
+    float total_lum = lt2_luminance(total);
+    if (total_lum > 2.2)
+        total *= 2.2 / total_lum;
+    return total;
+}
+
+void glass_store_pixel(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, float glass_alpha, uvec2 light_range, float met)
 {
     vec3 to_p = p - pass.camera[0].xyz;
     float glass_dist = length(to_p);
@@ -84,17 +164,19 @@ void glass_store_pixel(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, float met)
     float edge_fade = smoothstep(0.02, 0.08, abs(dot(n, v)));
     float border_fade = glass_border_fade(pixel, glass_dist);
     float fade = edge_fade * border_fade;
+    float schlick = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * pow(1.0 - clamp(-dot(v, n), 0.0, 1.0), 5.0);
+    float pane_f = 2.0 * schlick / (1.0 + schlick);
+    vec3 direct_light = fade > 0.0 ? glass_direct_lights(p, n, -v, glass_alpha, light_range) : vec3(0.0);
     // (block w nonzero, glass's own reflection (shader_transparent_glass): composite the glass's Fresnel-weighted
     // mirror reflection directly onto screen (LT2_GLASS_OWN_SCREEN) in place, eliminating the separate full-res
     // lt2_reflect_glass_add.comp pass and all empty-pixel writes to LT2_REFLECT_GLASS_LIGHT; own.block.w - 1 is
     // pt_mode: 0 classic/hybrid, 1 PT post-RR, 2 PT pre-RR)
     if (own.block.w != 0)
     {
-        float schlick = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * pow(1.0 - clamp(-dot(v, n), 0.0, 1.0), 5.0);
-        float strength = (2.0 * schlick / (1.0 + schlick)) * fade;
+        float strength = pane_f * fade;
         if (!(strength > 0.0) || isnan(strength) || isinf(strength))
             return;
-        vec3 refl_rgb = max(radiance * strength, vec3(0.0));
+        vec3 refl_rgb = max(radiance * strength + direct_light * fade, vec3(0.0));
         if (any(isnan(refl_rgb)) || any(isinf(refl_rgb)))
             return;
         vec4 screen = texelFetch(lt2_float[LT2_GLASS_OWN_SCREEN], pixel, 0);
@@ -111,7 +193,13 @@ void glass_store_pixel(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, float met)
             vec4(pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2)), screen.a));
         return;
     }
-    vec3 px_rad = radiance * fade;
+    vec3 direct_refl = direct_light / max(pane_f, 0.12);
+    float dr_lum = lt2_luminance(direct_refl);
+    if (dr_lum > 3.0)
+        direct_refl *= 3.0 / dr_lum;
+    if (dr_lum > 1.0e-3)
+        met = max(met, 1.0);
+    vec3 px_rad = (radiance + direct_refl) * fade;
     // (else the light the draw's reflection stage takes in its cube map's texel's place: the level's scale, lifting no
     // higher than a glass's cube map's white (lt2_reflect_scale_ceiling's 1), as the cube map's art is scaled; in pure
     // PT LT2_LANE_STILL is off and LT2_BUFFER_OWN_REFLECT+1 holds cube_roughness instead of the scale table)
@@ -180,7 +268,8 @@ void main()
         vec3 l = lt2_unfold(unpackSnorm2x16(words.w));
         float met;
         vec3 radiance = glass_trace_ray(p, l, 1, 0.0, met);
-        glass_store_pixel(pixel, p, l, radiance, met);
+        uvec2 light_range = lt2_lights_at(p);
+        glass_store_pixel(pixel, p, l, radiance, 0.0, light_range, met);
         return;
     }
 
@@ -358,9 +447,10 @@ void main()
 
     float met;
     vec3 radiance = glass_trace_ray(rep_p, trace_l, side, trace_alpha, met);
+    uvec2 light_range = lt2_lights_at(rep_p);
 
     // Clear all block texels in glass.layer and write the reflection result only to valid glass pixels,
-    // computing each pixel's own exact Fresnel and border fade from its own normal (zero bleed onto non-glass).
+    // computing each pixel's own exact Fresnel, direct dynamic light, and border fade from its own normal (zero bleed onto non-glass).
     for (int y = first.y; y < last.y; ++y)
     {
         for (int x = first.x; x < last.x; ++x)
@@ -389,7 +479,7 @@ void main()
                 if (dot(mix_px, mix_px) > 1.0e-8)
                     l_px = normalize(mix_px);
             }
-            glass_store_pixel(px, p_px, l_px, radiance, met);
+            glass_store_pixel(px, p_px, l_px, radiance, trace_alpha, light_range, met);
         }
     }
 }

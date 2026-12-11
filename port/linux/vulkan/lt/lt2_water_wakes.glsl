@@ -89,14 +89,14 @@ void lt2_water_wakes_eval(vec3 p_water, out vec2 grad_xy, out float foam)
 
         // Subtle aerated white-water micro-foam ONLY on steep fresh wave crests, with organic
         // world-space froth breakup (zero boxy UV bounds or glowing flat discs).
-        float crest_peak = pow(max(cos(phi1), 0.0), 6.0);
-        float lead_ring = exp(-(dr * dr) / max(0.085 * radius_scale * radius_scale, 1.0e-4));
-        float fresh_foam = smoothstep(0.0, 0.03, age) * exp(-age * 2.35);
-        float steep = smoothstep(0.22, 0.85, amp * (0.65 + 0.35 * abs(slope)));
+        float crest_peak = pow(max(cos(phi1), 0.0), 4.0);
+        float lead_ring = exp(-(dr * dr) / max(0.095 * radius_scale * radius_scale, 1.0e-4));
+        float fresh_foam = smoothstep(0.0, 0.025, age) * exp(-age * 1.65);
+        float steep = smoothstep(0.16, 0.75, amp * (0.65 + 0.35 * abs(slope)));
         float breakup = 0.65 + 0.35 * sin(p_water.x * 19.0 + p_water.y * 13.0) *
             cos(p_water.y * 23.0 - p_water.x * 17.0);
         foam += foam_bias * strength * fresh_foam * spread * inner_fade * outer_fade * z_fade *
-            steep * breakup * crest_peak * (0.55 * env_packet + 0.35 * lead_ring);
+            steep * breakup * crest_peak * (0.55 * env_packet + 0.40 * lead_ring);
     }
 
     // Smooth hyperbolic slope clamp so overlapping footstep/vehicle wakes never flip normals.

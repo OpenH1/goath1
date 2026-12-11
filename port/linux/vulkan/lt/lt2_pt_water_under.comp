@@ -32,6 +32,12 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define LT2_WATER_SUN_MAX_DIAMETER 0.34
 
 // Direct sky radiance from the 1024x1024 captured sky mip image (falls back to LT2_IMAGE_SKY).
+bool water_sky_available()
+{
+    return textureSize(lt2_float[LT2_IMAGE_SKY_MIP], 0).x >= 256 ||
+        textureSize(lt2_float[LT2_IMAGE_SKY], 0).x == 2 * SKY_SIZE;
+}
+
 vec3 water_sky_radiance(vec3 d)
 {
     if (textureSize(lt2_float[LT2_IMAGE_SKY_MIP], 0).x >= 256)
@@ -48,6 +54,16 @@ vec3 water_sky_radiance(vec3 d)
     vec3 c = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i + ivec2(0, 1), ivec2(0), top), 0).rgb;
     vec3 e = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i + ivec2(1, 1), ivec2(0), top), 0).rgb;
     return max(mix(mix(a, b, f.x), mix(c, e, f.x), f.y), vec3(0.0));
+}
+
+// Exact drawn skybox colour along view_dir for seamless open-ocean horizon extinction.
+// Falls back just above the horizon if a level's skybox has no lower hemisphere skirt.
+vec3 water_sky_horizon_srgb(vec3 view_dir)
+{
+    vec3 lin = water_sky_radiance(view_dir);
+    if (lt2_luminance(lin) < 1.0e-3)
+        lin = water_sky_radiance(normalize(vec3(view_dir.x, view_dir.y, max(-view_dir.z, 0.008))));
+    return pow(max(lin, vec3(0.0)), vec3(1.0 / 2.2));
 }
 
 // Zenith sky irradiance (E / pi) from the sky map's SH harmonics row.
@@ -468,11 +484,34 @@ void main()
     // hard binary seams while preserving seamless wet-sand continuity at the beach waterline.
     float depth_fade = deep_open ? 1.0 : smoothstep(0.0, 0.14, water_depth);
     float ndv_water = abs(view_dir.z);
+    // Height-independent far-distance horizon extinction OR'd with grazing extinction so open-ocean
+    // pixels always reach horizon_ext = 1.0 well before the finite Xbox ocean mesh ends (~160-200 wu),
+    // whether viewed from the beach (z = 1.2) or an elevated cliff/hill (z = 5-15).
+    float horizon_ext = 0.0;
+    if (deep_open && eye.z >= p_water.z && water_sky_available())
+    {
+        float far_ext = smoothstep(85.0, 155.0, t_water);
+        float dist_ext = smoothstep(50.0, 145.0, t_water) * (1.0 - smoothstep(0.02, 0.18, ndv_water));
+        float graz_ext = (1.0 - smoothstep(0.006, 0.055, ndv_water)) * smoothstep(25.0, 70.0, t_water);
+        horizon_ext = clamp(max(far_ext, max(dist_ext, graz_ext)), 0.0, 1.0);
+        horizon_ext = horizon_ext * horizon_ext * (3.0 - 2.0 * horizon_ext);
+    }
     float horizon_fade = (1.0 - smoothstep(35.0, 105.0, t_water)) * smoothstep(0.02, 0.095, ndv_water);
     float submerge_w = depth_fade * center_front_w * (1.0 - front_frac * 0.75) * horizon_fade;
     float wet_w = (deep_open ? 0.0 : smoothstep(-0.05, 0.03, travel_dist)) * center_front_w;
     if (submerge_w <= 1.0e-4 && wet_w <= 1.0e-4)
+    {
+        if (horizon_ext <= 1.0e-4)
+            return;
+        vec4 far_scr = texelFetch(lt2_float[LT2_WATER_UNDER_SCREEN], pixel, 0);
+        if (any(isnan(far_scr.rgb)) || any(isinf(far_scr.rgb)))
+            return;
+        vec3 sky_srgb = water_sky_horizon_srgb(view_dir);
+        vec3 out_rgb = mix(far_scr.rgb, sky_srgb, horizon_ext);
+        float out_alpha = far_scr.a * (1.0 - horizon_ext);
+        imageStore(lt2_float_out[LT2_WATER_UNDER_SCREEN], pixel, vec4(out_rgb, out_alpha));
         return;
+    }
 
     // True underwater ray path length blended gently with vertical depth at grazing shoreline
     // angles so beaches stay crystal clear while deeper water transitions smoothly to rich teal.
@@ -542,14 +581,15 @@ void main()
 
     // Evaluate interactive water ripples & wakes before refraction so wake slopes bend both
     // Snell-refracted underwater shadows and caustics consistently.
-    // Mask local player-zone wakes to trail cleanly behind the horizontal motion vector so
-    // walking/strafing never projects bright curved ripple rings ahead of the player.
+    // Mask local 1st-person wading wakes to trail cleanly behind the horizontal motion vector so
+    // walking/strafing never projects bright curved ripple rings ahead of the player's feet, while
+    // keeping 3rd-person vehicle wakes (higher eye_dz & pr ~ 1.8..3.4 wu ahead of camera) untouched.
     float player_trail_mask = 1.0;
     {
         float player_dz = eye.z - p_water.z;
         vec2 from_player = p_water.xy - eye.xy;
         float pr = length(from_player);
-        if (pass.size.w == 0 && player_dz > -0.10 && player_dz < 1.80 && pr > 1.0e-3 && pr < 3.4)
+        if (pass.size.w == 0 && player_dz > -0.10 && player_dz < 0.85 && pr > 1.0e-3 && pr < 1.75)
         {
             float dt_m = max(pass.time.y, 1.0 / 240.0);
             vec2 move_xy = eye.xy - pass.previous[0].xy;
@@ -561,7 +601,7 @@ void main()
                 float fwd_dot = dot(from_player / pr, move_dir);
                 float move_w = smoothstep(0.15, 0.85, move_speed);
                 float behind_w = 1.0 - smoothstep(-0.25, 0.35, fwd_dot);
-                float near_player = (1.0 - smoothstep(1.6, 3.4, pr)) * (1.0 - smoothstep(0.80, 1.80, abs(player_dz)));
+                float near_player = (1.0 - smoothstep(0.95, 1.75, pr)) * (1.0 - smoothstep(0.55, 0.85, abs(player_dz)));
                 player_trail_mask = mix(1.0, behind_w, move_w * near_player);
             }
         }
@@ -699,9 +739,9 @@ void main()
             (min(sky_irr * 0.48 + sun_col * (max(sun_dir.z, 0.0) * 0.24), vec3(1.6)) *
                 mix(vec3(0.18), vec3(1.0), wake_vis)) :
             (min(water_illum, vec3(1.0)) * 0.32);
-        float soft_foam = wake_foam / (wake_foam + 0.55);
-        float foam_alpha = smoothstep(0.03, 0.72, soft_foam) * 0.095;
-        wake_add = vec3(0.70, 0.84, 0.88) * wake_light * foam_alpha;
+        float soft_foam = wake_foam / (wake_foam + 0.45);
+        float foam_alpha = smoothstep(0.025, 0.78, soft_foam) * 0.28;
+        wake_add = vec3(0.76, 0.88, 0.92) * wake_light * foam_alpha;
     }
 
     // 3. Animated sunlit underwater caustics with Snell projection, ripple perturbation, and
@@ -800,18 +840,6 @@ void main()
 
     vec3 underwater = max(behind * transmittance + volume_scatter + caustic_add + wake_add, vec3(0.0));
     vec3 seen = mix(behind, underwater, submerge_w);
-    // Atmospheric horizon extinction on the finite open-ocean mesh: `behind` is the exact
-    // skybox rendered behind the water, so fading far grazing ocean back toward `behind`
-    // eliminates any dark teal band or step where the ocean mesh terminates at the horizon.
-    if (deep_open && eye.z >= p_water.z)
-    {
-        float ndv_h = abs(view_dir.z);
-        float dist_ext = smoothstep(50.0, 145.0, t_water) * (1.0 - smoothstep(0.02, 0.18, ndv_h));
-        float graz_ext = (1.0 - smoothstep(0.006, 0.055, ndv_h)) * smoothstep(25.0, 70.0, t_water);
-        float h_ext = clamp(max(dist_ext, graz_ext), 0.0, 1.0);
-        h_ext = h_ext * h_ext * (3.0 - 2.0 * h_ext);
-        seen = mix(seen, behind, h_ext);
-    }
     // Symmetric waterline swash glint matching the shore-side foam right at vert_depth -> 0.
     if (!deep_open && vert_depth < 0.06)
     {
@@ -826,6 +854,17 @@ void main()
     }
     if (pt_mode != 0)
         seen = pt_shoulder(seen, pt_mode == 2);
-    imageStore(lt2_float_out[LT2_WATER_UNDER_SCREEN], pixel,
-        vec4(pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2)), screen.a));
+    vec3 seen_srgb = pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2));
+    float out_alpha = screen.a;
+    // Atmospheric horizon extinction on the finite open-ocean mesh: smoothly converge both
+    // screen.rgb toward the exact drawn skybox colour and screen.a (Pass-3 reflection weight)
+    // toward 0 so the final water composite is an exact convex blend (1 - h) * water + h * skybox,
+    // eliminating both the teal band and any additive bright 1px rim at the mesh edge.
+    if (horizon_ext > 1.0e-4)
+    {
+        vec3 sky_srgb = water_sky_horizon_srgb(view_dir);
+        seen_srgb = mix(seen_srgb, sky_srgb, horizon_ext);
+        out_alpha *= (1.0 - horizon_ext);
+    }
+    imageStore(lt2_float_out[LT2_WATER_UNDER_SCREEN], pixel, vec4(seen_srgb, out_alpha));
 }

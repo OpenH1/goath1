@@ -3844,6 +3844,7 @@ static void lt2_bake_lamps_make(void)
 	marks[1] = bake.lamp_count;
 	if (bake.quad_merge && orig_area > 0u)
 	{
+		static uint32_t logged_orig = 0u, logged_merged = 0u, logged_quads = 0u;
 		uint32_t quads = 0, tris = 0;
 
 		for (lamp = 0; lamp < marks[1]; lamp++)
@@ -3853,8 +3854,14 @@ static void lt2_bake_lamps_make(void)
 			else
 				tris++;
 		}
-		host_logf(HOST_LOG_INFO, "vulkan: lt2 lamps: merged %u -> %u (%u quads, %u tris)", orig_area, marks[1],
-			quads, tris);
+		if (orig_area != logged_orig || marks[1] != logged_merged || quads != logged_quads)
+		{
+			logged_orig = orig_area;
+			logged_merged = marks[1];
+			logged_quads = quads;
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 lamps: merged %u -> %u (%u quads, %u tris)", orig_area, marks[1],
+				quads, tris);
+		}
 	}
 	lt2_bake_still_lights();
 	lt2_bake_volume_spots_build();

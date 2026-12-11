@@ -99,8 +99,8 @@ void main()
     }
     vec3 diffuse = primary_d.rgb + (gi_eligible ? vec3(0.0) : bd);
     // When spec_eligible, WF_BUF_RESULTS holds only raw 1-spp direct wf_path_glow residual:
-    // skip it completely on FP viewmodels and smoothly fade/clamp it out over roughness [0.06, 0.22]
-    // so unfiltered glow sparkles never layer on top of ReSTIR Glossy.
+    // skip it completely on FP viewmodels and restrict it strictly to near-mirror surfaces
+    // (roughness < 0.11) so unfiltered 1-spp glow sparkles never leak onto ReSTIR Glossy floors/ceilings.
     vec3 spec_add = bs;
     if (spec_eligible)
     {
@@ -108,13 +108,21 @@ void main()
             spec_add = vec3(0.0);
         else
         {
-            float glow_w = 1.0 - smoothstep(0.06, 0.22, primary_s.a);
-            spec_add = bs * glow_w;
-            if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+            float glow_w = 1.0 - smoothstep(0.03, 0.11, primary_s.a);
+            if (glow_w > 0.0)
             {
-                float sa_lum = wf_luminance(spec_add);
-                if (sa_lum > 0.8)
-                    spec_add *= 0.8 / sa_lum;
+                spec_add = bs * glow_w;
+                if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+                {
+                    float sa_cap = mix(0.25, 0.65, glow_w);
+                    float sa_lum = wf_luminance(spec_add);
+                    if (sa_lum > sa_cap)
+                        spec_add *= sa_cap / sa_lum;
+                }
+            }
+            else
+            {
+                spec_add = vec3(0.0);
             }
         }
     }
@@ -578,9 +586,10 @@ void main()
 
     if (s_out_W > 0.0 && s_out_p_hat > 0.0 && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
     {
-        s_out_W = min(s_out_W, 4.0);
-        if (s_out_W * s_out_p_hat > 4.0)
-            s_out_W = 4.0 / s_out_p_hat;
+        float s_w_cap = mix(3.5, 2.2, smoothstep(0.10, 0.30, sv.roughness));
+        s_out_W = min(s_out_W, s_w_cap);
+        if (s_out_W * s_out_p_hat > s_w_cap)
+            s_out_W = s_w_cap / s_out_p_hat;
     }
     if (isnan(s_out_W) || isinf(s_out_W) || !(s_out_W > 0.0))
         s_out_W = 0.0;

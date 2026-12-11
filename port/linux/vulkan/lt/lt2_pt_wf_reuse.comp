@@ -322,12 +322,29 @@ void main()
         float hit_dist = 0.0;
         if (sel_W > 0.0 && sel_p_hat > 0.0 && sel_pos.w != 0.0)
         {
+            float spec_rad_cap = center_fp ? 1.8 : 3.0;
             if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
             {
-                float spec_cap = center_fp ? 1.8 : 3.0;
-                sel_W = min(sel_W, spec_cap);
-                if (sel_W * sel_p_hat > spec_cap)
-                    sel_W = spec_cap / sel_p_hat;
+                if (!center_fp)
+                {
+                    float diff_ctx = wf_luminance(max(lt2_fetch(LT2_IMAGE_FINAL, pixel).rgb, vec3(0.0)));
+                    float rough_t = smoothstep(0.10, 0.28, v.roughness);
+                    float dark_t = 1.0 - smoothstep(0.05, 0.30, diff_ctx);
+                    float conf_t = smoothstep(2.0, 12.0, float(sel_M));
+                    float bright_cap = mix(3.0, 2.2, rough_t);
+                    float dark_cap = mix(mix(1.1, 0.65, rough_t), mix(2.2, 1.45, rough_t), conf_t);
+                    spec_rad_cap = mix(bright_cap, dark_cap, dark_t);
+                    float w_cap = mix(3.0, 1.8, rough_t);
+                    sel_W = min(sel_W, w_cap);
+                    if (sel_W * sel_p_hat > spec_rad_cap)
+                        sel_W = spec_rad_cap / sel_p_hat;
+                }
+                else
+                {
+                    sel_W = min(sel_W, 1.8);
+                    if (sel_W * sel_p_hat > 1.8)
+                        sel_W = 1.8 / sel_p_hat;
+                }
             }
 
             bool is_sky = sel_pos.w < 0.0;
@@ -375,7 +392,7 @@ void main()
                     float cos_v = max(dot(v.n, wi), 0.0);
                     spec_rad = vec3(sel_L) * pt_specular(vs, wi) * cos_v * sel_W;
                     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
-                        spec_rad = wf_gi_clamp_radiance(spec_rad, center_fp ? 1.8 : 3.0);
+                        spec_rad = wf_gi_clamp_radiance(spec_rad, spec_rad_cap);
                     hit_dist = is_sky ? 65000.0 : clamp(length(sel_pos.xyz - v.p), 0.0, 65000.0);
                 }
                 else if (picked_neighbor)
@@ -395,7 +412,7 @@ void main()
                     float cos_v = max(dot(v.n, wi), 0.0);
                     spec_rad = vec3(sel_L) * pt_specular(vs, wi) * cos_v * sel_W;
                     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
-                        spec_rad = wf_gi_clamp_radiance(spec_rad, center_fp ? 1.8 : 3.0);
+                        spec_rad = wf_gi_clamp_radiance(spec_rad, spec_rad_cap);
                 }
             }
             else

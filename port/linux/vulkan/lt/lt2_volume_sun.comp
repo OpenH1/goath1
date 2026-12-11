@@ -520,6 +520,7 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
         bool has_gel = (meta & 0x10000u) != 0u;
         bool is_flashlight = (meta & 0x20000u) != 0u;
         bool is_point = (meta & 0x40000u) != 0u;
+        bool is_proj = (meta & 0x80000u) != 0u;
         uint row = meta & 0xFFFFu;
 
         // Analytical closed-form equiangular point-light air glow (plasma bolts, explosions,
@@ -539,7 +540,7 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
                 continue;
             float tc = -b_sph;
             float h2 = max(dot(from_lamp, from_lamp) - tc * tc, 0.0);
-            float r_core = max(radius * 1.5, 0.28);
+            float r_core = clamp(radius * 1.25, 0.24, 0.75);
             float h_eff = sqrt(h2 + r_core * r_core);
             float integral = (atan((pt1 - tc) / h_eff) - atan((pt0 - tc) / h_eff)) / h_eff;
             if (!(integral > 1.0e-5))
@@ -551,6 +552,9 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
             vec3 to_lamp = lamp - x_mid;
             float d_mid = length(to_lamp);
             float win = lt2_range_window(d_mid, reach);
+            // Smooth radial sphere-boundary rolloff eliminates any hard circular orb edge in dark fog.
+            float sphere_edge = clamp(1.0 - h2 / max(reach * reach, 1.0e-4), 0.0, 1.0);
+            win *= sphere_edge * sphere_edge;
             if (!(win > 1.0e-4))
                 continue;
             if (is_flashlight)
@@ -564,14 +568,17 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
                 float t_after = beam_fog_transmittance(fog, eye, unit, after);
                 transmittance = beam_fog_transmittance(fog, eye, unit, t_mid);
                 sigma += max(log(max(t_before, 1.0e-6)) - log(max(t_after, 1.0e-6)), 0.0) / max(after - before, 1.0e-3) *
-                    (0.65 * dens_scale);
+                    (0.55 * dens_scale);
             }
             vec3 through = vec3(1.0);
             float shadow_d = max(d_mid - max(radius * 1.25, 0.12), 0.0);
             if (shadow_d > 0.04 && row < 65535u)
             {
                 Lt2LightMore m = lt2_light_more(row);
-                uvec3 skip = uvec3(m.owner, m.carrier, LT2_SKIP_NONE);
+                // Keep projectiles/close emitters self-skipped, but allow large vehicle/scenery hulls
+                // to shadow their own point lights at distance so lights cannot bleed through solid hulls.
+                uvec3 skip = (is_proj || d_mid <= max(radius * 2.0, 0.6)) ?
+                    uvec3(m.owner, m.carrier, LT2_SKIP_NONE) : uvec3(LT2_SKIP_NONE);
                 through = lt2_through(x_mid, to_lamp / max(d_mid, 1.0e-5), shadow_d, LT2_MASK_SHADOW, skip, m.emitter);
             }
             // Soft highlight knee keeps huge explosions colorful without clipping to flat white.

@@ -6074,6 +6074,9 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 	return image;
 }
 
+void xgpu_vulkan_lt2_cache_forget(void);
+void xgpu_vulkan_lt2_image_destroyed(const struct xgpu_vulkan_image *image);
+
 void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image)
 {
 	struct garbage item;
@@ -6081,6 +6084,7 @@ void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image)
 
 	if (!image)
 		return;
+	xgpu_vulkan_lt2_image_destroyed(image);
 	for (index = 0; index < vk.extra_count && vk.extras[index] != image; index++)
 		;
 	if (vk.color == image || vk.depth == image || index < vk.extra_count || vk.extras_of == image)
@@ -7348,6 +7352,7 @@ void xgpu_vulkan_buffer_destroy(struct xgpu_vulkan_buffer *buffer)
 
 	if (!buffer)
 		return;
+	xgpu_vulkan_lt2_cache_forget();
 	/* (freed once the GPU has passed the submission being recorded: every
 	one that named it is that one or before; a renamed buffer's earlier
 	ones are its spares', let go of as spares are) */

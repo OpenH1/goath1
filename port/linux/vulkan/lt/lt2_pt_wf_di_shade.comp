@@ -315,14 +315,26 @@ void main()
                                 {
                                     PtVertex vs = v;
                                     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && kind != LT2_BAKE_LAMP_STILL && v.roughness > 0.0)
-                                        vs.roughness = max(v.roughness, 0.12);
+                                    {
+                                        float r_floor = lt2_first_person(v.owner) ? 0.12 : 0.16;
+                                        vs.roughness = max(v.roughness, r_floor);
+                                    }
                                     ls = lamp_e * pt_specular(vs, l);
                                 }
                                 if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
                                 {
-                                    float spec_cap = lt2_first_person(v.owner)
-                                        ? clamp(2.0 * chosen_bound, 0.08, 1.5)
-                                        : clamp(3.0 * chosen_bound, 0.08, 3.0);
+                                    float spec_cap;
+                                    if (lt2_first_person(v.owner))
+                                    {
+                                        spec_cap = clamp(2.0 * chosen_bound, 0.08, 1.5);
+                                    }
+                                    else
+                                    {
+                                        float ld_lum = wf_luminance(ld);
+                                        float rough_t = smoothstep(0.10, 0.30, v.roughness);
+                                        float ctx_cap = mix(2.2, 1.35, rough_t) * max(chosen_bound, ld_lum * 2.5);
+                                        spec_cap = clamp(ctx_cap, 0.06, mix(2.4, 1.4, rough_t));
+                                    }
                                     float ls_lum = wf_luminance(ls);
                                     if (ls_lum > spec_cap)
                                         ls *= spec_cap / ls_lum;

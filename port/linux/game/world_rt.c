@@ -3734,7 +3734,7 @@ static long world_rt_stable_remap(long raw_count, long static_end)
 	}
 	compact = !world_rt.stable_count ||
 		static_end != world_rt.stable_static_end ||
-		world_rt.stable_age >= 120 ||
+		world_rt.stable_age >= 24 ||
 		raw_count > world_rt.stable_count ||
 		tomb_mesh != world_rt.stable_tomb_mesh;
 	if (!compact)

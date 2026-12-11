@@ -369,6 +369,8 @@ static boolean screen_call_checkpoints(struct widget_instance *widget, struct ev
 	boolean *deleted);
 static boolean screen_call_licenses(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
+static boolean screen_call_host_map(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted);
 /* the row of the table an action is run for (0 up, on the table), NONE for
 none (a key's, a button's) */
 static short screen_action_row = NONE;
@@ -626,6 +628,17 @@ static struct screen_action const screen_actions[] =
 	{ "licenses open", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_licenses },
 	{ "licenses page up", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_licenses },
 	{ "licenses page down", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_licenses },
+	/* (Host map select's, screens/host_map_select.xml (menu_functions.c's
+	host_map_select_menu.inc): a category tab, selecting a map/folder/difficulty,
+	going back) */
+	{ "host_map select", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_map },
+	{ "host_map back", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_map },
+	{ "host_map tab multiplayer", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_map },
+	{ "host_map tab custom_mp", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_map },
+	{ "host_map tab mcc_mp", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_map },
+	{ "host_map tab campaign", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_map },
+	{ "host_map tab custom_sp", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_map },
+	{ "host_map tab mcc_sp", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_map },
 };
 
 static char const *const screen_action_names[] =
@@ -659,6 +672,8 @@ static char const *const screen_action_names[] =
 	"goat changes", "goat changes row", "goat changes revert", "goat changes save", "goat changes revert ok",
 	"goat changes save ok", "goat choose",
 	"goat tab pinned", "goat pin", "goat restart",
+	"host_map select", "host_map back", "host_map tab multiplayer", "host_map tab custom_mp", "host_map tab mcc_mp",
+	"host_map tab campaign", "host_map tab custom_sp", "host_map tab mcc_sp",
 };
 
 /* a binding's value: the saved game's mission and difficulty (player 1's
@@ -714,6 +729,11 @@ static char const *const screen_binding_names[] =
 	"licenses.detail", "licenses.heading", "licenses.kind", "licenses.about", "licenses.title", "licenses.empty",
 	"goat.edited", "goat.tab_edited",
 	"goat.pins", "goat.vr", "goat.menu.wheel", "goat.search", "goat.pin_note",
+	"host_map.title", "host_map.count", "host_map.search", "host_map.searched", "host_map.searchable",
+	"host_map.tabs", "host_map.tab", "host_map.hosting", "host_map.has_custom_mp", "host_map.has_mcc_mp",
+	"host_map.has_custom_sp", "host_map.has_mcc_sp", "host_map.empty", "host_map.picture.map",
+	"host_map.picture.mission", "host_map.panel.name", "host_map.panel.meta", "host_map.panel.description",
+	"host_map.accept", "host_map.can_select",
 };
 
 /* the row sources a table may name (menu_table.h), and their names */
@@ -734,6 +754,7 @@ static struct menu_table_source const *const screen_sources[] =
 	&licenses_text_source,
 	&pc_menu_goat_changes_source,
 	&pc_menu_goat_choices_source,
+	&pc_menu_host_map_source,
 };
 
 static char const *const screen_source_names[] =
@@ -753,6 +774,7 @@ static char const *const screen_source_names[] =
 	"licenses.text",
 	"goat.changes",
 	"goat.choices",
+	"host_map.rows",
 };
 
 /* the chats a <chat> may name (menu_table.h), and their names */
@@ -809,6 +831,9 @@ static int screen_value(void *context, char const *name, char *value, unsigned l
 	/* (GOAT Settings': goat_settings.inc) */
 	if (!strncmp(name, "goat.", 5))
 		return pc_menu_goat_value(name, value, size);
+	/* (Host map select's: host_map_select_menu.inc) */
+	if (!strncmp(name, "host_map.", 9))
+		return pc_menu_host_map_value(name, value, size);
 	/* (CONTINUE FROM...'s: checkpoint_menu.inc) */
 	if (!strncmp(name, "checkpoints.", 12))
 		return pc_menu_checkpoint_value(name, value, size);
@@ -856,6 +881,9 @@ static void screen_value_set(char const *name, char const *text)
 	/* (GOAT Settings' search: goat_settings.inc's) */
 	else if (name && !strcmp(name, "goat.search"))
 		pc_menu_goat_search_set(text);
+	/* (Host map select's search: host_map_select_menu.inc's) */
+	else if (name && !strcmp(name, "host_map.search"))
+		pc_menu_host_map_search_set(text);
 }
 
 static struct menu_screen_names const screen_names =
@@ -998,6 +1026,9 @@ static struct screen_place const screen_places[] =
 	/* (the on-screen keyboard, a pop-up: keyboard.c opens it, reads its
 	input each frame it is drawn and takes every event of its own) */
 	{ "keyboard", "screens\\keyboard", keyboard_frame, NULL, NULL, keyboard_event, keyboard_screen_closed },
+	/* (Host map select, in place of connected_map_select_wrapper in the new
+	menu engine: host_map_select_menu.inc) */
+	{ "host_map_select", "main_menu\\multiplayer_type_select\\connected\\connected_map_select_wrapper", NULL, NULL },
 };
 
 /* ---------- the screens open */
@@ -3244,6 +3275,18 @@ static boolean screen_call_checkpoints(struct widget_instance *widget, struct ev
 	boolean result = pc_menu_checkpoint_action(widget, event, name, screen_action_row, &checkpoint_deleted) != 0;
 
 	*deleted = checkpoint_deleted != 0;
+	return result;
+}
+
+/* Host map select's actions (menu_functions.c's host_map_select_menu.inc),
+the row given */
+static boolean screen_call_host_map(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted)
+{
+	int host_map_deleted = FALSE;
+	boolean result = pc_menu_host_map_action(widget, event, name, screen_action_row, &host_map_deleted) != 0;
+
+	*deleted = host_map_deleted != 0;
 	return result;
 }
 

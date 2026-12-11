@@ -345,6 +345,9 @@ void main()
             if (any(greaterThan(sky_beams, vec3(1.0e-5))))
             {
                 vec3 beam = sky_beams * sky_exposure;
+                // Smoothly taper microscopic glow tails before gamma encoding so additive blending
+                // onto dark drawn skyboxes (e.g. b40 chasm) never blows up faint edges via pow(x, 1/2.2).
+                beam *= smoothstep(0.0, 0.012, lt2_read_luminance(beam));
                 if (pt_mode)
                     beam = pt_shoulder(beam, rr_target);
                 vec3 over_lin = over.a > 0.0 ? pow(max(over.rgb, vec3(0.0)), vec3(2.2)) : vec3(0.0);
@@ -396,7 +399,16 @@ void main()
     {
         // The integrator returns E/pi for the diffuse lobe and outgoing radiance for the glossy lobe.
         // Both lobes, the surface's own light and the intervening medium are combined in scene-linear RGB.
-        vec3 radiance = lit + max(reflected_light.rgb, vec3(0.0)) + max(emitted, vec3(0.0));
+        // Soft-compress ultra-bright direct emissives (> 1.2) so high-HDR lamps (e.g. b40 floor panels)
+        // retain internal lens/bezel tonal separation instead of flattening into solid clipped islands.
+        vec3 em = max(emitted, vec3(0.0));
+        float em_peak = max(em.r, max(em.g, em.b));
+        if (em_peak > 1.2)
+        {
+            float em_mapped = 1.2 + 1.35 * log(1.0 + (em_peak - 1.2) / 1.35);
+            em *= em_mapped / em_peak;
+        }
+        vec3 radiance = lit + max(reflected_light.rgb, vec3(0.0)) + em;
         vec3 seen = fogged_linear(pixel, words, radiance, air) * read.exposure;
         bool rr_target = (read.flags & LT2_READ_PT_RR) != 0u;
         seen = pt_shoulder(seen, rr_target);

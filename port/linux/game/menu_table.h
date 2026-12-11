@@ -324,6 +324,19 @@ int pc_menu_add_player_key(short controller, int key);
 /* "add player done" and "add player back": nonzero to go back */
 int pc_menu_add_player_action(char const *name);
 
+/* ---------- Host map select's (menu_functions.c's host_map_select_menu.inc):
+in place of connected_map_select_wrapper in the new menu engine */
+
+extern struct menu_table_source const pc_menu_host_map_source;
+/* a binding's value, UTF-8 ("host_map.<name>": nonzero if it has one) */
+int pc_menu_host_map_value(char const *name, char *value, unsigned long size);
+/* the band search's words set ("host_map.search") */
+void pc_menu_host_map_search_set(char const *text);
+/* "host_map select", "host_map back", "host_map tab <id>" (row: the table's
+slot, NONE for the chosen one): FALSE if it did nothing */
+int pc_menu_host_map_action(struct widget_instance *widget, struct event_record *event, char const *name, short row,
+	int *deleted);
+
 /* (menu_screen.c's) whether the hand-written screen of the name is ready
 to open (the new menus, its file read), and it opened from the widget as a
 handler's open opens a screen (zero if it is not) */

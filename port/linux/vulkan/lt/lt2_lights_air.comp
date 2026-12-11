@@ -546,29 +546,19 @@ void main()
             // Pure-PT air lighting (probes disabled):
             // 1. Sky canopy occlusion: deterministic 9-ray stratified 2-ring upper hemisphere
             //    (zenith 0.16 + 4 inner-ring 30 deg cardinal rays 0.12 each + 4 outer-ring 55 deg
-            //    diagonal rays 0.09 each). Skip completely when sky ambient is black (indoor maps),
-            //    and use 2-stage coherence (zenith + 4 outer 55 deg rays first; when all 5 agree,
-            //    skip the 4 inner 30 deg rays since weights sum to 1.00).
+            //    diagonal rays 0.09 each) so canyon cliffs and foliage transition smoothly without
+            //    discrete coherence-branch jumps. Skip completely when sky ambient is black (indoor maps).
             if (any(greaterThan(still, vec3(1.0e-5))))
             {
-                vec3 t0 = lt2_through(p, vec3(0.0, 0.0, 1.0), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
-                vec3 t1 = lt2_through(p, vec3(0.5792280, 0.5792280, 0.5735764), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
-                vec3 t2 = lt2_through(p, vec3(-0.5792280, 0.5792280, 0.5735764), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
-                vec3 t3 = lt2_through(p, vec3(0.5792280, -0.5792280, 0.5735764), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
-                vec3 t4 = lt2_through(p, vec3(-0.5792280, -0.5792280, 0.5735764), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
-                vec3 sky_vis;
-                if (all(equal(t1, t0)) && all(equal(t2, t0)) && all(equal(t3, t0)) && all(equal(t4, t0)))
-                {
-                    sky_vis = t0;
-                }
-                else
-                {
-                    sky_vis = t0 * 0.16 + (t1 + t2 + t3 + t4) * 0.09;
-                    sky_vis += lt2_through(p, vec3(0.5, 0.0, 0.8660254), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.12;
-                    sky_vis += lt2_through(p, vec3(-0.5, 0.0, 0.8660254), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.12;
-                    sky_vis += lt2_through(p, vec3(0.0, 0.5, 0.8660254), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.12;
-                    sky_vis += lt2_through(p, vec3(0.0, -0.5, 0.8660254), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.12;
-                }
+                vec3 sky_vis = lt2_through(p, vec3(0.0, 0.0, 1.0), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.16;
+                sky_vis += lt2_through(p, vec3(0.5, 0.0, 0.8660254), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.12;
+                sky_vis += lt2_through(p, vec3(-0.5, 0.0, 0.8660254), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.12;
+                sky_vis += lt2_through(p, vec3(0.0, 0.5, 0.8660254), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.12;
+                sky_vis += lt2_through(p, vec3(0.0, -0.5, 0.8660254), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.12;
+                sky_vis += lt2_through(p, vec3(0.5792280, 0.5792280, 0.5735764), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.09;
+                sky_vis += lt2_through(p, vec3(-0.5792280, 0.5792280, 0.5735764), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.09;
+                sky_vis += lt2_through(p, vec3(0.5792280, -0.5792280, 0.5735764), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.09;
+                sky_vis += lt2_through(p, vec3(-0.5792280, -0.5792280, 0.5735764), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.09;
                 still *= mix(vec3(0.15), vec3(1.0), clamp(sky_vis, vec3(0.0), vec3(1.0)));
             }
 

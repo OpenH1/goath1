@@ -1865,14 +1865,16 @@ int xgpu_vulkan_lt2_lights_changing_point_glows(const float eye[3], const float 
 			continue;
 		is_proj = (flags & LT2_LIGHT_PROJECTILE) != 0u;
 		is_fp = (flags & LT2_LIGHT_FIRST_PERSON) != 0u;
-		/* Keep projectiles from lum > 0.15 (Needler/plasma bolts) and other dynamic
-		 * combat point lights (explosions, muzzle flashes, grenades) from lum > 0.35. */
+		/* Keep projectiles from lum > 0.15 (Needler/plasma bolts) and compact dynamic
+		 * combat point lights (explosions, muzzle flashes, grenades) from lum > 0.35.
+		 * Exclude oversized non-projectile ambient/vehicle point lights (e.g. Pelican
+		 * undercarriage lights in heavy chasm fog) so they do not form floating fog orbs. */
 		if (!is_proj && lum < 0.35f)
 			continue;
 		range = light[0][3] > 0.0f ? light[0][3] : 6.0f;
-		if (!is_proj && range < 0.25f)
+		if (!is_proj && (range < 0.25f || range > 10.0f))
 			continue;
-		glow_range = range < 1.5f ? 1.5f : range > 24.0f ? 24.0f : range;
+		glow_range = range < 1.5f ? 1.5f : (is_proj ? (range > 18.0f ? 18.0f : range) : (range > 7.0f ? 7.0f : range));
 		dx = light[0][0] - eye[0];
 		dy = light[0][1] - eye[1];
 		dz = light[0][2] - eye[2];
@@ -1892,9 +1894,9 @@ int xgpu_vulkan_lt2_lights_changing_point_glows(const float eye[3], const float 
 		entry.outer_cos = -1.0f;
 		entry.inner_cos = -1.0f;
 		entry.radius = light[3][0] > 0.05f ? light[3][0] : 0.12f;
-		entry.density_scale = is_fp ? 0.30f : is_proj ? 1.10f : 0.85f;
+		entry.density_scale = is_fp ? 0.30f : is_proj ? 1.00f : 0.55f;
 		entry.t_near = is_fp ? 0.55f : 0.0f;
-		entry.meta = ((uint32_t)row & 0xFFFFu) | 0x40000u | (is_fp ? 0x20000u : 0u);
+		entry.meta = ((uint32_t)row & 0xFFFFu) | 0x40000u | (is_fp ? 0x20000u : 0u) | (is_proj ? 0x80000u : 0u);
 		if (count < capacity)
 		{
 			out[count] = entry;

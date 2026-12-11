@@ -2892,7 +2892,7 @@ static int lt_glows_append(int count, struct lt_input_light const *lights, long 
 		out->id[0] = (unsigned int)glow->handle;
 		out->id[1] = ((unsigned int)XGPU_LT_LIGHT_SOURCE_EFFECT << 24) | glow->kind;
 		out->kind = XGPU_LT_LIGHT_POINT;
-		out->flags = XGPU_LT_LIGHT_GLOWING_EMITTER | sky | (glow->owner ? XGPU_LT_LIGHT_PROJECTILE : 0u);
+		out->flags = XGPU_LT_LIGHT_GLOWING_EMITTER | sky | (glow->projectile ? XGPU_LT_LIGHT_PROJECTILE : 0u);
 		out->object = glow->object;
 		out->owner = glow->owner;
 		out->gel_slot = out->gel_tag = -1;

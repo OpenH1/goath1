@@ -187,7 +187,7 @@ cannot be had (rt_emitter_statics)) */
 or HALO_VK_BINDLESS=0; bindless mode keeps RT_BINDLESS_SETS solely to rotate
 cleanly if an SSBO reallocates) */
 #define RT_HIT_SETS 12u
-#define RT_BINDLESS_SETS 4u
+#define RT_BINDLESS_SETS RT_HIT_SETS
 _Static_assert(RT_BINDLESS_SETS <= RT_HIT_SETS, "bindless hit sets fit in hit_sets");
 /* (the objects demoted from still a map: a power of two, kept below 3/4 full) */
 #define RT_DEMOTED 4096u
@@ -5899,17 +5899,35 @@ static VkDescriptorSet rt_hit_set_bindless(uint64_t serial, VkImageView stand_in
 		skinned_buf != rt.hit_bound_skinned || skinned_size != rt.hit_bound_skinned_size;
 	if (!ssbo_changed)
 	{
-		if (rt.hit_bindless_sync_all)
-			rt_hit_set_bindless_sync_all(rt.hit_sets[rt.hit_current], table_buf, skinned_buf,
-				stand_in, cube_stand_in, 0);
-		else if (rt.dirty_tex_count || rt.dirty_gel_count)
-			rt_hit_set_bindless_flush_dirty(rt.hit_sets[rt.hit_current], stand_in, cube_stand_in);
-		rt.hit_set_versions[rt.hit_current] = rt.hit_version;
-		rt.hit_set_used[rt.hit_current] = serial;
-		return rt.hit_sets[rt.hit_current];
+		int needs_update = rt.hit_bindless_sync_all || rt.dirty_tex_count || rt.dirty_gel_count;
+
+		if (!needs_update)
+		{
+			rt.hit_set_versions[rt.hit_current] = rt.hit_version;
+			rt.hit_set_used[rt.hit_current] = serial;
+			return rt.hit_sets[rt.hit_current];
+		}
+		/* Never mutate descriptors in place while the current set is still referenced
+		by an in-flight submission or already recorded in the active command buffer:
+		in-flight PT shaders dynamically sample these slots (including stand-in slots),
+		so overwriting them in place violates Vulkan synchronization and triggers
+		SM Warp MMU faults (Xid 13). Update in place only when completely idle;
+		otherwise rotate to a completed set below. */
+		if (rt.hit_set_used[rt.hit_current] < serial && rt.hit_set_used[rt.hit_current] <= xgpu_vulkan_completed())
+		{
+			if (rt.hit_bindless_sync_all)
+				rt_hit_set_bindless_sync_all(rt.hit_sets[rt.hit_current], table_buf, skinned_buf,
+					stand_in, cube_stand_in, 0);
+			else
+				rt_hit_set_bindless_flush_dirty(rt.hit_sets[rt.hit_current], stand_in, cube_stand_in);
+			rt.hit_set_versions[rt.hit_current] = rt.hit_version;
+			rt.hit_set_used[rt.hit_current] = serial;
+			return rt.hit_sets[rt.hit_current];
+		}
 	}
-	/* (SSBO handle/size changed or initial bind: rotate to a spare completed
-	bindless set so in-flight SSBO bindings are never overwritten) */
+	/* (SSBO handle/size changed, initial bind, or texture/gel slots changed while
+	hit_current is still in flight: rotate to a spare completed set so in-flight
+	GPU warps never read a mutated descriptor table) */
 	{
 		uint64_t done = xgpu_vulkan_completed();
 		uint32_t which;
@@ -6870,6 +6888,7 @@ static void rt_skin(VkCommandBuffer commands)
 				if (rt.skinned[index]->out_at != RT_NO_OUT)
 				{
 					rt.skinned[index]->node_count = 0;
+					rt.skinned[index]->last_skin_serial = 0;
 					rt.skinned[index]->due = 1;
 				}
 			}
@@ -6970,7 +6989,7 @@ static void rt_skin(VkCommandBuffer commands)
 				continue;
 			full_rebuild = 1;
 		}
-		else if (object->built && !full_rebuild && cadence > 1u &&
+		else if (object->built && object->node_count == object->frame_count && !full_rebuild && cadence > 1u &&
 			(uint32_t)(object->owner & (cadence - 1u)) != (uint32_t)(serial & (cadence - 1u)) &&
 			serial >= object->last_skin_serial && (serial - object->last_skin_serial) < (uint64_t)cadence)
 		{
@@ -7210,7 +7229,8 @@ static void rt_skin(VkCommandBuffer commands)
 	barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
 	barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
 	rt.barrier(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-		VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &barrier, 0, NULL, 0, NULL);
+		VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0,
+		NULL, 0, NULL);
 	if (timed)
 	{
 		rt.timestamp(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, rt.skin_times, 1);
@@ -7501,7 +7521,8 @@ static void rt_meshes_build(VkCommandBuffer commands)
 	barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
 	barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
 	rt.barrier(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-		VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &barrier, 0, NULL, 0, NULL);
+		VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0,
+		NULL, 0, NULL);
 done:
 	/* (every mesh tried: their triangles let go of, but a posed one's whose
 	micromap is yet to be made, which is built again with it; recount pending
@@ -9276,8 +9297,8 @@ static void rt_scene_build(VkCommandBuffer commands, struct rt_scene *scene, uin
 	barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
 	barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
 	rt.barrier(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &barrier, 0,
-		NULL, 0, NULL);
+		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+		VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &barrier, 0, NULL, 0, NULL);
 	scene->built = 1;
 	scene->count = count;
 }
@@ -9320,7 +9341,7 @@ static int rt_scene_refits(uint32_t count)
 	const struct rt_scene *from;
 	uint32_t index, activated = 0;
 
-	if (!rt.refit_scene || !count || count != rt.instances_last_count || rt.refit_streak >= 120u)
+	if (!rt.refit_scene || !count || count != rt.instances_last_count || rt.refit_streak >= 24u)
 		return 0;
 	from = &rt.scenes[rt.refit_scene - 1];
 	if (!from->built || !from->structure || from->count != count)
@@ -9330,17 +9351,19 @@ static int rt_scene_refits(uint32_t count)
 		const VkAccelerationStructureInstanceKHR *now = &rt.instances_now[index], *last = &rt.instances_last[index];
 		float sphere[4], x, y, z, reach;
 
-		/* Vulkan MODE_UPDATE_KHR forbids 0 <-> non-0 accelerationStructureReference transitions */
-		if (!now->accelerationStructureReference || !last->accelerationStructureReference)
+		/* Vulkan MODE_UPDATE_KHR requires identical BLAS reference and flags per slot */
+		if (!now->accelerationStructureReference ||
+			now->accelerationStructureReference != last->accelerationStructureReference ||
+			now->flags != last->flags)
 			return 0;
 		/* valid tombstone: zero-scale collapsed point cannot bloat BVH */
 		if (now->mask == 0u)
 			continue;
-		/* newly activated tombstone slot: allow up to 32 per frame (refit_streak >= 120u rebuilds cleanly);
+		/* newly activated tombstone slot: allow up to 8 per frame (refit_streak >= 24u rebuilds cleanly);
 		seed built_spheres[index] to its spawn sphere so subsequent small moves refit too */
 		if (last->mask == 0u)
 		{
-			if (++activated > 32u)
+			if (++activated > 8u)
 				return 0;
 			rt_instance_sphere(now, rt.built_spheres[index]);
 			continue;
@@ -9349,15 +9372,13 @@ static int rt_scene_refits(uint32_t count)
 			return 0;
 		if (!memcmp(&now->transform, &last->transform, sizeof(now->transform)))
 			continue;
-		if ((now->mask & 0x04u) != 0u)
-			continue;
 		rt_instance_sphere(now, sphere);
 		x = sphere[0] - rt.built_spheres[index][0];
 		y = sphere[1] - rt.built_spheres[index][1];
 		z = sphere[2] - rt.built_spheres[index][2];
-		reach = 2.0f * (sphere[3] + rt.built_spheres[index][3]);
-		if (reach < 16.0f)
-			reach = 16.0f;
+		reach = sphere[3] + rt.built_spheres[index][3];
+		if (reach < 4.0f)
+			reach = 4.0f;
 		if (x * x + y * y + z * z > reach * reach)
 			return 0;
 	}
@@ -9377,7 +9398,7 @@ static int rt_scene_refits_moved(uint32_t count)
 {
 	const struct rt_scene *from = rt.refit_scene ? &rt.scenes[rt.refit_scene - 1] : NULL;
 	int refits = from && count && count == rt.instances_last_count && from->built && from->structure &&
-		from->count == count && rt.refit_streak < 120u;
+		from->count == count && rt.refit_streak < 24u;
 	uint32_t index;
 
 	for (index = 0; index < rt.moved_count; index++)
@@ -9394,15 +9415,15 @@ static int rt_scene_refits_moved(uint32_t count)
 		if (!memcmp(&last->transform, rt.given[rt.moved[index]].transform, sizeof(last->transform)))
 			continue;
 		memcpy(&last->transform, rt.given[rt.moved[index]].transform, sizeof(last->transform));
-		if (!refits || last->mask == 0u || (last->mask & 0x04u) != 0u)
+		if (!refits || last->mask == 0u)
 			continue;
 		rt_instance_sphere(last, sphere);
 		x = sphere[0] - rt.built_spheres[built][0];
 		y = sphere[1] - rt.built_spheres[built][1];
 		z = sphere[2] - rt.built_spheres[built][2];
-		reach = 2.0f * (sphere[3] + rt.built_spheres[built][3]);
-		if (reach < 16.0f)
-			reach = 16.0f;
+		reach = sphere[3] + rt.built_spheres[built][3];
+		if (reach < 4.0f)
+			reach = 4.0f;
 		if (x * x + y * y + z * z > reach * reach)
 			refits = 0;
 	}

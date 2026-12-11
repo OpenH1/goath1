@@ -141,6 +141,11 @@ void xgpu_vulkan_lt2_prepare(void);
 /* the threads making a preparation's kernels stopped between kernels and
 joined (the backend's shutdown, before it saves the pipeline cache) */
 void xgpu_vulkan_lt2_kernels_stop(void);
+/* invalidate LT2's kept/persistent descriptor caches when any Vulkan image or
+buffer is destroyed so recycled VkImageView/VkBuffer handles never alias freed
+VRAM inside cached compute descriptor sets */
+void xgpu_vulkan_lt2_cache_forget(void);
+void xgpu_vulkan_lt2_image_destroyed(const struct xgpu_vulkan_image *image);
 
 /* THE LIGHTING SCALE. Source-lit PT lights the view at the raster render
 resolution by default. The hybrid lanes divide it by the smallest whole

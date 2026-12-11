@@ -727,6 +727,48 @@ void main()
     }
 }
 #else
+// Precision-safe integer 3D hash for world-space micro-detail (no sin() drift at large canyon coordinates).
+float env_rock_hash(ivec3 c)
+{
+    uvec3 q = uvec3(c) * uvec3(1597334677u, 3812015801u, 2798796415u);
+    uint h = (q.x ^ q.y ^ q.z) * 1597334677u;
+    h ^= h >> 16u;
+    return float(h & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+// Smooth 3D value noise with analytical spatial gradient: returns vec4(val in [-1, 1], dval/dp).
+vec4 env_rock_noise3(vec3 p)
+{
+    vec3 pi = floor(p);
+    ivec3 i = ivec3(pi);
+    vec3 f = p - pi;
+    vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    vec3 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+    float n000 = env_rock_hash(i + ivec3(0, 0, 0));
+    float n100 = env_rock_hash(i + ivec3(1, 0, 0));
+    float n010 = env_rock_hash(i + ivec3(0, 1, 0));
+    float n110 = env_rock_hash(i + ivec3(1, 1, 0));
+    float n001 = env_rock_hash(i + ivec3(0, 0, 1));
+    float n101 = env_rock_hash(i + ivec3(1, 0, 1));
+    float n011 = env_rock_hash(i + ivec3(0, 1, 1));
+    float n111 = env_rock_hash(i + ivec3(1, 1, 1));
+    float k0 = n000;
+    float k1 = n100 - n000;
+    float k2 = n010 - n000;
+    float k3 = n001 - n000;
+    float k4 = n000 - n100 - n010 + n110;
+    float k5 = n000 - n010 - n001 + n011;
+    float k6 = n000 - n100 - n001 + n101;
+    float k7 = -n000 + n100 + n010 - n110 + n001 - n101 - n011 + n111;
+    float val = k0 + k1 * u.x + k2 * u.y + k3 * u.z +
+        k4 * u.x * u.y + k5 * u.y * u.z + k6 * u.z * u.x + k7 * u.x * u.y * u.z;
+    vec3 grad = du * vec3(
+        k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z,
+        k2 + k5 * u.z + k4 * u.x + k7 * u.z * u.x,
+        k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y);
+    return vec4(val * 2.0 - 1.0, grad * 2.0);
+}
+
 void main()
 {
     diffuse_albedo = vec4(0.0);
@@ -757,9 +799,12 @@ void main()
         c.dx[k] = dFdx(c.st[k]);
         c.dy[k] = dFdy(c.st[k]);
     }
+    vec3 dpx = dFdx(world_position), dpy = dFdy(world_position);
     // the inputs and guides as the lightmap pass's twin's: its shaded normal the bump map's filtered mean in the
     // surface's frame, as it is, and its roughness with the bump's spread within the pixel (Toksvig's) in
     vec4 bump_texel;
+    vec3 env_surface = normalize(world_normal.xyz);
+    vec3 env_shaded = env_surface;
     inputs = input_words(true);
     klass = vec4(0.25, 0.0, 0.0, 0.0);
     {
@@ -769,22 +814,89 @@ void main()
         // than its reference 0x7F: rasterizer_xbox_environment.c)
         if ((table.words[at + 1u] & EVAL_ALPHA_TESTED) != 0u && !alpha_passes(5u, bump_texel.a, 127.0))
             discard;
-        vec3 surface = normalize(world_normal.xyz);
         // (a filtered mean of length 0 has no direction: by symmetry the surface's own)
-        vec3 mean = world_tangent * bump.x + world_binormal * bump.y + surface * bump.z;
-        vec3 shaded = dot(mean, mean) > 0.0 ? normalize(mean) : surface;
+        vec3 mean = world_tangent * bump.x + world_binormal * bump.y + env_surface * bump.z;
+        env_shaded = dot(mean, mean) > 0.0 ? normalize(mean) : env_surface;
         if (MATERIAL_PT && ((table.words[at + 1u] & EVAL_BUMP_IS_SPECULAR_MASK) != 0u || dot(mean, mean) < 1.0e-8))
-            shaded = surface;
+            env_shaded = env_surface;
         // (its roughness from its shader's own data, the bump's spread in: lt/material.glsl's environment_roughness,
         // the value a ray's hit of it takes too)
-        guides = guide_words(shaded, true, environment_roughness(at, table.words[at + 1u], bump_texel), -1.0);
+        guides = guide_words(env_shaded, true, environment_roughness(at, table.words[at + 1u], bump_texel), -1.0);
     }
-    vec3 n = normalize(world_normal.xyz);
-    mat3 tbn = mat3(normalize(world_tangent), normalize(world_binormal), n);
+    mat3 tbn = mat3(normalize(world_tangent), normalize(world_binormal), env_surface);
     // (the view's axis: the reflection pass's, the camera's forward)
     Material m = material_environment_at(material, c, tbn, normalize(draw.material_view.xyz), frame_at);
     if (!m.known)
         return;
+    if (MATERIAL_PT)
+    {
+        uint bits = table.words[at + 1u];
+        // Preserve authored internal lamp texture & self-illumination pattern (lens ribs, diffuser
+        // grain, dark metal bezel) on radiosity-emitting panels instead of outputting a flat uniform
+        // HDR rectangle that posterizes into solid yellow/white islands.
+        vec3 rad = uintBitsToFloat(uvec3(table.words[at + 28u], table.words[at + 29u], table.words[at + 30u]));
+        if (any(greaterThan(rad, vec3(0.0))))
+        {
+            uint frame = frame_at + material * 8u;
+            float tex_g = clamp(dot(m.texture_result, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+            float si_peak = max(m.illumination.r, max(m.illumination.g, m.illumination.b));
+            bool has_si = (bits & EVAL_SELF_ILLUMINATION) != 0u &&
+                any(greaterThan(
+                    eval_color(table.words[frame + 3u]).rgb +
+                    eval_color(table.words[frame + 4u]).rgb +
+                    eval_color(table.words[at + 20u]).rgb +
+                    eval_color(table.words[at + 21u]).rgb, vec3(1.0e-3)));
+            float pat = has_si
+                ? pow(clamp(si_peak * mix(0.25, 1.18, tex_g), 0.0, 1.25), 1.45)
+                : mix(0.10, 1.18, pow(tex_g, 1.35));
+            vec3 tex_tint = tex_g > 1.0e-3
+                ? mix(vec3(1.0), clamp(m.texture_result / tex_g, 0.55, 1.35), 0.35)
+                : vec3(1.0);
+            m.emission = max(rad, vec3(0.0)) * pat * tex_tint;
+        }
+        // Subtle Nyquist-filtered world-space micro-rock detail strictly on matte, non-reflective,
+        // low-texel-density environment surfaces (e.g. stretched b40 canyon cliff walls) at close-to-medium
+        // range, breaking up blurry 2001 pixels without altering Halo's colors or metal panels.
+        if ((bits & (EVAL_REFLECTION | EVAL_DYNAMIC_MIRROR | EVAL_SELF_ILLUMINATION | EVAL_ALPHA_TESTED)) == 0u &&
+            !(uintBitsToFloat(table.words[at + 24u]) > 0.0) && m.roughness >= 0.85)
+        {
+            vec3 to_cam = world_block.grid0.xyz - world_position;
+            float cam_dist = length(to_cam);
+            float dist_fade = 1.0 - smoothstep(14.0, 42.0, cam_dist);
+            if (dist_fade > 0.001)
+            {
+                vec2 base_sz = vec2(textureSize(stage0, 0));
+                vec2 dtx = c.dx[COORD_BASE] * base_sz;
+                vec2 dty = c.dy[COORD_BASE] * base_sz;
+                float wp_px = sqrt(max(0.5 * (dot(dpx, dpx) + dot(dpy, dpy)), 1.0e-12));
+                float tx_px = sqrt(max(0.5 * (dot(dtx, dtx) + dot(dty, dty)), 1.0e-12));
+                float texel_wu = wp_px / tx_px;
+                float stretch_w = smoothstep(0.018, 0.055, texel_wu);
+                float diff_lum = dot(max(m.diffuse, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+                float snow_damp = 1.0 - 0.75 * smoothstep(0.65, 0.90, env_surface.z) * smoothstep(0.35, 0.65, diff_lum);
+                float rock_w = dist_fade * stretch_w * snow_damp;
+                if (rock_w > 0.001)
+                {
+                    float aa1 = 1.0 - smoothstep(0.10, 0.28, wp_px * 3.0);
+                    float aa2 = 1.0 - smoothstep(0.10, 0.28, wp_px * 7.5);
+                    vec4 n1 = aa1 > 0.001 ? env_rock_noise3(world_position * vec3(2.2, 2.2, 3.6)) : vec4(0.0);
+                    vec4 n2 = aa2 > 0.001 ? env_rock_noise3(world_position * 7.5) : vec4(0.0);
+                    vec3 g_world = n1.yzw * (0.18 * aa1) + n2.yzw * (0.12 * aa2);
+                    vec3 g_tan = g_world - env_shaded * dot(g_world, env_shaded);
+                    vec3 shaded_rock = normalize(env_shaded - g_tan * rock_w);
+                    vec3 V = to_cam / max(cam_dist, 1.0e-6);
+                    if (dot(shaded_rock, env_surface) < 0.35)
+                        shaded_rock = normalize(mix(env_surface, shaded_rock, 0.5));
+                    float sdv = dot(shaded_rock, V);
+                    if (sdv < 0.08 && dot(env_surface, V) > 0.0)
+                        shaded_rock = normalize(shaded_rock + V * (0.08 - sdv) + env_surface * 0.05);
+                    guides.x = octahedral(shaded_rock);
+                    float grain = n1.x * (0.095 * aa1) + n2.x * (0.065 * aa2);
+                    m.diffuse = clamp(m.diffuse * (1.0 + grain * rock_w), vec3(0.0), vec3(1.0));
+                }
+            }
+        }
+    }
     diffuse_albedo = vec4(m.diffuse, 1.0);
     specular_albedo = vec4(m.specular, m.mask);
     emission = vec4(m.emission, 1.0);

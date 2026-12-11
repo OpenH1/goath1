@@ -41,7 +41,8 @@ const float GUIDES_MOTION_RANGE = 0.25;
 void main()
 {
     ivec2 texel = ivec2(gl_FragCoord.xy);
-    vec4 object = texelFetch(objects_texture, texel, 0);
+    ivec2 obj_size = textureSize(objects_texture, 0);
+    vec4 object = (obj_size.x > 1 || obj_size.y > 1) ? texelFetch(objects_texture, texel, 0) : vec4(0.0);
     float depth = texelFetch(depth_texture, texel, 0).r;
     float tol = max(1.5e-7, depth * 1.0e-6);
     if (object.w > 0.5 && abs(object.z - depth) <= tol)

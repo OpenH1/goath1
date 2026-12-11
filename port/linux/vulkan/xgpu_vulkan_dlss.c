@@ -79,7 +79,7 @@ struct dlss_context
 static struct
 {
 	const struct openh1_dlss *calls;
-	int ready, failed_said, wide_barriers;
+	int ready, failed_said;
 	VkDevice device;
 	VkPhysicalDeviceMemoryProperties memory;
 	struct dlss_context contexts[XGPU_VULKAN_FSR_WINDOWS];
@@ -387,18 +387,12 @@ static void context_release(struct dlss_context *context)
 	memset(context, 0, sizeof(*context));
 }
 
-/* Tight pipeline stage mask for NGX compute/transfer work so RR/SR/FG barriers
-do not stall unrelated graphics/vertex/raster stages; HALO_DLSS_WIDE_BARRIERS=1
-restores VK_PIPELINE_STAGE_ALL_COMMANDS_BIT. */
+/* NGX Vulkan requires VK_PIPELINE_STAGE_ALL_COMMANDS_BIT around feature creation,
+image transitions, and EvaluateFeature (DLSS 3.10 RR internally overlaps stages
+beyond bare COMPUTE|TRANSFER, causing Xid 13 MMU faults with 2+ frames in flight). */
 static VkPipelineStageFlags dlss_ngx_stage(void)
 {
-	if (!dlss.wide_barriers)
-	{
-		const char *env = getenv("HALO_DLSS_WIDE_BARRIERS");
-		dlss.wide_barriers = (env && atoi(env) > 0) ? 1 : -1;
-	}
-	return dlss.wide_barriers > 0 ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT :
-		(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
+	return VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 }
 
 /* an image of format the feature or the composition writes (storage) and
@@ -1021,6 +1015,8 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 		rr_transfer(commands, sets[1], xgpu_vulkan_image_view(view->color), xgpu_vulkan_image_view(pt->diffuse_albedo),
 			dlss.rr.decoded.view, render->width, render->height, 2);
+		rr_barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+			dlss_ngx_stage(), VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
 		*corrected = &dlss.rr.decoded;
 	}
 	dlss.rr.fresh = resized;
