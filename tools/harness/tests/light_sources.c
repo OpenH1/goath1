@@ -240,7 +240,7 @@ int main(int argc, char **argv)
 		CHECK(count == 0, "none where the game's fill the room: %d", count);
 		reset(40);
 		count = light_sources_gather(&sources, 100);
-		CHECK(count == LIGHT_SOURCES_MAXIMUM, "at most LIGHT_SOURCES_MAXIMUM: %d", count);
+		CHECK(count == LIGHT_SOURCES_CLASSIC_MAXIMUM, "at most LIGHT_SOURCES_CLASSIC_MAXIMUM: %d", count);
 		reset(4);
 		test_enhanced_game = FALSE;
 		count = light_sources_gather(&sources, 100);

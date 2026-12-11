@@ -17341,9 +17341,15 @@ static int pipeline_cache_write_file(const char *path, const void *data, size_t 
 	{
 		int written = fwrite(data, 1, size, file) == size;
 
-		if (!fclose(file) && written && !rename(temporary, path))
-			saved = 1;
-		else
+		if (!fclose(file) && written)
+		{
+#ifdef _WIN32
+			remove(path);
+#endif
+			if (!rename(temporary, path))
+				saved = 1;
+		}
+		if (!saved)
 			remove(temporary);
 	}
 	if (saved)
