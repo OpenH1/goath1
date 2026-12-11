@@ -81,7 +81,7 @@ screen file's, set on each widget as the screen is made. -->
 	<widget name="screens/card_art" left="6" top="6" width="146" height="119" bitmap="main_menu/campaign/art_146x119" radius="5"/>
 	<widget name="screens/card_title" type="text" left="6" top="132" width="146" height="34" font="ui\large_ui" color="#FF8DB6E6" align="center"/>
 	<widget name="screens/card_subtitle" type="text" left="10" top="172" width="138" height="60" font="ui\small_ui" color="#FF6F9CD0" align="center" text_flags="no_focus_test wrap"/>
-	<widget name="screens/card_badge" type="text" left="10" top="156" width="138" height="16" font="ui\small_ui" color="#FF66C2FF" align="center" text_flags="no_focus_test"/>
+	<widget name="screens/card_badge" type="text" left="4" top="156" width="150" height="16" font="ui\small_ui" color="#FF66C2FF" align="center" text_flags="no_focus_test"/>
 	<!-- the focused item's hint, under it -->
 	<widget name="screens/hint" type="text" width="440" height="16" font="ui\small_ui" color="#FF6F9CD0" align="center" text_flags="no_focus_test"/>
 	<!-- the button bar at the foot of the screen: each button a prompt, its

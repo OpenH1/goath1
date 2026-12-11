@@ -191,7 +191,7 @@ int visual_setup_value(char const *name, char *value, unsigned long size)
 		if (!rt_rec)
 			snprintf(value, size, "RECOMMENDED");
 		else
-			snprintf(value, size, "TASTEFUL UPGRADES");
+			snprintf(value, size, "TASTEFUL IMPROVEMENTS");
 	}
 	else if (!strcmp(name, "visual_setup.enhanced.subtitle"))
 	{

@@ -195,7 +195,7 @@ filling their room) */
 /* a card's title drawn larger than its font (large_ui's), and its optional
 badge slightly smaller than small_ui's */
 #define CARD_TITLE_SCALE 1.4f
-#define CARD_BADGE_SCALE 0.92f
+#define CARD_BADGE_SCALE 0.80f
 /* <cards size="large">: scaled up to showcase preview pictures, clamped to fit
 narrower viewports (4:3 to 16:9), with an optional centered footer hint below */
 #define CARD_LARGE_SCALE_MAX 1.32f
