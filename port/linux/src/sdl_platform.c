@@ -332,20 +332,31 @@ int halo_loading_map_shown(void)
 	return loading_presentation_active == 1;
 }
 
-/* its line while it holds for the bake: "BAKING LIGHT n%", and the seconds
-left where they are known */
+/* its line while it holds for the lighting's preparation: "PREPARING LIGHTING
+n% (ONE TIME)" (with seconds left where known), or "PREPARING LIGHTING" when
+progress is negative or 0% with no estimate */
 void halo_loading_bake(float progress, unsigned long seconds_left)
 {
 	char caption[96];
-	int percent = (int)(progress * 100.0f);
+	int percent;
 
 	if (loading_presentation_active != 1)
 		return;
-	percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
-	if (seconds_left > 0)
-		snprintf(caption, sizeof(caption), "BAKING LIGHT %d%%, ABOUT %lu SECONDS LEFT", percent, seconds_left);
+	if (progress < 0.0f)
+	{
+		snprintf(caption, sizeof(caption), "PREPARING LIGHTING");
+	}
 	else
-		snprintf(caption, sizeof(caption), "BAKING LIGHT %d%%", percent);
+	{
+		percent = (int)(progress * 100.0f);
+		percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+		if (seconds_left > 0)
+			snprintf(caption, sizeof(caption), "PREPARING LIGHTING %d%% (ONE TIME), ABOUT %lu SECONDS LEFT", percent, seconds_left);
+		else if (percent > 0)
+			snprintf(caption, sizeof(caption), "PREPARING LIGHTING %d%% (ONE TIME)", percent);
+		else
+			snprintf(caption, sizeof(caption), "PREPARING LIGHTING");
+	}
 	(void)loading_caption_send(caption);
 }
 
@@ -608,7 +619,7 @@ static void data_check_maps(void)
 		platform_log("maps folder: %ld Halo PC maps in %s/maps (%s)", maps.stray_pc_maps, maps.root,
 			maps.stray_names);
 		if (!quiet)
-			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Halo", message, NULL);
+			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "GOAT H1", message, NULL);
 		return;
 	case _maps_folder_halo_pc:
 		snprintf(message, sizeof(message),
@@ -628,7 +639,7 @@ static void data_check_maps(void)
 		maps.ui_version);
 	platform_log("%s", message);
 	if (!quiet)
-		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo", message, NULL);
+		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GOAT H1", message, NULL);
 	exit(EXIT_FAILURE);
 }
 #endif
@@ -651,7 +662,7 @@ static void assets_check(void)
 		"beside it.", problem);
 	platform_log("assets: %s: quitting", problem);
 	if (!quiet)
-		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo", message, NULL);
+		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GOAT H1", message, NULL);
 	exit(EXIT_FAILURE);
 }
 
@@ -1038,7 +1049,7 @@ static void data_import_custom_edition(const char *destination)
 		if (failed)
 		{
 			platform_log("no file dialog: %s", error);
-			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo", error, NULL);
+			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GOAT H1", error, NULL);
 		}
 		return;
 	}
@@ -1046,7 +1057,7 @@ static void data_import_custom_edition(const char *destination)
 	if (kind != _map_import_custom_edition_installer)
 	{
 		platform_log("%s is not Custom Edition's installer", installer);
-		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo", kind == _map_import_cd_image ? map_import_cd_image_text :
+		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GOAT H1", kind == _map_import_cd_image ? map_import_cd_image_text :
 			kind == _map_import_xbox_disc ? "That is an Xbox disc image: choose Xbox disc image for it." :
 			"That file is not Custom Edition's installer (halocesetup_en_1.00.exe).", NULL);
 		return;
@@ -1054,7 +1065,7 @@ static void data_import_custom_edition(const char *destination)
 	map_import_custom_maps_folder(destination, folder, sizeof(folder));
 	if (!data_extract(installer, folder, TRUE, &written, error, sizeof(error)))
 	{
-		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo", error, NULL);
+		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GOAT H1", error, NULL);
 		return;
 	}
 	map_sources_read(destination, &sources);
@@ -1062,7 +1073,7 @@ static void data_import_custom_edition(const char *destination)
 		written ? "Custom Edition's maps are in" : "Custom Edition's maps were already in", folder,
 		sources.present[_map_source_xbox] ? "" :
 		"\n\nHalo still needs the maps of your Xbox disc to start: choose Xbox disc image next.");
-	SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "Halo", message, NULL);
+	SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "GOAT H1", message, NULL);
 }
 
 BOOL platform_offer_game_data(const char *destination, const char *missing)
@@ -1125,7 +1136,7 @@ BOOL platform_offer_game_data(const char *destination, const char *missing)
 	}
 	for (;;)
 	{
-		SDL_MessageBoxData question = { SDL_MESSAGEBOX_INFORMATION, NULL, "Halo", message, 3, buttons, NULL };
+		SDL_MessageBoxData question = { SDL_MESSAGEBOX_INFORMATION, NULL, "GOAT H1", message, 3, buttons, NULL };
 		char image[1024];
 		char error[512];
 		int answer = _choice_quit;
@@ -1172,12 +1183,12 @@ BOOL platform_offer_game_data(const char *destination, const char *missing)
 				"Put the disc image (.iso) in %s and start Halo again, "
 				"or install zenity.",
 				error, destination);
-			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo", explanation, NULL);
+			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GOAT H1", explanation, NULL);
 			exit(EXIT_SUCCESS);
 		}
 		if (map_import_kind(image) == _map_import_cd_image)
 		{
-			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo", map_import_cd_image_text, NULL);
+			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GOAT H1", map_import_cd_image_text, NULL);
 			continue;
 		}
 		platform_log("extracting the maps folder from %s to %s", image, destination);
@@ -1188,7 +1199,7 @@ BOOL platform_offer_game_data(const char *destination, const char *missing)
 		}
 		platform_log("extraction failed: %s", error);
 		image_found = FALSE;
-		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo", error, NULL);
+		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GOAT H1", error, NULL);
 	}
 }
 #endif
@@ -2382,7 +2393,7 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 			platform_window_set_fullscreen(FALSE);
 #endif
 		if (!config_boolean("debug.hidden_window"))
-			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo",
+			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GOAT H1",
 				"The game cannot draw with Vulkan on this device. It needs a GPU and driver with Vulkan 1.3 "
 #ifdef HALO_ANDROID
 				"(most phones from about 2021 on, with their system updates)."

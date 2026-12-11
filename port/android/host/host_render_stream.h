@@ -127,6 +127,10 @@ struct host_render_backend
 	/* ... found once a pixel (xgpu_stream.h's WORLD_AO_PREPASS); none: the
 	pre-pass's draws are drawn as the surfaces' (xgpu_stream.h) */
 	void (*world_ao_prepass)(void *context, const struct xgpu_stream_world_ao_prepass *record);
+	/* optional: returns nonzero at WORLD_AO_PREPASS_END (with replay) when
+	the pre-pass already wrote the window's depth/stencil directly and
+	composed all opaque lighting so walk_replay() can be skipped */
+	int (*world_ao_walk_skip)(void *context);
 	/* display.temporal_aa's motion (xgpu_stream.h's MOTION); none: the
 	window's objects draw as ever, and no motion is found */
 	void (*motion)(void *context, const struct xgpu_stream_motion *record);
@@ -157,6 +161,9 @@ struct host_render_backend
 	meshes and owners); NULL where the backend has no ray queries */
 	void (*world_ao_mesh)(void *context, const struct xgpu_stream_world_ao_mesh *record);
 	void (*world_ao_instances)(void *context, const struct xgpu_stream_world_ao_instances *record);
+	void (*world_rt_keyframes)(void *context, const struct xgpu_stream_world_rt_keyframes *record);
+	/* Path Tracing Photo Mode (xgpu_stream.h's PHOTO_MODE); NULL where unsupported */
+	void (*photo_mode)(void *context, const struct xgpu_stream_photo_mode *record);
 
 	void (*target_create)(void *context, const struct xgpu_stream_target_create *record);
 	void (*target_delete)(void *context, uint32_t target);
@@ -569,6 +576,13 @@ void host_render_stream_input_waited(uint64_t sent, uint64_t read);
 uint32_t host_render_stream_input_wait(float *median, float *high);
 /* the render thread is playing the stream (1), or waits for more (0) */
 int host_render_stream_playing(void);
+/* optional backend low-latency callbacks (NVIDIA Reflex / VK_NV_low_latency2):
+sim_end(frame_id) runs on the guest thread as a frame is submitted; sleep(next_frame_id, do_sleep)
+runs right before the guest starts the next frame (do_sleep 0 when display_wait already paced it). */
+typedef void (*host_render_stream_latency_sleep_fn)(uint64_t next_frame_id, int do_sleep);
+typedef void (*host_render_stream_latency_end_fn)(uint64_t frame_id);
+void host_render_stream_latency_hooks(host_render_stream_latency_sleep_fn sleep_fn,
+	host_render_stream_latency_end_fn sim_end_fn);
 
 /* ---------- for tests: the decoder alone, on the calling thread
 

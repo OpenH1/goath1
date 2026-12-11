@@ -69,8 +69,8 @@ auto, asked every 2 s, finds it once the game's window is. Windows and Android s
 
 HALO_VULKAN_VALIDATION=1 turns on the validation layers and logs their
 messages (the layers must be installed, or found through VK_ADD_LAYER_PATH).
-The pipeline cache is $XDG_CACHE_HOME/openh1/vulkan_pipelines.bin (or
-~/.cache's; on Windows %LOCALAPPDATA%\OpenH1's); HALO_VULKAN_PIPELINE_CACHE
+The pipeline cache is $XDG_CACHE_HOME/openh1/vulkan_pipelines_<vendor>_<device>_<driver>_<uuid>.bin
+(or ~/.cache's; on Windows %LOCALAPPDATA%\OpenH1's); HALO_VULKAN_PIPELINE_CACHE
 names another file, or none (empty).
 */
 
@@ -78,6 +78,7 @@ names another file, or none (empty).
 #include "host_render_record.h"
 #include "host_render_stream.h"
 #include "xgpu_vulkan.h"
+#include "../include/acoustic_gpu.h"
 #include "../src/xgpu_hdr.h"
 #include "xgpu_vulkan_framegen.h"
 #include "xgpu_vulkan_loading.h"
@@ -95,6 +96,14 @@ names another file, or none (empty).
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <errno.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <dirent.h>
+#endif
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -355,19 +364,84 @@ static const char *astc_folder(char *folder, size_t size)
 	return folder;
 }
 
+/* whether a cache directory entry is a Vulkan pipeline cache file
+(vulkan_pipelines.bin or vulkan_pipelines_<vendor>_<device>_<driver>_<uuid>.bin) */
+static int is_pipeline_cache_file(const char *name)
+{
+	size_t len = strlen(name);
+	const size_t prefix = sizeof("vulkan_pipelines") - 1;
+	const size_t suffix = sizeof(".bin") - 1;
+
+	return len >= prefix + suffix &&
+		!strncmp(name, "vulkan_pipelines", prefix) &&
+		!strcmp(name + len - suffix, ".bin");
+}
+
 /* the caches' bytes, each file deleted with clear */
 static unsigned long long caches_bytes(int clear)
 {
-	char path[1024], folder[1024];
+	char path[1400], folder[1024];
 	unsigned long long total = 0;
 	struct stat status;
-	const char *file = cache_path(path, sizeof(path));
+	const char *chosen = getenv("HALO_VULKAN_PIPELINE_CACHE");
 
-	if (file && !stat(file, &status))
+	if (chosen)
 	{
-		total += (unsigned long long)status.st_size;
-		if (clear)
-			remove(file);
+		if (*chosen && !stat(chosen, &status))
+		{
+			total += (unsigned long long)status.st_size;
+			if (clear)
+				remove(chosen);
+		}
+	}
+	else if (cache_folder(folder, sizeof(folder)))
+	{
+#ifdef _WIN32
+		WIN32_FIND_DATAA found;
+		HANDLE search;
+		char pattern[1100];
+
+		snprintf(pattern, sizeof(pattern), "%s\\vulkan_pipelines*.bin", folder);
+		search = FindFirstFileA(pattern, &found);
+		if (search != INVALID_HANDLE_VALUE)
+		{
+			do
+			{
+				if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+					!is_pipeline_cache_file(found.cFileName))
+					continue;
+				snprintf(path, sizeof(path), "%s\\%s", folder, found.cFileName);
+				if (!stat(path, &status))
+				{
+					total += (unsigned long long)status.st_size;
+					if (clear)
+						remove(path);
+				}
+			} while (FindNextFileA(search, &found));
+			FindClose(search);
+		}
+#else
+		DIR *directory = opendir(folder);
+
+		if (directory)
+		{
+			struct dirent *entry;
+
+			while ((entry = readdir(directory)))
+			{
+				if (!is_pipeline_cache_file(entry->d_name))
+					continue;
+				snprintf(path, sizeof(path), "%s/%s", folder, entry->d_name);
+				if (!stat(path, &status) && S_ISREG(status.st_mode))
+				{
+					total += (unsigned long long)status.st_size;
+					if (clear)
+						remove(path);
+				}
+			}
+			closedir(directory);
+		}
+#endif
 	}
 #ifdef HALO_ASTC
 	{
@@ -375,8 +449,6 @@ static unsigned long long caches_bytes(int clear)
 
 		total += xgpu_astc_cache_files(astc && *astc ? astc : NULL, clear);
 	}
-#else
-	(void)folder;
 #endif
 	return total;
 }
@@ -902,4 +974,28 @@ int host_vulkan_window_open(uint32_t window, uint32_t debug, uint32_t shader_fol
 	atexit(vulkan_shutdown);
 	opened = 1;
 	return 1;
+}
+
+int xgpu_vulkan_acoustic_bake(const struct acoustic_gpu_triangle *triangles, uint32_t tri_count,
+	const struct acoustic_gpu_spot *spots, uint32_t spot_count,
+	const struct acoustic_gpu_params *params, struct acoustic_gpu_room *rooms_out,
+	unsigned char *status_out, const volatile int *stop_flag);
+
+/* (a host import: the guest's acoustic_gpu.h, from acoustic_game_bake_thread;
+request is a guest address of struct acoustic_gpu_request) */
+int host_vulkan_acoustic_bake(uint32_t request)
+{
+	const struct acoustic_gpu_request *req = host_pointer(request);
+
+	if (!req)
+		return 0;
+	return xgpu_vulkan_acoustic_bake(
+		(const struct acoustic_gpu_triangle *)host_pointer(req->triangles),
+		req->tri_count,
+		(const struct acoustic_gpu_spot *)host_pointer(req->spots),
+		req->spot_count,
+		(const struct acoustic_gpu_params *)host_pointer(req->params),
+		(struct acoustic_gpu_room *)host_pointer(req->rooms_out),
+		(unsigned char *)host_pointer(req->status_out),
+		(const volatile int *)host_pointer(req->stop_flag));
 }

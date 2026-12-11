@@ -25,6 +25,7 @@ lighting's kernels from that folder's SPIR-V (tools/vulkan_lt_shaders.py
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt2.h"
+#include "xgpu_vulkan_pt_mean.h"
 #include "xgpu_vulkan_lt_lights.h"
 #include "xgpu_vulkan_stream.h"
 
@@ -150,7 +151,7 @@ static void vulkan_calls_watch(uint64_t *ticks, uint64_t *counts)
 /* the views' fields */
 static const char *const vulkan_light_view_names[4] = { "r", "g", "b", "a" };
 
-/* "lt2", "lt2_reflect" and "lt2_mask": nothing to turn on, a setting no code reads */
+/* Request the diagnostic images, including still-light coverage for the PT mask. */
 static const char *vulkan_view_setting(const char *name)
 {
 	return name && (!strcmp(name, "lt2") || !strcmp(name, "lt2_reflect") || !strcmp(name, "lt2_mask")) ?
@@ -207,6 +208,8 @@ static const struct host_render_replay_platform vulkan_platform =
 	.lt_lights_take = xgpu_vulkan_lt_lights_take,
 	/* (an image or buffer the device had no memory for: the replay fails) */
 	.failed = xgpu_vulkan_failed,
+	.pt_mean_begin = xgpu_vulkan_pt_mean_begin,
+	.pt_mean_end = xgpu_vulkan_pt_mean_end,
 };
 
 int main(int argc, char *argv[])

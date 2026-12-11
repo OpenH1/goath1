@@ -5975,9 +5975,9 @@ static struct
 	/* (COMMUNICATION's last row, after PING: the HUD's Spartan link,
 	spartan_link.c) */
 	{ "controls.spartan_link", L"SPARTAN LINK", 3, FALSE },
-	/* (ACTIONS' last row, after CLIP: the HUD hidden, source/interface/
-	hud.c) */
+	/* (ACTIONS' last rows, after CLIP: Hide HUD and Photo Mode) */
 	{ "controls.hide_hud", L"HIDE HUD", 2, FALSE },
+	{ "controls.photo_mode", L"PHOTO MODE", 2, FALSE },
 	/* (WEAPONS' last rows, after SWITCH GRENADE: MCC's steps of the zoom, in
 	and out, beside its cycle, player_control.c) */
 	{ "controls.zoom_in", L"ZOOM IN", 1, FALSE },
@@ -6930,6 +6930,24 @@ int pc_menu_benchmark_results_open(void)
 		return 1;
 	}
 	return main_menu_question_open("pc\\screens\\benchmark");
+}
+
+/* visual_setup.c's: the first-run "Choose Your Graphics" modal
+(screens/visual_setup.xml), over the main menu; classic menus skip it */
+int pc_menu_visual_setup_open(void)
+{
+	if (!menu_screen_open_ready("visual_setup"))
+		return 1;
+	return main_menu_question_open("pc\\screens\\visual_setup");
+}
+
+/* visual_setup.c's: NVIDIA DLSS add-on screen opened over the main menu right
+after Path Tracing is picked on an NVIDIA RTX GPU without DLSS installed */
+int pc_menu_dlss_addon_open(void)
+{
+	if (!menu_screen_open_ready("dlss_addon"))
+		return 1;
+	return main_menu_question_open("pc\\screens\\dlss_addon");
 }
 
 /* updater.c's, the macOS app's: 1 while a game is played (its pause menu
@@ -17054,6 +17072,14 @@ boolean pc_menu_campaign_saved(char *level, char *difficulty, long size)
 #include "settings_search_menu.inc"
 /* (GOAT Settings, display.goat_menus: screens/goat_settings.xml) */
 #include "goat_settings.inc"
+/* (Host map select: screens/host_map_select.xml) */
+#include "host_map_select_menu.inc"
+/* (Host gametype select: screens/host_gametype_select.xml) */
+#include "host_gametype_select_menu.inc"
+/* (Host server setup: screens/host_server_setup.xml) */
+#include "host_server_setup_menu.inc"
+/* (Host controls: screens/host_controls.xml) */
+#include "host_controls_tall.inc"
 
 /* ---------- public code */
 
