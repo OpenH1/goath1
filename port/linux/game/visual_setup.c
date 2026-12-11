@@ -163,16 +163,23 @@ int visual_setup_value(char const *name, char *value, unsigned long size)
 	else if (!strcmp(name, "visual_setup.pt.badge"))
 	{
 		if (rt_rec)
-			snprintf(value, size, "RECOMMENDED");
+			snprintf(value, size, "PURE EYE CANDY");
 		else if (rt)
-			snprintf(value, size, "HEAVY \xC2\xB7 8 GB+ RT GPU");
+			snprintf(value, size, "EYE CANDY \xC2\xB7 8 GB+");
 		else
 			snprintf(value, size, "REQUIRES RT GPU");
 	}
 	else if (!strcmp(name, "visual_setup.pt.subtitle"))
 	{
-		snprintf(value, size,
-			"Path-traced lighting, shadows & reflections with auto DLSS/FSR.");
+		if (rt_rec)
+			snprintf(value, size,
+				"Recommended for your GPU. Path-traced lighting, shadows & DLSS/FSR.");
+		else if (rt)
+			snprintf(value, size,
+				"Heavy on this GPU. Path-traced lighting, shadows & reflections.");
+		else
+			snprintf(value, size,
+				"Pure eye candy: path-traced lighting, shadows & reflections.");
 	}
 	else if (!strcmp(name, "visual_setup.pt.disabled"))
 	{
@@ -184,7 +191,7 @@ int visual_setup_value(char const *name, char *value, unsigned long size)
 		if (!rt_rec)
 			snprintf(value, size, "RECOMMENDED");
 		else
-			snprintf(value, size, "HIGHEST FPS");
+			snprintf(value, size, "TASTEFUL UPGRADES");
 	}
 	else if (!strcmp(name, "visual_setup.enhanced.subtitle"))
 	{
