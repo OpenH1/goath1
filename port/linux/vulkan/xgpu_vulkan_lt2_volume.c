@@ -124,14 +124,152 @@ static void volume_settings(void)
 
 #define VOLUME_BEAMS_MOST 64
 
+struct volume_frustum
+{
+	float eye[3];
+	float fwd[3];
+	float planes[5][3]; /* inward unit normals: near, right, left, bottom, top */
+	int valid;
+};
+
+static int volume_normalize(float v[3])
+{
+	float len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+	float inv;
+
+	if (!(len2 > 1.0e-12f))
+		return 0;
+	inv = 1.0f / sqrtf(len2);
+	v[0] *= inv;
+	v[1] *= inv;
+	v[2] *= inv;
+	return 1;
+}
+
+/* Build 5 inward-facing unit frustum plane normals from pass->camera[0..3]
+ * (matching camera_screen in lt/camera.glsl). */
+static void volume_frustum_init(struct volume_frustum *f, const float camera[4][4])
+{
+	const float *middle = camera[1];
+	const float *right = camera[2];
+	const float *down = camera[3];
+	float r2 = right[0] * right[0] + right[1] * right[1] + right[2] * right[2];
+	float d2 = down[0] * down[0] + down[1] * down[1] + down[2] * down[2];
+	float off_x, off_y, axis[3], a2;
+	int k;
+
+	memset(f, 0, sizeof(*f));
+	memcpy(f->eye, camera[0], sizeof(f->eye));
+	if (!(r2 > 1.0e-12f) || !(d2 > 1.0e-12f))
+		return;
+	off_x = (middle[0] * right[0] + middle[1] * right[1] + middle[2] * right[2]) / r2;
+	off_y = (middle[0] * down[0] + middle[1] * down[1] + middle[2] * down[2]) / d2;
+	for (k = 0; k < 3; k++)
+		axis[k] = middle[k] - right[k] * off_x - down[k] * off_y;
+	a2 = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+	if (!(a2 > 1.0e-12f))
+		return;
+	for (k = 0; k < 3; k++)
+	{
+		float ax = axis[k] / a2;
+		float rx = right[k] / r2;
+		float dx = down[k] / d2;
+
+		f->fwd[k] = axis[k];
+		f->planes[0][k] = axis[k];
+		f->planes[1][k] = (1.0f + off_x) * ax - rx; /* right */
+		f->planes[2][k] = (1.0f - off_x) * ax + rx; /* left */
+		f->planes[3][k] = (1.0f + off_y) * ax - dx; /* bottom */
+		f->planes[4][k] = (1.0f - off_y) * ax + dx; /* top */
+	}
+	if (!volume_normalize(f->fwd))
+		return;
+	for (k = 0; k < 5; k++)
+		if (!volume_normalize(f->planes[k]))
+			return;
+	f->valid = 1;
+}
+
+static int volume_frustum_sphere(const struct volume_frustum *f, const float center[3], float radius)
+{
+	float wx, wy, wz;
+	int p;
+
+	if (!f->valid)
+		return 1;
+	wx = center[0] - f->eye[0];
+	wy = center[1] - f->eye[1];
+	wz = center[2] - f->eye[2];
+	for (p = 0; p < 5; p++)
+		if (wx * f->planes[p][0] + wy * f->planes[p][1] + wz * f->planes[p][2] < -radius)
+			return 0;
+	return 1;
+}
+
+/* Conservative bounding sphere matching lt2_volume_sun.comp:volume_cull_tile. */
+static float volume_spot_bounds(const struct xgpu_vulkan_lt2_volume_spot *s, float center[3])
+{
+	float range = s->range < 64.0f ? s->range : 64.0f;
+
+	if ((s->meta & 0x40000u) != 0u)
+	{
+		center[0] = s->pos[0];
+		center[1] = s->pos[1];
+		center[2] = s->pos[2];
+		return range + 0.5f;
+	}
+	else
+	{
+		float half_r = range * 0.5f;
+		float oc = s->outer_cos - 0.015f;
+		float rad2;
+
+		if (oc < 0.0f)
+			oc = 0.0f;
+		rad2 = 1.25f - oc;
+		if (rad2 < 0.25f)
+			rad2 = 0.25f;
+		center[0] = s->pos[0] + s->axis[0] * half_r;
+		center[1] = s->pos[1] + s->axis[1] * half_r;
+		center[2] = s->pos[2] + s->axis[2] * half_r;
+		return range * sqrtf(rad2) + 0.5f;
+	}
+}
+
 /* Gather frustum-visible volumetric spotlight cones (dynamic gel beams + static emissive/fixture cones)
  * and dynamic combat point-light air glows (plasma bolts, explosions, muzzle flashes). */
 static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_lt2_volume_spot *out)
 {
 	int count = xgpu_vulkan_lt2_lights_changing_beams(out, VOLUME_BEAMS_MOST);
 	const struct xgpu_vulkan_lt2_volume_spot *statics = NULL;
+	struct volume_frustum frustum;
 	int static_count, i;
 	float scores[VOLUME_BEAMS_MOST];
+
+	memset(&frustum, 0, sizeof(frustum));
+	if (frame->pass)
+		volume_frustum_init(&frustum, frame->pass->camera);
+
+	/* Frustum-cull dynamic spotlight beams (e.g. off-screen Warthog headlights/sirens)
+	 * so out-of-view beams do not keep lt2_volume_sun.comp active or burn tile/cone work. */
+	if (frustum.valid && count > 0)
+	{
+		int kept = 0;
+
+		for (i = 0; i < count; i++)
+		{
+			float center[3];
+			float bound_r = volume_spot_bounds(&out[i], center);
+
+			if ((out[i].meta & 0x20000u) != 0u || volume_frustum_sphere(&frustum, center, bound_r))
+			{
+				if (kept != i)
+					out[kept] = out[i];
+				kept++;
+			}
+		}
+		count = kept;
+	}
 
 	if (!xgpu_vulkan_pt_on() || !volume.spots_on || !frame->pass)
 		return count;
@@ -139,24 +277,43 @@ static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_
 	const float *eye = frame->pass->camera[0];
 	const float *fwd = frame->pass->camera[1];
 	float flen = sqrtf(fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]);
-	float fx = flen > 1.0e-6f ? fwd[0] / flen : 1.0f;
-	float fy = flen > 1.0e-6f ? fwd[1] / flen : 0.0f;
-	float fz = flen > 1.0e-6f ? fwd[2] / flen : 0.0f;
+	float fx = frustum.valid ? frustum.fwd[0] : (flen > 1.0e-6f ? fwd[0] / flen : 1.0f);
+	float fy = frustum.valid ? frustum.fwd[1] : (flen > 1.0e-6f ? fwd[1] / flen : 0.0f);
+	float fz = frustum.valid ? frustum.fwd[2] : (flen > 1.0e-6f ? fwd[2] / flen : 0.0f);
 	float fwd_unit[3] = { fx, fy, fz };
 
 	for (i = 0; i < count; i++)
-		scores[i] = 1.0e9f; /* always keep dynamic gel headlights/sirens */
+		scores[i] = 1.0e9f; /* always keep visible dynamic gel headlights/sirens */
 
-	/* Add up to 24 strongest active combat point glows (plasma bolts, grenades, explosions, muzzle flashes). */
+	/* Add up to 24 strongest frustum-visible active combat point glows (plasma bolts, grenades, explosions, muzzle flashes). */
 	if (count < VOLUME_BEAMS_MOST)
 	{
 		int room = VOLUME_BEAMS_MOST - count;
 		int glows = xgpu_vulkan_lt2_lights_changing_point_glows(eye, fwd_unit, out + count,
 			room < 24 ? room : 24);
+		int kept = 0;
 
 		for (i = 0; i < glows; i++)
-			scores[count + i] = 1.0e8f; /* keep active combat glows ahead of static ceiling spots */
-		count += glows;
+		{
+			const struct xgpu_vulkan_lt2_volume_spot *g = &out[count + i];
+			float center[3];
+			float bound_r = volume_spot_bounds(g, center);
+			int is_fp = (g->meta & 0x20000u) != 0u;
+			float dx = center[0] - eye[0];
+			float dy = center[1] - eye[1];
+			float dz = center[2] - eye[2];
+			float d2 = dx * dx + dy * dy + dz * dz;
+
+			/* Non-flashlight point glows taper to zero past 78 wu in lt2_volume_sun.comp. */
+			if (!is_fp && (d2 > (78.0f + bound_r) * (78.0f + bound_r) ||
+				!volume_frustum_sphere(&frustum, center, bound_r)))
+				continue;
+			if (kept != i)
+				out[count + kept] = *g;
+			scores[count + kept] = 1.0e8f; /* keep active combat glows ahead of static ceiling spots */
+			kept++;
+		}
+		count += kept;
 	}
 
 	static_count = xgpu_vulkan_lt2_bake_volume_spots(&statics);
@@ -169,18 +326,18 @@ static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_
 		for (i = 0; i < static_count; i++)
 		{
 			const struct xgpu_vulkan_lt2_volume_spot *s = &statics[i];
-			/* Conservative bounding sphere centered halfway down the cone. */
-			float half_r = s->range * 0.5f;
-			float cx = s->pos[0] + s->axis[0] * half_r - eye[0];
-			float cy = s->pos[1] + s->axis[1] * half_r - eye[1];
-			float cz = s->pos[2] + s->axis[2] * half_r - eye[2];
-			float bound_r = s->range * sqrtf(fmaxf(1.25f - fmaxf(s->outer_cos - 0.015f, 0.0f), 0.25f)) + 0.5f;
+			float center[3];
+			float bound_r = volume_spot_bounds(s, center);
+			float cx = center[0] - eye[0];
+			float cy = center[1] - eye[1];
+			float cz = center[2] - eye[2];
 			float along = cx * fx + cy * fy + cz * fz;
 			float d2 = cx * cx + cy * cy + cz * cz;
 			float lum, score;
 
-			/* Behind camera or too far to contribute visibly. */
-			if (along + bound_r < 0.0f || d2 > (120.0f + bound_r) * (120.0f + bound_r))
+			/* Behind camera, outside view frustum, or too far to contribute visibly. */
+			if (along + bound_r < 0.0f || d2 > (120.0f + bound_r) * (120.0f + bound_r) ||
+				!volume_frustum_sphere(&frustum, center, bound_r))
 				continue;
 			lum = 0.2126f * s->color[0] + 0.7152f * s->color[1] + 0.0722f * s->color[2];
 			score = lum / (d2 + 4.0f);
@@ -244,7 +401,7 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 	own->sun[1] = frame->beam_first;
 	own->sun[2] = frame->beam_end;
 	if ((own->sun[0] == 0 || frame->common->lane[LT2_LANE_LIGHTS][0] == 0) &&
-		!beam_count && frame->beam_first >= frame->beam_end)
+		!beam_count && (xgpu_vulkan_pt_on() || frame->beam_first >= frame->beam_end))
 		return 0;
 
 	if (beam_count > 0)

@@ -17,7 +17,7 @@
 //                               pos.xyz, age, radius, duration, kind, seed
 #version 460
 #extension GL_GOOGLE_include_directive : require
-#define LT2_OWN ivec4 corners; ivec4 inputs_rect;
+#define LT2_OWN ivec4 corners; ivec4 inputs_rect; ivec4 dispatch_rect;
 #include "lt2_common.glsl"
 #include "lt2_lights.glsl"
 
@@ -340,7 +340,7 @@ vec3 blast_scene_light(vec3 center)
 
 void main()
 {
-    ivec2 group_origin = own.corners.xy + ivec2(gl_WorkGroupID.xy) * 8;
+    ivec2 group_origin = own.dispatch_rect.xy + ivec2(gl_WorkGroupID.xy) * 8;
     uint tid = gl_LocalInvocationIndex;
 
     // =========================================================================
@@ -437,8 +437,8 @@ void main()
     // =========================================================================
     // STAGE 1: Camera Ray & Exact Scene Depth
     // =========================================================================
-    ivec2 pixel = group_origin + ivec2(gl_LocalInvocationID.xy);
-    if (any(greaterThanEqual(pixel, own.corners.zw)))
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.dispatch_rect.xy;
+    if (pixel.x >= own.dispatch_rect.z || pixel.y >= own.dispatch_rect.w)
         return;
 
     vec2 uv = (vec2(pixel - own.corners.xy) + 0.5) / vp_size;
