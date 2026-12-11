@@ -117,6 +117,12 @@
 #ifndef LT2_BAKE_LAMP_STILL
 #define LT2_BAKE_LAMP_STILL 3u
 #endif
+#ifndef LT2_BAKE_LAMP_BASE_MASK
+#define LT2_BAKE_LAMP_BASE_MASK 3u
+#endif
+#ifndef LT2_BAKE_LAMP_QUAD
+#define LT2_BAKE_LAMP_QUAD 4u
+#endif
 #ifndef LT2_BAKE_LAMP_KIND_BITS
 #define LT2_BAKE_LAMP_KIND_BITS 8u
 #endif
@@ -275,7 +281,7 @@ vec3 wf_primary_origin(vec3 p, vec3 face, uint owner)
         ? clamp(max(0.0006, 2.5e-5 * dist + 3.0e-6 * coord_max), 0.0006, 0.015)
         : (lt2_first_person(owner)
             ? wf_lift(p)
-            : clamp(max(0.0012, 3.0e-6 * coord_max), 0.0012, 0.0025));
+            : clamp(max(0.0028, 2.0e-5 * dist + 3.0e-6 * coord_max), 0.0028, 0.0060));
     if (d2 > 1.0e-12)
     {
         vec3 view = to_cam / dist;
@@ -1623,7 +1629,82 @@ float wf_triangle_draw(vec3 c0, vec3 e1, vec3 e2, float area, vec3 p, inout vec2
     return area * cos_light / (omega * d2);
 }
 
-// Fast exact uniform area evaluation for triangle/fixture lamps, exact still local lights.
+// 2-triangle Arvo solid-angle draw for a parallelogram quad (c0, e1, e2): writes linear quad (u, v) back to xi
+// (with optional unorm16 quantization matching wf_triangle_draw) so ReSTIR re-evaluation via pt_wf_lamp_fast
+// reproduces the exact point with a unit Jacobian. Returns `drawn` so area density is `drawn / area`.
+float wf_quad_draw(vec3 c0, vec3 e1, vec3 e2, float area, vec3 p, inout vec2 xi, bool quantize_unorm16)
+{
+    vec3 v00 = c0 - p, v10 = v00 + e1, v01 = v00 + e2, v11 = v10 + e2;
+    float l00 = length(v00), l10 = length(v10), l01 = length(v01), l11 = length(v11);
+    if (l00 < 1.0e-5 || l10 < 1.0e-5 || l01 < 1.0e-5 || l11 < 1.0e-5)
+        return 1.0;
+    vec3 a00 = v00 / l00, a10 = v10 / l10, a01 = v01 / l01, a11 = v11 / l11;
+    float omega0 = 2.0 * atan(abs(dot(a00, cross(a10, a01))), 1.0 + dot(a00, a10) + dot(a10, a01) + dot(a01, a00));
+    float omega1 = 2.0 * atan(abs(dot(a11, cross(a01, a10))), 1.0 + dot(a11, a01) + dot(a01, a10) + dot(a10, a11));
+    float omega = omega0 + omega1;
+    if (!(omega >= LT2_SOLID_ANGLE_MIN && omega <= LT2_SOLID_ANGLE_MAX))
+        return 1.0;
+    float p0 = omega0 / omega;
+    bool pick_t1 = xi.x >= p0;
+    float ux = pick_t1 ? clamp((xi.x - p0) / max(1.0 - p0, 1.0e-12), 0.0, 1.0)
+        : clamp(xi.x / max(p0, 1.0e-12), 0.0, 1.0);
+    vec3 a = pick_t1 ? a11 : a00;
+    vec3 b = pick_t1 ? a01 : a10;
+    vec3 c = pick_t1 ? a10 : a01;
+    float sub_omega = pick_t1 ? omega1 : omega0;
+    if (!(sub_omega > 1.0e-7))
+        return 1.0;
+    vec3 n_ab = cross(a, b), n_ac = cross(a, c), n_bc = cross(b, c);
+    if (dot(n_ab, n_ab) < 1.0e-12 || dot(n_ac, n_ac) < 1.0e-12 || dot(n_bc, n_bc) < 1.0e-12)
+        return 1.0;
+    n_ab = normalize(n_ab);
+    n_ac = normalize(n_ac);
+    float alpha = acos(clamp(dot(n_ab, n_ac), -1.0, 1.0));
+    float cos_c = dot(a, b), sin_alpha = sin(alpha);
+    float part = ux * sub_omega;
+    float s = sin(part - alpha), t = cos(part - alpha);
+    float u = t - cos(alpha), v = s + sin_alpha * cos_c;
+    float q = clamp(((v * t - u * s) * cos(alpha) - v) / max((v * s + u * t) * sin_alpha, 1.0e-12), -1.0, 1.0);
+    vec3 c_ortho = c - dot(c, a) * a;
+    if (dot(c_ortho, c_ortho) < 1.0e-12)
+        return 1.0;
+    vec3 c2 = q * a + sqrt(max(1.0 - q * q, 0.0)) * normalize(c_ortho);
+    float z = 1.0 - xi.y * (1.0 - dot(c2, b));
+    vec3 c2_ortho = c2 - dot(c2, b) * b;
+    if (dot(c2_ortho, c2_ortho) < 1.0e-12)
+        return 1.0;
+    vec3 d = z * b + sqrt(max(1.0 - z * z, 0.0)) * normalize(c2_ortho);
+    vec3 normal = cross(e1, e2);
+    float along = dot(d, normal);
+    if (abs(along) < 1.0e-12)
+        return 1.0;
+    vec3 sub_c0 = pick_t1 ? (c0 + e1 + e2) : c0;
+    vec3 sub_e1 = pick_t1 ? -e1 : e1;
+    vec3 sub_e2 = pick_t1 ? -e2 : e2;
+    float hit = dot(sub_c0 - p, normal) / along;
+    if (!(hit > 0.0))
+        return 1.0;
+    vec3 rel = p + d * hit - sub_c0;
+    float area2 = dot(normal, normal);
+    float b1 = clamp(dot(cross(rel, sub_e2), normal) / area2, 0.0, 1.0);
+    float b2 = clamp(dot(cross(sub_e1, rel), normal) / area2, 0.0, 1.0);
+    float sum = b1 + b2;
+    if (sum > 1.0)
+    {
+        b1 /= sum;
+        b2 /= sum;
+    }
+    vec2 uv = pick_t1 ? vec2(1.0 - b1, 1.0 - b2) : vec2(b1, b2);
+    if (quantize_unorm16)
+        uv = unpackUnorm2x16(packUnorm2x16(uv));
+    xi = uv;
+    vec3 point = c0 + e1 * uv.x + e2 * uv.y, to = point - p;
+    float d2 = max(dot(to, to), 1.0e-12);
+    float cos_light = abs(dot(normalize(normal), to)) * inversesqrt(d2);
+    return area * cos_light / (omega * d2);
+}
+
+// Fast exact uniform area evaluation for triangle/quad/fixture lamps, exact still local lights.
 // Always maps area-parameterized xi -> y with zero trig so ReSTIR temporal/spatial reuse has
 // an exact unit shift Jacobian (= 1.0). Also outputs the physical hemisphere irradiance bound.
 vec3 pt_wf_lamp_fast(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, out float density, out float bound)
@@ -1633,29 +1714,31 @@ vec3 pt_wf_lamp_fast(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, o
         w3 = wf_lamp_vec4(at + 12u);
     uint kind_word = wf_lamp_word(at + 3u);
     uint kind = kind_word & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u);
+    uint base_kind = kind & LT2_BAKE_LAMP_BASE_MASK;
+    bool is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
     float lift = float(kind_word >> LT2_BAKE_LAMP_KIND_BITS) * LT2_BAKE_LAMP_LIFT_UNIT;
     y = w0.xyz;
     density = 1.0;
     bound = 0.0;
-    if (kind == LT2_BAKE_LAMP_TRIANGLE || kind == LT2_BAKE_LAMP_FIXTURE)
+    if (base_kind == LT2_BAKE_LAMP_TRIANGLE || base_kind == LT2_BAKE_LAMP_FIXTURE)
     {
         bound = wf_luminance(w3.rgb);
         vec3 e1 = w1.xyz, e2 = w2.xyz;
         float area = w1.w;
         vec3 facing = cross(e1, e2);
         vec3 rel = p - w0.xyz;
-        if (dot(facing, rel) < -1.0e-5 * (2.0 * area))
+        if (dot(facing, rel) < -1.0e-5 * (is_quad ? area : 2.0 * area))
             return vec3(0.0);
         float f2 = dot(facing, facing);
         if (!(f2 > 1.0e-24))
             return vec3(0.0);
         float inv_f = inversesqrt(f2);
         float fixture_fade = 1.0;
-        if (kind == LT2_BAKE_LAMP_FIXTURE)
+        if (base_kind == LT2_BAKE_LAMP_FIXTURE)
         {
             float b1 = dot(cross(rel, e2), facing) / f2;
             float b2 = dot(cross(e1, rel), facing) / f2;
-            if (b1 >= 0.0 && b2 >= 0.0 && b1 + b2 <= 1.0)
+            if (b1 >= 0.0 && b2 >= 0.0 && (is_quad ? (b1 <= 1.0 && b2 <= 1.0) : (b1 + b2 <= 1.0)))
                 return vec3(0.0);
             float d_back = dot(rel, facing) * inv_f;
             float max_back = lift + 0.06;
@@ -1665,8 +1748,15 @@ vec3 pt_wf_lamp_fast(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, o
             if (!(fixture_fade > 0.0))
                 return vec3(0.0);
         }
-        float s = sqrt(xi.x);
-        y = w0.xyz + e1 * (s * (1.0 - xi.y)) + e2 * (s * xi.y);
+        if (is_quad)
+        {
+            y = w0.xyz + e1 * xi.x + e2 * xi.y;
+        }
+        else
+        {
+            float s = sqrt(xi.x);
+            y = w0.xyz + e1 * (s * (1.0 - xi.y)) + e2 * (s * xi.y);
+        }
         density = 1.0 / max(area, 1.0e-12);
         vec3 to = y - p;
         float d2 = dot(to, to);
@@ -1696,10 +1786,10 @@ vec3 pt_wf_lamp_fast(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, o
     return lt2_light_unshadowed(light, more, y, p, n, n);
 }
 
-// Initial lamp candidate draw: uses Arvo spherical-triangle solid-angle sampling for near or
+// Initial lamp candidate draw: uses Arvo spherical-triangle/quad solid-angle sampling for near or
 // elongated light panels (writing exact area-parameterized coordinates back to xi so ReSTIR
 // re-evaluation via pt_wf_lamp_fast keeps an exact unit Jacobian) and zero-trig uniform area
-// sampling for distant triangles.
+// sampling for distant lamps.
 vec3 pt_wf_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool quantize_unorm16,
     out vec3 y, out float density, out float bound)
 {
@@ -1708,29 +1798,31 @@ vec3 pt_wf_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool qu
         w3 = wf_lamp_vec4(at + 12u);
     uint kind_word = wf_lamp_word(at + 3u);
     uint kind = kind_word & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u);
+    uint base_kind = kind & LT2_BAKE_LAMP_BASE_MASK;
+    bool is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
     float lift = float(kind_word >> LT2_BAKE_LAMP_KIND_BITS) * LT2_BAKE_LAMP_LIFT_UNIT;
     y = w0.xyz;
     density = 1.0;
     bound = 0.0;
-    if (kind == LT2_BAKE_LAMP_TRIANGLE || kind == LT2_BAKE_LAMP_FIXTURE)
+    if (base_kind == LT2_BAKE_LAMP_TRIANGLE || base_kind == LT2_BAKE_LAMP_FIXTURE)
     {
         bound = wf_luminance(w3.rgb);
         vec3 e1 = w1.xyz, e2 = w2.xyz;
         float area = w1.w;
         vec3 facing = cross(e1, e2);
         vec3 rel = p - w0.xyz;
-        if (dot(facing, rel) < -1.0e-5 * (2.0 * area))
+        if (dot(facing, rel) < -1.0e-5 * (is_quad ? area : 2.0 * area))
             return vec3(0.0);
         float f2 = dot(facing, facing);
         if (!(f2 > 1.0e-24))
             return vec3(0.0);
         float inv_f = inversesqrt(f2);
         float fixture_fade = 1.0;
-        if (kind == LT2_BAKE_LAMP_FIXTURE)
+        if (base_kind == LT2_BAKE_LAMP_FIXTURE)
         {
             float b1 = dot(cross(rel, e2), facing) / f2;
             float b2 = dot(cross(e1, rel), facing) / f2;
-            if (b1 >= 0.0 && b2 >= 0.0 && b1 + b2 <= 1.0)
+            if (b1 >= 0.0 && b2 >= 0.0 && (is_quad ? (b1 <= 1.0 && b2 <= 1.0) : (b1 + b2 <= 1.0)))
                 return vec3(0.0);
             float d_back = dot(rel, facing) * inv_f;
             float max_back = lift + 0.06;
@@ -1740,15 +1832,33 @@ vec3 pt_wf_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool qu
             if (!(fixture_fade > 0.0))
                 return vec3(0.0);
         }
-        vec3 mid = w0.xyz + (e1 + e2) * (1.0 / 3.0);
+        vec3 mid = w0.xyz + (e1 + e2) * (is_quad ? 0.5 : (1.0 / 3.0));
         float d2_mid = dot(mid - p, mid - p);
-        vec3 e3 = e2 - e1;
-        float extent2 = max(dot(e1, e1), max(dot(e2, e2), dot(e3, e3)));
+        float extent2;
+        if (is_quad)
+        {
+            vec3 d0 = e1 + e2, d1 = e1 - e2;
+            extent2 = max(dot(d0, d0), dot(d1, d1));
+        }
+        else
+        {
+            vec3 e3 = e2 - e1;
+            extent2 = max(dot(e1, e1), max(dot(e2, e2), dot(e3, e3)));
+        }
         float drawn = 1.0;
-        if (d2_mid < max(6.0 * max(area, 1.0e-6), 2.0 * extent2))
-            drawn = wf_triangle_draw(w0.xyz, e1, e2, area, p, xi, quantize_unorm16);
-        float s = sqrt(xi.x);
-        y = w0.xyz + e1 * (s * (1.0 - xi.y)) + e2 * (s * xi.y);
+        if (is_quad)
+        {
+            if (d2_mid < max(6.0 * max(area, 1.0e-6), 2.0 * extent2))
+                drawn = wf_quad_draw(w0.xyz, e1, e2, area, p, xi, quantize_unorm16);
+            y = w0.xyz + e1 * xi.x + e2 * xi.y;
+        }
+        else
+        {
+            if (d2_mid < max(6.0 * max(area, 1.0e-6), 2.0 * extent2))
+                drawn = wf_triangle_draw(w0.xyz, e1, e2, area, p, xi, quantize_unorm16);
+            float s = sqrt(xi.x);
+            y = w0.xyz + e1 * (s * (1.0 - xi.y)) + e2 * (s * xi.y);
+        }
         density = drawn / max(area, 1.0e-12);
         vec3 to = y - p;
         float d2 = dot(to, to);

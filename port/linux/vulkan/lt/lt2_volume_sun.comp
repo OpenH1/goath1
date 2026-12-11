@@ -284,6 +284,12 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen)
 // the step either side of a point over which the fog's extinction there is taken (world units)
 #define BEAM_FOG_STEP 0.25
 #define BEAM_SKY_FAR  256.0
+// Exact FP16 sentinel alpha values for sky texels (surface seen is clamped to <= 16000.0):
+// +32768.0 stores PURE volumetric beams (never sun_diff) so drawn skyboxes never get froxel halos;
+// -32768.0 stores signed sun_diff (for fog_undrawn clears only).
+#define VOLUME_SKY_BEAM_ALPHA   32768.0
+#define VOLUME_SKY_CLEAR_ALPHA -32768.0
+#define VOLUME_SURF_MAX_DIST    16000.0
 
 shared uint s_beam_mask[2];
 shared uint s_tile_max_seen_u;
@@ -717,7 +723,6 @@ void main()
     // subgroupMin/subgroupMax stay converged across cliff/sky silhouettes and open canyon sky behind
     // cliffs cancels 24px froxel stairsteps cleanly.
     float sun_seen = seen;
-    float sky_dist = BEAM_SKY_FAR;
     if (!surface_present)
     {
         float near = max(pass.camera[0].w, 1.0e-4);
@@ -726,21 +731,23 @@ void main()
         vec2 scr_sky = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
         float sky_ray_len = length(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, scr_sky, 1.0));
         sun_seen = far * sky_ray_len;
-        sky_dist = max(far, BEAM_SKY_FAR);
     }
     vec3 sun_diff = volume_sun(pixel, texel, sun_seen);
     vec3 beams = beam_count > 0u ? volume_beams(pixel, texel, surface_present ? seen : BEAM_SKY_FAR) : vec3(0.0);
     if (surface_present)
     {
-        imageStore(lt2_float_out[VOLUME_SUN], texel, vec4(sun_diff + beams, seen));
+        imageStore(lt2_float_out[VOLUME_SUN], texel,
+            vec4(sun_diff + beams, clamp(seen, 1.0e-4, VOLUME_SURF_MAX_DIST)));
     }
     else
     {
-        // Positive alpha flags sky texels with volumetric spotlight beams; negative alpha marks
-        // sky-sun-only texels so compose.frag applies signed sky_sun to fog_undrawn clears without
-        // haloing drawn skyboxes that do not read LT2_VOLUME_GRID.
+        // Store PURE volumetric beams with +VOLUME_SKY_BEAM_ALPHA (never mixing sun_diff into drawn
+        // skyboxes, which do not read LT2_VOLUME_GRID), and signed sun_diff with VOLUME_SKY_CLEAR_ALPHA
+        // so compose.frag:fog_undrawn clears still cancel coarse 24px froxel stairsteps cleanly.
         bool has_beams = any(greaterThan(beams, vec3(1.0e-5)));
-        imageStore(lt2_float_out[VOLUME_SUN], texel,
-            vec4(sun_diff + beams, has_beams ? sky_dist : -sky_dist));
+        if (has_beams)
+            imageStore(lt2_float_out[VOLUME_SUN], texel, vec4(beams, VOLUME_SKY_BEAM_ALPHA));
+        else
+            imageStore(lt2_float_out[VOLUME_SUN], texel, vec4(sun_diff, VOLUME_SKY_CLEAR_ALPHA));
     }
 }

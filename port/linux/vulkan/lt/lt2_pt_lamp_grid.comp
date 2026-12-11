@@ -52,7 +52,9 @@ vec3 lamp_grid_target(uint k)
 {
     uint word = LT2_BAKE_LAMPS_AT + k * 16u;
     uint kind = wf_lamp_word(word + 3u) & 255u;
-    if (kind == LT2_BAKE_LAMP_TRIANGLE || kind == LT2_BAKE_LAMP_FIXTURE)
+    uint base_kind = kind & LT2_BAKE_LAMP_BASE_MASK;
+    bool is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
+    if (base_kind == LT2_BAKE_LAMP_TRIANGLE || base_kind == LT2_BAKE_LAMP_FIXTURE)
     {
         vec4 w0 = wf_lamp_vec4(word);
         vec4 w1 = wf_lamp_vec4(word + 4u);
@@ -60,7 +62,7 @@ vec3 lamp_grid_target(uint k)
         vec3 lit = cross(w1.xyz, w2.xyz);
         float len = length(lit);
         vec3 n = len > 0.0 ? lit / len : vec3(0.0);
-        return w0.xyz + (w1.xyz + w2.xyz) * (1.0 / 3.0) + n * 0.05;
+        return w0.xyz + (w1.xyz + w2.xyz) * (is_quad ? 0.5 : (1.0 / 3.0)) + n * 0.05;
     }
     uint which = wf_lamp_word(word + 4u);
     if (which < lt2_still_count())
@@ -75,7 +77,9 @@ float lamp_cell_bound(uint k, vec3 cmin, vec3 cmax, out float out_dist, out bool
     uint word = LT2_BAKE_LAMPS_AT + k * 16u;
     uint kind_word = wf_lamp_word(word + 3u);
     uint kind = kind_word & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u);
-    if (kind == LT2_BAKE_LAMP_TRIANGLE || kind == LT2_BAKE_LAMP_FIXTURE)
+    uint base_kind = kind & LT2_BAKE_LAMP_BASE_MASK;
+    bool is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
+    if (base_kind == LT2_BAKE_LAMP_TRIANGLE || base_kind == LT2_BAKE_LAMP_FIXTURE)
     {
         vec4 w0 = wf_lamp_vec4(word);
         vec4 w1 = wf_lamp_vec4(word + 4u);
@@ -89,7 +93,7 @@ float lamp_cell_bound(uint k, vec3 cmin, vec3 cmax, out float out_dist, out bool
         if (dot(far_corner - w0.xyz, lit) <= 0.0)
             return 0.0;
         float fixture_fade = 1.0;
-        if (kind == LT2_BAKE_LAMP_FIXTURE)
+        if (base_kind == LT2_BAKE_LAMP_FIXTURE)
         {
             out_is_fixture = true;
             float lift = float(kind_word >> LT2_BAKE_LAMP_KIND_BITS) * LT2_BAKE_LAMP_LIFT_UNIT;
@@ -102,9 +106,19 @@ float lamp_cell_bound(uint k, vec3 cmin, vec3 cmax, out float out_dist, out bool
             if (!(fixture_fade > 0.0))
                 return 0.0;
         }
-        vec3 p0 = w0.xyz, p1 = p0 + w1.xyz, p2 = p0 + w2.xyz;
-        vec3 mid = (p0 + p1 + p2) * (1.0 / 3.0);
-        float rad = sqrt(max(max(dot(p0 - mid, p0 - mid), dot(p1 - mid, p1 - mid)), dot(p2 - mid, p2 - mid)));
+        vec3 mid;
+        float rad;
+        if (is_quad)
+        {
+            mid = w0.xyz + (w1.xyz + w2.xyz) * 0.5;
+            rad = 0.5 * max(length(w1.xyz + w2.xyz), length(w1.xyz - w2.xyz));
+        }
+        else
+        {
+            vec3 p0 = w0.xyz, p1 = p0 + w1.xyz, p2 = p0 + w2.xyz;
+            mid = (p0 + p1 + p2) * (1.0 / 3.0);
+            rad = sqrt(max(max(dot(p0 - mid, p0 - mid), dot(p1 - mid, p1 - mid)), dot(p2 - mid, p2 - mid)));
+        }
         vec3 closest = clamp(mid, cmin, cmax);
         float d = max(length(mid - closest) - rad, 0.0);
         out_dist = d;
@@ -135,13 +149,23 @@ void main()
         {
             uint word = LT2_BAKE_LAMPS_AT + k * 16u;
             uint kind = wf_lamp_word(word + 3u) & 255u;
-            if (kind == LT2_BAKE_LAMP_TRIANGLE || kind == LT2_BAKE_LAMP_FIXTURE)
+            uint base_kind = kind & LT2_BAKE_LAMP_BASE_MASK;
+            bool is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
+            if (base_kind == LT2_BAKE_LAMP_TRIANGLE || base_kind == LT2_BAKE_LAMP_FIXTURE)
             {
                 vec3 p0 = wf_lamp_vec4(word).xyz;
-                vec3 p1 = p0 + wf_lamp_vec4(word + 4u).xyz;
-                vec3 p2 = p0 + wf_lamp_vec4(word + 8u).xyz;
+                vec3 e1 = wf_lamp_vec4(word + 4u).xyz;
+                vec3 e2 = wf_lamp_vec4(word + 8u).xyz;
+                vec3 p1 = p0 + e1;
+                vec3 p2 = p0 + e2;
                 bmin = min(bmin, min(p0, min(p1, p2)));
                 bmax = max(bmax, max(p0, max(p1, p2)));
+                if (is_quad)
+                {
+                    vec3 p3 = p0 + e1 + e2;
+                    bmin = min(bmin, p3);
+                    bmax = max(bmax, p3);
+                }
             }
             else
             {

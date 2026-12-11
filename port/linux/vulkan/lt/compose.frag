@@ -331,7 +331,10 @@ void main()
             pt_mode = (sky_read.flags & LT2_READ_PT) != 0u;
             rr_target = (sky_read.flags & LT2_READ_PT_RR) != 0u;
             sky_exposure = sky_read.exposure;
-            sky_air = lt2_read_sky_air(sky_read, pixel);
+            // Only fetch signed sky sun-in-fog correction when fog_undrawn will actually paint a fog clear;
+            // drawn skyboxes (pass.fog_screen_count.z <= 0.5) never read LT2_VOLUME_GRID.
+            if (pass.fog_screen_count.z > 0.5)
+                sky_air = lt2_read_sky_air(sky_read, pixel);
         }
         bool clear_applied = false;
         vec4 over = pass.sizes.x == 1 ? vec4(0.0) :

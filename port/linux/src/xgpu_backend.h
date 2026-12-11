@@ -161,6 +161,13 @@ its timestamps read late (frame_gpu.h, report.c's rows) */
 struct xgpu_stream_gpu_frames;
 unsigned long xgpu_backend_frame_number(void);
 const volatile struct xgpu_stream_gpu_frames *xgpu_backend_gpu_frames(void);
+/* the command stream's state for guest buffers whose lifetime is tied to
+the stream's release cursor (d3d8_resources.c's dynamic vertex buffer slots):
+whether the stream is open, the current write position, and the position the
+host and GPU have finished reading and released (acquire load) */
+BOOL xgpu_backend_stream_open(void);
+unsigned long xgpu_backend_stream_position(void);
+unsigned long xgpu_backend_stream_released(void);
 
 /* ---------- the backend's life
 
@@ -806,11 +813,19 @@ by the page from guest memory (unused: no draw yet has read the pages) */
 void xgpu_backend_mirror_write(unsigned long segment, unsigned long offset, unsigned long size, const void *data,
 	BOOL unused);
 
+/* a stream's segment value: 0 or more is a mirror segment; -1 is streamed
+guest memory copied into the command stream; XGPU_VERTEX_SEGMENT_PINNED is
+guest memory in a frame-cycled immutable slot that remains valid until the
+stream releases past the draw, passed on the wire by guest address without
+copying into the command stream ring */
+#define XGPU_VERTEX_SEGMENT_PINNED (-2L)
+
 /* the vertices a draw reads: its declaration (a number the backend may
 cache its layout by: the vertex shader's, the front end's; its elements and
 the inputs fed NORMPACKED3), each stream's vertices (from the draw's first:
 in the mirror's segment at offset, or segment -1 and streamed from guest
-memory at data, bytes of them), and the values of the inputs no stream
+memory at data, bytes of them, or XGPU_VERTEX_SEGMENT_PINNED when already
+pinned in a retired-safe guest slot), and the values of the inputs no stream
 feeds */
 struct xgpu_vertex_input
 {

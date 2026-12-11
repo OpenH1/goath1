@@ -127,6 +127,10 @@ struct host_render_backend
 	/* ... found once a pixel (xgpu_stream.h's WORLD_AO_PREPASS); none: the
 	pre-pass's draws are drawn as the surfaces' (xgpu_stream.h) */
 	void (*world_ao_prepass)(void *context, const struct xgpu_stream_world_ao_prepass *record);
+	/* optional: returns nonzero at WORLD_AO_PREPASS_END (with replay) when
+	the pre-pass already wrote the window's depth/stencil directly and
+	composed all opaque lighting so walk_replay() can be skipped */
+	int (*world_ao_walk_skip)(void *context);
 	/* display.temporal_aa's motion (xgpu_stream.h's MOTION); none: the
 	window's objects draw as ever, and no motion is found */
 	void (*motion)(void *context, const struct xgpu_stream_motion *record);

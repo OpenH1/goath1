@@ -399,10 +399,11 @@ struct host_render_decoder
 	struct
 	{
 		int twins, replaying;
+		int motion_bootstrap, motion_open;
 		uint32_t from;
 		struct host_render_draw_state start;
-		/* the walks played again, and those ended without (said once) */
-		uint32_t replayed, single;
+		/* the walks played again, skipped, and those ended without (said once) */
+		uint32_t replayed, skipped, single;
 	} walk;
 	uint32_t position;
 	struct xgpu_stream_pipeline_define *pipelines[XGPU_STREAM_PIPELINES];
@@ -1069,7 +1070,23 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 			return XGPU_STREAM_ERROR_BOUNDS;
 		/* (none in the walk played as the pre-pass's) */
 		if (decoder->walk.twins)
+		{
+			if (motion->phase == XGPU_MOTION_OBJECTS_BEGIN)
+			{
+				decoder->walk.motion_open = 1;
+				if (!decoder->state.motion)
+					decoder->walk.motion_bootstrap = 1;
+			}
+			else if (motion->phase == XGPU_MOTION_OBJECTS_END)
+			{
+				decoder->walk.motion_open = 0;
+			}
+			else
+			{
+				decoder->walk.motion_bootstrap = 1;
+			}
 			break;
+		}
 		/* (the previous frame's constants this frame's, from the first but
 		a render scale's stretch's, as the backends keep them) */
 		memcpy(&upscale, &motion->pass, sizeof(upscale));
@@ -1147,6 +1164,8 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		if (prepass->phase == XGPU_WORLD_AO_PREPASS_BEGIN && prepass->replay)
 		{
 			decoder->walk.twins = 1;
+			decoder->walk.motion_bootstrap = 0;
+			decoder->walk.motion_open = 0;
 			decoder->walk.from = decoder->position + size;
 			decoder->walk.start = decoder->state;
 		}
@@ -1154,7 +1173,17 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		{
 			decoder->walk.twins = 0;
 			if (prepass->phase == XGPU_WORLD_AO_PREPASS_END && prepass->replay)
+			{
+				if (!decoder->walk.motion_bootstrap && !decoder->walk.motion_open &&
+					backend->world_ao_walk_skip && backend->world_ao_walk_skip(context))
+				{
+					if (!decoder->walk.skipped++)
+						host_logf(HOST_LOG_INFO, "render stream: display.ambient_occlusion \"world\"'s walk "
+							"skipped second pass (direct depth + compose)");
+					break;
+				}
 				return walk_replay(decoder, decoder->position);
+			}
 			if (!decoder->walk.single++)
 				host_logf(HOST_LOG_INFO, "render stream: display.ambient_occlusion \"world\"'s walk handed over "
 					"in parts: walked again by the game");

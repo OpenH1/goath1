@@ -46,6 +46,9 @@ nodes move; the instances' colours only as they change.
 #include "world_ao.h"
 #include "world_proxies_source.h"
 #include "world_rt.h"
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+#include "render_workers.h"
+#endif
 
 /* (port/linux/game/lt_lights.c: the ray-traced lighting on) */
 int lt_lights_pass_on(void);
@@ -102,6 +105,14 @@ enum
 	sphere's radius past this: b30's ring overhead), whose glows light
 	nothing (world_rt_frame) */
 	WORLD_RT_SKY_RADIUS = 512,
+	/* open-addressed hash table mapping shader tag -> model_materials list */
+	WORLD_RT_SHADER_HT_SIZE = 4096,
+	/* per-frame object deduplication table for parallel instance colours */
+	WORLD_RT_COLOUR_OBJ_HT_SIZE = 8192,
+	/* parallel node transform job kinds */
+	WORLD_RT_JOB_BOX = 0,
+	WORLD_RT_JOB_RIGID = 1,
+	WORLD_RT_JOB_SKINNED = 2
 };
 
 /* an object's glow (display.ray_traced_lighting) is the backend's light
@@ -224,6 +235,47 @@ struct world_rt_structure_glow
 	struct world_rt_glow glow;
 };
 
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+struct world_rt_node_job
+{
+	long object_id;
+	struct world_rt_definition const *definition;
+	long first_inst;
+	long inst_count;
+	long pose_idx;
+	short node_count;
+	unsigned char kind;
+	unsigned char fallback;
+};
+
+struct world_rt_colour_shader_out
+{
+	long head;
+	unsigned int si;
+	unsigned int cc;
+};
+
+struct world_rt_colour_unique
+{
+	long object;
+	long definition;
+	long first_instance;
+	unsigned char has_glow;
+	short pair_count;
+	struct world_rt_colour_shader_out pairs[64];
+};
+#endif
+
+struct world_rt_eval_find_entry
+{
+	void const *shader;
+	short permutation;
+	short as_model;
+	unsigned long material;
+};
+
+#define WORLD_RT_EVAL_FIND_BUCKETS 8192u
+
 /* ---------- globals */
 
 static struct
@@ -294,7 +346,22 @@ this map, world_rt_material_of) */
 	unsigned int *colour_words;
 	int colours_full_logged;
 	long *model_materials, model_material_count;
+	long *shader_ht_key, *shader_ht_head, *shader_ht_tail, *shader_mat_next;
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+	struct world_rt_material_frame *eval_tmp;
+	unsigned char *eval_valid;
+	struct world_rt_node_job *node_jobs;
+	unsigned char *inst_node;
+	unsigned char *pose_diff_state;
+	int pose_diff_ready;
+	struct world_rt_colour_unique *colour_unique;
+	long colour_unique_capacity;
+	short *colour_inst_unique;
+	long *colour_obj_ht_key;
+	short *colour_obj_ht_val;
+#endif
 	long *eval_shaders;
+	struct world_rt_eval_find_entry *eval_find_hash;
 	struct world_rt_material_frame *eval_frames;
 	struct world_rt_slot *slots;
 	long slot_count;
@@ -970,14 +1037,17 @@ static void world_rt_material_eval_made(long index, struct world_rt_source_mater
 	if (!world_rt.eval_shaders)
 	{
 		world_rt.eval_shaders = malloc(sizeof(*world_rt.eval_shaders) * WORLD_RT_MATERIALS);
+		world_rt.eval_find_hash = calloc(WORLD_RT_EVAL_FIND_BUCKETS, sizeof(*world_rt.eval_find_hash));
 		world_rt.evals = malloc(sizeof(*world_rt.evals) * WORLD_RT_MATERIALS);
 		world_rt.eval_frames = malloc(sizeof(*world_rt.eval_frames) * WORLD_RT_MATERIALS);
 		if (!world_rt.eval_shaders || !world_rt.evals || !world_rt.eval_frames)
 		{
 			free(world_rt.eval_shaders);
+			free(world_rt.eval_find_hash);
 			free(world_rt.evals);
 			free(world_rt.eval_frames);
 			world_rt.eval_shaders = NULL;
+			world_rt.eval_find_hash = NULL;
 			world_rt.evals = NULL;
 			world_rt.eval_frames = NULL;
 			return;
@@ -1016,6 +1086,42 @@ static void world_rt_material_eval_made(long index, struct world_rt_source_mater
 	}
 	world_rt.evals[world_rt.eval_count++] = eval.record;
 	world_rt.eval_shaders[index] = source->shader;
+	if (world_rt.eval_find_hash)
+	{
+		void const *shader_addr = world_rt_source_shader_address(source->shader);
+
+		if (shader_addr)
+		{
+			unsigned int slot = (unsigned int)((((uintptr_t)shader_addr >> 4) ^
+				((uintptr_t)(unsigned short)source->permutation << 17) ^
+				((uintptr_t)(source->as_model ? 1u : 0u) << 31)) * 2654435761u) &
+				(WORLD_RT_EVAL_FIND_BUCKETS - 1u);
+			unsigned int step;
+
+			for (step = 0; step < WORLD_RT_EVAL_FIND_BUCKETS; step++)
+			{
+				struct world_rt_eval_find_entry *entry = &world_rt.eval_find_hash[slot];
+
+				if (!entry->shader)
+				{
+					entry->shader = shader_addr;
+					entry->permutation = source->permutation;
+					entry->as_model = source->as_model;
+					entry->material = (unsigned long)index + 1;
+					break;
+				}
+				if (entry->shader == shader_addr && entry->permutation == source->permutation &&
+					entry->as_model == source->as_model)
+				{
+					/* Preserve lowest index matching the original linear scan */
+					if ((unsigned long)index + 1 < entry->material)
+						entry->material = (unsigned long)index + 1;
+					break;
+				}
+				slot = (slot + 1u) & (WORLD_RT_EVAL_FIND_BUCKETS - 1u);
+			}
+		}
+	}
 	lt2_material_named(index, source->shader);
 	if (!world_rt.eval_model)
 		world_rt.eval_model = calloc(WORLD_RT_MATERIALS, 1);
@@ -1083,12 +1189,35 @@ static unsigned long world_rt_material_found(void const *shader, short permutati
 
 	if (!world_rt.eval_shaders || !shader)
 		return 0;
-	for (index = 0; index < world_rt.material_count && index < WORLD_RT_MATERIALS; index++)
+	if (world_rt.eval_find_hash)
 	{
-		if (world_rt.eval_shaders[index] != -1 && world_rt.materials[index].permutation == permutation &&
-			world_rt.materials[index].as_model == as_model &&
-			world_rt_source_shader_address(world_rt.eval_shaders[index]) == shader)
-			return (unsigned long)index + 1;
+		unsigned int slot = (unsigned int)((((uintptr_t)shader >> 4) ^
+			((uintptr_t)(unsigned short)permutation << 17) ^
+			((uintptr_t)(as_model ? 1u : 0u) << 31)) * 2654435761u) &
+			(WORLD_RT_EVAL_FIND_BUCKETS - 1u);
+		unsigned int step;
+
+		for (step = 0; step < WORLD_RT_EVAL_FIND_BUCKETS; step++)
+		{
+			struct world_rt_eval_find_entry const *entry = &world_rt.eval_find_hash[slot];
+
+			if (!entry->shader)
+				break;
+			if (entry->shader == shader && entry->permutation == permutation &&
+				entry->as_model == as_model)
+				return entry->material;
+			slot = (slot + 1u) & (WORLD_RT_EVAL_FIND_BUCKETS - 1u);
+		}
+	}
+	else
+	{
+		for (index = 0; index < world_rt.material_count && index < WORLD_RT_MATERIALS; index++)
+		{
+			if (world_rt.eval_shaders[index] != -1 && world_rt.materials[index].permutation == permutation &&
+				world_rt.materials[index].as_model == as_model &&
+				world_rt_source_shader_address(world_rt.eval_shaders[index]) == shader)
+				return (unsigned long)index + 1;
+		}
 	}
 	for (tried = 0; tried < world_rt.unevaluated_count; tried++)
 	{
@@ -1193,22 +1322,75 @@ unsigned long world_rt_material_named(long shader, short permutation, int as_mod
 	return address ? world_rt_material_find(address, permutation, as_model) : 0;
 }
 
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+struct world_rt_material_eval_ctx
+{
+	double game_time;
+};
+
+static void world_rt_material_eval_worker(void *context, long begin, long end, int worker_index)
+{
+	struct world_rt_material_eval_ctx const *ctx = (struct world_rt_material_eval_ctx const *)context;
+	long index;
+
+	(void)worker_index;
+	for (index = begin; index < end; index++)
+	{
+		if (world_rt.eval_shaders[index] == -1)
+		{
+			world_rt.eval_valid[index] = 0;
+			continue;
+		}
+		world_rt.eval_tmp[index].index = (unsigned int)index;
+		world_rt.eval_valid[index] = (unsigned char)(world_rt_source_material_frame(
+			world_rt.eval_shaders[index], ctx->game_time, &world_rt.eval_tmp[index]) ? 1 : 0);
+	}
+}
+#endif
+
 /* the evaluations made since last sent, and every evaluated material's
 animated values at the frame's game time (the draws' own:
 world_rt_source_game_time) */
 static void world_rt_material_evals_frame(void)
 {
 	long index, count = 0;
+	long limit;
+	double game_time;
 
 	if (!world_rt.eval_shaders)
 		return;
 	world_rt_material_evals_send();
-	for (index = 0; index < world_rt.material_count && index < WORLD_RT_MATERIALS; index++)
+	limit = world_rt.material_count < WORLD_RT_MATERIALS ? world_rt.material_count : WORLD_RT_MATERIALS;
+	game_time = world_rt_source_game_time();
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+	if (limit >= 128 && render_workers_count() > 1)
+	{
+		if (!world_rt.eval_tmp)
+			world_rt.eval_tmp = malloc(sizeof(*world_rt.eval_tmp) * WORLD_RT_MATERIALS);
+		if (!world_rt.eval_valid)
+			world_rt.eval_valid = malloc(WORLD_RT_MATERIALS);
+		if (world_rt.eval_tmp && world_rt.eval_valid)
+		{
+			struct world_rt_material_eval_ctx ctx;
+
+			ctx.game_time = game_time;
+			render_workers_parallel_for(limit, 32, world_rt_material_eval_worker, &ctx);
+			for (index = 0; index < limit; index++)
+			{
+				if (world_rt.eval_valid[index])
+					world_rt.eval_frames[count++] = world_rt.eval_tmp[index];
+			}
+			halo_world_rt_material_frame(world_rt.eval_frames, (unsigned long)count);
+			return;
+		}
+	}
+#endif
+	for (index = 0; index < limit; index++)
 	{
 		if (world_rt.eval_shaders[index] == -1)
 			continue;
 		world_rt.eval_frames[count].index = (unsigned int)index;
-		if (world_rt_source_material_frame(world_rt.eval_shaders[index], world_rt_source_game_time(),
+		if (world_rt_source_material_frame(world_rt.eval_shaders[index], game_time,
 			&world_rt.eval_frames[count]))
 			count++;
 	}
@@ -2155,7 +2337,7 @@ parts' meshes on its node as drawn (its region standing, at the
 permutation it was made of), with its glow as the object draws it now
 (world_rt_source_glow); the object then glows (world_rt_object_glows) */
 static void world_rt_glows_add(struct world_rt_definition const *definition, long object_id, unsigned long owner,
-	short node_count, long *count)
+	short node_count, long *count, unsigned char *inst_node)
 {
 	struct world_rt_source_shading shading;
 	int shaded = world_rt_source_shading(object_id, &shading);
@@ -2184,7 +2366,10 @@ static void world_rt_glows_add(struct world_rt_definition const *definition, lon
 		instance = world_rt_instance_add(count, mesh->mesh, owner, WORLD_RT_GLOW);
 		if (!instance)
 			return;
-		world_rt_transform(&world_rt.frames[mesh->node], instance->transform);
+		if (inst_node)
+			inst_node[*count - 1] = (unsigned char)mesh->node;
+		else
+			world_rt_transform(&world_rt.frames[mesh->node], instance->transform);
 		glow->instance = (unsigned int)(*count - 1);
 		glow->material = (unsigned int)mesh->material;
 		memcpy(glow->slots, mesh->slots, sizeof(glow->slots));
@@ -2536,6 +2721,84 @@ static void world_rt_pose(struct world_rt_definition const *definition, unsigned
 		world_rt_transform(&world_rt.frames[node_index], pose->transforms[node_index]);
 }
 
+static unsigned int world_rt_shader_hash(long shader)
+{
+	unsigned int x = (unsigned int)shader;
+
+	x ^= x >> 16;
+	x *= 0x45d9f3bu;
+	x ^= x >> 16;
+	return x & (WORLD_RT_SHADER_HT_SIZE - 1);
+}
+
+static long world_rt_shader_ht_find(long shader)
+{
+	unsigned int slot = world_rt_shader_hash(shader);
+	unsigned int probe;
+
+	for (probe = 0; probe < WORLD_RT_SHADER_HT_SIZE; probe++)
+	{
+		unsigned int idx = (slot + probe) & (WORLD_RT_SHADER_HT_SIZE - 1);
+		long key = world_rt.shader_ht_key[idx];
+
+		if (key == shader)
+			return world_rt.shader_ht_head[idx];
+		if (key == -1)
+			return -1;
+	}
+	return -1;
+}
+
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+struct world_rt_colour_ctx
+{
+	double game_time;
+};
+
+static unsigned int world_rt_object_hash(long object)
+{
+	unsigned int x = (unsigned int)object;
+
+	x ^= x >> 16;
+	x *= 0x45d9f3bu;
+	x ^= x >> 16;
+	return x & (WORLD_RT_COLOUR_OBJ_HT_SIZE - 1);
+}
+
+static void world_rt_colour_worker(void *context, long begin, long end, int worker_index)
+{
+	struct world_rt_colour_ctx const *ctx = (struct world_rt_colour_ctx const *)context;
+	long u;
+
+	(void)worker_index;
+	for (u = begin; u < end; u++)
+	{
+		struct world_rt_colour_unique *entry = &world_rt.colour_unique[u];
+		long shaders[64];
+		long shader_count = world_rt_source_definition_shaders(entry->definition, shaders,
+			(long)(sizeof(shaders) / sizeof(shaders[0])));
+		long shader;
+		short pairs = 0;
+
+		for (shader = 0; shader < shader_count; shader++)
+		{
+			long head = world_rt_shader_ht_find(shaders[shader]);
+			unsigned int si, cc;
+
+			if (head < 0)
+				continue;
+			if (!world_rt_source_model_colours(entry->object, shaders[shader], ctx->game_time, &si, &cc))
+				continue;
+			entry->pairs[pairs].head = head;
+			entry->pairs[pairs].si = si;
+			entry->pairs[pairs].cc = cc;
+			pairs++;
+		}
+		entry->pair_count = pairs;
+	}
+}
+#endif
+
 /* the frame's instances' colours (world_rt.h's halo_world_rt_instance_
 colours): for each instance of an object drawn as its own meshes, each
 model material of its model's shaders with the colours a draw of it takes
@@ -2546,6 +2809,7 @@ static void world_rt_instance_colours(long count)
 	unsigned long total;
 	long index, entries = 0, room = WORLD_RT_INSTANCE_COLOUR_ENTRIES, shaders[64], material, listed;
 	double game_time = world_rt_source_game_time();
+	int did_parallel = 0;
 
 	if (!world_rt.eval_model || !world_rt.instance_objects || !world_rt.eval_shaders)
 		return;
@@ -2554,17 +2818,201 @@ static void world_rt_instance_colours(long count)
 	words = world_rt.colour_words;
 	if (!words)
 		return;
-	/* (the map's model materials this frame: their indices) */
+	/* (the map's model materials this frame: their indices and O(1) shader map) */
 	if (!world_rt.model_materials)
 		world_rt.model_materials = malloc(sizeof(*world_rt.model_materials) * WORLD_RT_MATERIALS);
-	if (!world_rt.model_materials)
+	if (!world_rt.shader_ht_key)
+		world_rt.shader_ht_key = malloc(sizeof(*world_rt.shader_ht_key) * WORLD_RT_SHADER_HT_SIZE);
+	if (!world_rt.shader_ht_head)
+		world_rt.shader_ht_head = malloc(sizeof(*world_rt.shader_ht_head) * WORLD_RT_SHADER_HT_SIZE);
+	if (!world_rt.shader_ht_tail)
+		world_rt.shader_ht_tail = malloc(sizeof(*world_rt.shader_ht_tail) * WORLD_RT_SHADER_HT_SIZE);
+	if (!world_rt.shader_mat_next)
+		world_rt.shader_mat_next = malloc(sizeof(*world_rt.shader_mat_next) * WORLD_RT_MATERIALS);
+	if (!world_rt.model_materials || !world_rt.shader_ht_key || !world_rt.shader_ht_head ||
+		!world_rt.shader_ht_tail || !world_rt.shader_mat_next)
 		return;
+	memset(world_rt.shader_ht_key, 0xff, sizeof(*world_rt.shader_ht_key) * WORLD_RT_SHADER_HT_SIZE);
 	world_rt.model_material_count = 0;
 	for (material = 0; material < world_rt.material_count && material < WORLD_RT_MATERIALS; material++)
 	{
 		if (world_rt.eval_model[material] && world_rt.eval_shaders[material] != -1)
-			world_rt.model_materials[world_rt.model_material_count++] = material;
+		{
+			long listed_idx = world_rt.model_material_count++;
+			long shader_id = world_rt.eval_shaders[material];
+			unsigned int slot = world_rt_shader_hash(shader_id);
+			unsigned int probe;
+
+			world_rt.model_materials[listed_idx] = material;
+			world_rt.shader_mat_next[listed_idx] = -1;
+			for (probe = 0; probe < WORLD_RT_SHADER_HT_SIZE; probe++)
+			{
+				unsigned int idx = (slot + probe) & (WORLD_RT_SHADER_HT_SIZE - 1);
+
+				if (world_rt.shader_ht_key[idx] == -1)
+				{
+					world_rt.shader_ht_key[idx] = shader_id;
+					world_rt.shader_ht_head[idx] = listed_idx;
+					world_rt.shader_ht_tail[idx] = listed_idx;
+					break;
+				}
+				if (world_rt.shader_ht_key[idx] == shader_id)
+				{
+					world_rt.shader_mat_next[world_rt.shader_ht_tail[idx]] = listed_idx;
+					world_rt.shader_ht_tail[idx] = listed_idx;
+					break;
+				}
+			}
+		}
 	}
+	if (world_rt.model_material_count == 0)
+	{
+		if (count > 0)
+			memset(words, 0, sizeof(unsigned int) * (size_t)(2 * count));
+		did_parallel = 1;
+	}
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+	if (!did_parallel && count >= 32 && render_workers_count() > 1)
+	{
+		if (!world_rt.colour_inst_unique)
+			world_rt.colour_inst_unique = malloc(sizeof(*world_rt.colour_inst_unique) * WORLD_RT_INSTANCES);
+		if (!world_rt.colour_obj_ht_key)
+			world_rt.colour_obj_ht_key = malloc(sizeof(*world_rt.colour_obj_ht_key) * WORLD_RT_COLOUR_OBJ_HT_SIZE);
+		if (!world_rt.colour_obj_ht_val)
+			world_rt.colour_obj_ht_val = malloc(sizeof(*world_rt.colour_obj_ht_val) * WORLD_RT_COLOUR_OBJ_HT_SIZE);
+		if (world_rt.colour_inst_unique && world_rt.colour_obj_ht_key && world_rt.colour_obj_ht_val)
+		{
+			long unique_count = 0;
+			int ok = 1;
+
+			memset(world_rt.colour_obj_ht_key, 0xff,
+				sizeof(*world_rt.colour_obj_ht_key) * WORLD_RT_COLOUR_OBJ_HT_SIZE);
+			for (index = 0; index < count; index++)
+			{
+				long object = world_rt.instance_objects[index][0];
+				long definition = world_rt.instance_objects[index][1];
+				unsigned int slot, probe;
+				short found_u = -1;
+
+				if (index > 0 && object != -1 && object == world_rt.instance_objects[index - 1][0])
+				{
+					world_rt.colour_inst_unique[index] = -2;
+					continue;
+				}
+				if (object == -1 || definition == -1)
+				{
+					world_rt.colour_inst_unique[index] = -1;
+					continue;
+				}
+				slot = world_rt_object_hash(object);
+				for (probe = 0; probe < WORLD_RT_COLOUR_OBJ_HT_SIZE; probe++)
+				{
+					unsigned int idx = (slot + probe) & (WORLD_RT_COLOUR_OBJ_HT_SIZE - 1);
+					long key = world_rt.colour_obj_ht_key[idx];
+
+					if (key == object)
+					{
+						found_u = world_rt.colour_obj_ht_val[idx];
+						if (world_rt.instance_glows && world_rt.instance_glows[index])
+							world_rt.colour_unique[found_u].has_glow = 1;
+						break;
+					}
+					if (key == -1)
+					{
+						if (unique_count >= world_rt.colour_unique_capacity)
+						{
+							long next_cap = world_rt.colour_unique_capacity ? world_rt.colour_unique_capacity * 2 : 512;
+							struct world_rt_colour_unique *grown;
+
+							if (next_cap > WORLD_RT_INSTANCES)
+								next_cap = WORLD_RT_INSTANCES;
+							grown = realloc(world_rt.colour_unique, sizeof(*grown) * (size_t)next_cap);
+							if (!grown)
+							{
+								ok = 0;
+								break;
+							}
+							world_rt.colour_unique = grown;
+							world_rt.colour_unique_capacity = next_cap;
+						}
+						found_u = (short)unique_count++;
+						world_rt.colour_obj_ht_key[idx] = object;
+						world_rt.colour_obj_ht_val[idx] = found_u;
+						world_rt.colour_unique[found_u].object = object;
+						world_rt.colour_unique[found_u].definition = definition;
+						world_rt.colour_unique[found_u].first_instance = index;
+						world_rt.colour_unique[found_u].has_glow =
+							(unsigned char)(world_rt.instance_glows && world_rt.instance_glows[index] ? 1 : 0);
+						world_rt.colour_unique[found_u].pair_count = 0;
+						break;
+					}
+				}
+				if (!ok)
+					break;
+				world_rt.colour_inst_unique[index] = found_u;
+			}
+			if (ok && unique_count >= 32)
+			{
+				struct world_rt_colour_ctx ctx;
+
+				ctx.game_time = game_time;
+				render_workers_parallel_for(unique_count, 16, world_rt_colour_worker, &ctx);
+				for (index = 0; index < count; index++)
+				{
+					short u = world_rt.colour_inst_unique[index];
+					long first = entries;
+
+					if (u == -2)
+					{
+						words[2 * index] = words[2 * index - 2];
+						words[2 * index + 1] = words[2 * index - 1];
+						continue;
+					}
+					if (u >= 0)
+					{
+						struct world_rt_colour_unique const *entry = &world_rt.colour_unique[u];
+						long object = entry->object;
+						int glow_ok = world_rt.instance_glows && world_rt.instance_glows[index] &&
+							((unsigned long)object & 0xffffu) < WORLD_RT_TRACED;
+						short p;
+
+						for (p = 0; p < entry->pair_count; p++)
+						{
+							unsigned int si = entry->pairs[p].si;
+							unsigned int cc = entry->pairs[p].cc;
+
+							for (listed = entry->pairs[p].head; listed != -1; listed = world_rt.shader_mat_next[listed])
+							{
+								material = world_rt.model_materials[listed];
+								if (entries >= room)
+								{
+									if (!world_rt.colours_full_logged)
+										platform_log("world ao: the ray-traced scene's instances' colours fill their %ld entries: "
+											"the rest of the frame's left out", room);
+									world_rt.colours_full_logged = 1;
+									break;
+								}
+								words[2 * count + 3 * entries] = (unsigned int)material;
+								words[2 * count + 3 * entries + 1] = si;
+								words[2 * count + 3 * entries + 2] = cc;
+								entries++;
+								if ((si & 0xFFFFFFu) && glow_ok)
+								{
+									world_rt.glow_id[(unsigned long)object & 0xffffu] = (unsigned long)object;
+									world_rt.glow_frame[(unsigned long)object & 0xffffu] = world_rt.frame;
+								}
+							}
+						}
+					}
+					words[2 * index] = (unsigned int)first;
+					words[2 * index + 1] = (unsigned int)(entries - first);
+				}
+				did_parallel = 1;
+			}
+		}
+	}
+#endif
+	if (!did_parallel)
 	for (index = 0; index < count; index++)
 	{
 		long object = world_rt.instance_objects[index][0], definition = world_rt.instance_objects[index][1];
@@ -2581,15 +3029,16 @@ static void world_rt_instance_colours(long count)
 			world_rt_source_definition_shaders(definition, shaders, (long)(sizeof(shaders) / sizeof(shaders[0]))) : 0;
 		for (shader = 0; shader < shader_count; shader++)
 		{
+			long head = world_rt_shader_ht_find(shaders[shader]);
 			unsigned int si, cc;
 
+			if (head < 0)
+				continue;
 			if (!world_rt_source_model_colours(object, shaders[shader], game_time, &si, &cc))
 				continue;
-			for (listed = 0; listed < world_rt.model_material_count; listed++)
+			for (listed = head; listed != -1; listed = world_rt.shader_mat_next[listed])
 			{
 				material = world_rt.model_materials[listed];
-				if (world_rt.eval_shaders[material] != shaders[shader])
-					continue;
 				if (entries >= room)
 				{
 					if (!world_rt.colours_full_logged)
@@ -2673,12 +3122,19 @@ static void world_rt_poses_send(long pose_count)
 		/* (its last: at the same place, as a frame's objects mostly are, else
 		found) */
 		last = -1;
-		if (index < world_rt.sent_pose_count && world_rt.sent_poses[index].key == pose->key)
-			last = index;
-		for (other = 0; last < 0 && other < world_rt.sent_pose_count; other++)
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+		if (world_rt.pose_diff_ready && world_rt.pose_diff_state && world_rt.pose_diff_state[index] == 1)
+			continue;
+		if (!(world_rt.pose_diff_ready && world_rt.pose_diff_state && world_rt.pose_diff_state[index] == 2))
+#endif
 		{
-			if (world_rt.sent_poses[other].key == pose->key)
-				last = other;
+			if (index < world_rt.sent_pose_count && world_rt.sent_poses[index].key == pose->key)
+				last = index;
+			for (other = 0; last < 0 && other < world_rt.sent_pose_count; other++)
+			{
+				if (world_rt.sent_poses[other].key == pose->key)
+					last = other;
+			}
 		}
 		if (last >= 0 && world_rt.sent_poses[last].mesh == pose->mesh && world_rt.sent_poses[last].owner == pose->owner &&
 			world_rt.sent_poses[last].node_count == pose->node_count &&
@@ -3278,7 +3734,7 @@ static long world_rt_stable_remap(long raw_count, long static_end)
 	}
 	compact = !world_rt.stable_count ||
 		static_end != world_rt.stable_static_end ||
-		world_rt.stable_age >= 24 ||
+		world_rt.stable_age >= 120 ||
 		raw_count > world_rt.stable_count ||
 		tomb_mesh != world_rt.stable_tomb_mesh;
 	if (!compact)
@@ -3451,9 +3907,15 @@ static long world_rt_stable_remap(long raw_count, long static_end)
 		return world_rt.stable_count;
 	}
 compact:
-	pad = WORLD_RT_INSTANCES - raw_count;
-	if (pad > 32)
-		pad = 32;
+	{
+		long target = ((raw_count + 64 + 63) / 64) * 64;
+
+		if (target > WORLD_RT_INSTANCES)
+			target = WORLD_RT_INSTANCES;
+		pad = target - raw_count;
+		if (pad < 0)
+			pad = 0;
+	}
 	for (i = 0; i < raw_count; i++)
 	{
 		world_rt.stable_keys[i] = raw_keys[i];
@@ -3488,9 +3950,110 @@ compact:
 #endif
 }
 
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+static void world_rt_box_transform_from_mat(float const mat[3][4], float const sphere[4], float transform[3][4])
+{
+	float half = sphere[3] * WORLD_RT_BOX_SHARE;
+	int row, column;
+
+	for (row = 0; row < 3; row++)
+	{
+		float position = mat[row][3];
+
+		for (column = 0; column < 3; column++)
+		{
+			transform[row][column] = mat[row][column] * half;
+			position += mat[row][column] * sphere[column];
+		}
+		transform[row][3] = position;
+	}
+}
+
+static void world_rt_node_jobs_worker(void *context, long begin, long end, int worker_index)
+{
+	long j;
+
+	(void)context;
+	(void)worker_index;
+	for (j = begin; j < end; j++)
+	{
+		struct world_rt_node_job *job = &world_rt.node_jobs[j];
+		float transforms[WORLD_RT_NODES][3][4];
+		short got = world_proxies_source_node_transforms_ro(job->object_id, transforms, job->node_count);
+
+		if (got < job->node_count)
+		{
+			job->fallback = 1;
+			continue;
+		}
+		if (job->kind == WORLD_RT_JOB_BOX)
+		{
+			world_rt_box_transform_from_mat(transforms[0], job->definition->sphere,
+				world_rt.instances[job->first_inst].transform);
+		}
+		else if (job->kind == WORLD_RT_JOB_SKINNED && job->pose_idx >= 0)
+		{
+			long pose_idx = job->pose_idx;
+			struct world_rt_pose *pose = &world_rt.poses[pose_idx];
+			long k, last = -1;
+
+			memcpy(world_rt.instances[job->first_inst].transform, transforms[0], sizeof(transforms[0]));
+			memcpy(pose->transforms, transforms, (size_t)pose->node_count * sizeof(transforms[0]));
+			for (k = 1; k < job->inst_count; k++)
+			{
+				unsigned char node = world_rt.inst_node[job->first_inst + k];
+
+				memcpy(world_rt.instances[job->first_inst + k].transform, transforms[node],
+					sizeof(transforms[0]));
+			}
+			if (world_rt.sent_poses && world_rt.sent_pose_count > 0)
+			{
+				long other;
+
+				if (pose_idx < world_rt.sent_pose_count && world_rt.sent_poses[pose_idx].key == pose->key)
+					last = pose_idx;
+				for (other = 0; last < 0 && other < world_rt.sent_pose_count; other++)
+				{
+					if (world_rt.sent_poses[other].key == pose->key)
+						last = other;
+				}
+			}
+			if (last >= 0 && world_rt.sent_poses[last].mesh == pose->mesh &&
+				world_rt.sent_poses[last].owner == pose->owner &&
+				world_rt.sent_poses[last].node_count == pose->node_count &&
+				world_rt_pose_same(world_rt.sent_poses[last].transforms, pose->transforms, pose->node_count))
+			{
+				world_rt.pose_diff_state[pose_idx] = 1;
+			}
+			else
+			{
+				world_rt.pose_diff_state[pose_idx] = 2;
+			}
+		}
+		else
+		{
+			long k;
+
+			for (k = 0; k < job->inst_count; k++)
+			{
+				unsigned char node = world_rt.inst_node[job->first_inst + k];
+
+				memcpy(world_rt.instances[job->first_inst + k].transform, transforms[node],
+					sizeof(transforms[0]));
+			}
+		}
+	}
+}
+#endif
+
 void world_rt_frame(unsigned long frame)
 {
 	long object_count, object_index, count = 0, static_end = 0, pose_count = 0;
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+	int use_parallel = 0;
+	long job_count = 0;
+	long player_pose_idx = -1;
+#endif
 
 	if (world_rt.framed && world_rt.frame == frame)
 		return;
@@ -3512,6 +4075,20 @@ void world_rt_frame(unsigned long frame)
 		world_rt.instance_glows = malloc(WORLD_RT_INSTANCES);
 	if (!world_rt.instances || !world_rt.objects || !world_rt.poses)
 		return;
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+	world_rt.pose_diff_ready = 0;
+	if (render_workers_count() > 1)
+	{
+		if (!world_rt.node_jobs)
+			world_rt.node_jobs = malloc(sizeof(*world_rt.node_jobs) * WORLD_RT_OBJECTS);
+		if (!world_rt.inst_node)
+			world_rt.inst_node = malloc(WORLD_RT_INSTANCES);
+		if (!world_rt.pose_diff_state)
+			world_rt.pose_diff_state = malloc(WORLD_RT_POSES);
+		if (world_rt.node_jobs && world_rt.inst_node && world_rt.pose_diff_state)
+			use_parallel = 1;
+	}
+#endif
 	world_rt.adding_object = world_rt.adding_definition = -1;
 	world_rt.glow_count = 0;
 	world_rt_source_still_check();
@@ -3567,6 +4144,9 @@ void world_rt_frame(unsigned long frame)
 
 		short node_count, node_index, permutation_count;
 		int fixture_lit, sky;
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+		long first_inst;
+#endif
 
 		/* (as drawn: at the detail it is drawn at, render_model's; but with
 		the ray-traced lighting an object of its still world (one the
@@ -3611,7 +4191,16 @@ void world_rt_frame(unsigned long frame)
 		sky = object->shadowless && definition->sphere[3] > WORLD_RT_SKY_RADIUS;
 		world_rt.adding_object = object->id;
 		world_rt.adding_definition = definition->drawn ? object->definition : -1;
-		node_count = world_proxies_source_nodes(object->id, world_rt.frames, WORLD_RT_NODES);
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+		if (use_parallel)
+		{
+			node_count = world_proxies_source_node_count(object->id);
+			if (node_count > WORLD_RT_NODES)
+				node_count = WORLD_RT_NODES;
+		}
+		else
+#endif
+			node_count = world_proxies_source_nodes(object->id, world_rt.frames, WORLD_RT_NODES);
 		if (node_count <= 0)
 			continue;
 		/* (its sun shadow the light-transport pass's: lt_lights.c's
@@ -3634,7 +4223,25 @@ void world_rt_frame(unsigned long frame)
 			struct world_ao_instance *instance = world_rt_instance_add(&count, world_rt.box, owner, kind);
 
 			if (instance)
-				world_rt_box_transform(&world_rt.frames[0], definition->sphere, instance->transform);
+			{
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+				if (use_parallel)
+				{
+					struct world_rt_node_job *job = &world_rt.node_jobs[job_count++];
+
+					job->object_id = object->id;
+					job->definition = definition;
+					job->first_inst = count - 1;
+					job->inst_count = 1;
+					job->pose_idx = -1;
+					job->node_count = 1;
+					job->kind = WORLD_RT_JOB_BOX;
+					job->fallback = 0;
+				}
+				else
+#endif
+					world_rt_box_transform(&world_rt.frames[0], definition->sphere, instance->transform);
+			}
 			continue;
 		}
 		/* (skinned: one instance on its first node, posed; past the budget,
@@ -3643,6 +4250,9 @@ void world_rt_frame(unsigned long frame)
 		{
 			struct world_rt_definition *fallback = (struct world_rt_definition *)definition;
 
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+			first_inst = count;
+#endif
 			if (!fallback->collision_made)
 				world_rt_collision_meshes(fallback->definition, fallback->node_count, fallback->collision, NULL, NULL);
 			fallback->collision_made = 1;
@@ -3654,8 +4264,30 @@ void world_rt_frame(unsigned long frame)
 					continue;
 				instance = world_rt_instance_add(&count, definition->collision[node_index], owner, kind);
 				if (instance)
-					world_rt_transform(&world_rt.frames[node_index], instance->transform);
+				{
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+					if (use_parallel)
+						world_rt.inst_node[count - 1] = (unsigned char)node_index;
+					else
+#endif
+						world_rt_transform(&world_rt.frames[node_index], instance->transform);
+				}
 			}
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+			if (use_parallel && count > first_inst)
+			{
+				struct world_rt_node_job *job = &world_rt.node_jobs[job_count++];
+
+				job->object_id = object->id;
+				job->definition = definition;
+				job->first_inst = first_inst;
+				job->inst_count = count - first_inst;
+				job->pose_idx = -1;
+				job->node_count = node_count < definition->node_count ? node_count : definition->node_count;
+				job->kind = WORLD_RT_JOB_RIGID;
+				job->fallback = 0;
+			}
+#endif
 			continue;
 		}
 		if (definition->skinned)
@@ -3665,11 +4297,32 @@ void world_rt_frame(unsigned long frame)
 			if (pose_count >= WORLD_RT_POSES || node_count < definition->node_count)
 				continue;
 			world_rt.skinned_bytes += (unsigned long long)definition->triangles * WORLD_RT_TRIANGLE_BYTES;
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+			first_inst = count;
+#endif
 			instance = world_rt_instance_add(&count, definition->meshes[0], owner, kind);
 			if (!instance)
 				continue;
-			world_rt_transform(&world_rt.frames[0], instance->transform);
-			world_rt_pose(definition, owner, (unsigned long)object->id, &world_rt.poses[pose_count++]);
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+			if (use_parallel)
+			{
+				struct world_rt_pose *pose = &world_rt.poses[pose_count];
+
+				memset(pose, 0, 16);
+				pose->mesh = definition->meshes[0];
+				pose->owner = (unsigned int)owner;
+				pose->node_count = (unsigned int)definition->node_count;
+				pose->key = (unsigned int)object->id;
+				world_rt.inst_node[first_inst] = 0;
+				world_rt.pose_diff_state[pose_count] = 0;
+				pose_count++;
+			}
+			else
+#endif
+			{
+				world_rt_transform(&world_rt.frames[0], instance->transform);
+				world_rt_pose(definition, owner, (unsigned long)object->id, &world_rt.poses[pose_count++]);
+			}
 			instance->pad = (unsigned int)object->id;
 			/* (its glowing parts the light tree's emitters, read from its
 			skinning: xgpu_vulkan_rt.c's rt_emitters_mesh) */
@@ -3682,14 +4335,41 @@ void world_rt_frame(unsigned long frame)
 			xgpu_vulkan_rt_glowing) */
 			if (definition->glow_count > 0 && !sky &&
 				!dynamic_lights_fixture_lit(object->id) && lt_lights_pass_on())
-				world_rt_glows_add(definition, object->id, owner, node_count, &count);
+				world_rt_glows_add(definition, object->id, owner, node_count, &count,
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+					use_parallel ? world_rt.inst_node : NULL
+#else
+					NULL
+#endif
+					);
 			/* (measuring: whether the first-person body's nodes move) */
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+			if (use_parallel)
+			{
+				struct world_rt_node_job *job = &world_rt.node_jobs[job_count++];
+
+				job->object_id = object->id;
+				job->definition = definition;
+				job->first_inst = first_inst;
+				job->inst_count = count - first_inst;
+				job->pose_idx = pose_count - 1;
+				job->node_count = node_count;
+				job->kind = WORLD_RT_JOB_SKINNED;
+				job->fallback = 0;
+				if (kind == WORLD_RT_PLAYER)
+					player_pose_idx = pose_count - 1;
+			}
+			else
+#endif
 			if (kind == WORLD_RT_PLAYER)
 				world_rt_player_posed(&world_rt.poses[pose_count - 1]);
 			continue;
 		}
 		/* (each node's collision mesh of the permutation the object has now:
 		a dead Jackal's shield is off, its frame alone left, #1311) */
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+		first_inst = count;
+#endif
 		fixture_lit = dynamic_lights_fixture_lit(object->id);
 		permutation_count = definition->any_permuted ?
 			world_proxies_source_permutations(object->id, world_rt.permutations, WORLD_RT_NODES) : 0;
@@ -3706,7 +4386,12 @@ void world_rt_frame(unsigned long frame)
 			instance = world_rt_instance_add(&count, mesh, owner, kind);
 			if (instance)
 			{
-				world_rt_transform(&world_rt.frames[node_index], instance->transform);
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+				if (use_parallel)
+					world_rt.inst_node[count - 1] = (unsigned char)node_index;
+				else
+#endif
+					world_rt_transform(&world_rt.frames[node_index], instance->transform);
 				/* (a light fixture lit live: its glow's light is its spot,
 				not the light tree's) */
 				if (fixture_lit)
@@ -3725,9 +4410,90 @@ void world_rt_frame(unsigned long frame)
 		xgpu_vulkan_rt_glowing), its holder left unlit by it (its owner) */
 		if (definition->glow_count > 0 && !sky && !fixture_lit &&
 			lt_lights_pass_on())
-			world_rt_glows_add(definition, object->id, owner, node_count, &count);
+			world_rt_glows_add(definition, object->id, owner, node_count, &count,
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+				use_parallel ? world_rt.inst_node : NULL
+#else
+				NULL
+#endif
+				);
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+		if (use_parallel && count > first_inst)
+		{
+			struct world_rt_node_job *job = &world_rt.node_jobs[job_count++];
+
+			job->object_id = object->id;
+			job->definition = definition;
+			job->first_inst = first_inst;
+			job->inst_count = count - first_inst;
+			job->pose_idx = -1;
+			job->node_count = node_count;
+			job->kind = WORLD_RT_JOB_RIGID;
+			job->fallback = 0;
+		}
+#endif
 	}
 	world_rt.adding_object = world_rt.adding_definition = -1;
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+	if (use_parallel && job_count > 0)
+	{
+		long j;
+
+		if (job_count >= 16)
+			render_workers_parallel_for(job_count, 8, world_rt_node_jobs_worker, NULL);
+		else
+			world_rt_node_jobs_worker(NULL, 0, job_count, 0);
+		world_rt.pose_diff_ready = 1;
+		for (j = 0; j < job_count; j++)
+		{
+			struct world_rt_node_job const *job = &world_rt.node_jobs[j];
+			short got;
+			long k;
+
+			if (!job->fallback)
+				continue;
+			got = world_proxies_source_nodes(job->object_id, world_rt.frames, WORLD_RT_NODES);
+			if (got <= 0)
+				continue;
+			if (job->kind == WORLD_RT_JOB_BOX)
+			{
+				world_rt_box_transform(&world_rt.frames[0], job->definition->sphere,
+					world_rt.instances[job->first_inst].transform);
+			}
+			else if (job->kind == WORLD_RT_JOB_SKINNED && job->pose_idx >= 0)
+			{
+				struct world_rt_pose *pose = &world_rt.poses[job->pose_idx];
+				short n;
+
+				world_rt_transform(&world_rt.frames[0], world_rt.instances[job->first_inst].transform);
+				for (n = 0; n < (short)pose->node_count && n < got; n++)
+					world_rt_transform(&world_rt.frames[n], pose->transforms[n]);
+				for (k = 1; k < job->inst_count; k++)
+				{
+					unsigned char node = world_rt.inst_node[job->first_inst + k];
+
+					if (node < got)
+						world_rt_transform(&world_rt.frames[node],
+							world_rt.instances[job->first_inst + k].transform);
+				}
+				world_rt.pose_diff_state[job->pose_idx] = 0;
+			}
+			else
+			{
+				for (k = 0; k < job->inst_count; k++)
+				{
+					unsigned char node = world_rt.inst_node[job->first_inst + k];
+
+					if (node < got)
+						world_rt_transform(&world_rt.frames[node],
+							world_rt.instances[job->first_inst + k].transform);
+				}
+			}
+		}
+		if (player_pose_idx >= 0)
+			world_rt_player_posed(&world_rt.poses[player_pose_idx]);
+	}
+#endif
 	/* (as drawn) the first-person weapon and hands as last drawn, their own
 	mask's, on their nodes */
 	if (world_rt.render_geometry)
@@ -3756,6 +4522,10 @@ void world_rt_frame(unsigned long frame)
 					continue;
 				world_rt_transform(&world_rt.frames[0], instance->transform);
 				world_rt_pose(definition, owner, owner, &world_rt.poses[pose_count++]);
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+				if (world_rt.pose_diff_state)
+					world_rt.pose_diff_state[pose_count - 1] = 0;
+#endif
 				instance->pad = (unsigned int)owner;
 				continue;
 			}
@@ -3877,9 +4647,11 @@ void world_rt_map_unloaded(void)
 	world_rt.material_count = 0;
 	free(world_rt.evals);
 	free(world_rt.eval_shaders);
+	free(world_rt.eval_find_hash);
 	free(world_rt.eval_frames);
 	world_rt.evals = NULL;
 	world_rt.eval_shaders = NULL;
+	world_rt.eval_find_hash = NULL;
 	world_rt.eval_frames = NULL;
 	world_rt.eval_count = 0;
 	free(world_rt.eval_model);
@@ -3895,6 +4667,9 @@ void world_rt_map_unloaded(void)
 	world_rt.instances_sent = world_rt.colours_sent = 0;
 	world_rt.sent_count = world_rt.sent_pose_count = 0;
 	world_rt.sent_colour_count = 0;
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+	world_rt.pose_diff_ready = 0;
+#endif
 	world_rt.stable_count = 0;
 	world_rt.stable_static_end = 0;
 	world_rt.stable_age = 0;

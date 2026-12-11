@@ -708,6 +708,11 @@ HALO_LT_SEND_COMPOSED), so redundant classic opaque structure and dynamic
 light passes can be skipped before encoding D3D8 calls
 (port/linux/src/d3d8_device.c) */
 int halo_world_rt_compose_owned(void);
+/* whether pure path tracing (HALO_PT=1) owns the current window's opaque
+surface lighting (either during the single pre-pass walk or after it), so
+opaque-only objects' classic 2001 Xbox CPU lighting in render_objects.c is
+unused by material_draw.frag and compose.frag (port/linux/src/d3d8_device.c) */
+int halo_world_rt_pt_opaque_lit(void);
 /* whether a tagged BSP lightmap draw during the world_ao pre-pass walk will
 be dropped by compose_left_out (its material draw supplies the pre-pass
 inputs instead), so the lightmap draw's D3D8/shader setup can be skipped

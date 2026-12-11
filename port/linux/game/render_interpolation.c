@@ -143,6 +143,9 @@ the frame takes its view.
 #include "projectile_muzzle.h" /* port/linux/game/projectile_muzzle.c */
 #include "ragdolls.h" /* (a dead body's ragdoll's pose: ragdolls.c) */
 #include "render_interpolation.h"
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+#include "render_workers.h"
+#endif
 
 static void render_interpolation_hud_meters_tick(void);
 static void render_interpolation_hud_meters_reset(void);
@@ -2456,6 +2459,9 @@ static boolean render_interpolation_newest_frame(
 	real_matrix4x3 const **frames,
 	real_matrix4x3 const **drawn,
 	real_vector3d *correction);
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+static void render_interpolation_frame_prepass(void);
+#endif
 
 void render_interpolation_frame_begin(void)
 {
@@ -2500,6 +2506,10 @@ void render_interpolation_frame_begin(void)
 	interpolation_rendering = rendering;
 	interpolation_drawing = TRUE;
 	interpolation_drawing_between = rendering;
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+	if (rendering)
+		render_interpolation_frame_prepass();
+#endif
 }
 
 void render_interpolation_frame_end(void)
@@ -2698,7 +2708,11 @@ static real_matrix4x3 *render_interpolation_object_between(long object_index)
 		}
 		else
 		{
-			if (!snap)
+			if (snap || record->node_unchanged)
+			{
+				memcpy(blended, latest, record->node_count * sizeof(real_matrix4x3));
+			}
+			else
 			{
 				struct interpolation_rotation *previous_rotations =
 					record->rotations + (record->latest ^ 1) * record->node_capacity;
@@ -2727,8 +2741,6 @@ static real_matrix4x3 *render_interpolation_object_between(long object_index)
 						&latest_rotations[node_index], interpolation_fraction, &blended[node_index]);
 				}
 			}
-			if (snap)
-				memcpy(blended, latest, record->node_count * sizeof(real_matrix4x3));
 			/* the micro lane's: moved onto the sub-steps' path */
 			if (!jumped && render_interpolation_substep_offset(object_index, snap, &offset))
 			{
@@ -2837,6 +2849,124 @@ static struct interpolated_object *render_interpolation_object_values(long objec
 		record->values_blended_frame = interpolation_frame;
 	}
 	return record;
+}
+
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+static long render_interpolation_prepass_ids[MAXIMUM_INTERPOLATED_OBJECTS];
+
+static void render_interpolation_prepass_worker(void *context, long begin, long end, int worker_index)
+{
+	long const *work_indices = (long const *)context;
+	long i;
+
+	(void)worker_index;
+	for (i = begin; i < end; i++)
+	{
+		long id = work_indices[i];
+
+		render_interpolation_object_between(id);
+		render_interpolation_object_values(id);
+	}
+}
+
+static void render_interpolation_frame_prepass(void)
+{
+	long index;
+	long work_count = 0;
+	long total_bones = 0;
+
+	if (!interpolation_rendering || !interpolated_objects || render_workers_count() <= 1)
+		return;
+
+	for (index = 0; index < MAXIMUM_INTERPOLATED_OBJECTS; index++)
+	{
+		struct interpolated_object const *record = &interpolated_objects[index];
+		struct object_datum const *object;
+
+		if (record->object_index == NONE || record->tick != interpolation_tick ||
+			!record->has_previous || record->blended_frame == interpolation_frame)
+		{
+			continue;
+		}
+		if (record->object_index == interpolation_from.object_index)
+			continue;
+		object = (struct object_datum const *)object_try_and_get(record->object_index);
+		if (!object)
+			continue;
+		if (interpolation_substep_count > 1 && object->object.type == _object_type_projectile)
+			continue;
+		render_interpolation_prepass_ids[work_count++] = record->object_index;
+		total_bones += record->node_count;
+	}
+
+	if (total_bones < 256 || work_count <= 0)
+		return;
+
+	if (interpolation_substep_count > 1 && interpolated_substeps)
+	{
+		short buffer = (short)(interpolation_tick & 1);
+
+		for (index = 0; index < MAXIMUM_INTERPOLATED_OBJECTS; index++)
+		{
+			struct interpolated_substeps const *substeps = &interpolated_substeps[index];
+
+			if (substeps->object_index != NONE && substeps->tick[buffer] == interpolation_tick &&
+				object_try_and_get(substeps->object_index))
+			{
+				real_matrix4x3 const *frames[2];
+				real_matrix4x3 const *frame;
+				real_vector3d offset;
+
+				render_interpolation_substep_frame(substeps->object_index, frames, &frame);
+				render_interpolation_substep_offset(substeps->object_index, FALSE, &offset);
+			}
+		}
+	}
+
+	render_workers_parallel_for(work_count, 8, render_interpolation_prepass_worker,
+		render_interpolation_prepass_ids);
+}
+#endif
+
+boolean render_interpolation_object_node_matrices_ro(
+	long object_index,
+	real_matrix4x3 const **out_matrices)
+{
+	struct object_datum const *object;
+	struct interpolated_object const *record;
+	long absolute_index;
+
+	*out_matrices = NULL;
+	if (object_index == NONE)
+		return TRUE;
+	object = (struct object_datum const *)object_try_and_get(object_index);
+	if (!object)
+		return TRUE;
+	if (object->object.type == _object_type_projectile)
+		return FALSE;
+#ifdef HALO_PORT_RAGDOLLS
+	if (frame_ragdolls)
+	{
+		real_point3d center;
+
+		if (ragdolls_body_center(object_index, &center))
+			return FALSE;
+	}
+#endif
+	if (!interpolation_rendering || !interpolated_objects)
+		return TRUE;
+	if (object_index == interpolation_from.object_index)
+		return FALSE;
+	absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index);
+	if (absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)
+		return TRUE;
+	record = &interpolated_objects[absolute_index];
+	if (record->object_index != object_index || record->tick != interpolation_tick || !record->has_previous)
+		return TRUE;
+	if (record->blended_frame != interpolation_frame)
+		return FALSE;
+	*out_matrices = record->nodes + 2 * record->node_capacity;
+	return TRUE;
 }
 
 real const *render_interpolation_object_function_values(long object_index)

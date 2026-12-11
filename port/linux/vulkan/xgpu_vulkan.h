@@ -692,6 +692,15 @@ struct xgpu_vulkan_range
 to alignment (a power of 2): where to write them, and their range; NULL if
 the ring cannot have them */
 void *xgpu_vulkan_upload(uint32_t size, uint32_t alignment, struct xgpu_vulkan_range *range);
+/* wraps the guest command stream ring in a zero-copy vertex/index VkBuffer
+via VK_EXT_external_memory_host when supported (NULL/0 tears it down);
+returns 1 when active, 0 when unavailable (falls back to xgpu_vulkan_upload) */
+int xgpu_vulkan_set_stream_ring(void *ring, uint32_t size);
+/* if [data, data + bytes) lies inside the zero-copy command stream ring and
+its offset is aligned to alignment (a power of 2), populates *range and
+returns 1; otherwise returns 0 */
+int xgpu_vulkan_stream_ring_range(const void *data, uint32_t bytes, uint32_t alignment,
+	struct xgpu_vulkan_range *range);
 
 /* a buffer of the backend's that draws read (the mirror's segments): NULL
 if it cannot be made */
@@ -1016,6 +1025,7 @@ stand-in, 1), and what they read */
 void xgpu_vulkan_world_ao_set_pixels(struct xgpu_vulkan_image *image);
 struct xgpu_vulkan_image *xgpu_vulkan_world_ao_pixels_image(void);
 int xgpu_vulkan_world_ao_block(uint64_t serial, VkDescriptorBufferInfo *info);
+const struct xgpu_world_ao_block *xgpu_vulkan_world_ao_current(void);
 uint64_t xgpu_vulkan_world_ao_number(void);
 /* (the number changed: what the set names did, xgpu_vulkan_rt.c's scene) */
 void xgpu_vulkan_world_ao_touch(void);
@@ -1213,6 +1223,7 @@ void xgpu_vulkan_rt_prepare(void);
 /* the loading screen's state (xgpu_vulkan_loading): with the game's first
 picture of a map ready, the ray-traced scene settled before play */
 void xgpu_vulkan_rt_loading(int active, int ready);
+void xgpu_vulkan_rt_set_eye(const float eye[3]);
 int xgpu_vulkan_rt_build(void);
 VkAccelerationStructureKHR xgpu_vulkan_rt_scene(void);
 /* a structure's device address, as a descriptor set written with it holds

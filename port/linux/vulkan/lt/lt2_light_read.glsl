@@ -88,6 +88,8 @@
 // (xgpu.h's XGPU_WORLD_AO_INPUT_PRESENT; world_rt.h's WORLD_RT_OWNER_FIRST_PERSON)
 #define LT2_READ_PRESENT 0x400u
 #define LT2_READ_FIRST_PERSON 65535u
+// Sentinel threshold separating sky texels (+/-32768.0) from surface distances (<= 16000.0) in lt2_read_air.
+#define LT2_READ_SKY_ALPHA 24000.0
 // (lt2_common.glsl's LT2_VIEW_UPSAMPLE: the parameters' texel 2's w, the pixels tinted by their class)
 #define LT2_READ_VIEW_UPSAMPLE 8
 // how a pixel's light was found (lt2_read_class, the view's tint)
@@ -249,7 +251,7 @@ void lt2_read_add(Lt2Read r, Lt2ReadPixel g, ivec2 texel, float w, inout Lt2Read
     if ((r.flags & LT2_READ_AIR) != 0u && w > 0.0)
     {
         vec4 air = texelFetch(lt2_read_air, texel, 0);
-        float tap_dist = air.a < 0.0 ? 1.0e6 : air.a;
+        float tap_dist = abs(air.a) > LT2_READ_SKY_ALPHA ? 1.0e6 : air.a;
         float apart = abs(tap_dist - g.distance) / (0.05 * g.distance + 1.0e-4);
         float wa = w * exp(-apart * apart);
         a.air += wa * air.rgb;
@@ -258,7 +260,7 @@ void lt2_read_add(Lt2Read r, Lt2ReadPixel g, ivec2 texel, float w, inout Lt2Read
         {
             a.air_apart = apart;
             float ratio = tap_dist / max(g.distance, 1.0e-4);
-            float keep = (air.a == 0.0) ? 0.0 :
+            float keep = (air.a == 0.0 || abs(air.a) > LT2_READ_SKY_ALPHA) ? 0.0 :
                 (ratio > 1.0 ? (1.0 - smoothstep(1.15, 1.8, ratio)) : smoothstep(0.35, 0.90, ratio));
             a.air_nearest = air.rgb * keep;
         }
@@ -461,8 +463,8 @@ Lt2ReadSum lt2_read_fallback(Lt2Read r, Lt2ReadPixel g, ivec2 base, vec2 f, floa
     return one;
 }
 
-// Read signed sky sun-in-fog correction + volumetric spotlight beams for undrawn sky/clear pixels
-// (abs(s.a) > 100.0 identifies sky texels; signed rgb preserves exact algebraic froxel cancellation).
+// Read signed sky sun-in-fog correction + volumetric spotlight beams for undrawn fog-clear pixels
+// (abs(s.a) > LT2_READ_SKY_ALPHA identifies sky texels; signed rgb preserves exact froxel cancellation).
 vec3 lt2_read_sky_air(Lt2Read r, ivec2 pixel)
 {
     if ((r.flags & LT2_READ_AIR) == 0u)
@@ -471,7 +473,7 @@ vec3 lt2_read_sky_air(Lt2Read r, ivec2 pixel)
     if (r.scale <= 1 && air_size.x >= r.width)
     {
         vec4 s = texelFetch(lt2_read_air, pixel, 0);
-        return abs(s.a) > 100.0 ? s.rgb : vec3(0.0);
+        return abs(s.a) > LT2_READ_SKY_ALPHA ? s.rgb : vec3(0.0);
     }
     vec2 screen = lt2_read_to_screen(vec2(pixel) + 0.5, r.full_corners);
     ivec4 air_corners = r.scale <= 1 ? ivec4(r.corners.xy / 2, (r.corners.zw + 1) / 2) : r.corners;
@@ -485,7 +487,7 @@ vec3 lt2_read_sky_air(Lt2Read r, ivec2 pixel)
         ivec2 o = ivec2(k & 1, k >> 1);
         ivec2 tc = clamp(base + o, air_corners.xy, air_corners.zw - 1);
         vec4 s = texelFetch(lt2_read_air, tc, 0);
-        if (abs(s.a) > 100.0)
+        if (abs(s.a) > LT2_READ_SKY_ALPHA)
         {
             vec2 d = vec2(o) - f;
             float wb = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y));
@@ -503,7 +505,7 @@ vec3 lt2_read_sky_air(Lt2Read r, ivec2 pixel)
         {
             ivec2 tc = clamp(center + ivec2(dx, dy), air_corners.xy, air_corners.zw - 1);
             vec4 s = texelFetch(lt2_read_air, tc, 0);
-            if (abs(s.a) > 100.0)
+            if (abs(s.a) > LT2_READ_SKY_ALPHA)
             {
                 vec2 d = vec2(tc) - at;
                 float wt = exp(-dot(d, d) * 0.5);
@@ -515,8 +517,9 @@ vec3 lt2_read_sky_air(Lt2Read r, ivec2 pixel)
     return w_sum > 1.0e-5 ? air_sum / w_sum : vec3(0.0);
 }
 
-// Read positive volumetric spotlight beams over drawn skybox pixels (s.a > 100.0);
-// skips negative-alpha sky-sun-only texels so drawn skyboxes without fog_undrawn clears get no halos.
+// Read PURE positive volumetric spotlight beams over drawn skybox pixels (s.a > LT2_READ_SKY_ALPHA);
+// skips negative-alpha sky-sun-only texels and all surface texels (<= 16000.0) so drawn skyboxes
+// never receive sun_diff halos.
 vec3 lt2_read_sky_beams(Lt2Read r, ivec2 pixel)
 {
     if ((r.flags & LT2_READ_AIR) == 0u)
@@ -525,7 +528,7 @@ vec3 lt2_read_sky_beams(Lt2Read r, ivec2 pixel)
     if (r.scale <= 1 && air_size.x >= r.width)
     {
         vec4 s = texelFetch(lt2_read_air, pixel, 0);
-        return s.a > 100.0 ? max(s.rgb, vec3(0.0)) : vec3(0.0);
+        return s.a > LT2_READ_SKY_ALPHA ? max(s.rgb, vec3(0.0)) : vec3(0.0);
     }
     vec2 screen = lt2_read_to_screen(vec2(pixel) + 0.5, r.full_corners);
     ivec4 air_corners = r.scale <= 1 ? ivec4(r.corners.xy / 2, (r.corners.zw + 1) / 2) : r.corners;
@@ -539,11 +542,11 @@ vec3 lt2_read_sky_beams(Lt2Read r, ivec2 pixel)
         ivec2 o = ivec2(k & 1, k >> 1);
         ivec2 tc = clamp(base + o, air_corners.xy, air_corners.zw - 1);
         vec4 s = texelFetch(lt2_read_air, tc, 0);
-        if (abs(s.a) > 100.0)
+        if (abs(s.a) > LT2_READ_SKY_ALPHA)
         {
             vec2 d = vec2(o) - f;
             float wb = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y));
-            if (s.a > 100.0)
+            if (s.a > LT2_READ_SKY_ALPHA)
                 air_sum += wb * max(s.rgb, vec3(0.0));
             w_sum += wb;
         }
@@ -584,9 +587,9 @@ void lt2_light_both(Lt2Read r, ivec2 pixel, out vec4 left, out vec4 right, out v
                         ivec2 o = ivec2(k & 1, k >> 1);
                         ivec2 tc = clamp(base + o, air_corners.xy, air_corners.zw - 1);
                         vec4 sample_air = texelFetch(lt2_read_air, tc, 0);
-                        if (sample_air.a == 0.0)
+                        if (sample_air.a == 0.0 || abs(sample_air.a) > LT2_READ_SKY_ALPHA)
                             continue;
-                        float tap_dist = sample_air.a < 0.0 ? 1.0e6 : sample_air.a;
+                        float tap_dist = sample_air.a;
                         float apart = abs(tap_dist - dist) / (0.05 * dist + 1.0e-4);
                         vec2 d = vec2(o) - f;
                         float wb = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y)) * exp(-apart * apart);
@@ -611,9 +614,9 @@ void lt2_light_both(Lt2Read r, ivec2 pixel, out vec4 left, out vec4 right, out v
                             {
                                 ivec2 tc = clamp(center + ivec2(dx, dy), air_corners.xy, air_corners.zw - 1);
                                 vec4 s = texelFetch(lt2_read_air, tc, 0);
-                                if (s.a == 0.0)
+                                if (s.a == 0.0 || abs(s.a) > LT2_READ_SKY_ALPHA)
                                     continue;
-                                float td = s.a < 0.0 ? 1.0e6 : s.a;
+                                float td = s.a;
                                 float apart = abs(td - dist) / (0.10 * dist + 1.0e-4);
                                 vec2 d = vec2(tc) - at;
                                 float wt = exp(-dot(d, d) * 0.5) * exp(-apart * apart);
@@ -640,7 +643,10 @@ void lt2_light_both(Lt2Read r, ivec2 pixel, out vec4 left, out vec4 right, out v
                 }
             }
             else
-                air = texelFetch(lt2_read_air, pixel, 0).rgb;
+            {
+                vec4 s = texelFetch(lt2_read_air, pixel, 0);
+                air = abs(s.a) > LT2_READ_SKY_ALPHA ? vec3(0.0) : s.rgb;
+            }
         }
         return;
     }

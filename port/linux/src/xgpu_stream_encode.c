@@ -186,9 +186,9 @@ static struct
 	that draw is played): its submit, its size, and what it holds */
 	struct
 	{
-		BOOL streamed, inline_data;
+		BOOL streamed, inline_data, sent_mirrored;
 		uint32_t batch, position, fixed, size;
-		uint32_t layout, present;
+		uint32_t layout, present, pinned;
 		struct xgpu_stream_vertex_stream streams[16];
 	} vertices;
 	volatile uint32_t *visibility;
@@ -538,6 +538,7 @@ static void forget_sent(void)
 	memset(stream.stages_sent, 0, sizeof(stream.stages_sent));
 	stream.vertex_attributes.sent = 0;
 	stream.immediate_attributes.sent = 0;
+	stream.vertices.sent_mirrored = FALSE;
 	memset(stream.constants_known, 0, sizeof(stream.constants_known));
 }
 
@@ -789,6 +790,21 @@ const volatile struct xgpu_stream_gpu_frames *xgpu_backend_gpu_frames(void)
 {
 	return stream.open ? (const volatile struct xgpu_stream_gpu_frames *)(stream.pipelines + XGPU_STREAM_PIPELINES) :
 		NULL;
+}
+
+BOOL xgpu_backend_stream_open(void)
+{
+	return stream.open;
+}
+
+unsigned long xgpu_backend_stream_position(void)
+{
+	return stream.open ? (unsigned long)stream.position : 0;
+}
+
+unsigned long xgpu_backend_stream_released(void)
+{
+	return stream.open ? (unsigned long)load_acquire(&stream.ring->released) : 0;
 }
 
 #ifndef XGPU_STREAM_TEST
@@ -2601,7 +2617,7 @@ static int bits(uint32_t value)
 }
 
 static void vertices_write(uint32_t layout, uint32_t present, const struct xgpu_stream_vertex_stream wire[16],
-	const void *const sources[16], uint32_t changed);
+	const void *const sources[16], uint32_t changed, uint32_t pinned);
 
 void xgpu_backend_set_vertices(const struct xgpu_vertex_input *input)
 {
@@ -2609,7 +2625,7 @@ void xgpu_backend_set_vertices(const struct xgpu_vertex_input *input)
 	struct xgpu_stream_vertex_stream wire[16];
 	const void *sources[16];
 	uint32_t element_count = (uint32_t)input->element_count;
-	uint32_t present = 0, fed = 0, changed;
+	uint32_t present = 0, fed = 0, pinned = 0, changed;
 	uint32_t id, index;
 	BOOL made;
 	int s;
@@ -2632,6 +2648,7 @@ void xgpu_backend_set_vertices(const struct xgpu_vertex_input *input)
 		struct xgpu_stream_layout_define *define = record(XGPU_STREAM_LAYOUT_DEFINE,
 			align_up(sizeof(*define) + element_count * sizeof(define->elements[0]), XGPU_STREAM_RECORD_ALIGNMENT));
 
+		stream.vertices.sent_mirrored = FALSE;
 		define->id = id;
 		define->declaration = layout->declaration;
 		define->element_count = element_count;
@@ -2646,22 +2663,31 @@ void xgpu_backend_set_vertices(const struct xgpu_vertex_input *input)
 		if (!input->streams[s].present)
 			continue;
 		present |= 1u << s;
-		wire[s].segment = (int32_t)input->streams[s].segment;
+		if (input->streams[s].segment == XGPU_VERTEX_SEGMENT_PINNED)
+		{
+			pinned |= 1u << s;
+			wire[s].segment = -1;
+		}
+		else
+		{
+			wire[s].segment = (int32_t)input->streams[s].segment;
+		}
 		wire[s].offset = (uint32_t)input->streams[s].offset;
 		wire[s].bytes = (uint32_t)input->streams[s].bytes;
 		wire[s].stride = (uint32_t)input->streams[s].stride;
 		sources[s] = wire[s].segment < 0 ? INTERFACE_POINTER(input->streams[s].data) : NULL;
 	}
 	changed = attributes_changed(&stream.vertex_attributes, input->attributes, ~fed & 0xffff);
-	vertices_write(id, present, wire, sources, changed);
+	vertices_write(id, present, wire, sources, changed, pinned);
 }
 
 /* the VERTICES record: the layout's id, the streams present (their
 streamed data at sources, copied into the record, or aside if too large;
+pinned streams stay in their frame-cycled guest slots without copying;
 sent again, sources NULL: as the last record had them), the inputs' values
 that changed */
 static void vertices_write(uint32_t layout, uint32_t present, const struct xgpu_stream_vertex_stream wire[16],
-	const void *const sources[16], uint32_t changed)
+	const void *const sources[16], uint32_t changed, uint32_t pinned)
 {
 	BOOL again = sources == NULL;
 	struct xgpu_stream_vertices *record_body;
@@ -2673,8 +2699,29 @@ static void vertices_write(uint32_t layout, uint32_t present, const struct xgpu_
 
 	for (s = 0; s < 16; s++)
 	{
-		if ((present & (1u << s)) && wire[s].segment < 0)
+		if ((present & (1u << s)) && wire[s].segment < 0 && !(pinned & (1u << s)))
 			streamed += align_up(wire[s].bytes, XGPU_STREAM_DATA_ALIGNMENT);
+	}
+	if (!again && !streamed && !pinned && !changed && stream.vertices.sent_mirrored &&
+		stream.vertices.layout == layout && stream.vertices.present == present)
+	{
+		BOOL same = TRUE;
+
+		for (s = 0; s < 16; s++)
+		{
+			if (!(present & (1u << s)))
+				continue;
+			if (wire[s].segment != stream.vertices.streams[s].segment ||
+				wire[s].offset != stream.vertices.streams[s].offset ||
+				wire[s].bytes != stream.vertices.streams[s].bytes ||
+				wire[s].stride != stream.vertices.streams[s].stride)
+			{
+				same = FALSE;
+				break;
+			}
+		}
+		if (same)
+			return;
 	}
 	if (again)
 	{
@@ -2687,7 +2734,7 @@ static void vertices_write(uint32_t layout, uint32_t present, const struct xgpu_
 		data_size = carried(streamed);
 		inline_data = data_size != 0;
 		if (!inline_data)
-			asides_reserve((uint32_t)bits(present));
+			asides_reserve((uint32_t)bits(present & ~pinned));
 	}
 	fixed = sizeof(*record_body) + bits(present) * sizeof(*streams) +
 		bits(changed) * sizeof(stream.vertex_attributes.values[0]);
@@ -2709,18 +2756,27 @@ static void vertices_write(uint32_t layout, uint32_t present, const struct xgpu_
 		*streams = wire[s];
 		if (wire[s].segment < 0)
 		{
-			const void *source = again ? STREAM_POINTER(wire[s].data) : sources[s];
+			if (pinned & (1u << s))
+			{
+				if (!again)
+					streams->data = wire[s].bytes ? STREAM_ADDRESS(sources[s]) : 0;
+			}
+			else
+			{
+				const void *source = again ? STREAM_POINTER(wire[s].data) : sources[s];
 
-			if (inline_data)
-				streams->data = carry(&place, source, wire[s].bytes);
-			else if (!again)
-				streams->data = carry_pinned(NULL, source, wire[s].bytes, TRUE);
+				if (inline_data)
+					streams->data = carry(&place, source, wire[s].bytes);
+				else if (!again)
+					streams->data = carry_pinned(NULL, source, wire[s].bytes, TRUE);
+			}
 		}
 		stream.vertices.streams[s] = *streams;
 		streams++;
 	}
 	attributes_write((unsigned char *)streams, &stream.vertex_attributes, changed);
 	stream.vertices.streamed = streamed != 0;
+	stream.vertices.sent_mirrored = streamed == 0 && pinned == 0 && !stream.preparing;
 	stream.vertices.inline_data = inline_data;
 	stream.vertices.batch = stream.batch;
 	stream.vertices.position = stream.position - record_size(record_body);
@@ -2728,6 +2784,7 @@ static void vertices_write(uint32_t layout, uint32_t present, const struct xgpu_
 	stream.vertices.size = fixed + (inline_data ? streamed + XGPU_STREAM_DATA_ALIGNMENT : 0);
 	stream.vertices.layout = layout;
 	stream.vertices.present = present;
+	stream.vertices.pinned = pinned;
 }
 
 /* before size bytes are written from position: if they would reach the
@@ -2746,7 +2803,7 @@ static void vertices_keep(uint32_t size)
 		struct xgpu_stream_vertex_stream *kept = &stream.vertices.streams[s];
 		void *copy;
 
-		if (!(stream.vertices.present & (1u << s)) || kept->segment >= 0)
+		if (!(stream.vertices.present & (1u << s)) || kept->segment >= 0 || (stream.vertices.pinned & (1u << s)))
 			continue;
 		copy = stream_allocate(XGPU_STREAM_DATA_ALIGNMENT, align_up(kept->bytes, XGPU_STREAM_DATA_ALIGNMENT));
 		if (!copy)
@@ -2784,7 +2841,7 @@ static void vertices_ensure(uint32_t size)
 
 		memcpy(last, stream.vertices.streams, sizeof(last));
 		stream.ring->vertices_again++;
-		vertices_write(stream.vertices.layout, stream.vertices.present, last, NULL, 0);
+		vertices_write(stream.vertices.layout, stream.vertices.present, last, NULL, 0, stream.vertices.pinned);
 	}
 }
 
@@ -3427,6 +3484,7 @@ void xgpu_backend_prepare(void)
 		return;
 	record(XGPU_STREAM_PREPARE, sizeof(struct xgpu_stream_record));
 	stream.preparing = TRUE;
+	stream.vertices.sent_mirrored = FALSE;
 }
 
 unsigned long xgpu_backend_frame_extra_pending(void)
@@ -3596,6 +3654,7 @@ double xgpu_backend_prepared(void)
 	if (!stream.open)
 		return 0.0;
 	stream.preparing = FALSE;
+	stream.vertices.sent_mirrored = FALSE;
 	record_body = record(XGPU_STREAM_PREPARED, sizeof(*record_body));
 	record_body->reply = STREAM_ADDRESS(&stream.replies->value);
 	stream.replies->value = 0;

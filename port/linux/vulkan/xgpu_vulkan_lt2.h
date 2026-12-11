@@ -718,11 +718,16 @@ multiplies its cube texel by (xgpu_spirv.c's lt_reflection_texel) */
 int xgpu_vulkan_lt2_reflect_glass_ready(void);
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass(struct xgpu_vulkan_image *layer, const int32_t rectangle[4],
 	int anchored);
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass_rects(struct xgpu_vulkan_image *layer,
+	const int32_t (*rectangles)[4], uint32_t rectangle_count, const int32_t viewport[4], int anchored);
 /* glass's own (shader_transparent_glass): its mirror ray's light by glass's
 Fresnel added to screen (the window's colour's copy) in place; the light the
 draw then reads, 0 at its glass; NULL where it cannot be */
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass_own(struct xgpu_vulkan_image *layer,
 	const int32_t rectangle[4], struct xgpu_vulkan_image *screen);
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass_own_rects(struct xgpu_vulkan_image *layer,
+	const int32_t (*rectangles)[4], uint32_t rectangle_count, const int32_t viewport[4],
+	struct xgpu_vulkan_image *screen);
 /* water: the same layer, one reflection ray a block of the lighting's pixel's
 side, the block's ripples' spread as the lobe, no reflection scale (its cube
 map is the game's sky as it is) */

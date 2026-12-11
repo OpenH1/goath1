@@ -288,6 +288,7 @@ struct rt_buffer
 	void *mapped;
 	struct rt_block *block;
 	VkDeviceSize offset, taken;
+	int host_cached;
 };
 
 struct rt_mesh
@@ -373,6 +374,8 @@ struct rt_skinned
 	full MODE_BUILD_KHR is queued to restore SAH quality after settling) */
 	uint32_t refit_count, static_frames;
 	uint8_t needs_rebuild;
+	uint8_t first_person;
+	uint64_t last_skin_serial;
 	float frames[XGPU_WORLD_RT_POSE_NODES][3][4];
 	uint32_t frame_count;
 	float last[XGPU_WORLD_RT_POSE_NODES][3][4];
@@ -478,6 +481,7 @@ static struct
 	PFN_vkAllocateDescriptorSets allocate_sets;
 	PFN_vkUpdateDescriptorSets update_sets;
 	uint32_t *hit_words;
+	int hit_uma_direct;
 	uint32_t hit_used, hit_capacity;
 	struct rt_buffer hit_buffer;
 	/* lt2's bake's lattice (xgpu_vulkan_rt_store_lattice): the structure's
@@ -636,6 +640,9 @@ static struct
 	uint16_t skinned_hash[RT_SKINNED_HASH];
 	/* (some object's pose is yet to be skinned: the scene built again) */
 	int skin_due;
+	/* (camera eye cached for distance-adaptive skinning skip/cadence) */
+	float eye[3];
+	int eye_valid;
 	/* (sleeping skinned BLAS rebuild: last frame serial checked for sleep,
 	and last frame serial + count of budgeted one-shot full rebuilds) */
 	uint64_t skin_sleep_serial, skin_rebuild_serial;
@@ -968,6 +975,7 @@ writes it in order and never reads it (a copy of its own kept where it
 reads the words again: the hit table's, the rest vertices') */
 #define RT_HOST 1
 #define RT_HOST_NEAR 2
+#define RT_HOST_NEAR_CACHED 3
 static int rt_buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host, struct rt_buffer *buffer)
 {
 	VkBufferCreateInfo info;
@@ -976,7 +984,9 @@ static int rt_buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host,
 	VkMemoryAllocateInfo allocate;
 	VkBufferDeviceAddressInfo address;
 	VkResult result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-	int type, bar;
+	int type, bar, chosen_type = -1, near = host == RT_HOST_NEAR || host == RT_HOST_NEAR_CACHED;
+	const VkMemoryPropertyFlags cached_coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 
 	memset(buffer, 0, sizeof(*buffer));
 	memset(&info, 0, sizeof(info));
@@ -987,8 +997,23 @@ static int rt_buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host,
 	if (rt.create_buffer(rt.device, &info, NULL, &buffer->buffer) != VK_SUCCESS)
 		return 0;
 	rt.requirements(rt.device, buffer->buffer, &requirements);
-	type = rt_memory_type(requirements.memoryTypeBits, host ?
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	if (host == RT_HOST_NEAR_CACHED)
+	{
+		/* On UMA / non-BAR devices where BAR is not used, prefer cached coherent
+		memory (device-local first, then GTT/system WB) so CPU reads hit L3/DRAM
+		directly without needing a 64 MB heap shadow mirror. */
+		type = rt_memory_type(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | cached_coherent);
+		if (type < 0)
+			type = rt_memory_type(requirements.memoryTypeBits, cached_coherent);
+		if (type < 0)
+			type = rt_memory_type(requirements.memoryTypeBits,
+				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	}
+	else
+	{
+		type = rt_memory_type(requirements.memoryTypeBits, host ?
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	}
 	if (type < 0 && !host)
 		type = rt_memory_type(requirements.memoryTypeBits, 0);
 	memset(&flags, 0, sizeof(flags));
@@ -1003,12 +1028,18 @@ static int rt_buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host,
 	never with HALO_RT_STRICT_MEMORY) */
 	if (requirements.size <= RT_BLOCK_BYTES / 4 && !rt.strict_memory)
 	{
-		bar = host == RT_HOST_NEAR ? xgpu_vulkan_bar_type(0) : -1;
+		bar = near ? xgpu_vulkan_bar_type(0) : -1;
 		if (bar >= 0 && (requirements.memoryTypeBits & (1u << bar)) &&
 			rt_block_bind((uint32_t)bar, xgpu_vulkan_bar_type(RT_BLOCK_BYTES) == bar, &requirements, host, buffer))
+		{
 			result = VK_SUCCESS;
+			chosen_type = bar;
+		}
 		else if (type >= 0 && rt_block_bind((uint32_t)type, 1, &requirements, host, buffer))
+		{
 			result = VK_SUCCESS;
+			chosen_type = type;
+		}
 		if (result == VK_SUCCESS)
 		{
 			memset(&address, 0, sizeof(address));
@@ -1016,19 +1047,25 @@ static int rt_buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host,
 			address.buffer = buffer->buffer;
 			buffer->address = rt.buffer_address(rt.device, &address);
 			buffer->size = size;
+			buffer->host_cached = host && chosen_type >= 0 &&
+				(rt.memory.memoryTypes[chosen_type].propertyFlags & cached_coherent) == cached_coherent;
 			return 1;
 		}
 	}
-	bar = host == RT_HOST_NEAR ? xgpu_vulkan_bar_type(requirements.size) : -1;
+	bar = near ? xgpu_vulkan_bar_type(requirements.size) : -1;
 	if (bar >= 0 && (requirements.memoryTypeBits & (1u << bar)))
 	{
 		allocate.memoryTypeIndex = (uint32_t)bar;
 		result = rt.allocate(rt.device, &allocate, NULL, &buffer->memory);
+		if (result == VK_SUCCESS)
+			chosen_type = bar;
 	}
 	if (result != VK_SUCCESS && type >= 0)
 	{
 		allocate.memoryTypeIndex = (uint32_t)type;
 		result = rt.allocate(rt.device, &allocate, NULL, &buffer->memory);
+		if (result == VK_SUCCESS)
+			chosen_type = type;
 	}
 	if (result != VK_SUCCESS)
 	{
@@ -1049,6 +1086,8 @@ static int rt_buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host,
 	address.buffer = buffer->buffer;
 	buffer->address = rt.buffer_address(rt.device, &address);
 	buffer->size = size;
+	buffer->host_cached = host && chosen_type >= 0 &&
+		(rt.memory.memoryTypes[chosen_type].propertyFlags & cached_coherent) == cached_coherent;
 	return 1;
 }
 
@@ -1263,8 +1302,10 @@ static void rt_meshes_release(void)
 	if (rt.hit_buffer.buffer)
 		rt_garbage_add(&rt.hit_buffer, VK_NULL_HANDLE);
 	memset(&rt.hit_buffer, 0, sizeof(rt.hit_buffer));
-	free(rt.hit_words);
+	if (!rt.hit_uma_direct)
+		free(rt.hit_words);
 	rt.hit_words = NULL;
+	rt.hit_uma_direct = 0;
 	rt.hit_used = rt.hit_capacity = 0;
 	memset(rt.hit_materials, 0, sizeof(rt.hit_materials));
 	rt.hit_ssbo_generation++;
@@ -1439,10 +1480,10 @@ the GPU is done with it); where they start, 0 if there is none */
 static uint32_t rt_hit_room(uint32_t count)
 {
 	uint32_t capacity, at;
-	uint32_t *grown;
 	struct rt_buffer buffer;
+	int first = !rt.hit_words;
 
-	if (!rt.hit_words)
+	if (first)
 		rt.hit_used = RT_HIT_DATA;
 	if ((uint64_t)rt.hit_used + count <= rt.hit_capacity)
 	{
@@ -1456,22 +1497,69 @@ static uint32_t rt_hit_room(uint32_t count)
 		if (capacity >= 1u << 28)
 			return 0;
 	}
-	grown = realloc(rt.hit_words, (size_t)capacity * 4u);
-	if (!grown)
-		return 0;
-	if (!rt.hit_words)
-	{
-		uint32_t slot;
-
-		memset(grown, 0, (size_t)RT_HIT_DATA * 4u);
-		for (slot = 0; slot < SCENE_TEXTURE_SLOTS; slot++)
-			grown[SCENE_TEXTURE_AT + slot * SCENE_TEXTURE_WORDS + SCENE_TEXTURE_LIGHTMAP_SIZE] = rt.lightmap_sizes[slot];
-	}
-	rt.hit_words = grown;
 	if (!rt_buffer_make((VkDeviceSize)capacity * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-		VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, RT_HOST_NEAR, &buffer))
+		VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, RT_HOST_NEAR_CACHED, &buffer))
 		return 0;
-	memcpy(buffer.mapped, rt.hit_words, (size_t)rt.hit_used * 4u);
+	if (buffer.host_cached && buffer.mapped)
+	{
+		/* UMA / cached-coherent memory: point hit_words directly at buffer.mapped
+		(zero 64 MB heap shadow mirror, single memcpy on write). */
+		uint32_t *dst = (uint32_t *)buffer.mapped;
+
+		if (first)
+		{
+			uint32_t slot;
+
+			memset(dst, 0, (size_t)RT_HIT_DATA * 4u);
+			for (slot = 0; slot < SCENE_TEXTURE_SLOTS; slot++)
+				dst[SCENE_TEXTURE_AT + slot * SCENE_TEXTURE_WORDS + SCENE_TEXTURE_LIGHTMAP_SIZE] = rt.lightmap_sizes[slot];
+		}
+		else
+		{
+			memcpy(dst, rt.hit_words, (size_t)rt.hit_used * 4u);
+			if (!rt.hit_uma_direct)
+				free(rt.hit_words);
+		}
+		rt.hit_words = dst;
+		rt.hit_uma_direct = 1;
+	}
+	else
+	{
+		/* Discrete WC BAR / uncached memory: keep a cached heap mirror so CPU
+		reads during emitter/glow/store extraction never touch slow WC memory. */
+		uint32_t *grown;
+
+		if (rt.hit_uma_direct)
+		{
+			grown = malloc((size_t)capacity * 4u);
+			if (!grown)
+			{
+				rt_buffer_free(&buffer);
+				return 0;
+			}
+			memcpy(grown, rt.hit_words, (size_t)rt.hit_used * 4u);
+		}
+		else
+		{
+			grown = realloc(rt.hit_words, (size_t)capacity * 4u);
+			if (!grown)
+			{
+				rt_buffer_free(&buffer);
+				return 0;
+			}
+			if (first)
+			{
+				uint32_t slot;
+
+				memset(grown, 0, (size_t)RT_HIT_DATA * 4u);
+				for (slot = 0; slot < SCENE_TEXTURE_SLOTS; slot++)
+					grown[SCENE_TEXTURE_AT + slot * SCENE_TEXTURE_WORDS + SCENE_TEXTURE_LIGHTMAP_SIZE] = rt.lightmap_sizes[slot];
+			}
+		}
+		rt.hit_words = grown;
+		rt.hit_uma_direct = 0;
+		memcpy(buffer.mapped, rt.hit_words, (size_t)rt.hit_used * 4u);
+	}
 	if (rt.hit_buffer.buffer)
 		rt_garbage_add(&rt.hit_buffer, VK_NULL_HANDLE);
 	rt.hit_buffer = buffer;
@@ -1489,7 +1577,8 @@ static uint32_t rt_hit_room(uint32_t count)
 /* words written into the hit table, and its buffer */
 static void rt_hit_write(uint32_t at, const void *words, uint32_t count)
 {
-	memcpy(rt.hit_words + at, words, (size_t)count * 4u);
+	if (!rt.hit_uma_direct)
+		memcpy(rt.hit_words + at, words, (size_t)count * 4u);
 	memcpy((uint32_t *)rt.hit_buffer.mapped + at, words, (size_t)count * 4u);
 }
 
@@ -5274,6 +5363,16 @@ static uint32_t rt_glow_skinned_hash(uint32_t owner, uint32_t fact0)
 	return h;
 }
 
+void xgpu_vulkan_rt_set_eye(const float eye[3])
+{
+	if (!eye || !isfinite(eye[0]) || !isfinite(eye[1]) || !isfinite(eye[2]))
+		return;
+	rt.eye[0] = eye[0];
+	rt.eye[1] = eye[1];
+	rt.eye[2] = eye[2];
+	rt.eye_valid = 1;
+}
+
 int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_GLOW_JOB_WORDS], int most)
 {
 	static float distances[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM];
@@ -5286,6 +5385,7 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 
 	uint32_t still_count;
 
+	xgpu_vulkan_rt_set_eye(eye);
 	if (!rt.ready || !rt.hit_words || most <= 0)
 		return 0;
 	still_count = rt_glows_baked_count ? rt_glow_stills() : 0u;
@@ -6698,6 +6798,27 @@ static void rt_skin_time_read(void)
 transforms changed) and their structures built or refit, in the early
 commands, before the scene that names them; one that finds no room yet
 skinned at the next build (rt.skin_due kept) */
+static int rt_skinning_same(const float a[][3][4], const float b[][3][4], uint32_t count, float rot_eps, float pos_eps)
+{
+	uint32_t node;
+	int row, col;
+
+	for (node = 0; node < count; node++)
+	{
+		for (row = 0; row < 3; row++)
+		{
+			for (col = 0; col < 3; col++)
+			{
+				if (fabsf(a[node][row][col] - b[node][row][col]) > rot_eps)
+					return 0;
+			}
+			if (fabsf(a[node][row][3] - b[node][row][3]) > pos_eps)
+				return 0;
+		}
+	}
+	return 1;
+}
+
 static void rt_skin(VkCommandBuffer commands)
 {
 	VkAccelerationStructureBuildGeometryInfoKHR infos[XGPU_WORLD_RT_POSES];
@@ -6793,8 +6914,9 @@ static void rt_skin(VkCommandBuffer commands)
 	{
 		struct rt_skinned *object = rt.skinned[index];
 		struct rt_mesh *mesh = object->mesh < XGPU_STREAM_WORLD_AO_MESHES ? rt.meshes[object->mesh] : NULL;
-		uint32_t node, primitives[2];
+		uint32_t node, primitives[2], cadence = 1u;
 		float transforms[XGPU_WORLD_RT_POSE_NODES][3][4];
+		float rot_eps = 1.5e-3f, pos_eps = 1.0e-3f;
 		VkAccelerationStructureBuildSizesInfoKHR sizes;
 		int full_rebuild = 0;
 
@@ -6813,12 +6935,33 @@ static void rt_skin(VkCommandBuffer commands)
 			rt.skin_due = 1;
 			break;
 		}
+		if (rt.eye_valid && !object->first_person && object->frame_count > 0u)
+		{
+			float dx = object->frames[0][0][3] - rt.eye[0];
+			float dy = object->frames[0][1][3] - rt.eye[1];
+			float dz = object->frames[0][2][3] - rt.eye[2];
+			float d2 = dx * dx + dy * dy + dz * dz;
+
+			if (d2 >= 28.0f * 28.0f)
+			{
+				rot_eps = 1.0e-2f;
+				pos_eps = 8.0e-3f;
+				cadence = 4u;
+			}
+			else if (d2 >= 12.0f * 12.0f)
+			{
+				rot_eps = 4.0e-3f;
+				pos_eps = 3.0e-3f;
+				cadence = 2u;
+			}
+		}
 		posed++;
 		rt_skinning(mesh, object, transforms);
-		/* (in the skinning it was last skinned in: as it is, unless doing a
-		one-shot sleeping BLAS rebuild) */
+		/* (in the skinning it was last skinned in within epsilon: keep object->last
+		unchanged so slow drift accumulates cleanly, unless doing a one-shot
+		sleeping BLAS rebuild) */
 		if (object->built && object->node_count == object->frame_count &&
-			!memcmp(object->last, transforms, object->frame_count * 48u))
+			rt_skinning_same(object->last, transforms, object->frame_count, rot_eps, pos_eps))
 		{
 			object->due = 0;
 			if (!object->needs_rebuild)
@@ -6826,6 +6969,14 @@ static void rt_skin(VkCommandBuffer commands)
 			if (rt.skin_rebuild_count >= RT_SKIN_REBUILD_BUDGET)
 				continue;
 			full_rebuild = 1;
+		}
+		else if (object->built && !full_rebuild && cadence > 1u &&
+			(uint32_t)(object->owner & (cadence - 1u)) != (uint32_t)(serial & (cadence - 1u)) &&
+			serial >= object->last_skin_serial && (serial - object->last_skin_serial) < (uint64_t)cadence)
+		{
+			object->due = 1;
+			rt.skin_due = 1;
+			continue;
 		}
 		if (!rt_skinned_out(object, mesh))
 		{
@@ -6901,6 +7052,7 @@ static void rt_skin(VkCommandBuffer commands)
 		matrices_at += XGPU_WORLD_RT_POSE_NODES * 12u;
 		memcpy(object->last, transforms, object->frame_count * 48u);
 		object->node_count = object->frame_count;
+		object->last_skin_serial = serial;
 		object->due = 0;
 		if (mesh->vertex_count > most)
 			most = mesh->vertex_count;
@@ -6962,6 +7114,7 @@ static void rt_skin(VkCommandBuffer commands)
 				job_objects[index]->refit_count = job_refits[index];
 				job_objects[index]->needs_rebuild = job_needs_rebuild[index];
 				job_objects[index]->node_count = 0;
+				job_objects[index]->last_skin_serial = 0;
 				job_objects[index]->due = 1;
 			}
 			rt.skin_due = 1;
@@ -8835,7 +8988,10 @@ void xgpu_vulkan_rt_instances(const struct xgpu_world_ao_instance *instances, ui
 	/* (the skinned objects the list no longer names let go of: the game
 	sends an object's pose again as it is named again) */
 	for (index = 0; index < rt.skinned_count; index++)
+	{
 		rt.skinned[index]->named = 0;
+		rt.skinned[index]->first_person = 0;
+	}
 	for (index = 0; index < count; index++)
 	{
 		const struct rt_mesh *mesh = instances[index].mesh < XGPU_STREAM_WORLD_AO_MESHES ?
@@ -8844,7 +9000,11 @@ void xgpu_vulkan_rt_instances(const struct xgpu_world_ao_instance *instances, ui
 			rt_skinned_find(instances[index].pad) : NULL;
 
 		if (object && object->mesh == instances[index].mesh)
+		{
 			object->named = 1;
+			if (instances[index].kind == XGPU_WORLD_AO_INSTANCE_FIRST_PERSON)
+				object->first_person = 1;
+		}
 	}
 	for (index = 0; index < rt.skinned_count;)
 	{
@@ -9160,7 +9320,7 @@ static int rt_scene_refits(uint32_t count)
 	const struct rt_scene *from;
 	uint32_t index, activated = 0;
 
-	if (!rt.refit_scene || !count || count != rt.instances_last_count || rt.refit_streak >= 24u)
+	if (!rt.refit_scene || !count || count != rt.instances_last_count || rt.refit_streak >= 120u)
 		return 0;
 	from = &rt.scenes[rt.refit_scene - 1];
 	if (!from->built || !from->structure || from->count != count)
@@ -9176,11 +9336,11 @@ static int rt_scene_refits(uint32_t count)
 		/* valid tombstone: zero-scale collapsed point cannot bloat BVH */
 		if (now->mask == 0u)
 			continue;
-		/* newly activated tombstone slot: allow up to 8 per frame (refit_streak >= 24u rebuilds cleanly);
+		/* newly activated tombstone slot: allow up to 32 per frame (refit_streak >= 120u rebuilds cleanly);
 		seed built_spheres[index] to its spawn sphere so subsequent small moves refit too */
 		if (last->mask == 0u)
 		{
-			if (++activated > 8u)
+			if (++activated > 32u)
 				return 0;
 			rt_instance_sphere(now, rt.built_spheres[index]);
 			continue;
@@ -9189,13 +9349,15 @@ static int rt_scene_refits(uint32_t count)
 			return 0;
 		if (!memcmp(&now->transform, &last->transform, sizeof(now->transform)))
 			continue;
+		if ((now->mask & 0x04u) != 0u)
+			continue;
 		rt_instance_sphere(now, sphere);
 		x = sphere[0] - rt.built_spheres[index][0];
 		y = sphere[1] - rt.built_spheres[index][1];
 		z = sphere[2] - rt.built_spheres[index][2];
-		reach = sphere[3] + rt.built_spheres[index][3];
-		if (reach < 4.0f)
-			reach = 4.0f;
+		reach = 2.0f * (sphere[3] + rt.built_spheres[index][3]);
+		if (reach < 16.0f)
+			reach = 16.0f;
 		if (x * x + y * y + z * z > reach * reach)
 			return 0;
 	}
@@ -9215,7 +9377,7 @@ static int rt_scene_refits_moved(uint32_t count)
 {
 	const struct rt_scene *from = rt.refit_scene ? &rt.scenes[rt.refit_scene - 1] : NULL;
 	int refits = from && count && count == rt.instances_last_count && from->built && from->structure &&
-		from->count == count && rt.refit_streak < 24u;
+		from->count == count && rt.refit_streak < 120u;
 	uint32_t index;
 
 	for (index = 0; index < rt.moved_count; index++)
@@ -9232,15 +9394,15 @@ static int rt_scene_refits_moved(uint32_t count)
 		if (!memcmp(&last->transform, rt.given[rt.moved[index]].transform, sizeof(last->transform)))
 			continue;
 		memcpy(&last->transform, rt.given[rt.moved[index]].transform, sizeof(last->transform));
-		if (!refits || last->mask == 0u)
+		if (!refits || last->mask == 0u || (last->mask & 0x04u) != 0u)
 			continue;
 		rt_instance_sphere(last, sphere);
 		x = sphere[0] - rt.built_spheres[built][0];
 		y = sphere[1] - rt.built_spheres[built][1];
 		z = sphere[2] - rt.built_spheres[built][2];
-		reach = sphere[3] + rt.built_spheres[built][3];
-		if (reach < 4.0f)
-			reach = 4.0f;
+		reach = 2.0f * (sphere[3] + rt.built_spheres[built][3]);
+		if (reach < 16.0f)
+			reach = 16.0f;
 		if (x * x + y * y + z * z > reach * reach)
 			refits = 0;
 	}
@@ -10152,7 +10314,10 @@ void xgpu_vulkan_rt_destroy(void)
 	if (rt.compacted_sizes)
 		rt.destroy_queries(rt.device, rt.compacted_sizes, NULL);
 	rt_buffer_free(&rt.hit_buffer);
-	free(rt.hit_words);
+	if (!rt.hit_uma_direct)
+		free(rt.hit_words);
+	rt.hit_words = NULL;
+	rt.hit_uma_direct = 0;
 	while (rt.skinned_count)
 	{
 		struct rt_skinned *object = rt.skinned[--rt.skinned_count];

@@ -545,7 +545,9 @@ vec3 lt2_pt_reflect_lamp_e(uint k, vec3 p, vec3 face, vec3 shaded, out vec3 y)
     uint at = LAMPS_AT + k * 16u;
     uint kind_word = lt2_buffers[LAMPS_BUF].words[at + 3u];
     uint kind = kind_word & 255u;
-    if (kind == 0u || kind == 1u)
+    uint base_kind = kind & 3u;
+    bool is_quad = (kind & 4u) != 0u;
+    if (base_kind == 0u || base_kind == 1u)
     {
         vec3 p0 = uintBitsToFloat(uvec3(lt2_buffers[LAMPS_BUF].words[at], lt2_buffers[LAMPS_BUF].words[at + 1u],
             lt2_buffers[LAMPS_BUF].words[at + 2u]));
@@ -566,7 +568,7 @@ vec3 lt2_pt_reflect_lamp_e(uint k, vec3 p, vec3 face, vec3 shaded, out vec3 y)
         float inv_f = inversesqrt(f2);
         vec3 ln = facing * inv_f;
         float fixture_fade = 1.0;
-        if (kind == 1u)
+        if (base_kind == 1u)
         {
             vec3 rel = p - p0;
             float lift = float(kind_word >> 8u) * 1.0e-4;
@@ -584,7 +586,7 @@ vec3 lt2_pt_reflect_lamp_e(uint k, vec3 p, vec3 face, vec3 shaded, out vec3 y)
                 return vec3(0.0);
             }
         }
-        y = p0 + (e1 + e2) * (1.0 / 3.0) + ln * 0.002;
+        y = p0 + (e1 + e2) * (is_quad ? 0.5 : (1.0 / 3.0)) + ln * 0.002;
         vec3 to = y - p;
         float d2 = dot(to, to);
         if (!(d2 > 1.0e-6))

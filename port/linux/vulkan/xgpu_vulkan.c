@@ -1000,6 +1000,10 @@ static PFN_vkSetLatencySleepModeNV vkSetLatencySleepModeNV;
 static PFN_vkLatencySleepNV vkLatencySleepNV;
 static PFN_vkSetLatencyMarkerNV vkSetLatencyMarkerNV;
 #endif
+#ifdef VK_EXT_external_memory_host
+/* (VK_EXT_external_memory_host: the command stream's ring wrapped without copying) */
+static PFN_vkGetMemoryHostPointerPropertiesEXT vkGetMemoryHostPointerPropertiesEXT;
+#endif
 
 /* display.hdr's half (docs/hdr.md) is the desktop's: Android's displays
 and the VR mode's headsets draw SDR, and their devices are asked for
@@ -1488,6 +1492,17 @@ static struct
 	unsigned char *ring_mapped;
 	uint32_t ring_size;
 	uint64_t ring_head, ring_free_from;
+
+	/* zero-copy guest command stream ring (VK_EXT_external_memory_host):
+	inline dynamic vertices, immediate draws, and indices are bound directly
+	from the guest ring without copying into vk.ring; safe because the host
+	advances ring->released only after the frame's GPU fence completes */
+	int external_memory_host;
+	VkDeviceSize host_pointer_alignment;
+	VkBuffer stream_ring;
+	VkDeviceMemory stream_ring_memory;
+	const unsigned char *stream_ring_ptr;
+	uint32_t stream_ring_size;
 
 	struct garbage *garbage;
 	uint32_t garbage_count, garbage_capacity;
@@ -5259,6 +5274,138 @@ void *xgpu_vulkan_upload(uint32_t size, uint32_t alignment, struct xgpu_vulkan_r
 	range->buffer = vk.ring;
 	range->offset = start % ring_size;
 	return vk.ring_mapped + range->offset;
+}
+
+static void stream_ring_destroy(void)
+{
+	if (vk.stream_ring && vk.device && vkDestroyBuffer)
+		vkDestroyBuffer(vk.device, vk.stream_ring, NULL);
+	if (vk.stream_ring_memory && vk.device && vkFreeMemory)
+		vkFreeMemory(vk.device, vk.stream_ring_memory, NULL);
+	vk.stream_ring = VK_NULL_HANDLE;
+	vk.stream_ring_memory = VK_NULL_HANDLE;
+	vk.stream_ring_ptr = NULL;
+	vk.stream_ring_size = 0;
+}
+
+int xgpu_vulkan_set_stream_ring(void *ring, uint32_t size)
+{
+#ifndef VK_EXT_external_memory_host
+	(void)ring;
+	(void)size;
+	return 0;
+#else
+	VkExternalMemoryBufferCreateInfo external_info;
+	VkBufferCreateInfo buffer_info;
+	VkMemoryRequirements requirements;
+	VkMemoryHostPointerPropertiesEXT host_properties;
+	VkImportMemoryHostPointerInfoEXT import_info;
+	VkMemoryAllocateInfo allocate_info;
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VkDeviceMemory memory = VK_NULL_HANDLE;
+	uint32_t type_bits;
+	int type;
+
+	if (!vk.device)
+		return 0;
+	if (vk.stream_ring)
+	{
+		if (vk.recording)
+			xgpu_vulkan_fence();
+		if (vkDeviceWaitIdle)
+			vkDeviceWaitIdle(vk.device);
+		stream_ring_destroy();
+	}
+	if (!ring || !size || !vk.external_memory_host || !vkGetMemoryHostPointerPropertiesEXT)
+		return 0;
+	if (((uintptr_t)ring & (uintptr_t)(vk.host_pointer_alignment - 1)) != 0 ||
+		((VkDeviceSize)size & (vk.host_pointer_alignment - 1)) != 0)
+		return 0;
+	memset(&external_info, 0, sizeof(external_info));
+	external_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+	external_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+	memset(&buffer_info, 0, sizeof(buffer_info));
+	buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	buffer_info.pNext = &external_info;
+	buffer_info.size = size;
+	buffer_info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+	buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (vkCreateBuffer(vk.device, &buffer_info, NULL, &buffer) != VK_SUCCESS)
+		return 0;
+	vkGetBufferMemoryRequirements(vk.device, buffer, &requirements);
+	if (requirements.size > size ||
+		(requirements.alignment && ((uintptr_t)ring % (uintptr_t)requirements.alignment) != 0))
+	{
+		vkDestroyBuffer(vk.device, buffer, NULL);
+		return 0;
+	}
+	memset(&host_properties, 0, sizeof(host_properties));
+	host_properties.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+	if (vkGetMemoryHostPointerPropertiesEXT(vk.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+		ring, &host_properties) != VK_SUCCESS)
+	{
+		vkDestroyBuffer(vk.device, buffer, NULL);
+		return 0;
+	}
+	type_bits = requirements.memoryTypeBits & host_properties.memoryTypeBits;
+	type = memory_type(type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+		VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
+	if (type < 0)
+		type = memory_type(type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+	if (type < 0)
+	{
+		vkDestroyBuffer(vk.device, buffer, NULL);
+		return 0;
+	}
+	memset(&import_info, 0, sizeof(import_info));
+	import_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+	import_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+	import_info.pHostPointer = ring;
+	memset(&allocate_info, 0, sizeof(allocate_info));
+	allocate_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	allocate_info.pNext = &import_info;
+	allocate_info.allocationSize = size;
+	allocate_info.memoryTypeIndex = (uint32_t)type;
+	if (vkAllocateMemory(vk.device, &allocate_info, NULL, &memory) != VK_SUCCESS)
+	{
+		vkDestroyBuffer(vk.device, buffer, NULL);
+		return 0;
+	}
+	if (vkBindBufferMemory(vk.device, buffer, memory, 0) != VK_SUCCESS)
+	{
+		vkFreeMemory(vk.device, memory, NULL);
+		vkDestroyBuffer(vk.device, buffer, NULL);
+		return 0;
+	}
+	vk.stream_ring = buffer;
+	vk.stream_ring_memory = memory;
+	vk.stream_ring_ptr = (const unsigned char *)ring;
+	vk.stream_ring_size = size;
+	host_logf(HOST_LOG_INFO, "vulkan: zero-copy stream ring (%u MB, memory type %d, alignment %llu)",
+		size >> 20, type, (unsigned long long)vk.host_pointer_alignment);
+	return 1;
+#endif
+}
+
+int xgpu_vulkan_stream_ring_range(const void *data, uint32_t bytes, uint32_t alignment,
+	struct xgpu_vulkan_range *range)
+{
+	uintptr_t ptr, base, offset;
+
+	if (!vk.stream_ring || !data || !bytes || !range)
+		return 0;
+	ptr = (uintptr_t)data;
+	base = (uintptr_t)vk.stream_ring_ptr;
+	if (ptr < base)
+		return 0;
+	offset = ptr - base;
+	if (offset > (uintptr_t)vk.stream_ring_size || bytes > vk.stream_ring_size - (uint32_t)offset)
+		return 0;
+	if (alignment > 1 && (offset & (uintptr_t)(alignment - 1)) != 0)
+		return 0;
+	range->buffer = vk.stream_ring;
+	range->offset = (VkDeviceSize)offset;
+	return 1;
 }
 
 /* ---------- queries */
@@ -15632,6 +15779,11 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	command buffer, where the device offers it: its images need no descriptor
 	set or descriptor-pool space) */
 	int push_descriptors = options->push_textures && device_has_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+#ifdef VK_EXT_external_memory_host
+	const char *no_zero_copy_ring = getenv("HALO_VULKAN_NO_ZERO_COPY_RING");
+	int external_memory_host = !(no_zero_copy_ring && *no_zero_copy_ring && strcmp(no_zero_copy_ring, "0")) &&
+		device_has_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+#endif
 	VkPhysicalDevicePresentIdFeaturesKHR available_id, present_id;
 	VkPhysicalDevicePresentWaitFeaturesKHR available_wait, present_wait;
 	/* (display.ambient_occlusion "ray_traced": ray queries through
@@ -16190,6 +16342,12 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		extensions[extension_count++] = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
 		pipeline_stats.on = 1;
 	}
+#ifdef VK_EXT_external_memory_host
+	if (external_memory_host && extension_count < 48)
+		extensions[extension_count++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+	else
+		external_memory_host = 0;
+#endif
 	/* (display.temporal_aa "dlss": the device's extensions NGX asks for, and
 	buffer addresses, which it uses; nothing of it without its module) */
 	if (dlss)
@@ -16246,6 +16404,31 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		LOAD(vkSetLatencyMarkerNV)
 		if (!vkSetLatencySleepModeNV || !vkLatencySleepNV || !vkSetLatencyMarkerNV)
 			vk.low_latency2 = 0;
+	}
+#endif
+#ifdef VK_EXT_external_memory_host
+	vkGetMemoryHostPointerPropertiesEXT = NULL;
+	if (external_memory_host)
+	{
+		LOAD(vkGetMemoryHostPointerPropertiesEXT)
+		if (vkGetMemoryHostPointerPropertiesEXT)
+		{
+			VkPhysicalDeviceExternalMemoryHostPropertiesEXT host_props;
+			VkPhysicalDeviceProperties2 props2;
+
+			memset(&host_props, 0, sizeof(host_props));
+			memset(&props2, 0, sizeof(props2));
+			host_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
+			props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+			props2.pNext = &host_props;
+			vkGetPhysicalDeviceProperties2(vk.physical, &props2);
+			if (host_props.minImportedHostPointerAlignment &&
+				(host_props.minImportedHostPointerAlignment & (host_props.minImportedHostPointerAlignment - 1)) == 0)
+			{
+				vk.external_memory_host = 1;
+				vk.host_pointer_alignment = host_props.minImportedHostPointerAlignment;
+			}
+		}
 	}
 #endif
 #undef LOAD
@@ -17699,6 +17882,7 @@ void xgpu_vulkan_shutdown(void)
 	if (vk.async_queue && vkQueueWaitIdle)
 		vkQueueWaitIdle(vk.async_queue);
 	vkDeviceWaitIdle(vk.device);
+	stream_ring_destroy();
 	async_compute_destroy();
 	/* (the pictures' threads done with what they read back; FSR 4's check
 	of its picture lets go of its own: xgpu_vulkan_fsr4.c) */
@@ -17731,6 +17915,7 @@ void xgpu_vulkan_initialize_undo(void)
 		if (vk.async_queue && vkQueueWaitIdle)
 			vkQueueWaitIdle(vk.async_queue);
 		vkDeviceWaitIdle(vk.device);
+		stream_ring_destroy();
 		async_compute_destroy();
 		if (vk.reflex_semaphore && vkDestroySemaphore)
 			vkDestroySemaphore(vk.device, vk.reflex_semaphore, NULL);

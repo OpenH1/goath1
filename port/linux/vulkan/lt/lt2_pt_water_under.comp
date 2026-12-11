@@ -468,7 +468,7 @@ void main()
     // hard binary seams while preserving seamless wet-sand continuity at the beach waterline.
     float depth_fade = deep_open ? 1.0 : smoothstep(0.0, 0.14, water_depth);
     float ndv_water = abs(view_dir.z);
-    float horizon_fade = (1.0 - smoothstep(45.0, 125.0, t_water)) * smoothstep(0.015, 0.085, ndv_water);
+    float horizon_fade = (1.0 - smoothstep(35.0, 105.0, t_water)) * smoothstep(0.02, 0.095, ndv_water);
     float submerge_w = depth_fade * center_front_w * (1.0 - front_frac * 0.75) * horizon_fade;
     float wet_w = (deep_open ? 0.0 : smoothstep(-0.05, 0.03, travel_dist)) * center_front_w;
     if (submerge_w <= 1.0e-4 && wet_w <= 1.0e-4)
@@ -542,6 +542,30 @@ void main()
 
     // Evaluate interactive water ripples & wakes before refraction so wake slopes bend both
     // Snell-refracted underwater shadows and caustics consistently.
+    // Mask local player-zone wakes to trail cleanly behind the horizontal motion vector so
+    // walking/strafing never projects bright curved ripple rings ahead of the player.
+    float player_trail_mask = 1.0;
+    {
+        float player_dz = eye.z - p_water.z;
+        vec2 from_player = p_water.xy - eye.xy;
+        float pr = length(from_player);
+        if (pass.size.w == 0 && player_dz > -0.10 && player_dz < 1.80 && pr > 1.0e-3 && pr < 3.4)
+        {
+            float dt_m = max(pass.time.y, 1.0 / 240.0);
+            vec2 move_xy = eye.xy - pass.previous[0].xy;
+            float move_len = length(move_xy);
+            float move_speed = move_len / dt_m;
+            if (move_speed > 0.15)
+            {
+                vec2 move_dir = move_xy / max(move_len, 1.0e-5);
+                float fwd_dot = dot(from_player / pr, move_dir);
+                float move_w = smoothstep(0.15, 0.85, move_speed);
+                float behind_w = 1.0 - smoothstep(-0.25, 0.35, fwd_dot);
+                float near_player = (1.0 - smoothstep(1.6, 3.4, pr)) * (1.0 - smoothstep(0.80, 1.80, abs(player_dz)));
+                player_trail_mask = mix(1.0, behind_w, move_w * near_player);
+            }
+        }
+    }
     vec2 wake_grad_xy = vec2(0.0);
     float wake_foam = 0.0;
     vec2 wake_warp = vec2(0.0);
@@ -549,8 +573,11 @@ void main()
     if (lt2_water_wakes_count() > 0u)
     {
         lt2_water_wakes_eval(p_water, wake_grad_xy, wake_foam);
-        wake_warp = wake_grad_xy * 0.24;
-        wake_caustic_boost = 1.0 + clamp(wake_foam * 0.55, 0.0, 0.65);
+        float grad_mask = mix(0.20, 1.0, player_trail_mask);
+        wake_grad_xy *= grad_mask;
+        wake_foam *= player_trail_mask;
+        wake_warp = wake_grad_xy * 0.22;
+        wake_caustic_boost = 1.0 + clamp(wake_foam * 0.45, 0.0, 0.55);
     }
     else
     {
@@ -563,13 +590,14 @@ void main()
             {
                 float dt = max(pass.time.y, 1.0 / 240.0);
                 float move_speed = pass.size.w == 0 ? length(eye.xy - pass.previous[0].xy) / dt : 0.0;
-                float activity = clamp(0.36 + 0.64 * smoothstep(0.08, 1.4, move_speed), 0.36, 1.20);
-                float env_r = smoothstep(0.06, 0.22, pr) * exp(-pr * 1.15) * smoothstep(1.35, 0.50, player_dz);
-                float w1 = sin(pr * 18.0 - pass.time.x * 10.5);
-                float w2 = sin(pr * 29.0 - pass.time.x * 15.0 + 1.3) * 0.45;
-                wake_grad_xy = (from_player / pr) * ((w1 + w2) * env_r * activity * 0.55);
-                wake_warp = wake_grad_xy * 0.22;
-                wake_foam = pow(max(0.5 * (w1 + 1.0), 0.0), 5.0) * env_r * activity * 0.65;
+                float activity = clamp(0.32 + 0.60 * smoothstep(0.08, 1.4, move_speed), 0.32, 1.05);
+                float env_r = smoothstep(0.06, 0.28, pr) * exp(-pr * 1.25) * smoothstep(1.35, 0.50, player_dz);
+                float w1 = sin(pr * 13.0 - pass.time.x * 8.5);
+                float w2 = sin(pr * 21.0 - pass.time.x * 12.5 + 1.3) * 0.40;
+                float grad_mask = mix(0.20, 1.0, player_trail_mask);
+                wake_grad_xy = (from_player / pr) * ((w1 + w2) * env_r * activity * 0.42 * grad_mask);
+                wake_warp = wake_grad_xy * 0.20;
+                wake_foam = pow(max(0.5 * (w1 + 1.0), 0.0), 2.2) * env_r * activity * 0.26 * player_trail_mask;
             }
         }
     }
@@ -661,18 +689,19 @@ void main()
     const vec3 scatter_albedo = vec3(0.024, 0.105, 0.145);
     vec3 volume_scatter = (vec3(1.0) - transmittance) * scatter_albedo * min(water_illum, vec3(3.5));
 
-    // Aerated white-water wake foam crests: lit by actual Snell-refracted sun visibility + subtle
-    // ambient sky floor (0.18) so wakes never glow neon-cyan inside shadows or dark caves.
+    // Subtle water-tinted wake foam crests: soft roll-off and masked to trail behind player motion
+    // so wading/strafing produces gentle natural ripples instead of harsh white ghost streaks.
     vec3 wake_add = vec3(0.0);
     if (wake_foam > 1.0e-3)
     {
         vec3 wake_vis = sun_vis_traced ? clamp(sun_vis_refr, vec3(0.0), vec3(1.0)) : vec3(shallow_sun_vis);
         vec3 wake_light = has_valid_sun ?
-            (min(sky_irr * 0.52 + sun_col * (max(sun_dir.z, 0.0) * 0.28), vec3(2.0)) *
+            (min(sky_irr * 0.48 + sun_col * (max(sun_dir.z, 0.0) * 0.24), vec3(1.6)) *
                 mix(vec3(0.18), vec3(1.0), wake_vis)) :
-            (min(water_illum, vec3(1.2)) * 0.35);
-        float foam_alpha = smoothstep(0.02, 0.85, wake_foam) * 0.28;
-        wake_add = vec3(0.92, 0.96, 0.98) * wake_light * foam_alpha;
+            (min(water_illum, vec3(1.0)) * 0.32);
+        float soft_foam = wake_foam / (wake_foam + 0.55);
+        float foam_alpha = smoothstep(0.03, 0.72, soft_foam) * 0.095;
+        wake_add = vec3(0.70, 0.84, 0.88) * wake_light * foam_alpha;
     }
 
     // 3. Animated sunlit underwater caustics with Snell projection, ripple perturbation, and
@@ -771,6 +800,18 @@ void main()
 
     vec3 underwater = max(behind * transmittance + volume_scatter + caustic_add + wake_add, vec3(0.0));
     vec3 seen = mix(behind, underwater, submerge_w);
+    // Atmospheric horizon extinction on the finite open-ocean mesh: `behind` is the exact
+    // skybox rendered behind the water, so fading far grazing ocean back toward `behind`
+    // eliminates any dark teal band or step where the ocean mesh terminates at the horizon.
+    if (deep_open && eye.z >= p_water.z)
+    {
+        float ndv_h = abs(view_dir.z);
+        float dist_ext = smoothstep(50.0, 145.0, t_water) * (1.0 - smoothstep(0.02, 0.18, ndv_h));
+        float graz_ext = (1.0 - smoothstep(0.006, 0.055, ndv_h)) * smoothstep(25.0, 70.0, t_water);
+        float h_ext = clamp(max(dist_ext, graz_ext), 0.0, 1.0);
+        h_ext = h_ext * h_ext * (3.0 - 2.0 * h_ext);
+        seen = mix(seen, behind, h_ext);
+    }
     // Symmetric waterline swash glint matching the shore-side foam right at vert_depth -> 0.
     if (!deep_open && vert_depth < 0.06)
     {

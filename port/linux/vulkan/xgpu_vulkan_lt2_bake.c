@@ -276,6 +276,9 @@ back onto what it is mounted on, and from how far off it, world units */
 #define LT2_BAKE_LAMP_KIND_BITS 8u
 #define LT2_BAKE_LAMP_LIFT_UNIT 1.0e-4f
 #define LT2_BAKE_LAMP_STILL 3u
+#define LT2_BAKE_LAMP_BASE_MASK 3u
+#define LT2_BAKE_LAMP_QUAD 4u
+#define LT2_BAKE_QUAD_MAX_EDGE 8.0f
 #define LT2_BAKE_ROW_GROUPS 16384u
 #define LT2_BAKE_FROM_LIST 1u
 #define LT2_BAKE_KEEP 2u
@@ -482,6 +485,8 @@ static struct
 	/* the suns apart never past the lightmap (lt/lt2_still.glsl's "the sun apart"; HALO_LT2_SUN_CAP=0: uncapped,
 	checking) */
 	int sun_cap;
+	/* coplanar triangle light-strip merging into analytical quad lamps (HALO_LT2_QUAD_MERGE, on unless 0) */
+	int quad_merge;
 	/* (the bake begun without its inputs whole, said for this lattice) */
 	int inputs_said;
 	uint32_t anchor_pages, anchor_loaded;
@@ -723,6 +728,8 @@ static void lt2_bake_settings(void)
 	bake.anchor_on = !(given && *given && atoi(given) == 0);
 	given = getenv("HALO_LT2_SUN_CAP");
 	bake.sun_cap = !(given && *given && atoi(given) == 0);
+	given = getenv("HALO_LT2_QUAD_MERGE");
+	bake.quad_merge = !(given && *given && atoi(given) == 0);
 	host_logf(HOST_LOG_INFO, "vulkan: lt2 still: anchored to the lightmaps %s (HALO_LT2_ANCHOR)",
 		bake.anchor_on ? "on" : "off");
 	given = getenv("HALO_LT2_REMASTER");
@@ -3123,11 +3130,552 @@ int xgpu_vulkan_lt2_bake_volume_spots(const struct xgpu_vulkan_lt2_volume_spot *
 /* the lamps' words made again from what they come from, their hash; then
 each glow marked (word 11, after the hash: lt/lt2_bake_power.comp's, which
 the bake does not read) */
+struct lt2_merge_lamp
+{
+	float c0[3], e1[3], e2[3];
+	float n[3];
+	float rad[3];
+	float area;
+	float replaced;
+	uint32_t kind_word;
+	unsigned char alive;
+};
+
+struct lt2_merge_edge
+{
+	float a[3], b[3];
+	float extra[3];
+	uint32_t lamp;
+	uint32_t next;
+};
+
+struct lt2_merge_cell
+{
+	int32_t x, y, z;
+	uint32_t head;
+};
+
+static uint32_t lt2_merge_cell_hash(int32_t x, int32_t y, int32_t z)
+{
+	uint32_t h = (uint32_t)x * 73856093u ^ (uint32_t)y * 19349663u ^ (uint32_t)z * 83492791u;
+
+	h ^= h >> 16;
+	h *= 0x7feb352du;
+	h ^= h >> 15;
+	h *= 0x846ca68bu;
+	h ^= h >> 16;
+	return h;
+}
+
+static int lt2_merge_quantize_mid(const float a[3], const float b[3], int32_t out[3])
+{
+	const float inv_cell = 400.0f; /* 2.5e-3 wu cell > 2.0e-3 wu endpoint eps */
+	int k;
+
+	for (k = 0; k < 3; k++)
+	{
+		float m = 0.5f * (a[k] + b[k]);
+
+		if (!isfinite(m) || fabsf(m) > 1.0e5f)
+			return 0;
+		out[k] = (int32_t)floorf(m * inv_cell);
+	}
+	return 1;
+}
+
+static float lt2_merge_dist2(const float a[3], const float b[3])
+{
+	float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+
+	return dx * dx + dy * dy + dz * dz;
+}
+
+static void lt2_merge_table_insert(struct lt2_merge_cell *table, uint32_t mask, struct lt2_merge_edge *edges,
+	uint32_t edge_index, int32_t cx, int32_t cy, int32_t cz)
+{
+	uint32_t slot = lt2_merge_cell_hash(cx, cy, cz) & mask;
+
+	for (;;)
+	{
+		if (table[slot].head == 0xFFFFFFFFu)
+		{
+			table[slot].x = cx;
+			table[slot].y = cy;
+			table[slot].z = cz;
+			table[slot].head = edge_index;
+			edges[edge_index].next = 0xFFFFFFFFu;
+			return;
+		}
+		if (table[slot].x == cx && table[slot].y == cy && table[slot].z == cz)
+		{
+			edges[edge_index].next = table[slot].head;
+			table[slot].head = edge_index;
+			return;
+		}
+		slot = (slot + 1u) & mask;
+	}
+}
+
+static uint32_t lt2_merge_table_find(const struct lt2_merge_cell *table, uint32_t mask, int32_t cx, int32_t cy,
+	int32_t cz)
+{
+	uint32_t slot = lt2_merge_cell_hash(cx, cy, cz) & mask;
+
+	for (;;)
+	{
+		if (table[slot].head == 0xFFFFFFFFu)
+			return 0xFFFFFFFFu;
+		if (table[slot].x == cx && table[slot].y == cy && table[slot].z == cz)
+			return table[slot].head;
+		slot = (slot + 1u) & mask;
+	}
+}
+
+static int lt2_merge_compatible(const struct lt2_merge_lamp *a, const struct lt2_merge_lamp *b, int has_replaced)
+{
+	float nd;
+	int c;
+
+	if (a->kind_word != b->kind_word)
+		return 0;
+	nd = a->n[0] * b->n[0] + a->n[1] * b->n[1] + a->n[2] * b->n[2];
+	if (nd < 0.999f)
+		return 0;
+	for (c = 0; c < 3; c++)
+	{
+		float ra = fabsf(a->rad[c]), rb = fabsf(b->rad[c]);
+		float ref = ra > rb ? ra : rb;
+
+		if (ref < 1.0e-4f)
+			ref = 1.0e-4f;
+		if (fabsf(a->rad[c] - b->rad[c]) > 0.01f * ref)
+			return 0;
+	}
+	if (has_replaced && fabsf(a->replaced - b->replaced) > 0.01f)
+		return 0;
+	return 1;
+}
+
+static void lt2_bake_lamps_merge_range(uint32_t first, uint32_t *count_io, float *replaced_io)
+{
+	const float eps = 2.0e-3f;
+	const float eps2 = eps * eps;
+	const float max_edge2 = LT2_BAKE_QUAD_MAX_EDGE * LT2_BAKE_QUAD_MAX_EDGE;
+	uint32_t count = count_io ? *count_io : 0u;
+	uint32_t max_edges, cap, mask, i, out, edge_count;
+	struct lt2_merge_lamp *items = NULL;
+	struct lt2_merge_edge *edges = NULL;
+	struct lt2_merge_cell *table = NULL;
+	unsigned char *touched = NULL;
+	int has_replaced = replaced_io != NULL;
+	int round;
+
+	if (!bake.read)
+		lt2_bake_settings();
+	if (!bake.quad_merge || count < 2u)
+		return;
+	max_edges = count * 4u;
+	cap = 64u;
+	while (cap < max_edges * 2u)
+		cap <<= 1;
+	mask = cap - 1u;
+	items = calloc(count, sizeof(*items));
+	edges = malloc(sizeof(*edges) * max_edges);
+	table = malloc(sizeof(*table) * cap);
+	touched = calloc(count, 1);
+	if (!items || !edges || !table || !touched)
+	{
+		free(items);
+		free(edges);
+		free(table);
+		free(touched);
+		return;
+	}
+	for (i = 0; i < count; i++)
+	{
+		uint32_t at = LT2_BAKE_LAMPS_AT + (first + i) * 16u;
+		float cr[3], len;
+		int k;
+
+		for (k = 0; k < 3; k++)
+		{
+			items[i].c0[k] = lt2_bake_get(at + (uint32_t)k);
+			items[i].e1[k] = lt2_bake_get(at + 4u + (uint32_t)k);
+			items[i].e2[k] = lt2_bake_get(at + 8u + (uint32_t)k);
+			items[i].rad[k] = lt2_bake_get(at + 12u + (uint32_t)k);
+		}
+		items[i].kind_word = lamp_words[at + 3u];
+		items[i].area = lt2_bake_get(at + 7u);
+		items[i].replaced = has_replaced ? replaced_io[i] : 0.0f;
+		items[i].alive = 1;
+		cr[0] = items[i].e1[1] * items[i].e2[2] - items[i].e1[2] * items[i].e2[1];
+		cr[1] = items[i].e1[2] * items[i].e2[0] - items[i].e1[0] * items[i].e2[2];
+		cr[2] = items[i].e1[0] * items[i].e2[1] - items[i].e1[1] * items[i].e2[0];
+		len = sqrtf(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]);
+		if (len > 1.0e-12f && isfinite(len))
+		{
+			items[i].n[0] = cr[0] / len;
+			items[i].n[1] = cr[1] / len;
+			items[i].n[2] = cr[2] / len;
+		}
+	}
+
+	/* Pass A: coplanar triangle pairs sharing an opposite diagonal -> parallelogram quads */
+	memset(table, 0xFF, sizeof(*table) * cap);
+	edge_count = 0;
+	for (i = 0; i < count; i++)
+	{
+		uint32_t base_kind = items[i].kind_word & LT2_BAKE_LAMP_BASE_MASK;
+		float v[3][3];
+		int e, k;
+
+		if ((items[i].kind_word & LT2_BAKE_LAMP_QUAD) != 0u)
+			continue;
+		if (base_kind != LT2_BAKE_LAMP_TRIANGLE && base_kind != LT2_BAKE_LAMP_FIXTURE)
+			continue;
+		if (items[i].n[0] * items[i].n[0] + items[i].n[1] * items[i].n[1] + items[i].n[2] * items[i].n[2] < 0.5f)
+			continue;
+		for (k = 0; k < 3; k++)
+		{
+			v[0][k] = items[i].c0[k];
+			v[1][k] = items[i].c0[k] + items[i].e1[k];
+			v[2][k] = items[i].c0[k] + items[i].e2[k];
+		}
+		for (e = 0; e < 3; e++)
+		{
+			int32_t q[3];
+			int ia = e, ib = (e + 1) % 3, iw = (e + 2) % 3;
+
+			if (!lt2_merge_quantize_mid(v[ia], v[ib], q))
+				continue;
+			for (k = 0; k < 3; k++)
+			{
+				edges[edge_count].a[k] = v[ia][k];
+				edges[edge_count].b[k] = v[ib][k];
+				edges[edge_count].extra[k] = v[iw][k];
+			}
+			edges[edge_count].lamp = i;
+			lt2_merge_table_insert(table, mask, edges, edge_count, q[0], q[1], q[2]);
+			edge_count++;
+		}
+	}
+
+	for (i = 0; i < count; i++)
+	{
+		uint32_t base_kind = items[i].kind_word & LT2_BAKE_LAMP_BASE_MASK;
+		uint32_t best_j = 0xFFFFFFFFu;
+		float best_ortho = 2.0f;
+		float best_c0[3], best_e1[3], best_e2[3];
+		float v[3][3];
+		int e, k;
+
+		if (!items[i].alive || touched[i] || (items[i].kind_word & LT2_BAKE_LAMP_QUAD) != 0u)
+			continue;
+		if (base_kind != LT2_BAKE_LAMP_TRIANGLE && base_kind != LT2_BAKE_LAMP_FIXTURE)
+			continue;
+		if (items[i].n[0] * items[i].n[0] + items[i].n[1] * items[i].n[1] + items[i].n[2] * items[i].n[2] < 0.5f)
+			continue;
+		for (k = 0; k < 3; k++)
+		{
+			v[0][k] = items[i].c0[k];
+			v[1][k] = items[i].c0[k] + items[i].e1[k];
+			v[2][k] = items[i].c0[k] + items[i].e2[k];
+		}
+		for (e = 0; e < 3; e++)
+		{
+			const float *u = v[e], *vp = v[(e + 1) % 3], *w1 = v[(e + 2) % 3];
+			int32_t q[3];
+			int dx, dy, dz;
+
+			if (!lt2_merge_quantize_mid(u, vp, q))
+				continue;
+			for (dx = -1; dx <= 1; dx++)
+				for (dy = -1; dy <= 1; dy++)
+					for (dz = -1; dz <= 1; dz++)
+					{
+						uint32_t ei = lt2_merge_table_find(table, mask, q[0] + dx, q[1] + dy, q[2] + dz);
+
+						for (; ei != 0xFFFFFFFFu; ei = edges[ei].next)
+						{
+							uint32_t j = edges[ei].lamp;
+							float diag_len, tol, err[3], qe1[3], qe2[3], l1_2, l2_2, ortho;
+
+							if (j == i || !items[j].alive || touched[j])
+								continue;
+							if ((items[j].kind_word & LT2_BAKE_LAMP_QUAD) != 0u)
+								continue;
+							if (!lt2_merge_compatible(&items[i], &items[j], has_replaced))
+								continue;
+							if (lt2_merge_dist2(u, edges[ei].b) > eps2 || lt2_merge_dist2(vp, edges[ei].a) > eps2)
+								continue;
+							diag_len = sqrtf(lt2_merge_dist2(u, vp));
+							tol = 0.01f * diag_len;
+							if (tol < 1.0e-3f)
+								tol = 1.0e-3f;
+							for (k = 0; k < 3; k++)
+								err[k] = (w1[k] + edges[ei].extra[k]) - (u[k] + vp[k]);
+							if (err[0] * err[0] + err[1] * err[1] + err[2] * err[2] > tol * tol)
+								continue;
+							for (k = 0; k < 3; k++)
+							{
+								qe1[k] = u[k] - w1[k];
+								qe2[k] = vp[k] - w1[k];
+							}
+							l1_2 = qe1[0] * qe1[0] + qe1[1] * qe1[1] + qe1[2] * qe1[2];
+							l2_2 = qe2[0] * qe2[0] + qe2[1] * qe2[1] + qe2[2] * qe2[2];
+							if (!(l1_2 > 1.0e-10f) || !(l2_2 > 1.0e-10f))
+								continue;
+							ortho = fabsf(qe1[0] * qe2[0] + qe1[1] * qe2[1] + qe1[2] * qe2[2]) / sqrtf(l1_2 * l2_2);
+							if (ortho < best_ortho)
+							{
+								best_ortho = ortho;
+								best_j = j;
+								for (k = 0; k < 3; k++)
+								{
+									best_c0[k] = w1[k];
+									best_e1[k] = qe1[k];
+									best_e2[k] = qe2[k];
+								}
+							}
+						}
+					}
+		}
+		if (best_j != 0xFFFFFFFFu)
+		{
+			float cr[3], new_area, w_sum;
+
+			cr[0] = best_e1[1] * best_e2[2] - best_e1[2] * best_e2[1];
+			cr[1] = best_e1[2] * best_e2[0] - best_e1[0] * best_e2[2];
+			cr[2] = best_e1[0] * best_e2[1] - best_e1[1] * best_e2[0];
+			if (cr[0] * items[i].n[0] + cr[1] * items[i].n[1] + cr[2] * items[i].n[2] < 0.0f)
+			{
+				for (k = 0; k < 3; k++)
+				{
+					float tmp = best_e1[k];
+
+					best_e1[k] = best_e2[k];
+					best_e2[k] = tmp;
+					cr[k] = -cr[k];
+				}
+			}
+			new_area = sqrtf(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]);
+			if (new_area > 1.0e-12f && isfinite(new_area))
+			{
+				w_sum = items[i].area + items[best_j].area;
+				if (w_sum > 0.0f)
+				{
+					for (k = 0; k < 3; k++)
+						items[i].rad[k] = (items[i].rad[k] * items[i].area + items[best_j].rad[k] * items[best_j].area) / w_sum;
+					items[i].replaced = (items[i].replaced * items[i].area + items[best_j].replaced * items[best_j].area) / w_sum;
+				}
+				for (k = 0; k < 3; k++)
+				{
+					items[i].c0[k] = best_c0[k];
+					items[i].e1[k] = best_e1[k];
+					items[i].e2[k] = best_e2[k];
+					items[i].n[k] = cr[k] / new_area;
+				}
+				items[i].area = new_area;
+				items[i].kind_word |= LT2_BAKE_LAMP_QUAD;
+				items[best_j].alive = 0;
+				touched[i] = 1;
+				touched[best_j] = 1;
+			}
+		}
+	}
+
+	/* Pass B: collinear-edge quad-strip chaining (capped at LT2_BAKE_QUAD_MAX_EDGE) */
+	for (round = 0; round < 6; round++)
+	{
+		uint32_t round_merges = 0;
+
+		memset(touched, 0, count);
+		memset(table, 0xFF, sizeof(*table) * cap);
+		edge_count = 0;
+		for (i = 0; i < count; i++)
+		{
+			float p[4][3], into[4][3];
+			int s, k;
+
+			if (!items[i].alive || (items[i].kind_word & LT2_BAKE_LAMP_QUAD) == 0u)
+				continue;
+			for (k = 0; k < 3; k++)
+			{
+				p[0][k] = items[i].c0[k];
+				p[1][k] = items[i].c0[k] + items[i].e1[k];
+				p[2][k] = items[i].c0[k] + items[i].e1[k] + items[i].e2[k];
+				p[3][k] = items[i].c0[k] + items[i].e2[k];
+				into[0][k] = items[i].e2[k];
+				into[1][k] = -items[i].e1[k];
+				into[2][k] = -items[i].e2[k];
+				into[3][k] = items[i].e1[k];
+			}
+			for (s = 0; s < 4; s++)
+			{
+				int32_t q[3];
+				int sb = (s + 1) & 3;
+
+				if (!lt2_merge_quantize_mid(p[s], p[sb], q))
+					continue;
+				for (k = 0; k < 3; k++)
+				{
+					edges[edge_count].a[k] = p[s][k];
+					edges[edge_count].b[k] = p[sb][k];
+					edges[edge_count].extra[k] = into[s][k];
+				}
+				edges[edge_count].lamp = i;
+				lt2_merge_table_insert(table, mask, edges, edge_count, q[0], q[1], q[2]);
+				edge_count++;
+			}
+		}
+		if (!edge_count)
+			break;
+		for (i = 0; i < count; i++)
+		{
+			float p[4][3], into[4][3];
+			int s, k, merged = 0;
+
+			if (!items[i].alive || touched[i] || (items[i].kind_word & LT2_BAKE_LAMP_QUAD) == 0u)
+				continue;
+			for (k = 0; k < 3; k++)
+			{
+				p[0][k] = items[i].c0[k];
+				p[1][k] = items[i].c0[k] + items[i].e1[k];
+				p[2][k] = items[i].c0[k] + items[i].e1[k] + items[i].e2[k];
+				p[3][k] = items[i].c0[k] + items[i].e2[k];
+				into[0][k] = items[i].e2[k];
+				into[1][k] = -items[i].e1[k];
+				into[2][k] = -items[i].e2[k];
+				into[3][k] = items[i].e1[k];
+			}
+			for (s = 0; s < 4 && !merged; s++)
+			{
+				const float *a1 = p[s], *b1 = p[(s + 1) & 3], *into1 = into[s];
+				float len1 = sqrtf(into1[0] * into1[0] + into1[1] * into1[1] + into1[2] * into1[2]);
+				int32_t q[3];
+				int dx, dy, dz;
+
+				if (!(len1 > 1.0e-6f) || !lt2_merge_quantize_mid(a1, b1, q))
+					continue;
+				for (dx = -1; dx <= 1 && !merged; dx++)
+					for (dy = -1; dy <= 1 && !merged; dy++)
+						for (dz = -1; dz <= 1 && !merged; dz++)
+						{
+							uint32_t ei = lt2_merge_table_find(table, mask, q[0] + dx, q[1] + dy, q[2] + dz);
+
+							for (; ei != 0xFFFFFFFFu && !merged; ei = edges[ei].next)
+							{
+								uint32_t j = edges[ei].lamp;
+								const float *into2 = edges[ei].extra;
+								float len2, cos_in, nc0[3], ne1[3], ne2[3], l1_2, l2_2, cr[3], new_area, w_sum;
+
+								if (j == i || !items[j].alive || touched[j])
+									continue;
+								if (!lt2_merge_compatible(&items[i], &items[j], has_replaced))
+									continue;
+								if (lt2_merge_dist2(a1, edges[ei].b) > eps2 || lt2_merge_dist2(b1, edges[ei].a) > eps2)
+									continue;
+								len2 = sqrtf(into2[0] * into2[0] + into2[1] * into2[1] + into2[2] * into2[2]);
+								if (!(len2 > 1.0e-6f))
+									continue;
+								cos_in = (into1[0] * into2[0] + into1[1] * into2[1] + into1[2] * into2[2]) / (len1 * len2);
+								if (cos_in > -0.999f)
+									continue;
+								for (k = 0; k < 3; k++)
+								{
+									nc0[k] = a1[k] + into1[k];
+									ne1[k] = into2[k] - into1[k];
+									ne2[k] = b1[k] - a1[k];
+								}
+								l1_2 = ne1[0] * ne1[0] + ne1[1] * ne1[1] + ne1[2] * ne1[2];
+								l2_2 = ne2[0] * ne2[0] + ne2[1] * ne2[1] + ne2[2] * ne2[2];
+								if (l1_2 > max_edge2 || l2_2 > max_edge2)
+									continue;
+								cr[0] = ne1[1] * ne2[2] - ne1[2] * ne2[1];
+								cr[1] = ne1[2] * ne2[0] - ne1[0] * ne2[2];
+								cr[2] = ne1[0] * ne2[1] - ne1[1] * ne2[0];
+								if (cr[0] * items[i].n[0] + cr[1] * items[i].n[1] + cr[2] * items[i].n[2] < 0.0f)
+								{
+									for (k = 0; k < 3; k++)
+									{
+										float tmp = ne1[k];
+
+										ne1[k] = ne2[k];
+										ne2[k] = tmp;
+										cr[k] = -cr[k];
+									}
+								}
+								new_area = sqrtf(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]);
+								if (!(new_area > 1.0e-12f) || !isfinite(new_area))
+									continue;
+								w_sum = items[i].area + items[j].area;
+								if (w_sum > 0.0f)
+								{
+									for (k = 0; k < 3; k++)
+										items[i].rad[k] = (items[i].rad[k] * items[i].area + items[j].rad[k] * items[j].area) / w_sum;
+									items[i].replaced = (items[i].replaced * items[i].area + items[j].replaced * items[j].area) / w_sum;
+								}
+								for (k = 0; k < 3; k++)
+								{
+									items[i].c0[k] = nc0[k];
+									items[i].e1[k] = ne1[k];
+									items[i].e2[k] = ne2[k];
+									items[i].n[k] = cr[k] / new_area;
+								}
+								items[i].area = new_area;
+								items[j].alive = 0;
+								touched[i] = 1;
+								touched[j] = 1;
+								round_merges++;
+								merged = 1;
+							}
+						}
+			}
+		}
+		if (!round_merges)
+			break;
+	}
+
+	out = 0;
+	for (i = 0; i < count; i++)
+	{
+		uint32_t at;
+		float power;
+		int k;
+
+		if (!items[i].alive)
+			continue;
+		at = LT2_BAKE_LAMPS_AT + (first + out) * 16u;
+		power = lt2_bake_luminance(items[i].rad) * items[i].area * 3.14159265f;
+		for (k = 0; k < 3; k++)
+		{
+			lt2_bake_put(at + (uint32_t)k, items[i].c0[k]);
+			lt2_bake_put(at + 4u + (uint32_t)k, items[i].e1[k]);
+			lt2_bake_put(at + 8u + (uint32_t)k, items[i].e2[k]);
+			lt2_bake_put(at + 12u + (uint32_t)k, items[i].rad[k]);
+		}
+		lamp_words[at + 3u] = items[i].kind_word;
+		lt2_bake_put(at + 7u, items[i].area);
+		lt2_bake_put(at + 11u, 0.0f);
+		lt2_bake_put(at + 15u, power);
+		if (has_replaced)
+			replaced_io[out] = items[i].replaced;
+		out++;
+	}
+	if (has_replaced && out < count)
+		memset(replaced_io + out, 0, sizeof(float) * (size_t)(count - out));
+	*count_io = out;
+	free(items);
+	free(edges);
+	free(table);
+	free(touched);
+}
+
 static void lt2_bake_lamps_make(void)
 {
 	const struct xgpu_vulkan_lt_emitter *emitters;
 	int count = 0, groups = 0, solved = 0, version = 0, index, lit_count;
-	uint32_t marks[3], lamp, glows_from;
+	uint32_t marks[3], lamp, glows_from, obj_glows_from, sec_count, orig_area = 0;
 	uint64_t part[2];
 
 	memcpy(bake.parts_before, bake.parts, sizeof(bake.parts));
@@ -3153,6 +3701,10 @@ static void lt2_bake_lamps_make(void)
 		}
 		(void)lt2_bake_triangle(emitter->corners, e1, e2, emitter->radiance);
 	}
+	sec_count = bake.lamp_count;
+	orig_area += sec_count;
+	lt2_bake_lamps_merge_range(0u, &sec_count, NULL);
+	bake.lamp_count = sec_count;
 	marks[0] = bake.lamp_count;
 	/* (the glows measured: the self-illuminated lamps no glow outshines,
 	at the tool's light, from the glows' list, which holds them) */
@@ -3233,6 +3785,10 @@ static void lt2_bake_lamps_make(void)
 	}
 	for (index = 0; index < lit_count; index++)
 		(void)lt2_bake_triangle(self_lit[index], self_lit[index] + 4, self_lit[index] + 8, self_lit[index] + 12);
+	sec_count = bake.lamp_count - marks[0];
+	orig_area += sec_count;
+	lt2_bake_lamps_merge_range(marks[0], &sec_count, NULL);
+	bake.lamp_count = marks[0] + sec_count;
 	/* (the glows, lit at their drawn radiance times the BSP's lamp ratio
 	and their material's emission_scale: lt2_bake_glows; none with the
 	Remaster's terms off, so that its bake holds no light of theirs, their
@@ -3246,6 +3802,11 @@ static void lt2_bake_lamps_make(void)
 				lamp_replaced[bake.lamp_count - 1u - glows_from] = glow_replaced[index];
 			lt2_bake_glow_fixture(glow_list[index], glow_light[index]);
 		}
+	sec_count = bake.lamp_count - glows_from;
+	orig_area += sec_count;
+	lt2_bake_lamps_merge_range(glows_from, &sec_count, lamp_replaced);
+	bake.lamp_count = glows_from + sec_count;
+	obj_glows_from = bake.lamp_count;
 	/* (the still objects' glows, lit at what they draw times lane D's
 	emission and their material's emission_scale: lt2_bake_object_glows; a
 	two-sided or additive part both ways. With the glows apart from the
@@ -3276,7 +3837,25 @@ static void lt2_bake_lamps_make(void)
 			(void)lt2_bake_triangle(c1, one + 8, one + 4, radiance);
 		}
 	}
+	sec_count = bake.lamp_count - obj_glows_from;
+	orig_area += sec_count;
+	lt2_bake_lamps_merge_range(obj_glows_from, &sec_count, NULL);
+	bake.lamp_count = obj_glows_from + sec_count;
 	marks[1] = bake.lamp_count;
+	if (bake.quad_merge && orig_area > 0u)
+	{
+		uint32_t quads = 0, tris = 0;
+
+		for (lamp = 0; lamp < marks[1]; lamp++)
+		{
+			if ((lamp_words[LT2_BAKE_LAMPS_AT + lamp * 16u + 3u] & LT2_BAKE_LAMP_QUAD) != 0u)
+				quads++;
+			else
+				tris++;
+		}
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 lamps: merged %u -> %u (%u quads, %u tris)", orig_area, marks[1],
+			quads, tris);
+	}
 	lt2_bake_still_lights();
 	lt2_bake_volume_spots_build();
 	marks[2] = bake.lamp_count;

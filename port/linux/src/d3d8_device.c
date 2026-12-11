@@ -948,14 +948,23 @@ void halo_world_ao_span(int span)
 /* (the window's owner slots' lighting points, halo_world_ao_lighting's,
 for its next block) */
 static float world_ao_lighting[XGPU_WORLD_AO_PROXIES_MAXIMUM][XGPU_WORLD_AO_LIGHTING_POINTS][4];
+static int world_ao_lighting_nonzero;
 
 void halo_world_ao_lighting(float const (*points)[5][4], int owners)
 {
 	_Static_assert(XGPU_WORLD_AO_LIGHTING_POINTS == 5, "world_scene_lighting_samples' five points");
-	memset(world_ao_lighting, 0, sizeof(world_ao_lighting));
 	if (points && owners > 0)
+	{
+		memset(world_ao_lighting, 0, sizeof(world_ao_lighting));
 		memcpy(world_ao_lighting, points, (size_t)(owners < XGPU_WORLD_AO_PROXIES_MAXIMUM ? owners :
 			XGPU_WORLD_AO_PROXIES_MAXIMUM) * sizeof(world_ao_lighting[0]));
+		world_ao_lighting_nonzero = 1;
+	}
+	else if (world_ao_lighting_nonzero)
+	{
+		memset(world_ao_lighting, 0, sizeof(world_ao_lighting));
+		world_ao_lighting_nonzero = 0;
+	}
 }
 
 /* dirty bits for the draw's own uniform inputs (viewport/jitter, world_ao, material) */
@@ -1005,7 +1014,8 @@ void halo_world_ao_window(float const field[2][4], float const parameters[2][4],
 	made->parameters[1][3] = world_ao.scale;
 	memcpy(made->grid, grid, sizeof(made->grid));
 	memcpy(made->cells, cells, sizeof(made->cells));
-	memcpy(made->lighting, world_ao_lighting, sizeof(made->lighting));
+	if (world_ao_lighting_nonzero)
+		memcpy(made->lighting, world_ao_lighting, sizeof(made->lighting));
 	xgpu_backend_world_ao_window(made);
 }
 
@@ -7607,7 +7617,7 @@ ambient occlusion's light is found once its stand-in is told
 (world_ao_stand_in). debug.retained_draws_verify (HALO_RETAINED_DRAWS_VERIFY)
 prepares each found draw anyway and says where the kept one differs. */
 
-#define RETAINED_DRAWS 1024
+#define RETAINED_DRAWS 2048
 #define RETAINED_WAYS 4
 #define RETAINED_SETS (RETAINED_DRAWS / RETAINED_WAYS)
 /* each stage's generations (its texels', its palette's) */
@@ -8138,6 +8148,7 @@ static void retained_draw_keep(const struct xgpu_texture_source *sources, const 
 {
 	struct retained_tokens tokens;
 	struct retained_draw *draw = retained.slot;
+	unsigned long number;
 	int stage;
 
 	if (!retained.keep)
@@ -8192,8 +8203,9 @@ static void retained_draw_keep(const struct xgpu_texture_source *sources, const 
 		}
 		if (!differs)
 		{
-			draw->pipeline_number = key->pixel.ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD ? 0 :
-				xgpu_backend_pipeline_number();
+			number = xgpu_backend_pipeline_number();
+			draw->pipeline_number = !(key->pixel.ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD) ||
+				world_ao_stand_ins.number[number % WORLD_AO_STAND_INS] == number + 1 ? number : 0;
 			return;
 		}
 	}
@@ -8216,14 +8228,14 @@ static void retained_draw_keep(const struct xgpu_texture_source *sources, const 
 	draw->samples = target_samples;
 	draw->hdr_target = hdr.target;
 	draw->deep = target_deep;
-	/* (the number of the key just bound: pipeline_bind's; a pipeline with
-	the world's light bound by its key, its stand-in told between) */
-	draw->pipeline_number = key->pixel.ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD ? 0 :
-		xgpu_backend_pipeline_number();
+	/* (the number of the key just bound: pipeline_bind's; for a world
+	pipeline, preserve its number once world_ao_stand_in has told its
+	stand-in so retained draws rebind by number and keep retained.told) */
+	number = xgpu_backend_pipeline_number();
+	draw->pipeline_number = !(key->pixel.ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD) ||
+		world_ao_stand_ins.number[number % WORLD_AO_STAND_INS] == number + 1 ? number : 0;
 	draw->textures.frame = 0;
-	/* (a pipeline with the world's light: its stand-in's binding between,
-	world_ao_stand_in, the backend told it again) */
-	if (key->pixel.ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD)
+	if ((key->pixel.ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD) && !draw->pipeline_number)
 		return;
 	retained.told = draw;
 	retained.told_count = prepare_draw_count;
@@ -9017,6 +9029,30 @@ static BOOL stream_has_colors(const struct vertex_shader_object *declaration, un
 	return FALSE;
 }
 
+/* (d3d8_resources.c) frame-cycled dynamic vertex & index buffers */
+BOOL d3d8_dynamic_vb_is(const D3DVertexBuffer *buffer);
+BOOL d3d8_dynamic_vb_pinned(const D3DVertexBuffer *buffer, unsigned long address, unsigned long bytes);
+void d3d8_dynamic_vb_mark_drawn(const D3DVertexBuffer *buffer, unsigned long stream_position);
+BOOL d3d8_dynamic_ib_is_range(unsigned long address, unsigned long size);
+
+/* dynamic VBs pinned in setup_streams(), stamped with the stream position
+right after the draw record is written */
+static const D3DVertexBuffer *pinned_draw_buffers[16];
+static int pinned_draw_count;
+
+static void mark_pinned_draws_done(void)
+{
+	int index;
+	unsigned long position;
+
+	if (!pinned_draw_count)
+		return;
+	position = xgpu_backend_stream_position();
+	for (index = 0; index < pinned_draw_count; index++)
+		d3d8_dynamic_vb_mark_drawn(pinned_draw_buffers[index], position);
+	pinned_draw_count = 0;
+}
+
 /* per-stream cache of the last mirrored vertex range: skips mirror_range's
 page scan while memory_watch_serial() stays unchanged */
 static struct
@@ -9041,6 +9077,7 @@ static void setup_streams(unsigned long first, unsigned long count)
 	double traced = preparation_time();
 
 	memset(&input, 0, sizeof(input));
+	pinned_draw_count = 0;
 	input.declaration = declaration->id;
 	input.element_count = declaration->element_count;
 	memcpy(input.elements, declaration->elements, sizeof(input.elements));
@@ -9061,6 +9098,20 @@ static void setup_streams(unsigned long first, unsigned long count)
 		input.streams[stream].bytes = bytes;
 		input.streams[stream].stride = stride;
 		input.streams[stream].segment = -1;
+		if (stream < 16 && device.streams[stream].buffer && d3d8_dynamic_vb_is(device.streams[stream].buffer))
+		{
+			stream_mirror_cache[stream].valid = FALSE;
+			if (!preparation.active && !journal_recording && xgpu_backend_stream_open() &&
+				(xgpu_backend_capabilities.bgra_vertex_colors || !stream_has_colors(declaration, stream)) &&
+				d3d8_dynamic_vb_pinned(device.streams[stream].buffer, base, bytes))
+			{
+				input.streams[stream].segment = XGPU_VERTEX_SEGMENT_PINNED;
+				if (pinned_draw_count < 16)
+					pinned_draw_buffers[pinned_draw_count++] = device.streams[stream].buffer;
+			}
+			stats.streamed_bytes += bytes;
+			continue;
+		}
 		if (xgpu_backend_capabilities.bgra_vertex_colors || !stream_has_colors(declaration, stream))
 		{
 			if (stream < 16 && bytes && stream_mirror_cache[stream].valid &&
@@ -9189,6 +9240,22 @@ static const WORD *quad_list_indices(void)
 	return indices;
 }
 
+void d3d8_stream_buffer_rebound(const D3DVertexBuffer *buffer)
+{
+	int stream;
+
+	if (!buffer)
+		return;
+	for (stream = 0; stream < 16; stream++)
+	{
+		if (device.streams[stream].buffer == buffer)
+		{
+			device.streams[stream].data = buffer->Data;
+			stream_mirror_cache[stream].valid = FALSE;
+		}
+	}
+}
+
 void WINAPI D3DDevice_SetStreamSource(UINT stream_number, D3DVertexBuffer *stream_data, UINT stride)
 {
 	if (stream_number >= 16)
@@ -9212,6 +9279,7 @@ void WINAPI D3DDevice_DrawVertices(D3DPRIMITIVETYPE primitive_type, UINT start_v
 	setup_streams(start_vertex, vertex_count);
 	if (preparation.duplicate)
 	{
+		pinned_draw_count = 0;
 		preparation_draw_complete();
 		return;
 	}
@@ -9241,6 +9309,7 @@ void WINAPI D3DDevice_DrawVertices(D3DPRIMITIVETYPE primitive_type, UINT start_v
 	{
 		xgpu_backend_draw(primitive_kind(primitive_type), vertex_count);
 	}
+	mark_pinned_draws_done();
 	preparation_draw_complete();
 }
 
@@ -9529,6 +9598,7 @@ static void draw_indexed_vertices(D3DPRIMITIVETYPE primitive_type, UINT vertex_c
 	traced = preparation_time();
 	/* quads are drawn as triangles, from indices made for the draw */
 	mirrored = primitive_type != D3DPT_QUADLIST && xgpu_backend_capabilities.base_vertex &&
+		!d3d8_dynamic_ib_is_range((unsigned long)index_data, vertex_count * sizeof(WORD)) &&
 		mirror_range((unsigned long)index_data, vertex_count * sizeof(WORD), &segment, &index_offset, &generation);
 	index_extent(index_data, vertex_count, generation, mirrored, &minimum, &maximum);
 	preparation_time_add(3, traced);
@@ -9537,6 +9607,7 @@ static void draw_indexed_vertices(D3DPRIMITIVETYPE primitive_type, UINT vertex_c
 	setup_streams(device.base_vertex_index + minimum, maximum - minimum + 1);
 	if (preparation.duplicate)
 	{
+		pinned_draw_count = 0;
 		preparation_draw_complete();
 		return;
 	}
@@ -9548,6 +9619,7 @@ static void draw_indexed_vertices(D3DPRIMITIVETYPE primitive_type, UINT vertex_c
 		/* the attributes start at vertex minimum */
 		xgpu_backend_draw_indexed(primitive_kind(primitive_type), index_data, vertex_count, minimum, segment,
 			index_offset, FALSE);
+		mark_pinned_draws_done();
 		preparation_draw_complete();
 		return;
 	}
@@ -9559,6 +9631,7 @@ static void draw_indexed_vertices(D3DPRIMITIVETYPE primitive_type, UINT vertex_c
 		source = indices;
 	}
 	xgpu_backend_draw_indexed(primitive_kind(primitive_type), source, count, minimum, -1, 0, indices != NULL);
+	mark_pinned_draws_done();
 	preparation_draw_complete();
 }
 
@@ -9606,7 +9679,7 @@ void WINAPI D3DDevice_End(void)
 {
 	unsigned long count = device.immediate_count, index_count = 0;
 	D3DPRIMITIVETYPE type = device.immediate_type;
-	WORD *indices = NULL;
+	const WORD *indices = NULL;
 
 	device.immediate_active = FALSE;
 	if (!count || !prepare_draw(TRUE, type))
@@ -9621,7 +9694,20 @@ void WINAPI D3DDevice_End(void)
 		journal_draw(JOURNAL_DRAW_IMMEDIATE, type, 0, count, 0, 0);
 	xgpu_manifest_record_draw(1, device.immediate_written);
 	if (type == D3DPT_QUADLIST)
-		indices = quad_indices(NULL, count, &index_count);
+	{
+		const WORD *shared = quad_list_indices();
+		unsigned long quads = count / 4;
+
+		if (shared && quads <= QUAD_LIST_QUADS)
+		{
+			indices = shared;
+			index_count = quads * 6;
+		}
+		else
+		{
+			indices = quad_indices(NULL, count, &index_count);
+		}
+	}
 	xgpu_backend_draw_immediate(type == D3DPT_QUADLIST ? XGPU_TRIANGLES : primitive_kind(type), device.immediate_vertices,
 		count, device.immediate_written, (const float (*)[4])device.attributes, indices, index_count);
 	preparation_draw_complete();
@@ -9639,7 +9725,7 @@ void d3d8_draw_immediate_packed(int primitive, unsigned long written, const floa
 	unsigned long registers = written & ((1UL << XGPU_VERTEX_ATTRIBUTE_COUNT) - 1);
 	unsigned long floats = (unsigned long)__builtin_popcountl(registers) * 4, index_count = 0, at = 0;
 	float first[XGPU_VERTEX_ATTRIBUTE_COUNT][4];
-	WORD *indices = NULL;
+	const WORD *indices = NULL;
 	D3DPRIMITIVETYPE primitive_type = (D3DPRIMITIVETYPE)primitive;
 	int reg;
 
@@ -9669,7 +9755,20 @@ void d3d8_draw_immediate_packed(int primitive, unsigned long written, const floa
 		journal_draw(JOURNAL_DRAW_IMMEDIATE, primitive_type, 0, count, 0, 0);
 	xgpu_manifest_record_draw(1, device.immediate_written);
 	if (primitive_type == D3DPT_QUADLIST)
-		indices = quad_indices(NULL, count, &index_count);
+	{
+		const WORD *shared = quad_list_indices();
+		unsigned long quads = count / 4;
+
+		if (shared && quads <= QUAD_LIST_QUADS)
+		{
+			indices = shared;
+			index_count = quads * 6;
+		}
+		else
+		{
+			indices = quad_indices(NULL, count, &index_count);
+		}
+	}
 	xgpu_backend_draw_immediate_packed(primitive_type == D3DPT_QUADLIST ? XGPU_TRIANGLES : primitive_kind(primitive_type),
 		vertices, count, device.immediate_written, (const float (*)[4])device.attributes, indices, index_count);
 	preparation_draw_complete();
@@ -9942,6 +10041,26 @@ int halo_world_rt_compose_owned(void)
 	if (!color)
 		return 0;
 	return xgpu_backend_compose_leaves_out(color->target.number) ? 1 : 0;
+}
+
+int halo_world_rt_pt_opaque_lit(void)
+{
+	struct render_target_entry *color;
+	const char *pt;
+
+	if (!pt_fast_path_on() || !device.gl_ready || preparation.active || journal_recording || journal_playing ||
+		xgpu_manifest_recording() || device.immediate_active || sky_planet_active ||
+		!world_rt_material_pass_on() || !compose_lights())
+		return 0;
+	pt = getenv("HALO_PT");
+	if (!pt || strcmp(pt, "1") != 0)
+		return 0;
+	color = render_target_get(device.render_target);
+	if (!color)
+		return 0;
+	return (world_ao.prepass ?
+		xgpu_backend_compose_walk_leaves_out(color->target.number) :
+		xgpu_backend_compose_leaves_out(color->target.number)) ? 1 : 0;
 }
 
 int halo_world_rt_prepass_lightmap_skips(void const *shader, short permutation)

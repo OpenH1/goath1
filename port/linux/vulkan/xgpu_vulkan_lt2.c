@@ -3704,6 +3704,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 
 	if (!inputs || !pass || !lt2_make())
 		return 0;
+	xgpu_vulkan_rt_set_eye(pass->camera[0]);
 	if (!xgpu_vulkan_rt_build())
 	{
 		if (!lt2.said_none)
