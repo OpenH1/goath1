@@ -112,6 +112,7 @@ layout(set = LT2_LIGHT_READ_SET, binding = 20) uniform sampler2D lt2_read_reflec
 layout(set = LT2_LIGHT_READ_SET, binding = 21) uniform sampler2D lt2_read_mirrors;
 layout(set = LT2_LIGHT_READ_SET, binding = 22) uniform sampler2D lt2_read_suns;
 layout(set = LT2_LIGHT_READ_SET, binding = 23) uniform sampler2D lt2_read_air;
+layout(set = LT2_LIGHT_READ_SET, binding = 24) uniform sampler2D lt2_read_meta;
 #endif
 
 // ---------- the parameters, read once a pixel
@@ -129,6 +130,23 @@ struct Lt2Read
 Lt2Read lt2_read_parameters()
 {
     Lt2Read r;
+    if (textureSize(lt2_read_meta, 0).x >= 9)
+    {
+        r.corners = ivec4(texelFetch(lt2_read_meta, ivec2(0, 0), 0));
+        r.rectangle = ivec4(texelFetch(lt2_read_meta, ivec2(1, 0), 0));
+        vec4 sizes = texelFetch(lt2_read_meta, ivec2(2, 0), 0);
+        r.width = int(sizes.x);
+        r.scale = int(sizes.y);
+        r.flags = uint(sizes.z);
+        r.view = int(sizes.w);
+        r.full_corners = ivec4(texelFetch(lt2_read_meta, ivec2(3, 0), 0));
+        for (int k = 0; k < 4; k++)
+            r.camera[k] = texelFetch(lt2_read_meta, ivec2(4 + k, 0), 0);
+        vec4 preview = texelFetch(lt2_read_meta, ivec2(8, 0), 0);
+        r.preview = preview.x;
+        r.exposure = preview.y > 0.0 ? min(preview.y, 1.0) : 1.0;
+        return r;
+    }
     int row = textureSize(lt2_read_light, 0).y - 1;
     r.corners = ivec4(texelFetch(lt2_read_light, ivec2(0, row), 0));
     r.rectangle = ivec4(texelFetch(lt2_read_light, ivec2(1, row), 0));

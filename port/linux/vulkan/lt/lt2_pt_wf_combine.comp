@@ -26,6 +26,29 @@ void main()
     ivec2 pixel = ivec2(int(swz_gid.x) + pass.rectangle.x,
                         int(swz_gid.y) + int(own.wf.x));
     bool in_stripe = pixel.x < pass.rectangle.z && pixel.y < int(own.wf.y);
+    if (in_stripe && all(equal(pixel, pass.rectangle.xy)))
+    {
+        int row = pass.size.y;
+        vec4 m0 = vec4(pass.corners);
+        vec4 m1 = vec4(pass.rectangle);
+        vec4 m2 = vec4(pass.size.x, own.read.x, own.read.y, 0);
+        vec4 m3 = vec4(own.full_corners);
+        vec4 m8 = vec4(1.0, 1.0, 0.0, 0.0);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(0, 0), m0);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(1, 0), m1);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(2, 0), m2);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(3, 0), m3);
+        for (int k = 0; k < 4; k++)
+            imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(4 + k, 0), pass.camera[k]);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(8, 0), m8);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(0, row), m0);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(1, row), m1);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(2, row), m2);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(3, row), m3);
+        for (int k = 0; k < 4; k++)
+            imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(4 + k, row), pass.camera[k]);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(8, row), m8);
+    }
     uint lx = gl_LocalInvocationID.x;
     uint ly = gl_LocalInvocationID.y;
     bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;

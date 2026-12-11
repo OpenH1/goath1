@@ -2,7 +2,7 @@
 #include "harness.h"
 #include <stdint.h>
 #define XGPU_WORLD_RT_TEXTURES 2
-enum { LT2_IMAGE_FINAL = 12, LT2_IMAGE_PT_FEEDBACK_SAMPLES = 16,
+enum { LT2_IMAGE_FINAL = 12, LT2_IMAGE_PT_FEEDBACK_SAMPLES = 16, LT2_IMAGE_META = 18,
 	LT2_BUFFER_PT_SECONDARY_READ = 1, LT2_BUFFER_PT_SECONDARY_WRITE = 2, LT2_BUFFER_OWN_MOVERS = 12 };
 #define LT2_WRITES_BUFFER(slot) (256 + (slot))
 struct xgpu_vulkan_buffer { int retired; };
@@ -66,8 +66,8 @@ static int xgpu_vulkan_lt2_dispatch(struct xgpu_vulkan_lt2_frame *f, const char 
 		queue_step = 4; return !fail_scatter;
 	}
 	CHECK(bytes == sizeof(*args) && args->read[2] == 4 && !strcmp(kernel, "lt2_pt_rr_secondary.comp"), "wrong trace");
-	CHECK(writes[0] == LT2_IMAGE_FINAL && ((count == 1 && args->read[3] == 4) ||
-		(count == 2 && writes[1] == LT2_WRITES_BUFFER(LT2_BUFFER_PT_SECONDARY_WRITE))), "wrong writes");
+	CHECK(writes[0] == LT2_IMAGE_FINAL && writes[1] == LT2_IMAGE_META && ((count == 2 && args->read[3] == 4) ||
+		(count == 3 && writes[2] == LT2_WRITES_BUFFER(LT2_BUFFER_PT_SECONDARY_WRITE))), "wrong writes");
 	flags = args->read[3];
 	dispatches++;
 	return !fail_dispatch;
@@ -76,7 +76,7 @@ static int xgpu_vulkan_lt2_dispatch_indirect(struct xgpu_vulkan_lt2_frame *f, co
 	int slot, uint32_t offset, const void *own, size_t bytes, const int *writes, int count)
 {
 	const struct pt_trace_args *args = own;
-	CHECK(queue_step == 2 && slot == LT2_BUFFER_OWN_MOVERS && offset == 0 && count == 2 &&
+	CHECK(queue_step == 2 && slot == LT2_BUFFER_OWN_MOVERS && offset == 0 && count == 3 &&
 		!strcmp(kernel, "lt2_pt_rr_native_trace.comp") && (args->seed[3] >> 2) == 4u, "wrong indirect trace");
 	queue_step = 3; return 1;
 }

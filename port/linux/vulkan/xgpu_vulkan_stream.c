@@ -4152,6 +4152,8 @@ static int motion_writer(const struct xgpu_stream_pipeline_define *definition);
 static int motion_drawn_flush(void);
 static int pt_fast_path_on(void);
 static int material_fog_needed(void);
+static uint8_t material_diffuse_format(void);
+static uint8_t material_specular_format(void);
 
 static int motion_target_matches(void)
 {
@@ -4350,7 +4352,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	nothing blended, over the pre-pass's depth, equal, unwritten) */
 	if (material.drawing)
 	{
-		pipeline.color_format = XGPU_VULKAN_FORMAT_RGBA16F;
+		pipeline.color_format = material_diffuse_format();
 		pipeline.color_read = pipeline.color_store = 0;
 		pipeline.blend = 0;
 		pipeline.color_mask = 15;
@@ -4385,7 +4387,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 			pipeline.extra_unwritten = ((unsigned)material.flags & MATERIAL_FLAG_OCCLUDER) ? 1u << 2 : 0;
 			if (fog_needed && !material.is_model && xgpu_vulkan_pt_on() && !(material.check > 0) && pt_fast_path_on())
 				pipeline.extra_unwritten |= 1u << 3;
-			pipeline.motion_format = XGPU_VULKAN_FORMAT_RGBA16F;
+			pipeline.motion_format = material_specular_format();
 			pipeline.motion_mask = 15;
 			memset(pipeline.extra_formats, 0, sizeof(pipeline.extra_formats));
 			pipeline.extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA16F;
@@ -5228,6 +5230,28 @@ static int material_fog_needed(void)
 {
 	(void)material_replacing();
 	return !xgpu_vulkan_pt_on() || !pt_fast_path_on() || material.check > 0 || !xgpu_vulkan_rt_has_structure();
+}
+
+static uint8_t material_diffuse_format(void)
+{
+	(void)material_replacing();
+	if (material.check > 0)
+		return XGPU_VULKAN_FORMAT_RGBA16F;
+	if (stream.capabilities.rgb10a2_material)
+		return XGPU_VULKAN_FORMAT_RGB10A2;
+	if (stream.capabilities.rgba8_material)
+		return XGPU_VULKAN_FORMAT_RGBA8;
+	return XGPU_VULKAN_FORMAT_RGBA16F;
+}
+
+static uint8_t material_specular_format(void)
+{
+	(void)material_replacing();
+	if (material.check > 0)
+		return XGPU_VULKAN_FORMAT_RGBA16F;
+	if (stream.capabilities.rgba8_material)
+		return XGPU_VULKAN_FORMAT_RGBA8;
+	return XGPU_VULKAN_FORMAT_RGBA16F;
 }
 
 static int pt_primary_active(void)
@@ -6792,7 +6816,7 @@ static void decal_pipeline(struct xgpu_vulkan_pipeline_description *pipeline)
 {
 	int mode = decal.making;
 
-	pipeline->color_format = XGPU_VULKAN_FORMAT_RGBA16F;
+	pipeline->color_format = material_diffuse_format();
 	pipeline->color_read = pipeline->color_store = 0;
 	pipeline->color_mask = 7;
 	pipeline->samples = 1;
@@ -6830,7 +6854,7 @@ static void decal_pipeline(struct xgpu_vulkan_pipeline_description *pipeline)
 	pipeline->motion_mask = 7;
 	pipeline->motion_blended = 1;
 	memset(pipeline->extra_formats, 0, sizeof(pipeline->extra_formats));
-	pipeline->extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA16F;
+	pipeline->extra_formats[0] = material_specular_format();
 	pipeline->extra_formats[1] = XGPU_VULKAN_FORMAT_RGBA16F;
 	pipeline->extra_blended = 1;
 	pipeline->extra_added = 2;
@@ -9419,7 +9443,8 @@ static struct xgpu_vulkan_image *prepass_image(struct xgpu_vulkan_image *image, 
 	struct xgpu_vulkan_image_description description;
 
 	if (image && xgpu_vulkan_image_description(image)->width == width &&
-		xgpu_vulkan_image_description(image)->height == height)
+		xgpu_vulkan_image_description(image)->height == height &&
+		xgpu_vulkan_image_description(image)->format == format)
 		return image;
 	xgpu_vulkan_image_destroy(image);
 	memset(&description, 0, sizeof(description));
@@ -10455,7 +10480,9 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			return;
 		/* (debug.pass_times: the pre-pass's draws and its pass, to the END) */
 		xgpu_vulkan_pass_owner(PASS_OWNER_AO);
+		xgpu_vulkan_image_async_hint(1);
 		prepass.inputs = prepass_image(prepass.inputs, XGPU_VULKAN_FORMAT_RGBA32_UINT, target->width, target->height);
+		xgpu_vulkan_image_async_hint(0);
 		prepass.depth = prepass_image(prepass.depth, XGPU_VULKAN_FORMAT_D24S8, target->width, target->height);
 		/* (the ray-traced lighting: the twins' guides beside their inputs, the second
 		colour attachment: xgpu_spirv.h's C1) */
@@ -10472,9 +10499,12 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			xgpu_vulkan_lt_guides(prepass.guides);
 			material.replaces = material_replacing();
 			/* (the material pass's targets: material_draw; and the check's) */
-			for (k = 0; k < 3; k++)
-				material.targets[k] = prepass_image(material.targets[k], XGPU_VULKAN_FORMAT_RGBA16F, target->width,
-					target->height);
+			material.targets[0] = prepass_image(material.targets[0], material_diffuse_format(), target->width,
+				target->height);
+			material.targets[1] = prepass_image(material.targets[1], material_specular_format(), target->width,
+				target->height);
+			material.targets[2] = prepass_image(material.targets[2], XGPU_VULKAN_FORMAT_RGBA16F, target->width,
+				target->height);
 			if (material_fog_needed())
 				material.targets[3] = prepass_image(material.targets[3], XGPU_VULKAN_FORMAT_RGBA16F, target->width,
 					target->height);

@@ -5876,9 +5876,11 @@ void xgpu_vulkan_lt2_view_keep(const struct xgpu_vulkan_lt2_frame *frame, struct
 int xgpu_vulkan_lt2_view_read(int which, float **values, uint32_t *width, uint32_t *height)
 {
 	float *light = NULL;
+	uint16_t *light_halves = NULL;
 	uint32_t *vis = NULL;
 	uint16_t *direct = NULL, *still = NULL;
 	uint32_t w, h, x, y, light_width;
+	int light_is_half = 0;
 	int ok = 0;
 
 	*values = NULL;
@@ -5889,6 +5891,7 @@ int xgpu_vulkan_lt2_view_read(int which, float **values, uint32_t *width, uint32
 	light_width = xgpu_vulkan_image_description(lt2_view.light)->width;
 	if (light_width < 2u * w || xgpu_vulkan_image_description(lt2_view.light)->height < h)
 		return 0;
+	light_is_half = xgpu_vulkan_image_description(lt2_view.light)->format == XGPU_VULKAN_FORMAT_RGBA16F;
 	/* (the lanes' images at the vis's size, else left out) */
 	if (lt2_view.direct && (xgpu_vulkan_image_description(lt2_view.direct)->width != w ||
 		xgpu_vulkan_image_description(lt2_view.direct)->height != h))
@@ -5896,7 +5899,8 @@ int xgpu_vulkan_lt2_view_read(int which, float **values, uint32_t *width, uint32
 	if (lt2_view.still && (xgpu_vulkan_image_description(lt2_view.still)->width != w ||
 		xgpu_vulkan_image_description(lt2_view.still)->height != h))
 		lt2_view.still = NULL;
-	if (which != 1 ? xgpu_vulkan_read_floats(lt2_view.light, 0, &light) != 1 :
+	if (which != 1 ? (light_is_half ? xgpu_vulkan_read_halves(lt2_view.light, 0, &light_halves) != 1 :
+		xgpu_vulkan_read_floats(lt2_view.light, 0, &light) != 1) :
 		xgpu_vulkan_read_words(lt2_view.vis, 0, &vis) != 1 ||
 		(lt2_view.direct && xgpu_vulkan_read_halves(lt2_view.direct, 0, &direct) != 1) ||
 		(lt2_view.still && xgpu_vulkan_read_halves(lt2_view.still, 0, &still) != 1))
@@ -5913,7 +5917,16 @@ int xgpu_vulkan_lt2_view_read(int which, float **values, uint32_t *width, uint32
 			/* (0 the left half, the diffuse light; 2 the right, the reflections) */
 			if (which != 1)
 			{
-				memcpy(out, light + ((size_t)y * light_width + (which == 2 ? w : 0) + x) * 4, 3 * sizeof(float));
+				size_t src = ((size_t)y * light_width + (which == 2 ? w : 0) + x) * 4;
+
+				if (light_is_half)
+				{
+					out[0] = lt2_bake_half(light_halves[src + 0]);
+					out[1] = lt2_bake_half(light_halves[src + 1]);
+					out[2] = lt2_bake_half(light_halves[src + 2]);
+				}
+				else
+					memcpy(out, light + src, 3 * sizeof(float));
 				out[3] = 1.0f;
 				continue;
 			}
@@ -5932,6 +5945,7 @@ done:
 		*values = NULL;
 	}
 	free(light);
+	free(light_halves);
 	free(vis);
 	free(direct);
 	free(still);

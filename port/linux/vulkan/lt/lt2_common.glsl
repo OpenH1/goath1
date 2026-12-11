@@ -89,13 +89,14 @@ bool lt2_walk_final(rayQueryEXT q, uint walk, uvec3 skip)
 #define LT2_IMAGE_STILL_DIRECTION 14
 #define LT2_IMAGE_PROBES 15
 #define LT2_IMAGE_OWN_VIS 16
+#define LT2_IMAGE_META 18
 #define LT2_IMAGE_PT_RR_NORMAL 20
 #define LT2_IMAGE_PT_RR_DIFFUSE 21
 #define LT2_IMAGE_PT_RR_SPECULAR 22
 #define LT2_IMAGE_PT_RR_DISTANCE 23
-// In the raw diffuse alpha, keep the packed distance below 1 so existing
-// lighting readers decode zero from the shared highlight channel.
-#define LT2_PT_RR_HIT_SCALE 65536.0
+// Scale RR hit distance (0.01..10000 wu) into normal FP16 range (4e-5..39.0)
+// without subnormal loss or FP16 overflow when LT2_IMAGE_FINAL is RGBA16F.
+#define LT2_PT_RR_HIT_SCALE 256.0
 #define LT2_IMAGE_OWN_STILL 24
 #define LT2_IMAGE_OWN_LIGHTS 32
 #define LT2_IMAGE_OWN_DIRECT 40

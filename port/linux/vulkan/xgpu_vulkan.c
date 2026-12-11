@@ -1396,6 +1396,8 @@ static struct
 	/* pending async timeline wait attached to the next graphics queue submit */
 	uint64_t async_wait_serial;
 	VkPipelineStageFlags async_wait_stage;
+	/* scoped CONCURRENT sharing hint for images accessed by the async compute queue */
+	int async_image_hint;
 	/* Vulkan 1.2 descriptor indexing bindless UPDATE_AFTER_BIND enabled */
 	int update_after_bind;
 	/* the chosen device's place among those the loader lists (physical_choose) */
@@ -5973,7 +5975,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 		info.usage = (info.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
 			VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-	if (async_compute_active() && !image->transient &&
+	if (async_compute_active() && vk.async_image_hint && !image->transient &&
 		(info.usage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)))
 	{
 		queue_families[0] = vk.queue_family;
@@ -6987,6 +6989,7 @@ uint64_t xgpu_vulkan_image_digest(struct xgpu_vulkan_image *image)
 		texel = 8;
 		break;
 	case XGPU_VULKAN_FORMAT_RGBA8:
+	case XGPU_VULKAN_FORMAT_RGB10A2:
 		texel = 4;
 		break;
 	case XGPU_VULKAN_FORMAT_R16F:
@@ -11696,6 +11699,11 @@ int xgpu_vulkan_update_after_bind(void)
 int xgpu_vulkan_async_compute_available(void)
 {
 	return async_compute_active() && vk.async_timeline != VK_NULL_HANDLE;
+}
+
+void xgpu_vulkan_image_async_hint(int async_shared)
+{
+	vk.async_image_hint = async_shared != 0;
 }
 
 VkCommandBuffer xgpu_vulkan_async_compute_begin(void)
@@ -16600,6 +16608,15 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
 		VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
 		VK_FORMAT_FEATURE_BLIT_DST_BIT);
+	vk.capabilities.rgb10a2_material = available.features.shaderStorageImageExtendedFormats &&
+		available.features.shaderStorageImageWriteWithoutFormat &&
+		format_has(VK_FORMAT_A2B10G10R10_UNORM_PACK32, 0,
+			VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+			VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
+	vk.capabilities.rgba8_material = available.features.shaderStorageImageWriteWithoutFormat &&
+		format_has(VK_FORMAT_R8G8B8A8_UNORM, 0,
+			VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+			VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
 	/* (Broadcom's v3dv marks each occlusion query available with a compute
 	job, and the kernel cleans the GPU's caches after each: a view of lens
 	flares had seventeen of each a frame. Mesa 26.2 crashes ending a pass of

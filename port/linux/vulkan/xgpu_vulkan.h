@@ -289,6 +289,9 @@ struct xgpu_vulkan_capabilities
 	/* display.output_depth: RGBA16 (unsigned normalized) targets drawn
 	into, blended, multisampled, sampled linearly and copied */
 	int deep_sdr;
+	/* material pass G-buffer compression: A2B10G10R10_UNORM and RGBA8_UNORM
+	usable as sampled, storage (write-without-format), color attachment, and blended */
+	int rgb10a2_material, rgba8_material;
 	/* display.temporal_aa "fsr": AMD FSR 3.1's upscaler's compute passes
 	(xgpu_vulkan_fsr.c): its storage images' formats, and storage images
 	written and read without a format */
@@ -942,9 +945,10 @@ these XGPU_VULKAN_LT2_READS more, from XGPU_VULKAN_BINDING_LT2_READ: the
 pre-pass's inputs and guides at the lighting's resolution, its inputs and
 guides at the output's, lane H's reflect image, its mirrors at the output's
 resolution, lane F's suns at the output's, lane V's sun in the fog at the
-lighting's; the bounced light's stand-in where none: xgpu_vulkan_lt2_read_set) */
+lighting's, and the 16x1 RGBA32F reader metadata (lt2_read_meta, binding 24);
+the bounced light's stand-in where none: xgpu_vulkan_lt2_read_set) */
 #define XGPU_VULKAN_BINDING_LT2_READ 16
-#define XGPU_VULKAN_LT2_READS 8
+#define XGPU_VULKAN_LT2_READS 9
 /* the bounced light the occlusion's sets name from now on (NULL: the
 stand-in), and whether they name this one */
 void xgpu_vulkan_rt_bounce_set(struct xgpu_vulkan_image *image);
@@ -1445,6 +1449,7 @@ int xgpu_vulkan_update_after_bind(void);
 /* dedicated async compute queue + timeline semaphore (clean no-op fallback
 when unavailable, under OpenXR, or disabled via HALO_VK_ASYNC_COMPUTE=0) */
 int xgpu_vulkan_async_compute_available(void);
+void xgpu_vulkan_image_async_hint(int async_shared);
 VkCommandBuffer xgpu_vulkan_async_compute_begin(void);
 uint64_t xgpu_vulkan_async_compute_submit(VkCommandBuffer cmd, uint64_t wait_graphics_serial);
 void xgpu_vulkan_async_compute_wait_main(uint64_t async_serial, VkPipelineStageFlags dst_stage);

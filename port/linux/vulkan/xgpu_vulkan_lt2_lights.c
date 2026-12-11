@@ -1344,7 +1344,9 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 		return 0;
 	}
 	was = lt2d.air;
+	xgpu_vulkan_image_async_hint(1);
 	lt2d.air = xgpu_vulkan_lt2_image(lt2d.air, XGPU_VULKAN_FORMAT_RGBA32F, 2 * XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_ROWS);
+	xgpu_vulkan_image_async_hint(0);
 	fresh = lt2d.air != was;
 	if (!lt2d.air_buffer)
 	{
@@ -1367,6 +1369,7 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 			lt2d.air_frames = 1;
 		now = (int)(lt2d.air_frames & 1u);
 
+		xgpu_vulkan_image_async_hint(1);
 		lt2d.air_sun[now] = xgpu_vulkan_lt2_image(lt2d.air_sun[now], XGPU_VULKAN_FORMAT_RGBA16F, XGPU_LT_GRID_WIDTH,
 			XGPU_LT_GRID_HEIGHT * XGPU_LT_GRID_DEPTH);
 		lt2d.air_sun[now ^ 1] = xgpu_vulkan_lt2_image(lt2d.air_sun[now ^ 1], XGPU_VULKAN_FORMAT_RGBA16F,
@@ -1388,6 +1391,7 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 				xgpu_vulkan_lt2_set_image(frame, LT2_AIR_HIST_BEFORE, lt2d.air_hist[now ^ 1]);
 			}
 		}
+		xgpu_vulkan_image_async_hint(0);
 	}
 
 	memset(mark, 0, sizeof(*mark));
@@ -1722,7 +1726,9 @@ static void lt2d_lights_draw_core(struct xgpu_vulkan_lt2_frame *frame, int run_a
 		lt2d.lights = NULL;
 	}
 	if (!lt2d.lights)
+		xgpu_vulkan_image_async_hint(1);
 		lt2d.lights = lt2d_image(XGPU_VULKAN_FORMAT_RGBA32F, LT2_LIGHT_TEXELS, (uint32_t)lt2_lights.rows_capacity, 0u);
+		xgpu_vulkan_image_async_hint(0);
 	if (!lt2d.grid)
 	{
 		lt2d.grid = lt2d_image(XGPU_VULKAN_FORMAT_RGBA32_UINT, LT2_GRID_WIDTH, LT2_GRID_HEIGHT,

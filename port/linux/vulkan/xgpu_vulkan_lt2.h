@@ -123,7 +123,8 @@ struct xgpu_vulkan_lt2_light_read
 	/* LT2_READ's, in order: the pre-pass's inputs and guides at the
 	lighting's resolution, its inputs and guides at the output's, lane H's
 	reflect image, its mirrors and lane F's suns at the output's, lane V's sun
-	in the fog at the output's (NULL: none, the stand-in, not read) */
+	in the fog at the lighting's, and the 16x1 RGBA32F reader metadata
+	(LT2_IMAGE_META, binding 24) (NULL: none, the stand-in, not read) */
 	struct xgpu_vulkan_image *reads[XGPU_VULKAN_LT2_READS];
 };
 /* this frame's (0: lt2 drew no light) */
@@ -263,6 +264,7 @@ enum
 	RR packs its full-size guides in 20–23. */
 	LT2_IMAGE_PT_FEEDBACK_SAMPLES = 16,
 	LT2_IMAGE_PT_FEEDBACK_TILES = 17,
+	LT2_IMAGE_META = 18,
 	LT2_IMAGE_PT_RR_NORMAL = 20,
 	LT2_IMAGE_PT_RR_DIFFUSE,
 	LT2_IMAGE_PT_RR_SPECULAR,

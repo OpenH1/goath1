@@ -114,8 +114,11 @@ void main()
     if (any(greaterThanEqual(p, own.full.zw)))
         return;
     if (all(equal(p, own.full.xy)))
-        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(2, pass.size.y),
-            vec4(pass.size.x, own.read.x, own.read.y, 0));
+    {
+        vec4 m2 = vec4(pass.size.x, own.read.x, own.read.y, 0);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(2, 0), m2);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(2, pass.size.y), m2);
+    }
     vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, p);
     uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, p);
     vec4 nr = vec4(0.0), diffuse = vec4(vec3(0.5), 0.0);

@@ -113,10 +113,10 @@ static void test_publish(void)
 	bake.lamps = &buffers[0];
 	bake.lamps_shown = &buffers[1];
 	bake.inputs = 7;
-	CHECK(!xgpu_vulkan_lt2_pt_sources_draw(&frame) && !xgpu_vulkan_lt2_bake_settled(),
+	CHECK(!xgpu_vulkan_lt2_pt_sources_draw(&frame, 1) && !xgpu_vulkan_lt2_bake_settled(),
 		"unexpected readiness when the GPU could not publish local proposals");
 	near_ok = 1;
-	CHECK(xgpu_vulkan_lt2_pt_sources_draw(&frame) && measurements == 4 && xgpu_vulkan_lt2_bake_settled() &&
+	CHECK(xgpu_vulkan_lt2_pt_sources_draw(&frame, 1) && measurements == 4 && xgpu_vulkan_lt2_bake_settled() &&
 		xgpu_vulkan_lt2_bake_lamps_generation() == bake.near_wanted, "source generation did not become playable");
 	bake.inputs = 0;
 	CHECK(!xgpu_vulkan_lt2_bake_settled(), "a new glow measurement must be uploaded before releasing the hold");
@@ -124,7 +124,7 @@ static void test_publish(void)
 	bake.near_wanted++;
 	CHECK(!xgpu_vulkan_lt2_bake_settled(), "changed lamps require matching GPU proposals");
 	lt2_bake_mode(0);
-	CHECK(xgpu_vulkan_lt2_pt_sources_draw(&frame) && measurements == 4 && frame.bound == bake.lamps,
+	CHECK(xgpu_vulkan_lt2_pt_sources_draw(&frame, 1) && measurements == 4 && frame.bound == bake.lamps,
 		"PT diagnostics must sample the active table after hybrid measures its own still light");
 }
 
@@ -186,17 +186,17 @@ static void test_missing(void)
 	struct xgpu_vulkan_lt2_frame frame = { NULL, &common, 0 };
 	uint32_t *row = common.lane[LT2_LANE_LIGHTS];
 
-	CHECK(xgpu_vulkan_lt2_pt_sources_draw(&frame), "a window with no lattice can still draw");
+	CHECK(xgpu_vulkan_lt2_pt_sources_draw(&frame, 1), "a window with no lattice can still draw");
 	bake.have_lattice = 1;
-	CHECK(!xgpu_vulkan_lt2_pt_sources_draw(&frame), "missing required lamp buffer was counted as a playable frame");
+	CHECK(!xgpu_vulkan_lt2_pt_sources_draw(&frame, 1), "missing required lamp buffer was counted as a playable frame");
 	bake.present = 1;
 	bake.lamps = &buffers[0];
 	bake.near_wanted = 9;
 	row[2] = 1;
 	near_ok = 1;
-	CHECK(!xgpu_vulkan_lt2_pt_sources_draw(&frame) && !bake.near_made, "near proposals built with missing fixture rows");
+	CHECK(!xgpu_vulkan_lt2_pt_sources_draw(&frame, 1) && !bake.near_made, "near proposals built with missing fixture rows");
 	frame.lights = 1;
-	CHECK(xgpu_vulkan_lt2_pt_sources_draw(&frame) && bake.near_made == 9, "required fixture rows did not recover");
+	CHECK(xgpu_vulkan_lt2_pt_sources_draw(&frame, 1) && bake.near_made == 9, "required fixture rows did not recover");
 }
 
 int main(int argc, char **argv)
