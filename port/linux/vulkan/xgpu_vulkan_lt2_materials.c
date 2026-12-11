@@ -96,7 +96,11 @@ static struct
 	float glow_light[MATERIALS_MOST], glow_light_default;
 	/* each material's host-side relief parameters: parallax, relief_bump, relief_ao */
 	float relief[MATERIALS_MOST][3];
+	/* GPU relief table (4096 x float[4]): { pom_depth, relief_bump, relief_ao, uintBitsToFloat(flags) }
+	where flags bit 0 = rubber_metal, bit 1 = body */
+	uint32_t relief_words[MATERIALS_MOST * 4u];
 	struct xgpu_vulkan_buffer *buffer;
+	struct xgpu_vulkan_buffer *relief_buffer;
 } materials;
 
 /* a path as the table and the game are compared: lower case, forward
@@ -343,6 +347,7 @@ static int materials_match(uint32_t material)
 	int k, field, best = -1, best_score = -1;
 
 	memset(words, 0, MATERIALS_WORDS * sizeof(words[0]));
+	memset(&materials.relief_words[material * 4u], 0, 4u * sizeof(materials.relief_words[0]));
 	materials.glow_light[material] = materials.glow_light_default;
 	materials.relief[material][0] = 0.0f;
 	materials.relief[material][1] = 0.0f;
@@ -389,6 +394,19 @@ static int materials_match(uint32_t material)
 		materials.relief[material][0] = materials.entries[best].parallax;
 		materials.relief[material][1] = materials.entries[best].relief_bump;
 		materials.relief[material][2] = materials.entries[best].relief_ao;
+		{
+			uint32_t *rwords = &materials.relief_words[material * 4u];
+			uint32_t rflags = 0u;
+
+			if (words[0] & MATERIALS_RUBBER_METAL)
+				rflags |= 1u;
+			if (words[0] & (1u << 5))
+				rflags |= 2u;
+			memcpy(&rwords[0], &materials.relief[material][0], sizeof(float));
+			memcpy(&rwords[1], &materials.relief[material][1], sizeof(float));
+			memcpy(&rwords[2], &materials.relief[material][2], sizeof(float));
+			rwords[3] = rflags;
+		}
 	}
 	free(folded);
 	return words[0] != 0 || materials.glow_light[material] != materials.glow_light_default ||
@@ -419,8 +437,11 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 		}
 		memset(materials.words, 0, sizeof(materials.words));
 		memset(materials.relief, 0, sizeof(materials.relief));
+		memset(materials.relief_words, 0, sizeof(materials.relief_words));
 		if (materials.buffer)
 			xgpu_vulkan_buffer_write(materials.buffer, 0, materials.words, sizeof(materials.words), 0);
+		if (materials.relief_buffer)
+			xgpu_vulkan_buffer_write(materials.relief_buffer, 0, materials.relief_words, sizeof(materials.relief_words), 0);
 		return;
 	}
 	if (!names)
@@ -473,6 +494,9 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 	if (materials.buffer && low <= high)
 		xgpu_vulkan_buffer_write(materials.buffer, low * MATERIALS_WORDS * 4u, &materials.words[low * MATERIALS_WORDS],
 			(high - low + 1) * MATERIALS_WORDS * 4u, 0);
+	if (materials.relief_buffer && low <= high)
+		xgpu_vulkan_buffer_write(materials.relief_buffer, low * 4u * 4u, &materials.relief_words[low * 4u],
+			(high - low + 1) * 4u * 4u, 0);
 }
 
 const char *xgpu_vulkan_lt2_material_name(uint32_t material)
@@ -544,4 +568,30 @@ int xgpu_vulkan_lt2_material_relief(uint32_t material, float *parallax, float *b
 	if (ao)
 		*ao = a;
 	return p > 0.0f || b > 0.0f || a > 0.0f;
+}
+
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_materials_relief_buffer(void)
+{
+	if (!materials.relief_buffer)
+	{
+		materials.relief_buffer = xgpu_vulkan_lt2_buffer(sizeof(materials.relief_words));
+		if (materials.relief_buffer)
+			xgpu_vulkan_buffer_write(materials.relief_buffer, 0, materials.relief_words,
+				sizeof(materials.relief_words), 0);
+	}
+	return materials.relief_buffer;
+}
+
+void xgpu_vulkan_lt2_materials_shutdown(void)
+{
+	if (materials.relief_buffer)
+	{
+		xgpu_vulkan_lt2_buffer_free(materials.relief_buffer);
+		materials.relief_buffer = NULL;
+	}
+	if (materials.buffer)
+	{
+		xgpu_vulkan_lt2_buffer_free(materials.buffer);
+		materials.buffer = NULL;
+	}
 }

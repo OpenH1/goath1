@@ -11,7 +11,7 @@ on Linux and macOS, never the computer's own). Run by hand, the compiler is GLSL
 when a build has made it, else the PATH's glslangValidator. --check also has spirv-val check each kernel when it is on
 the PATH (the build does not: an older spirv-val than the pinned glslang refuses newer SPIR-V).
 
-The ray-traced lighting, lt2 (xgpu_vulkan_lt2.c, docs/lt2.md): every lt/lt2_*.comp and .frag, found by name
+The ray-traced lighting, lt2 (xgpu_vulkan_lt2.c, docs/lt2.md): every lt/lt2_*.comp, .frag and .vert, found by name
 (LT2_KERNELS). Around it (xgpu_vulkan_lt.c): the material pass's lt/material_draw.frag, the compose's lt/compose.frag
 over lt/e1.vert's triangle, and the sky map's lt/sky.frag (xgpu_vulkan_lt_sky.c).
 The alpha-tested triangles' opacity micromaps (xgpu_vulkan_rt.c): lt/omm.comp and its windows' lt/omm_windows.comp,
@@ -68,11 +68,11 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
            ("lt_emitters_spirv", "emitters.comp", []),
            # (GPU bone interpolation for skinned meshes: xgpu_vulkan_rt.c's rt_skin)
            ("lt_rt_bone_interp_spirv", "rt_bone_interp.comp", [])]
-# (the new lighting pipeline's kernels, lt2 (xgpu_vulkan_lt2.h, docs/lt2.md): every lt/lt2_*.frag and .comp, found
+# (the new lighting pipeline's kernels, lt2 (xgpu_vulkan_lt2.h, docs/lt2.md): every lt/lt2_*.frag, .comp and .vert, found
 # by name so that a lane adds a kernel without editing this list; built in as lt2_kernels[], which
 # xgpu_vulkan_lt2_kernel looks up by its source's name)
 LT2_KERNELS = [(f"{path.stem}_{path.suffix[1:]}_spirv", path.name, [])
-               for path in sorted(FOLDER.glob("lt2_*")) if path.suffix in (".frag", ".comp")]
+               for path in sorted(FOLDER.glob("lt2_*")) if path.suffix in (".frag", ".comp", ".vert")]
 # Keep the hit-distance output out of the default path tracer's ray loop.
 LT2_KERNELS.extend([("lt2_pt_rr_comp_spirv", "lt2_pt.comp", ["PT_RR"]),
                     ("lt2_pt_feedback_comp_spirv", "lt2_pt.comp", ["PT_FEEDBACK"]),

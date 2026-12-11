@@ -55,4 +55,11 @@ struct xgpu_vulkan_rt_skinned_object
 };
 int xgpu_vulkan_rt_skinned_object(uint32_t key, struct xgpu_vulkan_rt_skinned_object *out);
 
+/* 1 if RT is ready and the active scene contains a structure BSP mesh (same
+check as xgpu_vulkan_rt_store_metadata_only), 0 otherwise (e.g. ui.map). */
+int xgpu_vulkan_rt_has_structure(void);
+
+/* Built instance count in the active RT scene copy (0 if none built). */
+uint32_t xgpu_vulkan_rt_built_instance_count(void);
+
 #endif

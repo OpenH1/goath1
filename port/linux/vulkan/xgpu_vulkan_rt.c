@@ -828,6 +828,7 @@ static void rt_emitters_gpu_again(void);
 static void rt_store_forget(void);
 static int rt_skinned_mesh_keep(struct rt_mesh *mesh, const float *positions, const uint32_t *indices,
 	const uint32_t *skin, const struct xgpu_world_rt_vertex *attributes, const float *inverses, uint32_t node_count);
+static uint32_t rt_half(float value);
 
 static int rt_memory_type(uint32_t bits, VkMemoryPropertyFlags wanted)
 {
@@ -1798,6 +1799,17 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 	record[2] = materials_at;
 	record[3] = header->opaque_count;
 	rt_hit_write(RT_HIT_MESH + id * 4u, record, 4);
+	{
+		uint32_t scene_mesh[SCENE_MESH_WORDS];
+		float centre_err = (fabsf(mesh->centre[0]) + fabsf(mesh->centre[1]) + fabsf(mesh->centre[2])) * 0.0005f;
+		float radius_ceil = mesh->radius * 1.02f + 0.05f + centre_err;
+
+		scene_mesh[SCENE_MESH_CLUSTERS] = 0u;
+		scene_mesh[SCENE_MESH_TRI_COUNT] = triangle_count;
+		scene_mesh[SCENE_MESH_BOUNDS_XY] = rt_half(mesh->centre[0]) | (rt_half(mesh->centre[1]) << 16);
+		scene_mesh[SCENE_MESH_BOUNDS_ZR] = rt_half(mesh->centre[2]) | (rt_half(radius_ceil) << 16);
+		rt_hit_write(SCENE_MESH_AT + id * SCENE_MESH_WORDS, scene_mesh, SCENE_MESH_WORDS);
+	}
 	/* (a skinned one: its rest vertices for the skinning, its corners kept
 	for its objects' builds; no structure of its own) */
 	if (skinned && !rt_skinned_mesh_keep(mesh, positions, indices, (const uint32_t *)(materials + header->material_count),
@@ -3039,6 +3051,16 @@ uint32_t xgpu_vulkan_rt_store_metadata_only(uint64_t *made)
 	rt.hit_version++;
 	*made = ++rt_store_making;
 	return rt.store_texels;
+}
+
+int xgpu_vulkan_rt_has_structure(void)
+{
+	return rt.ready && rt_store_structure() != 0;
+}
+
+uint32_t xgpu_vulkan_rt_built_instance_count(void)
+{
+	return rt.ready && rt.current >= 0 && rt.current < RT_SCENES ? rt.scenes[rt.current].count : 0u;
 }
 
 /* the bake audit's (xgpu_vulkan_lt2_bake.c's lt2_bake_audit_dump,
@@ -6312,8 +6334,9 @@ static int rt_hit_sets_make(void)
 	bindings[0].binding = 0;
 	bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	bindings[0].descriptorCount = 1;
-	/* (and the opacity micromaps' kernel's: rt_omm_make) */
-	bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT | rt.stages;
+	/* (and the opacity micromaps' kernel's: rt_omm_make; vertex stage for lt2_visbuf.vert) */
+	bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+		VK_SHADER_STAGE_COMPUTE_BIT | rt.stages;
 	bindings[1].binding = 1;
 	bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	bindings[1].descriptorCount = RT_TEXTURE_SLOTS;
@@ -6322,12 +6345,14 @@ static int rt_hit_sets_make(void)
 	bindings[2] = bindings[1];
 	bindings[2].binding = 4;
 	bindings[2].descriptorCount = XGPU_VULKAN_RT_GELS;
-	/* (the skinning's output: current frame skinned vertices, lt/hit_skinned.glsl) */
+	/* (the skinning's output: current frame skinned vertices, lt/hit_skinned.glsl;
+	vertex stage for lt2_visbuf.vert) */
 	bindings[3] = bindings[0];
 	bindings[3].binding = 2;
 	/* (previous frame skinned vertices for motion vectors: hit_skinned_prev, binding 3) */
 	bindings[4] = bindings[0];
 	bindings[4].binding = 3;
+	bindings[4].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT | rt.stages;
 	memset(&layout, 0, sizeof(layout));
 	layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
 	layout.bindingCount = 5;
@@ -9739,6 +9764,25 @@ static void rt_scene_records(const struct rt_scene *scene)
 			}
 			rt_prev_inst_put(curr_table, obj_key, rt.given[index].mesh, ordinal,
 				rt.given[index].transform, record[SCENE_INSTANCE_SKINNED]);
+		}
+		{
+			uint32_t given_kind = rt.given[index].kind;
+			int is_glass = (rt.given[index].pad & XGPU_WORLD_AO_INSTANCE_GLASS) && !(mesh && mesh->skinned) &&
+				(given_kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE || given_kind == XGPU_WORLD_AO_INSTANCE_OBJECT);
+			uint32_t kind_code;
+
+			if (is_glass || given_kind == XGPU_WORLD_AO_INSTANCE_GLOW ||
+				given_kind == XGPU_WORLD_AO_INSTANCE_PLAYER || given_kind == XGPU_WORLD_AO_INSTANCE_INACTIVE)
+				kind_code = 3u;
+			else if (given_kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE)
+				kind_code = 0u;
+			else if (given_kind == XGPU_WORLD_AO_INSTANCE_FIRST_PERSON)
+				kind_code = 2u;
+			else
+				kind_code = 1u;
+			prev_record[SCENE_INSTANCE_PREV_MESH_KIND] = (rt.given[index].mesh & 0xFFFFu) | (kind_code << 16);
+			prev_record[SCENE_INSTANCE_PREV_OWNER] = given_kind == XGPU_WORLD_AO_INSTANCE_INACTIVE ? 0u :
+				rt.given[index].owner;
 		}
 		if (memcmp(rt.hit_words + prev_base + built * SCENE_INSTANCE_PREV_WORDS, prev_record, sizeof(prev_record)))
 			rt_hit_write(prev_base + built * SCENE_INSTANCE_PREV_WORDS, prev_record, SCENE_INSTANCE_PREV_WORDS);

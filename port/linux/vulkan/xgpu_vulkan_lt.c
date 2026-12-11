@@ -162,7 +162,7 @@ xgpu_vulkan_lt_kernel_name: a source's latest module (a reload's, which is
 the module before where its words are the same). One entry a source, so a
 reload from HALO_LT_SHADER_DIR never runs out of room, and a module no
 longer any source's has no name */
-#define LT_NAMED 64
+#define LT_NAMED 256
 static struct
 {
 	VkShaderModule module;

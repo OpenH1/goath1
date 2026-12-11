@@ -768,5 +768,7 @@ mirror ray's light added. 1 drawn, 0 not (no lt2 frame in this submission,
 no glass in the scene, the kernel not made) */
 int xgpu_vulkan_lt2_reflect_traced_glass(struct xgpu_vulkan_image *screen, const int32_t rectangle[4],
 	const int32_t corners[4]);
+/* Stage 3 GPU relief table (4096 x float[4]: pom_depth, relief_bump, relief_ao, uintBitsToFloat(flags)) */
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_materials_relief_buffer(void);
 
 #endif

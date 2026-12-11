@@ -16012,6 +16012,8 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	features.features.shaderStorageImageExtendedFormats = available.features.shaderStorageImageExtendedFormats;
 	features.features.shaderStorageImageReadWithoutFormat = available.features.shaderStorageImageReadWithoutFormat;
 	features.features.shaderStorageImageWriteWithoutFormat = available.features.shaderStorageImageWriteWithoutFormat;
+	features.features.multiDrawIndirect = available.features.multiDrawIndirect;
+	features.features.drawIndirectFirstInstance = available.features.drawIndirectFirstInstance;
 	timeline.timelineSemaphore = VK_TRUE;
 	query_reset.hostQueryReset = VK_TRUE;
 	rendering.dynamicRendering = VK_TRUE;
@@ -16021,6 +16023,8 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		extensions[extension_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
 	if (push_descriptors)
 		extensions[extension_count++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+	if (available12.drawIndirectCount && device_has_extension(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME))
+		extensions[extension_count++] = VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME;
 	chain = &rendering.pNext;
 	if (available13.synchronization2)
 	{

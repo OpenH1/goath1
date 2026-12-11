@@ -67,6 +67,7 @@ its swapchain.
 #include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt2.h"
+#include "xgpu_vulkan_lt2_primary.h"
 #include "xgpu_vulkan_dev.h"
 #include "xgpu_vulkan_post.h"
 #include "xgpu_vulkan_post_shaders.h"
@@ -584,6 +585,14 @@ static struct
 	int drawn_set;
 	float drawn_conversion[2][4], drawn_scale[4], drawn_offset[4], drawn_screen_offset;
 	int32_t drawn_viewport[4];
+	/* Stage 3 primary-ray / visbuf world camera state */
+	float world_depth_line[2];
+	float world_depth_range[2];
+	float world_to_clip[4][4];
+	float prev_world_to_clip[4][4];
+	int32_t prev_world_viewport[4];
+	int world_camera_captured;
+	int prev_world_camera_valid;
 } prepass;
 
 /* whether a window of this frame was one of the loading screen's hold for
@@ -1918,6 +1927,7 @@ static void stream_lt_prepare(void)
 	struct stream_target *color = target_get(stream.color);
 
 	xgpu_vulkan_lt_prepare();
+	xgpu_vulkan_lt2_primary_prepare();
 	if (color && color->image && !(stream.samples > 1 && color->multisampled))
 	{
 		/* (and into each other colour a window's view is drawn into, which
@@ -4141,6 +4151,7 @@ static int motion_tables(void);
 static int motion_writer(const struct xgpu_stream_pipeline_define *definition);
 static int motion_drawn_flush(void);
 static int pt_fast_path_on(void);
+static int material_fog_needed(void);
 
 static int motion_target_matches(void)
 {
@@ -4364,26 +4375,33 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 			pipeline.depth_write = 0;
 			pipeline.stencil_test = 0;
 		}
-		/* (an occluder's guides unwritten, as its twin's; under PT, BSP draws leave
-		the unused 6th RGBA16F attachment unwritten via colorWriteMask = 0 while
-		model draws keep writing it for ui.map's no-lattice model_still_light) */
-		pipeline.extra_unwritten = ((unsigned)material.flags & MATERIAL_FLAG_OCCLUDER) ? 1u << 2 : 0;
-		if (!material.is_model && xgpu_vulkan_pt_on() && !(material.check > 0) && pt_fast_path_on())
-			pipeline.extra_unwritten |= 1u << 3;
-		pipeline.motion_format = XGPU_VULKAN_FORMAT_RGBA16F;
-		pipeline.motion_mask = 15;
-		pipeline.extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA16F;
-		/* (the light pass's inputs and guides) */
-		pipeline.extra_formats[1] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
-		pipeline.extra_formats[2] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
-		/* (a model's fog: the compose's) */
-		pipeline.extra_formats[3] = XGPU_VULKAN_FORMAT_RGBA16F;
-		/* (HALO_LT_MATERIAL_CHECK: the evaluation's T and M too, and the
-		pixel's class) */
-		if (material.check > 0)
 		{
-			pipeline.extra_formats[4] = XGPU_VULKAN_FORMAT_RGBA16F;
-			pipeline.extra_formats[5] = XGPU_VULKAN_FORMAT_RGBA16F;
+			int fog_needed = material_fog_needed();
+
+			/* (an occluder's guides unwritten, as its twin's; when fog MRT is bound
+			under PT, BSP draws leave the unused 6th RGBA16F attachment unwritten via
+			colorWriteMask = 0 while model draws keep writing it for ui.map's
+			no-lattice model_still_light) */
+			pipeline.extra_unwritten = ((unsigned)material.flags & MATERIAL_FLAG_OCCLUDER) ? 1u << 2 : 0;
+			if (fog_needed && !material.is_model && xgpu_vulkan_pt_on() && !(material.check > 0) && pt_fast_path_on())
+				pipeline.extra_unwritten |= 1u << 3;
+			pipeline.motion_format = XGPU_VULKAN_FORMAT_RGBA16F;
+			pipeline.motion_mask = 15;
+			memset(pipeline.extra_formats, 0, sizeof(pipeline.extra_formats));
+			pipeline.extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA16F;
+			/* (the light pass's inputs and guides) */
+			pipeline.extra_formats[1] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
+			pipeline.extra_formats[2] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
+			/* (a model's fog: the compose's; omitted in PT gameplay so colorAttachmentCount shrinks from 6 to 5) */
+			if (fog_needed)
+				pipeline.extra_formats[3] = XGPU_VULKAN_FORMAT_RGBA16F;
+			/* (HALO_LT_MATERIAL_CHECK: the evaluation's T and M too, and the
+			pixel's class) */
+			if (material.check > 0)
+			{
+				pipeline.extra_formats[4] = XGPU_VULKAN_FORMAT_RGBA16F;
+				pipeline.extra_formats[5] = XGPU_VULKAN_FORMAT_RGBA16F;
+			}
 		}
 	}
 	/* (a deferred decal: into the material pass's targets by its blend
@@ -5206,6 +5224,18 @@ static int material_replacing(void)
 	return material.check <= 0;
 }
 
+static int material_fog_needed(void)
+{
+	(void)material_replacing();
+	return !xgpu_vulkan_pt_on() || !pt_fast_path_on() || material.check > 0 || !xgpu_vulkan_rt_has_structure();
+}
+
+static int pt_primary_active(void)
+{
+	return xgpu_vulkan_lt2_primary_mode() > 0 && xgpu_vulkan_pt_on() && pt_fast_path_on() &&
+		xgpu_vulkan_rt_has_structure() && material.replaces && !(material.check > 0);
+}
+
 /* (M7) a map prepared with the material pass in the twins' place: a draw
 of the view the pre-pass finds (prepass.twins: the primary view's span,
 whose structure the compose lights in play) */
@@ -5407,6 +5437,49 @@ static void draw_input(const struct draw_input *input)
 		prepass.drawn_screen_offset = stream.uniforms.screen_offset;
 		memcpy(prepass.drawn_viewport, stream.dynamic.viewport, sizeof(prepass.drawn_viewport));
 		prepass.drawn_set = 1;
+
+		/* Stage 3 primary-ray / visbuf mode: skip world BSP and opaque model
+		rasterization (captured world camera drives primary rays / visbuf at
+		PREPASS_END); first-person viewmodels continue rasterizing normally. */
+		if (pt_primary_active() && MATERIAL_TAGGED())
+		{
+			int kind = MATERIAL_KIND();
+
+			if (kind == MATERIAL_KIND_STRUCTURE || kind == MATERIAL_KIND_MODEL || kind == MATERIAL_KIND_LIGHTMAP)
+			{
+				if (!prepass.world_camera_captured && draw_depth_line(prepass.world_depth_line))
+				{
+					memcpy(prepass.world_to_clip, stream.constants[XGPU_VERTEX_CONSTANT_BIAS - 96],
+						sizeof(prepass.world_to_clip));
+					prepass.world_depth_range[0] = stream.dynamic.depth_range[0];
+					prepass.world_depth_range[1] = stream.dynamic.depth_range[1];
+					prepass.world_camera_captured = 1;
+				}
+				if (kind == MATERIAL_KIND_LIGHTMAP)
+				{
+					if (prepass.direct_depth && !compose_pass())
+						prepass.replay_needed++;
+					return;
+				}
+				if (kind == MATERIAL_KIND_STRUCTURE)
+					return;
+				if (material_model_drawn(stream.definition))
+				{
+					model_drawn_note(3);
+					if (prepass.direct_depth)
+					{
+						int can_skip = !debug_switch("HALO_LT_MASKING_DRAWN", &material.masking_drawn) &&
+							(!motion.on || (skip_model_motion_replay() &&
+								material.prepass_motion_ready == motion.on &&
+								motion_resolve_lt2_shader() != VK_NULL_HANDLE));
+
+						if (!can_skip)
+							prepass.replay_needed++;
+					}
+					return;
+				}
+			}
+		}
 
 		/* (the material draws in the twins' place: a surface's lightmap pass
 		none, its material draw its inputs; a model's material draw alone) */
@@ -8631,6 +8704,7 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 	{
 		if (record->id == 0 && record->count == 0)
 		{
+			prepass.prev_world_camera_valid = 0;
 			xgpu_vulkan_lt2_reflect_water_wakes(NULL, 0);
 			xgpu_vulkan_lt2_weather_set(NULL);
 			xgpu_vulkan_lt2_blasts_set(NULL, 0);
@@ -9433,10 +9507,11 @@ static void material_bind(int into)
 {
 	static const float zero[4];
 	int32_t whole[1][4];
-	int k;
+	int k, fog_needed;
 
 	if (into == material.bound)
 		return;
+	fog_needed = material_fog_needed();
 	coalesced_draw_flush();
 	stream.bound_mode = -1;
 	whole[0][0] = whole[0][1] = 0;
@@ -9445,13 +9520,13 @@ static void material_bind(int into)
 	xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 	if (into && !material.cleared)
 	{
-		/* Collapse the 4 separate 4K material.targets[0..3] clear passes into
-		 * a single LOAD_OP_CLEAR multi-attachment pass (saves 3 passes & barriers). */
+		/* Collapse the material.targets[0..2] (or [0..3] when fog MRT is needed) clear passes
+		 * into a single LOAD_OP_CLEAR multi-attachment pass. */
 		struct xgpu_vulkan_image *clear_extras[3] = {
 			material.targets[1], material.targets[2], material.targets[3]
 		};
 
-		xgpu_vulkan_set_extra_targets(clear_extras, 3, material.targets[0]);
+		xgpu_vulkan_set_extra_targets(clear_extras, fog_needed ? 3 : 2, material.targets[0]);
 		xgpu_vulkan_set_target_views(material.targets[0], NULL, 0, 1);
 		xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
 			XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS | XGPU_VULKAN_CLEAR_EXTRAS, zero, 1.0f, 0);
@@ -9476,7 +9551,7 @@ static void material_bind(int into)
 			material.replaces ? prepass.inputs : material.words[0], material.replaces ? prepass.guides : material.words[1],
 			material.targets[3], material.check_images[0], material.check_images[2] };
 
-		xgpu_vulkan_set_extra_targets(extras, material.check > 0 ? 7 : 5, material.targets[0]);
+		xgpu_vulkan_set_extra_targets(extras, material.check > 0 ? 7 : fog_needed ? 5 : 4, material.targets[0]);
 		xgpu_vulkan_set_target_views(material.targets[0], prepass_depth_image(), 0, 1);
 	}
 	else
@@ -9571,7 +9646,8 @@ static int material_draw(const struct draw_input *input)
 			return 1;
 		}
 	}
-	if (!stream.preparing && (!material.targets[0] || !material.targets[1] || !material.targets[2] || !material.targets[3] ||
+	if (!stream.preparing && (!material.targets[0] || !material.targets[1] || !material.targets[2] ||
+		(material_fog_needed() && !material.targets[3]) ||
 		(material.replaces ? !prepass.inputs || !prepass.guides : !material.words[0] || !material.words[1])))
 		return 1;
 	/* (the structure's lit as the structure's: its vertex shader hands on
@@ -9796,7 +9872,7 @@ int xgpu_vulkan_stream_material_targets(struct xgpu_vulkan_image *out[3])
 fog: the compose's); NULL none */
 struct xgpu_vulkan_image *xgpu_vulkan_stream_material_fog(void)
 {
-	return material.drawn ? material.targets[3] : NULL;
+	return material.drawn ? (material.targets[3] ? material.targets[3] : material.targets[0]) : NULL;
 }
 
 static void prepass_draw(const struct draw_input *input)
@@ -10394,11 +10470,16 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			prepass.guides = prepass_image(prepass.guides, XGPU_VULKAN_FORMAT_RGBA32_UINT, target->width,
 				target->height);
 			xgpu_vulkan_lt_guides(prepass.guides);
+			material.replaces = material_replacing();
 			/* (the material pass's targets: material_draw; and the check's) */
-			for (k = 0; k < 4; k++)
+			for (k = 0; k < 3; k++)
 				material.targets[k] = prepass_image(material.targets[k], XGPU_VULKAN_FORMAT_RGBA16F, target->width,
 					target->height);
-			material.replaces = material_replacing();
+			if (material_fog_needed())
+				material.targets[3] = prepass_image(material.targets[3], XGPU_VULKAN_FORMAT_RGBA16F, target->width,
+					target->height);
+			else
+				prepass_release_image(&material.targets[3]);
 			/* The material writer uses prepass.inputs and prepass.guides directly
 			   in play. Only the twin comparison needs a second pair of surfaces. */
 			for (k = 0; k < 2; k++)
@@ -10421,6 +10502,9 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		material.drawn = material.bound = material.cleared = 0;
 		if (!prepass.inputs || !prepass.depth)
 			return;
+		if (prepass.width != target->width || prepass.height != target->height || !pt_primary_active())
+			prepass.prev_world_camera_valid = 0;
+		prepass.world_camera_captured = 0;
 		prepass.width = target->width;
 		prepass.height = target->height;
 		prepass.begin_color = stream.color;
@@ -10442,9 +10526,10 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			struct stream_target *depth = target_get(stream.depth);
 			int cleared = 0;
 			float value = 1.0f;
+			int fog_needed = material_fog_needed();
 			int collapsed = xgpu_vulkan_lt_mode() && material.replaces && !(material.check > 0) &&
-				material.targets[0] && material.targets[1] && material.targets[2] && material.targets[3] &&
-				prepass.guides;
+				material.targets[0] && material.targets[1] && material.targets[2] &&
+				(!fog_needed || material.targets[3]) && prepass.guides;
 
 			if (collapsed && record->replay && !debug_switch("HALO_WORLD_AO_DEPTH_UNSHARED", &unshared) &&
 				depth && depth->depth && !depth->multisampled && depth->layers <= 1 && depth->image &&
@@ -10468,7 +10553,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			whole[0][0] = whole[0][1] = 0;
 			whole[0][2] = (int32_t)target->width;
 			whole[0][3] = (int32_t)target->height;
-			/* Collapse 6-MRT G-buffer + depth clear into one LOAD_OP_CLEAR pass when replacing twins */
+			/* Collapse 5- or 6-MRT G-buffer + depth clear into one LOAD_OP_CLEAR pass when replacing twins */
 			if (collapsed)
 			{
 				struct xgpu_vulkan_image *extras[5] = {
@@ -10477,7 +10562,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 				struct xgpu_vulkan_image *depth_img = prepass.direct_depth ? depth->image : prepass.depth;
 
 				xgpu_vulkan_set_motion_target(NULL, NULL);
-				xgpu_vulkan_set_extra_targets(extras, 5, material.targets[0]);
+				xgpu_vulkan_set_extra_targets(extras, fog_needed ? 5 : 4, material.targets[0]);
 				xgpu_vulkan_set_target_views(material.targets[0], depth_img, 0, 1);
 				xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
 					XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS | XGPU_VULKAN_CLEAR_EXTRAS |
@@ -10536,6 +10621,43 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			xgpu_vulkan_lt_drawn_pass(&lt_pass, drawn);
 		}
 		xgpu_vulkan_rt_set_camera(xgpu_vulkan_lt_mode() ? lt_pass.camera : record->pass.camera);
+
+		if (pt_primary_active() && prepass.world_camera_captured)
+		{
+			struct xgpu_vulkan_image *depth_img = prepass_depth_image();
+
+			targets_bind();
+			if (depth_img && material.targets[0] && material.targets[1] && material.targets[2] &&
+				prepass.inputs && prepass.guides && xgpu_vulkan_rt_build())
+			{
+				struct xgpu_vulkan_lt2_primary_params p;
+				int prev_same_viewport = prepass.prev_world_camera_valid &&
+					!memcmp(prepass.prev_world_viewport, prepass.drawn_viewport, sizeof(prepass.prev_world_viewport));
+
+				memset(&p, 0, sizeof(p));
+				p.pass = &lt_pass;
+				p.depth = depth_img;
+				p.diffuse = material.targets[0];
+				p.specular = material.targets[1];
+				p.emission = material.targets[2];
+				p.inputs = prepass.inputs;
+				p.guides = prepass.guides;
+				memcpy(p.world_depth_line, prepass.world_depth_line, sizeof(p.world_depth_line));
+				memcpy(p.world_depth_range, prepass.world_depth_range, sizeof(p.world_depth_range));
+				memcpy(p.world_to_clip, prepass.world_to_clip, sizeof(p.world_to_clip));
+				memcpy(p.prev_world_to_clip, prev_same_viewport ? prepass.prev_world_to_clip : prepass.world_to_clip,
+					sizeof(p.prev_world_to_clip));
+				for (axis = 0; axis < 4; axis++)
+					p.viewport[axis] = (float)prepass.drawn_viewport[axis];
+				memcpy(p.rectangle, lt_pass.corners, sizeof(p.rectangle));
+				p.prev_valid = prev_same_viewport;
+				if (xgpu_vulkan_lt2_primary_draw(&p))
+					material.drawn = 1;
+				memcpy(prepass.prev_world_to_clip, prepass.world_to_clip, sizeof(prepass.prev_world_to_clip));
+				memcpy(prepass.prev_world_viewport, prepass.drawn_viewport, sizeof(prepass.prev_world_viewport));
+				prepass.prev_world_camera_valid = 1;
+			}
+		}
 
 		if (!xgpu_vulkan_lt_mode())
 			prepass_draw_occlusion(&record->pass);
@@ -11144,6 +11266,7 @@ static void stream_open(void *context, void *ring, uint32_t ring_size, volatile 
 	glass_batch_flush();
 	coalesced_draw_flush();
 	stream.bound_mode = -1;
+	prepass.prev_world_camera_valid = 0;
 	stream.ring = ring;
 	stream.ring_size = ring_size;
 	xgpu_vulkan_set_stream_ring(ring, ring_size);
@@ -11264,6 +11387,7 @@ static void stream_prepare(void *context)
 	kernels: the render thread idle, its picture at its own pace) */
 	xgpu_vulkan_preparation_service(host_render_stream_loading_service_waiting);
 	stream.preparing = 1;
+	prepass.prev_world_camera_valid = 0;
 	material.replaces = material_replacing();
 	rt_shadows.preparing = 0;
 	contact_shadows.preparing = 0;

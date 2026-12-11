@@ -56,8 +56,12 @@
 // first low, as the triangles' materials), 0xFFFF unknown; 0 none (gpu-feed lane: the structure is one instance
 // spanning every cluster)
 #define SCENE_MESH_CLUSTERS 0u
-// words 1-3: reserved
-#define SCENE_MESH_RESERVED 1u
+// word 1: total triangles in mesh (opaque + alpha)
+#define SCENE_MESH_TRI_COUNT 1u
+// word 2: object-space bounding sphere centre xy packed as packHalf2x16(vec2(centre.x, centre.y))
+#define SCENE_MESH_BOUNDS_XY 2u
+// word 3: object-space bounding sphere centre z and conservative radius packed as packHalf2x16(vec2(centre.z, radius))
+#define SCENE_MESH_BOUNDS_ZR 3u
 
 // ---------- SCENE_INSTANCE: one a built instance (rayQueryGet...InstanceIdEXT, the scene's built order), 16 words
 // at SCENE_INSTANCE_OFFSET + copy * SCENE_INSTANCE_COPY + id * SCENE_INSTANCE_WORDS; the current copy's start a
@@ -97,9 +101,12 @@
 #define SCENE_INSTANCE_PREV_SKINNED 12u
 // word 13: previous-frame flags (SCENE_INSTANCE_PREV_*_BIT)
 #define SCENE_INSTANCE_PREV_FLAGS 13u
-// words 14-15: reserved (0)
-#define SCENE_INSTANCE_PREV_RESERVED0 14u
-#define SCENE_INSTANCE_PREV_RESERVED1 15u
+// word 14: mesh id | (kind << 16), where kind is 0=structure, 1=model, 2=first_person, 3=glow/non-primary
+#define SCENE_INSTANCE_PREV_MESH_KIND 14u
+// word 15: owner custom index, matching inputs.w
+#define SCENE_INSTANCE_PREV_OWNER 15u
+#define SCENE_INSTANCE_PREV_RESERVED0 SCENE_INSTANCE_PREV_MESH_KIND
+#define SCENE_INSTANCE_PREV_RESERVED1 SCENE_INSTANCE_PREV_OWNER
 // bit 0: instance matched a previous-frame entry by SCENE_INSTANCE_OBJECT (0 on first frame, where prev == curr)
 #define SCENE_INSTANCE_PREV_VALID_BIT 1u
 
