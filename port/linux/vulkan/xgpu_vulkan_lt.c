@@ -336,15 +336,14 @@ unsigned xgpu_vulkan_lt_kernels_generation(void)
 	return lt_generation;
 }
 
-/* whether a ray-query kernel's words are its RADV set's
+/* whether a ray-query kernel's words are its RADV/Mesa proceed-first set's
 (tools/vulkan_lt_shaders.py's LT2_RADV_KERNELS, <name>_radv: lt2_common.glsl's
 LT2_RAY_WALK with its proceed ahead of its initialize): where the device's
-driver is RADV (the capabilities' ray_query_proceed_first), as RADV (Mesa
-26.3.1, still so in its main) reads a query's initialize after it has
-lowered and freed it, when it lowers the query's next proceed
-(src/amd/vulkan/nir/radv_nir_lower_ray_queries.c, lower_rq_proceed's
-vars->initialize), which crashed the pipeline compilers; the plain set's
-elsewhere (NVIDIA's 4090 faults on the RADV set's walks, Xid 13) */
+driver is Mesa RADV or Turnip (the capabilities' ray_query_proceed_first), as
+RADV (Mesa 26.3.1) reads a query's freed initialize in lower_rq_proceed and
+Turnip (Mesa 26.3.1) dereferences NULL dsts in IR3 CSE on the plain walk,
+crashing the pipeline compilers; the plain set's elsewhere (NVIDIA's 4090 faults
+on the proceed-first walks, Xid 13) */
 static int lt_rq_proceed_first(void)
 {
 	struct xgpu_vulkan_capabilities capabilities;

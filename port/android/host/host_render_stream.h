@@ -309,6 +309,12 @@ void host_render_stream_set_backend(const struct host_render_backend *backend);
 /* the backend set (NULL none): the replay's, which puts a table of its own
 in front of it (port/tools/replay/host_render_replay.c) */
 const struct host_render_backend *host_render_stream_backend(void);
+/* optional desktop event pump (SDL_PumpEvents): called on the stream's owner
+thread if a synchronous render-stream wait (e.g. cold shader compilation or
+map preparation) stalls for 100 ms or more, keeping Wayland/X11/macOS/Win32
+compositor pings answered so no "unresponsive application" dialog appears */
+typedef void (*host_render_event_pump)(void);
+void host_render_stream_set_event_pump(host_render_event_pump pump);
 
 /* the screenshot key's file (XGPU_STREAM_SCREENSHOT): writes the pixels
 (BGRA rows from the top) as a PNG in directory (made if it is missing), and

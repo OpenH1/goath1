@@ -250,6 +250,13 @@ static void window_hdr_read(void)
 }
 
 /* (the thread SDL reports the window's events on) */
+#ifndef HALO_ANDROID
+static void vulkan_event_pump(void)
+{
+	SDL_PumpEvents();
+}
+#endif
+
 static bool SDLCALL window_event(void *userdata, SDL_Event *event)
 {
 	(void)userdata;
@@ -965,6 +972,9 @@ int host_vulkan_window_open(uint32_t window, uint32_t debug, uint32_t shader_fol
 	backend = *xgpu_vulkan_stream_backend();
 	backend.exiting = vulkan_exiting;
 	host_render_stream_set_backend(&backend);
+#ifndef HALO_ANDROID
+	host_render_stream_set_event_pump(vulkan_event_pump);
+#endif
 	host_render_stream_set_screenshot_writer(host_screenshot_write);
 	host_render_stream_set_screenshot_halves_writer(host_screenshot_write_halves);
 	host_render_stream_set_screenshot_later_writer(host_screenshot_write_later);

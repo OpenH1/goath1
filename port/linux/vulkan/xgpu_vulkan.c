@@ -16758,10 +16758,15 @@ debug.vulkan_bar_uploads, on by default; off, neither) */
 			(properties11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) &&
 			!getenv("HALO_VULKAN_NO_SUBGROUPS");
 		vk.nvidia = properties12.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
-		/* (RADV's lowering of ray queries, Mesa 26.3.1 and its main:
-		radv_nir_lower_ray_queries.c's lower_rq_proceed reads the query's
-		initialize it freed; xgpu_vulkan.h's ray_query_proceed_first) */
-		vk.capabilities.ray_query_proceed_first = properties12.driverID == VK_DRIVER_ID_MESA_RADV;
+		/* (Mesa's ray-query lowering: RADV 26.3.1 radv_nir_lower_ray_queries.c
+		reads a freed initialize in lower_rq_proceed; Turnip 26.3.1's IR3 CSE
+		pass dereferences a NULL dsts on the plain initialize-before-while walk
+		in lt2_pt.comp, lt2_glass.comp, lt2_reflect_water.comp and
+		lt2_reference.comp. Both compile cleanly with the proceed-first walk;
+		other drivers keep the plain walk (NVIDIA faults on proceed-first).) */
+		vk.capabilities.ray_query_proceed_first =
+			properties12.driverID == VK_DRIVER_ID_MESA_RADV ||
+			properties12.driverID == VK_DRIVER_ID_MESA_TURNIP;
 		xgpu_vulkan_spirv_ray_query_proceed_first(vk.capabilities.ray_query_proceed_first);
 		/* (the problem report's GPU line: which of the GPUs listed was
 		chosen first, where the driver's long text cannot cut it off) */

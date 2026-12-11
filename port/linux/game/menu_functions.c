@@ -605,8 +605,9 @@ static boolean render_resolution_text(char *text, unsigned int size, boolean def
 		{
 			if (below > 0.0 && below < 1.0)
 				return TRUE;
-			/* (AUTO, where its row is: MetalFX's, DLSS's) */
-			if (below == 0.0 && (halo_temporal_metalfx_drawn() || halo_temporal_dlss_drawn()))
+			/* (AUTO, where its row is: MetalFX's, FSR/DLSS's) */
+			if (below == 0.0 && (halo_temporal_metalfx_drawn() || halo_temporal_dlss_drawn() ||
+				halo_temporal_upscale_drawn()))
 			{
 				snprintf(text, size, "%s", "0");
 				return TRUE;

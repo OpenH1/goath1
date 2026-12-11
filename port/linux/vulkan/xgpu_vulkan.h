@@ -280,11 +280,12 @@ struct xgpu_vulkan_capabilities
 	cache's update, the old light pass), unless
 	HALO_VULKAN_NO_FLOAT_ATOMICS */
 	int float_atomics;
-	/* the driver is RADV (VK_DRIVER_ID_MESA_RADV): ray queries' walks
-	written with the proceed ahead of the initialize, the light pass's
-	kernels' RADV set and xgpu_spirv.c's ray_walk_begin (RADV, Mesa 26.3.1
-	and its main: radv_nir_lower_ray_queries.c's lower_rq_proceed reads a
-	freed initialize otherwise) */
+	/* the driver is Mesa RADV or Turnip (VK_DRIVER_ID_MESA_RADV /
+	VK_DRIVER_ID_MESA_TURNIP): ray queries' walks written with the proceed
+	ahead of the initialize, the light pass's kernels' RADV set and
+	xgpu_spirv.c's ray_walk_begin (Mesa 26.3.1: RADV's lower_rq_proceed
+	reads a freed initialize; Turnip's IR3 CSE dereferences NULL dsts on
+	the plain walk; other drivers keep the plain walk) */
 	int ray_query_proceed_first;
 	/* display.output_depth: RGBA16 (unsigned normalized) targets drawn
 	into, blended, multisampled, sampled linearly and copied */

@@ -353,7 +353,7 @@
 		<string text=""/>
 		<string text="Full draws at your screen's resolution. Below 100% draws fewer pixels, scaled up sharply: a steadier frame rate. Above 100% draws more, scaled down: smoother, for over twice the work at 150%. Xbox draws 640x480."/>
 		<string text="Auto draws 67% while Apple MetalFX upscales, and Full without it. Full draws at your screen's resolution. Below 100% draws fewer pixels, scaled up: a steadier frame rate. Above 100% draws more, scaled down. Xbox draws 640x480. The HUD and menus are always sharp."/>
-		<string text="Auto: with DLSS and ray-traced lighting, NVIDIA's pick for your screen (Quality to 1440p, Performance to 4K), else Full. Full draws at your screen's resolution. Xbox draws 640x480."/>
+		<string text="Auto: with FSR or DLSS, Quality (67%), or with Path Tracing scaled for your screen (Quality to 1440p, Performance to 4K); without an upscaler, Full. Full draws at your screen's resolution (DLAA / Native AA with an upscaler). Xbox draws 640x480."/>
 		<string text="Smooths jagged edges. On a computer SMAA looks as good as MSAA for much less of the graphics card, and an Upscaler (Frame Rate &amp; Sync) can look better still. MSAA is best on phones and in VR."/>
 		<string text="Smooths jagged edges. On a computer SMAA looks as good as MSAA for much less of the graphics card, and an Upscaler (Frame Rate &amp; Sync) can look better still. MSAA is best on phones and in VR."/>
 		<string text="Smooths jagged edges. On a computer SMAA looks as good as MSAA for much less of the graphics card, and an Upscaler (Frame Rate &amp; Sync) can look better still. MSAA is best on phones and in VR."/>

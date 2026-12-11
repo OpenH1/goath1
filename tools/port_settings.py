@@ -1674,11 +1674,13 @@ PAGES = {
              "resolution. Below 100% draws fewer pixels, scaled up: a steadier frame rate. Above 100% draws more, "
              "scaled down. Xbox draws 640x480. The HUD and menus are always sharp.",
              "computer", "render_resolution_metalfx"),
-            # (Vulkan with NVIDIA DLSS: its own row in the same place, AUTO
-            # first and NVIDIA's modes named: RENDER_RESOLUTIONS_DLSS)
+            # (Vulkan with AMD FSR or NVIDIA DLSS: its own row in the same
+            # place, AUTO first and standard upscaling modes named:
+            # RENDER_RESOLUTIONS_DLSS)
             ("RENDER RESOLUTION", "display.render_resolution", RENDER_RESOLUTIONS_DLSS,
-             "Auto: with DLSS and ray-traced lighting, NVIDIA's pick for your screen (Quality to 1440p, "
-             "Performance to 4K), else Full. Full draws at your screen's resolution. Xbox draws 640x480.",
+             "Auto: with FSR or DLSS, Quality (67%), or with Path Tracing scaled for your screen (Quality to "
+             "1440p, Performance to 4K); without an upscaler, Full. Full draws at your screen's resolution "
+             "(DLAA / Native AA with an upscaler). Xbox draws 640x480.",
              "computer", "render_resolution_dlss"),
             # (the best choice marked: a computer's SMAA; MSAA 2x on the
             # phones and in the headset, a row of its own in the same place:
@@ -3371,9 +3373,9 @@ SETTINGS_ROW_WHEN = {
     # those the mode does not use dimmed: GOAT_ROW_ENABLED)
     "resolution": "!mode=windowed goat_menus", "window_size": "mode=windowed goat_menus",
     # (Render Resolution's AUTO where Metal has MetalFX: settings_condition_term's temporal_metalfx)
-    # (... and AUTO with NVIDIA's modes where Vulkan has DLSS: temporal_dlss)
-    "render_resolution": "!temporal_metalfx+!temporal_dlss", "render_resolution_metalfx": "temporal_metalfx",
-    "render_resolution_dlss": "temporal_dlss+!temporal_metalfx",
+    # (... and AUTO with standard upscaling modes where Vulkan has FSR or DLSS: temporal_upscale)
+    "render_resolution": "!temporal_metalfx+!temporal_upscale", "render_resolution_metalfx": "temporal_metalfx",
+    "render_resolution_dlss": "temporal_upscale+!temporal_metalfx",
     "refresh_rate": "mode=fullscreen+refresh_rates goat_menus+refresh_rates",
     "hud_button_style": "high_res_hud=true",
     # (with vsync on the display paces the frames)
@@ -10419,13 +10421,13 @@ GOAT_TABS = [
                                  ("video_settings/frame_rate", "low_latency")])], []),
     ("GRAPHICS", [("QUALITY", [("video_settings", "graphics", "GRAPHICS PRESET"),
                                ("video_settings", "ray_traced_lighting"),
-                               ("video_settings/advanced", "render_resolution"),
-                               ("video_settings/advanced", "render_resolution_metalfx"),
-                               ("video_settings/advanced", "render_resolution_dlss"),
                                ("video_settings/frame_rate", "temporal_aa"),
                                ("video_settings/frame_rate", "temporal_aa_dlss"),
                                ("video_settings/frame_rate", "temporal_aa_metalfx"),
                                ("video_settings/frame_rate", "temporal_aa_dlss_get"),
+                               ("video_settings/advanced", "render_resolution"),
+                               ("video_settings/advanced", "render_resolution_metalfx"),
+                               ("video_settings/advanced", "render_resolution_dlss"),
                                ("video_settings/frame_rate", "temporal_aa_sharpness", "UPSCALER SHARPNESS"),
                                ("video_settings/frame_rate", "frame_generation"),
                                ("video_settings/frame_rate", "dynamic_resolution"),

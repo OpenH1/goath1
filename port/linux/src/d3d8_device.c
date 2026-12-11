@@ -358,21 +358,27 @@ static double render_scale_output_pixels;
 #ifdef SUPERSAMPLING
 
 /* display.render_scale's 0 (a computer's default) while NVIDIA DLSS or
-AMD FSR upscales Path Tracing (display.temporal_aa "dlss" or "fsr"):
-the automatic mode for the output's resolution (NVIDIA RTX UI Developer
-Guidelines, "Default DLSS Mode"; DLSS Programming Guide 310.6.0, 3.2.1):
-below 1920x1080 none (1.0, DLAA / Native), up to 2560x1440 Quality (2/3
-each way), up to 3840x2160 Performance (1/2), above it Ultra Performance
-(1/3). The quality mode NGX then runs is the one whose range holds the
-ratio (openh1_dlss.c's mode_choose). 0 where it does not apply */
+AMD FSR upscales the 3D view (display.temporal_aa "dlss" or "fsr"):
+- With Path Tracing on (lt_lights_pass_on()): the resolution-based auto
+  curve (NVIDIA RTX UI Developer Guidelines / DLSS 310.6.0, 3.2.1): below
+  1920x1080 1.0 (DLAA / Native), up to 2560x1440 Quality (2/3), up to
+  3840x2160 Performance (1/2), above it Ultra Performance (1/3).
+- Without Path Tracing (Classic / Enhanced): Quality (2/3, matching
+  Apple MetalFX's default) so turning on FSR or DLSS with Auto actually
+  upscales and boosts frame rate; choose Full (100%) for DLAA / Native AA.
+0 where it does not apply */
 static float render_scale_dlss_auto(void)
 {
 	double pixels = render_scale_output_pixels;
 	int technique = motion_vectors_technique();
 
-	if ((technique != 1 && technique != 2) || !temporal_upscaling() || !lt_lights_pass_on() || !(pixels > 0.0))
+	if ((technique != 1 && technique != 2) || !temporal_upscaling() || !(pixels > 0.0))
 	{
 		return 0.0f;
+	}
+	if (!lt_lights_pass_on())
+	{
+		return 2.0f / 3.0f;
 	}
 	return pixels < 1920.0 * 1080.0 ? 1.0f : pixels <= 2560.0 * 1440.0 ? 2.0f / 3.0f :
 		pixels <= 3840.0 * 2160.0 ? 0.5f : 1.0f / 3.0f;

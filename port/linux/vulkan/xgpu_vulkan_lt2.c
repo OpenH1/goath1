@@ -2589,8 +2589,9 @@ void xgpu_vulkan_lt2_prepare(void)
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_guides.comp");
 		}
 	}
-	/* Photo Mode progressive unbiased PT accumulation */
-	xgpu_vulkan_lt2_kernel_prepare("lt2_pt.comp");
+	/* Photo Mode progressive unbiased PT accumulation: lt2_pt.comp is compiled
+	lazily on demand when Photo Mode activates (or eagerly above when wavefront
+	is off) so normal startup does not pay for the monolithic megakernel. */
 	xgpu_vulkan_lt2_kernel_prepare("lt2_pt_mean.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air_mark.comp");

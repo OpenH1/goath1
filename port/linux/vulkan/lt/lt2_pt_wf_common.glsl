@@ -3085,7 +3085,9 @@ void wf_sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
 #ifdef WF_HAVE_SUBGROUP_SHARC
     uvec3 q = uvec3(round(rad * SHARC_SCALE));
     bool done = false;
-    while (!done)
+    // Hard-bounded peel loop (max 64 iterations) with direct break + scalar fallback:
+    // guarantees termination even on drivers without SPV_KHR_maximal_reconvergence.
+    for (uint iter = 0u; iter < 64u; ++iter)
     {
         uint leader_slot = subgroupBroadcastFirst(slot);
         if (slot == leader_slot)
@@ -3103,8 +3105,11 @@ void wf_sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
                 atomicAdd(lt2_buffers[SHARC_BUF].words[leader_slot + 5u], sum_n);
             }
             done = true;
+            break;
         }
     }
+    if (!done)
+        sharc_add_sample(slot, rad);
 #else
     sharc_add_sample(slot, rad);
 #endif

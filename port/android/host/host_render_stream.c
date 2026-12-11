@@ -1862,6 +1862,7 @@ struct fence_entry
 };
 
 static const struct host_render_backend *render_backend;
+static host_render_event_pump render_event_pump;
 
 static struct
 {
@@ -1869,6 +1870,8 @@ static struct
 	pthread_cond_t work;    /* for the render thread: records, a waiting guest, the end */
 	pthread_cond_t done;    /* for the guest: bytes released, frames retired */
 	pthread_t thread;
+	pthread_t owner_thread;
+	int owner_thread_valid, pumping_events;
 	int running, stopping;
 	struct xgpu_stream_ring *ring;
 	struct host_render_decoder *decoder;
@@ -2035,6 +2038,11 @@ void host_render_stream_set_backend(const struct host_render_backend *backend)
 const struct host_render_backend *host_render_stream_backend(void)
 {
 	return render_backend;
+}
+
+void host_render_stream_set_event_pump(host_render_event_pump pump)
+{
+	render_event_pump = pump;
 }
 
 void host_render_stream_gpu_completed(void)
@@ -2505,6 +2513,9 @@ int host_render_stream_open(uint32_t ring_address)
 		render.decoder = NULL;
 		return -1;
 	}
+	render.owner_thread = pthread_self();
+	render.owner_thread_valid = 1;
+	render.pumping_events = 0;
 	render.running = 1;
 	return 0;
 }
@@ -2975,6 +2986,40 @@ static int loading_stream_waits(void)
 		__atomic_load_n(&ring->decoded, __ATOMIC_ACQUIRE);
 }
 
+/* (render.lock held) wait on render.done; if a desktop event pump is
+registered and we are on the stream's owning UI thread, wake every 100 ms to
+pump OS/compositor events (Wayland xdg_wm_base.ping, X11 _NET_WM_PING, Win32,
+AppKit) so long cold shader compiles never trigger an "unresponsive" dialog.
+Normal gameplay waits finish well under 100 ms and never invoke the pump. */
+static void wait_done_pumping(void)
+{
+	host_render_event_pump pump = render_event_pump;
+
+	if (pump && render.owner_thread_valid && pthread_equal(pthread_self(), render.owner_thread) &&
+		!render.pumping_events)
+	{
+		struct timespec until;
+
+		clock_gettime(CLOCK_REALTIME, &until);
+		until.tv_nsec += 100000000L;
+		if (until.tv_nsec >= 1000000000L)
+		{
+			until.tv_sec++;
+			until.tv_nsec -= 1000000000L;
+		}
+		if (pthread_cond_timedwait(&render.done, &render.lock, &until) == ETIMEDOUT)
+		{
+			render.pumping_events = 1;
+			pthread_mutex_unlock(&render.lock);
+			pump();
+			pthread_mutex_lock(&render.lock);
+			render.pumping_events = 0;
+		}
+		return;
+	}
+	pthread_cond_wait(&render.done, &render.lock);
+}
+
 static void guest_wait(uint64_t *start)
 {
 	if (!*start)
@@ -2986,7 +3031,7 @@ static void guest_wait(uint64_t *start)
 	/* (read by the render thread's loading picture without the lock) */
 	__atomic_add_fetch(&render.guest_waiting, 1, __ATOMIC_RELAXED);
 	pthread_cond_signal(&render.work);
-	pthread_cond_wait(&render.done, &render.lock);
+	wait_done_pumping();
 	__atomic_sub_fetch(&render.guest_waiting, 1, __ATOMIC_RELAXED);
 }
 
@@ -3130,7 +3175,7 @@ void host_render_stream_call(void (*function)(void *argument), void *argument)
 	}
 	pthread_mutex_lock(&render.lock);
 	while (render.call && !render.ring->error)
-		pthread_cond_wait(&render.done, &render.lock);
+		wait_done_pumping();
 	if (render.ring->error)
 	{
 		/* (no records are played after a malformed one: nor is this) */
@@ -3144,7 +3189,7 @@ void host_render_stream_call(void (*function)(void *argument), void *argument)
 	run = render.calls_run;
 	pthread_cond_signal(&render.work);
 	while (render.calls_run == run && !render.ring->error)
-		pthread_cond_wait(&render.done, &render.lock);
+		wait_done_pumping();
 	pthread_mutex_unlock(&render.lock);
 }
 
@@ -3225,5 +3270,7 @@ void host_render_stream_close(void)
 	host_render_record_stop();
 	host_render_decoder_free(render.decoder);
 	render.decoder = NULL;
+	render.owner_thread_valid = 0;
+	render.pumping_events = 0;
 	render.running = 0;
 }
