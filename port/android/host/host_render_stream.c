@@ -80,6 +80,9 @@ static struct
 	/* when it last drew, for the longest it may wait for the stream */
 	uint64_t drawn;
 	int servicing, ready;
+	/* monotonic progress for the active load, and whether the guest owns the caption */
+	float progress;
+	int guest_caption;
 } loading;
 
 /* The line the loading screen shows while a map's preparation compiles
@@ -225,6 +228,20 @@ static void preparation_caption_update(const struct host_render_backend *backend
 	}
 	if (!preparation_caption.shown || done != preparation_caption.done || total != preparation_caption.total)
 		preparation_caption_show(backend, done, total);
+	/* During a map load (when the guest has not set its own wait caption),
+	drive the loading ring sweep across 55%..85% with real shader compile progress. */
+	if (!loading.guest_caption && total > 0 && backend->loading_progress)
+	{
+		float prep = 0.55f + 0.30f * ((float)done / (float)total);
+
+		if (prep > 0.85f)
+			prep = 0.85f;
+		if (prep > loading.progress)
+		{
+			loading.progress = prep;
+			backend->loading_progress(backend->context, loading.progress);
+		}
+	}
 }
 
 /* The loading picture covers the stream's work while the game waits for
@@ -262,6 +279,10 @@ static void loading_service(int waiting)
 		return;
 	loading.servicing = 1;
 	preparation_caption_update(loading.backend);
+	/* Re-deliver current epoch's progress once frame 0 has established art->epoch
+	so early progress updates that arrived before frame 0 are never dropped. */
+	if (loading.frame.serial > 0 && loading.progress > 0.0f && loading.backend->loading_progress)
+		loading.backend->loading_progress(loading.backend->context, loading.progress);
 	loading.frame.elapsed_ns = now - loading.frame.started_ns;
 	loading.frame.serial++;
 	loading_presentation_build(&loading.frame);
@@ -337,6 +358,8 @@ static void loading_set(const struct host_render_backend *backend, int active)
 	{
 		loading.frame.epoch++;
 		loading.frame.serial = 0;
+		loading.progress = 0.0f;
+		loading.guest_caption = 0;
 		memset(loading.costs, 0, sizeof(loading.costs));
 		loading.cost_index = 0;
 		loading.frame.started_ns = monotonic_nanoseconds();
@@ -914,6 +937,8 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 
 		memcpy(&progress, &value->value, sizeof(progress));
 		host_load_trace("loading.progress", "progress=%.3f", (double)progress);
+		if (progress == progress)
+			loading.progress = progress < 0.0f ? 0.0f : progress > 1.0f ? 1.0f : progress;
 		CALL(loading_progress, progress);
 		break;
 	}
@@ -937,6 +962,7 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 				(uint64_t)extent[0] * extent[1] != value->value - sizeof(extent))
 				return XGPU_STREAM_ERROR_RECORD;
 		}
+		loading.guest_caption = value->value ? 1 : 0;
 		CALL(loading_caption, value->value ? start + sizeof(*value) + sizeof(extent) : NULL, extent[0], extent[1]);
 		break;
 	}

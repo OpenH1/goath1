@@ -133,10 +133,38 @@ void halo_loading_begin(void)
 		halo_loading_scene();
 		loading_presentation_active = 1;
 		halo_load_trace("loading.request", "begin");
-		xgpu_backend_loading_mode(0);
+		xgpu_backend_loading_mode(1);
+		xgpu_backend_loading_progress(0.0f);
 		xgpu_backend_loading(1);
 		/* (the monks' chant under it, swelling with the load's progress) */
 		platform_loading_chant(1, 0.0f);
+	}
+}
+
+static float loading_map_progress_value;
+
+static void loading_map_progress_update(float progress, int flush_now)
+{
+	if (loading_presentation_active != 1)
+		return;
+	if (!(progress == progress))
+		progress = 0.0f;
+	progress = progress < 0.0f ? 0.0f : progress > 1.0f ? 1.0f : progress;
+	if (progress < loading_map_progress_value)
+		progress = loading_map_progress_value;
+	loading_map_progress_value = progress;
+	xgpu_backend_loading_progress(progress);
+	platform_loading_chant(1, progress);
+	if (flush_now)
+	{
+		static unsigned long long sent;
+		unsigned long long now = SDL_GetTicksNS();
+
+		if (progress >= 0.995f || now - sent >= 33000000ULL)
+		{
+			sent = now;
+			xgpu_backend_flush();
+		}
 	}
 }
 
@@ -144,9 +172,25 @@ void halo_loading_progress(float progress)
 {
 	if (loading_presentation_active == 1)
 	{
-		xgpu_backend_loading_progress(progress);
-		platform_loading_chant(1, progress);
+		if (!(progress == progress))
+			progress = 0.0f;
+		progress = progress < 0.0f ? 0.0f : progress > 1.0f ? 1.0f : progress;
+		/* Phase 1 of a map load (file precache): 0%..35% of the loading sweep
+		so enumeration, shader preparation, and lighting prep carry 35%..100%. */
+		loading_map_progress_update(progress * 0.35f, 0);
 	}
+}
+
+void halo_loading_pump_events(void);
+
+void halo_loading_map_progress(float progress)
+{
+	if (loading_presentation_active != 1)
+		return;
+	if (progress > 0.98f)
+		progress = 0.98f;
+	loading_map_progress_update(progress, 1);
+	halo_loading_pump_events();
 }
 
 /* ---------- the loading screen for the port's own waits (loading_screen.h):
@@ -317,6 +361,7 @@ void halo_loading_end(void)
 		platform_loading_chant(0, 0.0f);
 		xgpu_backend_loading(0);
 		loading_presentation_active = 0;
+		loading_map_progress_value = 0.0f;
 	}
 }
 
@@ -331,12 +376,15 @@ void halo_loading_ready(void)
 		return;
 	if (loading_presentation_active == 1)
 	{
+		/* (finish the sweep cleanly to 100% as the level comes up) */
+		loading_map_progress_update(1.0f, 0);
 		/* (the chant fades as the level comes up) */
 		platform_loading_chant(0, 0.0f);
 		/* the level's first pictures come up out of the dark (VR's eyes) */
 		halo_loading_fade_begin();
 		xgpu_backend_loading(2);
 		loading_presentation_active = 2;
+		loading_map_progress_value = 0.0f;
 	}
 }
 
@@ -362,17 +410,20 @@ void halo_loading_bake(float progress, unsigned long seconds_left)
 	if (progress < 0.0f)
 	{
 		snprintf(caption, sizeof(caption), "PREPARING LIGHTING");
+		loading_map_progress_update(0.92f, 1);
 	}
 	else
 	{
-		percent = (int)(progress * 100.0f);
-		percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+		float clamped = progress > 1.0f ? 1.0f : progress;
+
+		percent = (int)(clamped * 100.0f);
 		if (seconds_left > 0)
 			snprintf(caption, sizeof(caption), "PREPARING LIGHTING %d%% (ONE TIME), ABOUT %lu SECONDS LEFT", percent, seconds_left);
 		else if (percent > 0)
 			snprintf(caption, sizeof(caption), "PREPARING LIGHTING %d%% (ONE TIME)", percent);
 		else
 			snprintf(caption, sizeof(caption), "PREPARING LIGHTING");
+		loading_map_progress_update(0.85f + 0.13f * clamped, 1);
 	}
 	(void)loading_caption_send(caption);
 }

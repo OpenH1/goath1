@@ -146,6 +146,7 @@ int config_boolean(char const *name);
 unsigned long halo_gpu_settings_taken(void);
 void platform_log(char const *format, ...);
 void halo_loading_pump_events(void);
+void halo_loading_map_progress(float progress);
 /* cache_files.c's */
 boolean tag_index_is_group(long tag_index, long group_tag);
 
@@ -1036,10 +1037,12 @@ boolean render_enumerate_begin(boolean mirrors, boolean scope)
 	each), the models' material and masking pipelines first made in play) */
 	if (enumerate.everything && !scope && lt_lights_pass_on() && world_ao_rt_scene_ready())
 		world_ao_rt_frame();
+	halo_loading_map_progress(0.38f);
 	/* (a map's first: from its record, where it has one: render_prepared.c;
 	its structure's materials then counted as the walk counts them) */
 	if (enumerate.everything && !scope && render_prepared_replay(enumerate.mirrors))
 	{
+		halo_loading_map_progress(0.85f);
 		struct structure_bsp *structure_bsp = global_structure_bsp_get();
 		struct enumerated_materials *enumerated = enumerate.materials_enumerated[view];
 		unsigned long structures, mirrored;
@@ -1123,6 +1126,8 @@ boolean render_enumerate_next(void)
 			fog_set(pass_fog());
 			if (menu_pictures_preparing())
 				menu_pictures_recording((float)enumerate.pass / (float)passes());
+			else
+				halo_loading_map_progress(0.38f + 0.17f * ((float)enumerate.pass / (float)passes()));
 			return TRUE;
 		}
 	}
@@ -1164,7 +1169,9 @@ boolean render_enumerate_next(void)
 	cpu = halo_thread_cpu_seconds();
 	cpu = cpu < 0.0 || enumerate.started_cpu < 0.0 ? -1.0 : cpu - enumerate.started_cpu;
 	/* (the loading screen's end: the shaders and pipelines made) */
+	halo_loading_map_progress(0.55f);
 	waited = halo_gpu_prepared();
+	halo_loading_map_progress(0.85f);
 	render_prepared_record_end();
 	if (menu_pictures_preparing())
 		menu_pictures_recording(1.0f);
