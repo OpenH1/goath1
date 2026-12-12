@@ -2288,7 +2288,10 @@ static void platform_window_to_saved_display(void)
 		SDL_WINDOWPOS_CENTERED_DISPLAY(display));
 	SDL_SyncWindow(platform_window);
 	if (fullscreen)
+	{
 		SDL_SetWindowFullscreen(platform_window, true);
+		SDL_SyncWindow(platform_window);
+	}
 }
 #endif
 

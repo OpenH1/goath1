@@ -156,12 +156,13 @@ the SDL the Linux builds bring */
 #define WAYLAND_REFERENCE_LUMINANCE "openh1.wayland.reference_luminance"
 
 #ifdef _WIN32
-/* the window's display's black, peak and full-frame peak in nits, and its
-primaries (red, green, blue, white: x, y each; may be NULL), as DXGI
-reports them (port/windows/host/host_display_win.c); 0 where it says
-nothing */
-int host_display_luminance(const unsigned char luid[8], void *window, float *black_nits, float *peak_nits,
-	float *full_frame_nits, float primaries[8]);
+/* the window's display's HDR state (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),
+SDR white level (in 80-nit units), black, peak and full-frame peak in nits, and
+its primaries (red, green, blue, white: x, y each; may be NULL), as DXGI and
+Windows DisplayConfig report them (port/windows/host/host_display_win.c); 0
+where it says nothing */
+int host_display_luminance(const unsigned char luid[8], void *window, int *hdr_enabled, float *sdr_white_level,
+	float *black_nits, float *peak_nits, float *full_frame_nits, float primaries[8]);
 /* the LUID of the adapter that drives the window's monitor; 0 if not known */
 int host_display_adapter_luid(void *window, unsigned char luid[8]);
 /* each adapter DXGI lists, told to each; the count */
@@ -192,7 +193,10 @@ static void display_adapter_add(void *context, const char *name, unsigned vendor
 #endif
 
 /* display.hdr: what the window's display says (SDL's; and, on Windows,
-DXGI's black and full-frame peak), told the backend (any thread) */
+DXGI's live HDR state, SDR white, black and peak on the window's actual
+monitor), told the backend (any thread) */
+static SDL_DisplayID vulkan_window_display;
+
 static void window_hdr_read(void)
 {
 	SDL_PropertiesID properties = vulkan_window ? SDL_GetWindowProperties(vulkan_window) : 0;
@@ -200,6 +204,8 @@ static void window_hdr_read(void)
 	float sdr_white, headroom;
 	int enabled;
 
+	if (vulkan_window)
+		vulkan_window_display = SDL_GetDisplayForWindow(vulkan_window);
 	if (chosen && atof(chosen) >= 1.0)
 	{
 		xgpu_vulkan_window_hdr(1, 203.0f / 80.0f, (float)atof(chosen));
@@ -227,19 +233,54 @@ static void window_hdr_read(void)
 #ifdef _WIN32
 	{
 		/* (logged as they change) */
+		static int logged_override = -1;
 		static float logged[3];
 		unsigned char luid[8];
-		float black = 0.0f, peak = 0.0f, full_frame = 0.0f, primaries[8] = { 0.0f };
+		int dxgi_hdr = 0;
+		float dxgi_white = 0.0f, black = 0.0f, peak = 0.0f, full_frame = 0.0f, primaries[8] = { 0.0f };
 		void *window = properties ? SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL) : NULL;
 
-		if (enabled && host_display_luminance(xgpu_vulkan_device_luid(luid) ? luid : NULL, window, &black, &peak,
-			&full_frame, primaries) && (black != logged[0] || peak != logged[1] || full_frame != logged[2]))
+		/* SDL3 caches SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN at window creation and does
+		not refresh it when a window moves between SDR and HDR monitors (#1925).
+		Query DXGI on the window's live HMONITOR as the authoritative state. */
+		if (host_display_luminance(xgpu_vulkan_device_luid(luid) ? luid : NULL, window, &dxgi_hdr, &dxgi_white,
+			&black, &peak, &full_frame, primaries))
 		{
-			host_logf(HOST_LOG_INFO, "hdr: DXGI: black %.4f nits, peak %.0f nits, full-frame %.0f nits", (double)black,
-				(double)peak, (double)full_frame);
-			logged[0] = black;
-			logged[1] = peak;
-			logged[2] = full_frame;
+			if (dxgi_hdr != enabled && logged_override != dxgi_hdr)
+			{
+				host_logf(HOST_LOG_INFO, "hdr: DXGI reports %s on the window's monitor (SDL reported %s)",
+					dxgi_hdr ? "HDR" : "SDR", enabled ? "HDR" : "SDR");
+				logged_override = dxgi_hdr;
+			}
+			enabled = dxgi_hdr;
+			if (enabled)
+			{
+				if (dxgi_white > 0.0f)
+					sdr_white = dxgi_white;
+				if (peak > 0.0f)
+				{
+					float white_nits = sdr_white > 0.0f ? sdr_white * 80.0f : 203.0f;
+					float dxgi_headroom = peak / white_nits;
+
+					if (dxgi_headroom >= 1.0f)
+						headroom = dxgi_headroom;
+				}
+				if (black != logged[0] || peak != logged[1] || full_frame != logged[2])
+				{
+					host_logf(HOST_LOG_INFO, "hdr: DXGI: black %.4f nits, peak %.0f nits, full-frame %.0f nits",
+						(double)black, (double)peak, (double)full_frame);
+					logged[0] = black;
+					logged[1] = peak;
+					logged[2] = full_frame;
+				}
+			}
+			else
+			{
+				sdr_white = 0.0f;
+				headroom = 1.0f;
+				black = 0.0f;
+				full_frame = 0.0f;
+			}
 		}
 		xgpu_vulkan_window_luminance(black, full_frame);
 		/* (display.hdr_gamut's target: the display's primaries, #1124) */
@@ -282,8 +323,19 @@ static bool SDLCALL window_event(void *userdata, SDL_Event *event)
 		break;
 	case SDL_EVENT_WINDOW_HDR_STATE_CHANGED:
 	case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+	case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+	case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
 		if (SDL_GetWindowFromID(event->window.windowID) == vulkan_window)
 			window_hdr_read();
+		break;
+	case SDL_EVENT_WINDOW_MOVED:
+		if (SDL_GetWindowFromID(event->window.windowID) == vulkan_window)
+		{
+			SDL_DisplayID display = SDL_GetDisplayForWindow(vulkan_window);
+
+			if (display && display != vulkan_window_display)
+				window_hdr_read();
+		}
 		break;
 	default:
 		break;
