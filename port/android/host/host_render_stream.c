@@ -1872,6 +1872,7 @@ static struct
 	pthread_t thread;
 	pthread_t owner_thread;
 	int owner_thread_valid, pumping_events;
+	uint64_t last_event_pump;
 	int running, stopping;
 	struct xgpu_stream_ring *ring;
 	struct host_render_decoder *decoder;
@@ -2516,6 +2517,7 @@ int host_render_stream_open(uint32_t ring_address)
 	render.owner_thread = pthread_self();
 	render.owner_thread_valid = 1;
 	render.pumping_events = 0;
+	render.last_event_pump = monotonic_nanoseconds();
 	render.running = 1;
 	return 0;
 }
@@ -2986,11 +2988,33 @@ static int loading_stream_waits(void)
 		__atomic_load_n(&ring->decoded, __ATOMIC_ACQUIRE);
 }
 
-/* (render.lock held) wait on render.done; if a desktop event pump is
-registered and we are on the stream's owning UI thread, wake every 100 ms to
-pump OS/compositor events (Wayland xdg_wm_base.ping, X11 _NET_WM_PING, Win32,
-AppKit) so long cold shader compiles never trigger an "unresponsive" dialog.
-Normal gameplay waits finish well under 100 ms and never invoke the pump. */
+/* (render.lock held) if a desktop event pump is registered, we are on the
+stream's owning UI thread, and >= 100 ms has elapsed since the last frame
+submit or pump, unlock and pump OS/compositor events (Wayland xdg_wm_base.ping,
+X11 _NET_WM_PING, Win32, AppKit) so neither long waits nor bursts of short
+submits during cold map/shader preparation trigger an "unresponsive" dialog. */
+static void pump_events_if_due_locked(void)
+{
+	host_render_event_pump pump = render_event_pump;
+	uint64_t now;
+
+	if (!pump || !render.owner_thread_valid || !pthread_equal(pthread_self(), render.owner_thread) ||
+		render.pumping_events)
+	{
+		return;
+	}
+	now = monotonic_nanoseconds();
+	if (now - render.last_event_pump < 100000000ULL)
+		return;
+	render.last_event_pump = now;
+	render.pumping_events = 1;
+	pthread_mutex_unlock(&render.lock);
+	pump();
+	pthread_mutex_lock(&render.lock);
+	render.pumping_events = 0;
+	render.last_event_pump = monotonic_nanoseconds();
+}
+
 static void wait_done_pumping(void)
 {
 	host_render_event_pump pump = render_event_pump;
@@ -3000,6 +3024,7 @@ static void wait_done_pumping(void)
 	{
 		struct timespec until;
 
+		pump_events_if_due_locked();
 		clock_gettime(CLOCK_REALTIME, &until);
 		until.tv_nsec += 100000000L;
 		if (until.tv_nsec >= 1000000000L)
@@ -3008,13 +3033,7 @@ static void wait_done_pumping(void)
 			until.tv_nsec -= 1000000000L;
 		}
 		if (pthread_cond_timedwait(&render.done, &render.lock, &until) == ETIMEDOUT)
-		{
-			render.pumping_events = 1;
-			pthread_mutex_unlock(&render.lock);
-			pump();
-			pthread_mutex_lock(&render.lock);
-			render.pumping_events = 0;
-		}
+			pump_events_if_due_locked();
 		return;
 	}
 	pthread_cond_wait(&render.done, &render.lock);
@@ -3077,7 +3096,14 @@ void host_render_stream_submit(uint32_t flags)
 	pthread_mutex_lock(&render.lock);
 	render.committed = __atomic_load_n(&ring->committed, __ATOMIC_ACQUIRE);
 	if (flags & XGPU_STREAM_SUBMIT_FRAME)
-		render.frame_submitted[++render.frames_committed % 8] = monotonic_nanoseconds();
+	{
+		uint64_t now = monotonic_nanoseconds();
+
+		render.frame_submitted[++render.frames_committed % 8] = now;
+		render.last_event_pump = now;
+	}
+	else
+		pump_events_if_due_locked();
 	pthread_cond_signal(&render.work);
 	while (!ring->error)
 	{

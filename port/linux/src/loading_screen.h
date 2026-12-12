@@ -38,4 +38,9 @@ shaders ("PREPARING SHADERS n OF m"), lettered and sent to it as the map's
 preparation begins (d3d8_device.c) */
 void halo_loading_glyphs_send(void);
 
+/* Pumps OS/compositor events (SDL_PumpEvents) at most every 50 ms on the
+window's UI thread during long CPU-side loading/preparation loops so Wayland,
+X11, Windows, and macOS never pop up an "unresponsive application" dialog. */
+void halo_loading_pump_events(void);
+
 #endif

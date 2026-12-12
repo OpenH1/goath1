@@ -13011,6 +13011,7 @@ static void journal_play(unsigned long op, const struct journal_state *state)
 	float z;
 	DWORD twin;
 
+	halo_loading_pump_events();
 	journal_restore(state);
 	journal_motion_span(inputs.motion_objects != 0);
 	twin = op == JOURNAL_DRAW || op == JOURNAL_DRAW_INDEXED ? journal_material_twin(state) : 0;

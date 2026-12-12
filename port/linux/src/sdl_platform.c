@@ -205,6 +205,22 @@ void halo_loading_screen_begin(int follow_progress)
 	platform_loading_chant(1, 0.0f);
 }
 
+void halo_loading_pump_events(void)
+{
+#ifndef HALO_ANDROID
+	static unsigned long long pumped;
+	unsigned long long now;
+
+	if (!platform_window || SDL_GetCurrentThreadID() != platform_event_thread)
+		return;
+	now = SDL_GetTicksNS();
+	if (now - pumped < 50000000ULL)
+		return;
+	pumped = now;
+	SDL_PumpEvents();
+#endif
+}
+
 void halo_loading_screen_progress(float progress, char const *caption)
 {
 	int changed = 0;
@@ -229,6 +245,7 @@ void halo_loading_screen_progress(float progress, char const *caption)
 			xgpu_backend_flush();
 		}
 	}
+	halo_loading_pump_events();
 }
 
 /* the pieces of the loading screen's line of the shaders' preparation

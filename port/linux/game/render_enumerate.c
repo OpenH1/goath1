@@ -145,6 +145,7 @@ int config_boolean(char const *name);
 /* (d3d8_device.c's: config_changes() as the frame took the settings up) */
 unsigned long halo_gpu_settings_taken(void);
 void platform_log(char const *format, ...);
+void halo_loading_pump_events(void);
 /* cache_files.c's */
 boolean tag_index_is_group(long tag_index, long group_tag);
 
@@ -1111,6 +1112,7 @@ boolean render_enumerate_next(void)
 {
 	double waited, cpu;
 
+	halo_loading_pump_events();
 	if (enumerate.fog_screen == NONE)
 	{
 		do
