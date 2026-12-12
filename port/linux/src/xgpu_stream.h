@@ -600,8 +600,8 @@ struct xgpu_stream_capabilities
 	uint8_t sample_counting, bgra_vertex_colors, base_vertex, sample_mask;
 	uint8_t mixed_constant_blend, dynamic_lights, dynamic_lights_preparable, hdr;
 	/* display.ambient_occlusion "ray_traced": the backend traces the
-	occlusion's rays by the GPU's ray queries (xgpu_backend_world_ao_mesh,
-	_instances: Vulkan's VK_KHR_ray_query) */
+	occlusion's rays by the GPU's ray queries (bit 0 = VK_KHR_ray_query
+	supported; bit 1 = Path Tracing recommended for this GPU) */
 	/* (and xgpu_backend_capabilities' clear_alone and draw_bounds, and in
 	cutout_prepass its alpha_test_drop, 1, and cutout_prepass, 2) */
 	uint8_t ray_queries, cutout_prepass, clear_alone, draw_bounds;

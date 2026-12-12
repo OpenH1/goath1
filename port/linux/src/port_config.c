@@ -617,11 +617,6 @@ static const struct config_setting config_settings[] =
 	{ "display.setup_completed", _config_boolean, "false", "HALO_SETUP_COMPLETED", _environment_value,
 		_platform_all,
 		"Whether the first-run visual experience setup has been completed." },
-	{ "display.dlss_auto_enable", _config_boolean, "false", "HALO_DLSS_AUTO_ENABLE", _environment_value,
-		_platform_all,
-		"One-shot flag set when installing the NVIDIA DLSS add-on from first-run\n"
-		"setup so display.temporal_aa switches to \"dlss\" automatically on the\n"
-		"next launch once DLSS is available." },
 	{ "display.shadows", _config_string, "\"classic\"", "HALO_SHADOWS", _environment_value, _platform_all,
 		"The objects' shadows on the level: \"classic\" as the game draws them\n"
 		"(each drawn into a map, blurred and laid over the ground under it), or\n"

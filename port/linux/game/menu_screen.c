@@ -45,7 +45,6 @@ kept on the item of the same id.
 #include "benchmark.h" /* port: port/linux/game/benchmark.c */
 #include "visual_setup.h" /* port: port/linux/game/visual_setup.c */
 #include "keyboard.h" /* port: port/linux/game/keyboard.c */
-#include "../src/dlss_addon.h" /* port: port/linux/src/dlss_addon.c */
 #include "../src/game_data_page.h" /* port: port/linux/src/game_data_page.c */
 #include "../src/licenses_page.h" /* port: port/linux/src/licenses_page.c */
 #include "custom_edition_maps.h"
@@ -385,8 +384,6 @@ static boolean screen_call_add_player(struct widget_instance *widget, struct eve
 	boolean *deleted);
 static boolean screen_call_layout(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
-static boolean screen_call_dlss(struct widget_instance *widget, struct event_record *event, char const *name,
-	boolean *deleted);
 static boolean screen_call_visual_setup(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
 static boolean screen_call_game_data(struct widget_instance *widget, struct event_record *event, char const *name,
@@ -639,14 +636,6 @@ static struct screen_action const screen_actions[] =
 	/* (a choice's values' pop-up, screens/goat_choices.xml: the value
 	chosen kept) */
 	{ "goat choose", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
-	/* (the NVIDIA DLSS add-on's, screens/dlss_addon.xml (port/linux/src/
-	dlss_addon.c): NVIDIA's license accepted and the add-on downloaded, the
-	add-on removed, the game restarted for it, the license's lines paged) */
-	{ "dlss accept", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_dlss },
-	{ "dlss remove", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_dlss },
-	{ "dlss restart", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_dlss },
-	{ "dlss page up", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_dlss },
-	{ "dlss page down", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_dlss },
 	/* (the first-run graphics preset picker, screens/visual_setup.xml:
 	port/linux/game/visual_setup.c) */
 	{ "visual_setup select", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
@@ -739,8 +728,7 @@ static char const *const screen_action_names[] =
 	"close", "close all", "pause photo mode", "pause leave", "open host controls", "pause end game", "pause chapters",
 	"pause friendly fire", "pause revert", "pause restart", "pause quit",
 	"layout name", "layout legend", "layout clear", "layout shape left", "layout shape right", "layout color left",
-	"layout color right", "layout bindings use", "dlss accept", "dlss remove", "dlss restart", "dlss page up",
-	"dlss page down", "data add", "data open folder",
+	"layout color right", "layout bindings use", "data add", "data open folder",
 	"goat tab display", "goat tab graphics", "goat tab audio", "goat tab controls", "goat tab gameplay",
 	"goat tab access", "goat tab system", "goat tab vr", "goat tab help", "goat row", "goat left", "goat right", "goat apply",
 	"goat cancel", "goat keep", "goat keep revert", "checkpoints play", "checkpoints pin",
@@ -805,8 +793,6 @@ static char const *const screen_binding_names[] =
 	"benchmark.goat", "benchmark.stock",
 	"layout.controller", "layout.title", "layout.state", "layout.shape", "layout.color", "layout.about",
 	"layout.set", "layout.unset", "layout.bindings",
-	"dlss.detail", "dlss.heading", "dlss.status", "dlss.credit", "dlss.license.empty", "dlss.can_accept",
-	"dlss.can_remove", "dlss.can_restart", "dlss.panel",
 	"data.detail", "data.heading", "data.status", "data.from", "data.folder", "data.opened", "data.add",
 	"goat.tab", "goat.title", "goat.help", "goat.default", "goat.changed", "goat.pending", "goat.empty", "goat.can_restart", "goat.can_pin",
 	"goat.keep_text", "goat.keep_revert", "goat.keep_left",
@@ -848,7 +834,6 @@ static struct menu_table_source const *const screen_sources[] =
 	&pc_menu_add_player_source,
 	&benchmark_results_source,
 	&pc_menu_layout_source,
-	&dlss_addon_license_source,
 	&game_data_page_source,
 	&pc_menu_goat_source,
 	&pc_menu_checkpoint_source,
@@ -871,7 +856,6 @@ static char const *const screen_source_names[] =
 	"add.players",
 	"benchmark.results",
 	"layout.controls",
-	"dlss.license",
 	"data.sources",
 	"goat.rows",
 	"checkpoints",
@@ -930,9 +914,6 @@ static int screen_value(void *context, char const *name, char *value, unsigned l
 	/* (Controller Layout's: controller_layout_menu.inc) */
 	if (!strncmp(name, "layout.", 7))
 		return pc_menu_layout_value(name, value, size);
-	/* (the NVIDIA DLSS add-on's: port/linux/src/dlss_addon.c) */
-	if (!strncmp(name, "dlss.", 5))
-		return dlss_addon_value(name, value, size);
 	/* (the first-run graphics preset picker's: port/linux/game/visual_setup.c) */
 	if (!strncmp(name, "visual_setup.", 13))
 		return visual_setup_value(name, value, size);
@@ -1121,9 +1102,6 @@ static struct screen_place const screen_places[] =
 	/* (the question of a controller layout's bindings, a pop-up: ITS
 	BINDINGS opens it, #1144) */
 	{ "layout_bindings", "screens\\layout_bindings", NULL, NULL },
-	/* (the NVIDIA DLSS add-on, as Frame Rate & Sync's NVIDIA DLSS rows open
-	it: NVIDIA's license, the download, the removal: dlss_addon.c) */
-	{ "dlss_addon", "screens\\dlss_addon", NULL, NULL },
 	/* (the first-run graphics preset picker, over the main menu on a fresh
 	install: visual_setup.c) */
 	{ "visual_setup", "screens\\visual_setup", NULL, NULL },
@@ -3667,16 +3645,6 @@ static boolean screen_call_layout(struct widget_instance *widget, struct event_r
 	if (!strcmp(name, "layout bindings use"))
 		menu_tags_back(widget, event, deleted);
 	return TRUE;
-}
-
-/* the NVIDIA DLSS add-on's actions (port/linux/src/dlss_addon.c) */
-static boolean screen_call_dlss(struct widget_instance *widget, struct event_record *event, char const *name,
-	boolean *deleted)
-{
-	(void)widget;
-	(void)event;
-	*deleted = FALSE;
-	return dlss_addon_action(name) != 0;
 }
 
 /* the first-run graphics preset picker's actions (port/linux/game/visual_setup.c) */

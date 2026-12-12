@@ -699,7 +699,9 @@ void photo_mode_draw_overlay(void)
 
 		hints_line = photo.gamepad_used ?
 			"[LS] Move  [RT/LT] Up/Dn  [RS] Look  [LB/RB] Roll  [D-Up/Dn] FOV  [X] Reset  [Y] HUD  [A] Snap  [B] Exit" :
-			"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [B] Bounces  [H] HUD  [Enter/F10] Snap  [Esc] Exit";
+			lt_lights_pass_on() ?
+				"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [R] Reset  [B] Bounces  [H] HUD  [Enter/F10] Snap  [Esc] Exit" :
+				"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [R] Reset  [H] HUD  [Enter/F10] Snap  [Esc] Exit";
 
 		panel.x0 = (short)(screen->x0 + strip_margin_x);
 		panel.x1 = (short)(screen->x1 - strip_margin_x);

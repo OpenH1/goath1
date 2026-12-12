@@ -310,6 +310,9 @@ struct xgpu_vulkan_capabilities
 	/* the ray-traced scene's render geometry's budget (MB) by the GPU's
 	class: its type and device-local memory (0 without ray queries) */
 	int rt_budget;
+	/* Path Tracing recommended by default in first-run setup: discrete
+	NVIDIA RTX (>= 8 GB) or select newer discrete AMD RDNA 3/4 (>= 12 GB) */
+	int pt_recommended;
 	/* the device, its Vulkan version and driver, in a few words (a
 	report's: port/linux/src/report.c) */
 	char device[96];

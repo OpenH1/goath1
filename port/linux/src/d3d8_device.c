@@ -2957,19 +2957,6 @@ static void device_backend_ready(void)
 	xgpu_backend_initialize();
 	/* (display.ray_tracing "auto": on where the backend has ray queries) */
 	config_ray_queries_set(xgpu_backend_capabilities.ray_queries);
-	if (config_boolean("display.dlss_auto_enable"))
-	{
-		if (xgpu_backend_capabilities.temporal_dlss)
-		{
-			config_write("display.temporal_aa", "dlss");
-			config_write_boolean("display.dlss_auto_enable", 0);
-			platform_log("dlss: auto-enabled display.temporal_aa \"dlss\" after add-on install");
-		}
-		else if (!config_boolean("display.ray_traced_lighting"))
-		{
-			config_write_boolean("display.dlss_auto_enable", 0);
-		}
-	}
 	memory_watch_initialize();
 	mirror_page_size_set(memory_watch_page_size());
 	debug_settings.skip_vertex_shaders = config_string("debug.gpu_skip_vertex_shaders");
@@ -7154,6 +7141,11 @@ int halo_dlss_gpu(void)
 int halo_rt_supported(void)
 {
 	return xgpu_backend_capabilities.ray_queries != 0;
+}
+
+int halo_pt_recommended(void)
+{
+	return xgpu_backend_capabilities.pt_recommended != 0;
 }
 
 unsigned long halo_rt_budget_mb(void)

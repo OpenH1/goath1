@@ -13,8 +13,7 @@ struct widget_instance;
 struct event_record;
 
 /* each frame (main.c): opens the first-run modal once over the main menu
-when appropriate, or opens screens/dlss_addon right after Path Tracing is
-picked on an NVIDIA RTX GPU without DLSS installed */
+when appropriate */
 void visual_setup_frame(int main_menu_loaded);
 
 /* the screen's bindings ("visual_setup.*") and actions ("visual_setup select_pt",

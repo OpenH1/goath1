@@ -708,7 +708,8 @@ void xgpu_backend_initialize(void)
 	xgpu_backend_capabilities.dynamic_lights = stream.capabilities.dynamic_lights;
 	xgpu_backend_capabilities.hdr = stream.capabilities.hdr;
 	xgpu_backend_capabilities.deep_sdr = stream.capabilities.deep_sdr;
-	xgpu_backend_capabilities.ray_queries = stream.capabilities.ray_queries;
+	xgpu_backend_capabilities.ray_queries = (stream.capabilities.ray_queries & 1u) != 0;
+	xgpu_backend_capabilities.pt_recommended = (stream.capabilities.ray_queries & 2u) != 0;
 	xgpu_backend_capabilities.rt_budget = (unsigned long)stream.capabilities.rt_budget * 8u;
 	xgpu_backend_capabilities.soft_effects = stream.capabilities.soft_effects;
 	xgpu_backend_capabilities.temporal_upscale = stream.capabilities.temporal_upscale;

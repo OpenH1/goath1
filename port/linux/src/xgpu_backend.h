@@ -98,6 +98,9 @@ struct xgpu_backend_capabilities
 	/* display.ambient_occlusion "ray_traced": the occlusion's rays traced
 	by the GPU's ray queries (xgpu_backend_world_ao_mesh, _instances) */
 	BOOL ray_queries;
+	/* Path Tracing recommended by default in first-run setup (discrete
+	NVIDIA RTX or select newer discrete AMD RDNA 3/4 GPUs) */
+	BOOL pt_recommended;
 	/* ... and the render geometry's budget there (MB; 0 none given:
 	port/linux/game/world_rt.c's default), by the GPU's class */
 	unsigned long rt_budget;

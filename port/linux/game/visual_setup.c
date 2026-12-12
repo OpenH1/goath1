@@ -18,7 +18,6 @@ detected GPU.
 #include "benchmark.h"
 #include "demo.h"
 
-#include "../src/dlss_addon.h"
 #include "../src/port_config.h"
 #include "../src/report.h"
 
@@ -28,9 +27,8 @@ detected GPU.
 
 /* (d3d8_device.c: Track O1 GPU & RT tier helpers + existing upscaler/display helpers) */
 extern int halo_rt_supported(void);
-extern unsigned long halo_rt_budget_mb(void);
+extern int halo_pt_recommended(void);
 extern const char *halo_gpu_name(void);
-extern int halo_dlss_gpu(void);
 extern int halo_temporal_dlss_drawn(void);
 extern int halo_temporal_upscale_drawn(void);
 extern int halo_frames_unseen(void);
@@ -38,7 +36,6 @@ extern char const *xgpu_backend_device(void);
 
 /* (menu_functions.c, menu_tags.c, menu_files.c & zlib) */
 extern int pc_menu_visual_setup_open(void);
-extern int pc_menu_dlss_addon_open(void);
 extern void menu_tags_back(struct widget_instance *widget, struct event_record *event, boolean *deleted);
 extern void platform_log(char const *format, ...);
 extern unsigned long ui_widget_port_milliseconds(void);
@@ -55,17 +52,14 @@ enum
 	NUMBER_OF_VISUAL_SETUP_CHOICES
 };
 
-#define VISUAL_SETUP_RT_RECOMMENDED_MB 256UL
-
 static struct
 {
 	boolean asked;
-	boolean pending_dlss_addon;
-} visual_setup = { FALSE, FALSE };
+} visual_setup = { FALSE };
 
 static int visual_setup_rt_recommended(void)
 {
-	return halo_rt_supported() && halo_rt_budget_mb() >= VISUAL_SETUP_RT_RECOMMENDED_MB;
+	return halo_rt_supported() && halo_pt_recommended();
 }
 
 static char const *visual_setup_gpu_name(void)
@@ -123,12 +117,6 @@ static int visual_setup_suppressed(void)
 
 void visual_setup_frame(int main_menu_loaded)
 {
-	if (visual_setup.pending_dlss_addon)
-	{
-		if (main_menu_loaded && pc_menu_dlss_addon_open())
-			visual_setup.pending_dlss_addon = FALSE;
-		return;
-	}
 	if (visual_setup.asked || !main_menu_loaded)
 		return;
 	if (visual_setup_suppressed())
@@ -165,7 +153,7 @@ int visual_setup_value(char const *name, char *value, unsigned long size)
 		if (rt_rec)
 			snprintf(value, size, "PURE EYE CANDY");
 		else if (rt)
-			snprintf(value, size, "EYE CANDY \xC2\xB7 8 GB+");
+			snprintf(value, size, "EYE CANDY \xC2\xB7 HEAVY");
 		else
 			snprintf(value, size, "REQUIRES RT GPU");
 	}
@@ -231,19 +219,12 @@ static int visual_setup_apply_choice(short pick)
 		{
 			config_write("display.temporal_aa", "dlss");
 		}
-		else if (halo_dlss_gpu() && dlss_addon_offered())
-		{
-			config_write("display.temporal_aa", "fsr");
-			config_write("display.dlss_auto_enable", "true");
-			visual_setup.pending_dlss_addon = TRUE;
-		}
 		else if (halo_temporal_upscale_drawn())
 		{
 			config_write("display.temporal_aa", "fsr");
 		}
 		config_write("display.setup_completed", "true");
-		platform_log("visual_setup: selected Path Tracing%s",
-			visual_setup.pending_dlss_addon ? " (opening NVIDIA DLSS add-on)" : "");
+		platform_log("visual_setup: selected Path Tracing");
 		return TRUE;
 	}
 	if (pick == _visual_choice_enhanced)

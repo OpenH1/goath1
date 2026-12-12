@@ -458,9 +458,6 @@ picture, the line, the words for no rows) -->
 	<!-- Controller Layout's (screens/controller_layout.xml, as Button Remapping's Controller Layouts' EDIT BUTTONS ›
 	opens it: menu_functions.c's controller_layout_menu.inc), pausing the game as Settings' pages do -->
 	<widget name="screens/controller_layout" width="640" height="480" flags="pass_unhandled_to_focused_child pause_game" bitmap="main_menu/parts/background_tall"/>
-	<!-- the NVIDIA DLSS add-on's (screens/dlss_addon.xml, as Frame Rate & Sync's NVIDIA DLSS rows open it:
-	port/linux/src/dlss_addon.c), pausing the game as Settings' pages do -->
-	<widget name="screens/dlss_addon" width="640" height="480" flags="pass_unhandled_to_focused_child pause_game" bitmap="main_menu/parts/background_tall"/>
 	<!-- the first-run graphics preset picker (screens/visual_setup.xml: port/linux/game/visual_setup.c), over the
 	main menu on a fresh install; its three card preview pictures (4x of 146x119) -->
 	<widget name="screens/visual_setup" width="640" height="480" flags="pass_unhandled_to_focused_child" bitmap="main_menu/parts/background_tall"/>

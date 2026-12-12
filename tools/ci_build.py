@@ -360,15 +360,14 @@ def main() -> int:
         win_build = ROOT / "build/windows"
         dlss_dll = win_build / "openh1_dlss.dll"
         if dlss_dll.is_file():
-            import dlss_addon
-
             for name in ("openh1_dlss.dll", "nvngx_dlss.dll", "nvngx_dlssd.dll", "nvngx_dlssg.dll",
                          "NVIDIA-DLSS-LICENSE.txt"):
                 src = win_build / name
                 if src.is_file():
                     shutil.copy2(src, dist / name)
                     print(f"{src.relative_to(ROOT)} -> {dist.relative_to(ROOT)}/{name}", flush=True)
-            (dist / dlss_addon.MODULE_LICENSE).write_text(dlss_addon.MODULE_LICENSE_TEXT, encoding="utf-8")
+            (dist / linux_package.DLSS_MODULE_LICENSE).write_text(
+                linux_package.DLSS_MODULE_LICENSE_TEXT, encoding="utf-8")
         # AMD's FSR 4 DLLs and their licence in fsr4\ beside it, where the
         # build staged them (tools/vulkan_build.py's fsr4_stage)
         fsr4 = ROOT / "build/windows/fsr4"

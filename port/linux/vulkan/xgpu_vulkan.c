@@ -16567,8 +16567,39 @@ static int device_make(const struct xgpu_vulkan_options *options)
 			else
 				vk.capabilities.rt_budget = local >= ((VkDeviceSize)8 << 30) ? 256 : local >= ((VkDeviceSize)2 << 30) ?
 					128 : 64;
-			host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene's budget %d MB (%s, %.1f GB device-local)",
-				vk.capabilities.rt_budget, discrete ? "discrete" : "integrated", (double)local / 1073741824.0);
+			/* Recommend Path Tracing by default only on discrete NVIDIA RTX
+			(>= 8 GB VRAM, 7 GiB threshold for driver carveout) and select newer
+			discrete AMD RDNA 3/4 cards (RX 7700/7800/7900, RX 9000, W7700+, >= 12 GB).
+			Integrated GPUs (Steam Deck, Snapdragon/Adreno, laptop iGPUs) and older
+			cards default to Enhanced while keeping Path Tracing selectable. */
+			vk.capabilities.pt_recommended = 0;
+			if (discrete)
+			{
+				char upper[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+				size_t i;
+
+				for (i = 0; i + 1 < sizeof(upper) && vk.properties.deviceName[i]; i++)
+				{
+					unsigned char c = (unsigned char)vk.properties.deviceName[i];
+
+					upper[i] = (char)(c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c);
+				}
+				upper[i] = 0;
+				if (vk.properties.vendorID == 0x10DE && local >= ((VkDeviceSize)7 << 30) && strstr(upper, "RTX"))
+					vk.capabilities.pt_recommended = 1;
+				else if (vk.properties.vendorID == 0x1002 && local >= ((VkDeviceSize)10 << 30) &&
+					(strstr(upper, "RX 90") || strstr(upper, "RX 79") || strstr(upper, "RX 78") ||
+					 strstr(upper, "RX 77") || strstr(upper, "W79") || strstr(upper, "W78") ||
+					 strstr(upper, "W77") || strstr(upper, "NAVI31") || strstr(upper, "NAVI32") ||
+					 strstr(upper, "NAVI4") || strstr(upper, "GFX1100") || strstr(upper, "GFX1101") ||
+					 strstr(upper, "GFX12")))
+				{
+					vk.capabilities.pt_recommended = 1;
+				}
+			}
+			host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene's budget %d MB (%s, %.1f GB device-local, pt_recommended=%d)",
+				vk.capabilities.rt_budget, discrete ? "discrete" : "integrated", (double)local / 1073741824.0,
+				vk.capabilities.pt_recommended);
 		}
 	}
 

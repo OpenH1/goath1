@@ -40,7 +40,6 @@ Render thread alone, as the core.
 #include "xgpu_vulkan_framegen.h"
 #include "host.h"
 #include "host_load_trace.h"
-#include "dlss_addon_folder.h"
 
 /* (xgpu_vulkan.c's shared pipeline cache) */
 VkPipelineCache xgpu_vulkan_pipeline_cache(void);
@@ -141,34 +140,19 @@ static struct
 /* ---------- the module */
 
 #if !defined(__ANDROID__) && !defined(__APPLE__)
-/* the module at path (NULL: the one beside the executable) loaded: its
-entry, NULL if it could not be */
-static openh1_dlss_entry module_open(const char *path)
+/* the bundled module beside the executable (or in ../lib/openh1 via rpath on
+Linux) loaded: its entry, NULL if absent or unusable */
+static openh1_dlss_entry module_open(void)
 {
 #ifdef _WIN32
-	HMODULE library;
+	HMODULE library = LoadLibraryExW(L"openh1_dlss.dll", NULL,
+		LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 
-	if (path)
-	{
-		wchar_t wide[1200];
-
-		/* (the DLSS runtime beside it found there: the module's own folder,
-		openh1_dlss.c's) */
-		if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, (int)(sizeof(wide) / sizeof(wide[0]))))
-			return NULL;
-		library = LoadLibraryExW(wide, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-	}
-	else
-		library = LoadLibraryExW(L"openh1_dlss.dll", NULL,
-			LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 	return library ? (openh1_dlss_entry)(void *)GetProcAddress(library, "openh1_dlss") : NULL;
 #else
-	/* (beside the executable: its rpath's $ORIGIN) */
-	void *library = dlopen(path ? path : "libopenh1_dlss.so", RTLD_NOW | RTLD_LOCAL);
+	/* (beside the executable: its rpath's $ORIGIN:$ORIGIN/../lib/openh1) */
+	void *library = dlopen("libopenh1_dlss.so", RTLD_NOW | RTLD_LOCAL);
 
-	if (!library && path)
-		host_logf(HOST_LOG_WARN, "vulkan: display.temporal_aa \"dlss\": the DLSS add-on's module did not load (%s)",
-			dlerror());
 	return library ? (openh1_dlss_entry)dlsym(library, "openh1_dlss") : NULL;
 #endif
 }
@@ -185,35 +169,7 @@ int xgpu_vulkan_dlss_load(void)
 		return 1;
 	if (getenv("HALO_VULKAN_NO_DLSS"))
 		return 0;
-	/* (a build's bundled module beside the executable or in ../lib/openh1) */
-	entry = module_open(NULL);
-	/* (legacy fallback: a previously downloaded add-on, unless marked for removal) */
-	if (!entry)
-	{
-		char folder[1024], path[1200], mark[1200];
-		FILE *file;
-
-		if (dlss_addon_folder(folder, sizeof(folder)))
-		{
-			snprintf(path, sizeof(path), "%s" DLSS_ADDON_SEPARATOR DLSS_ADDON_NAME DLSS_ADDON_SEPARATOR
-				DLSS_ADDON_MODULE, folder);
-			snprintf(mark, sizeof(mark), "%s" DLSS_ADDON_SEPARATOR DLSS_ADDON_NAME DLSS_ADDON_SEPARATOR
-				DLSS_ADDON_REMOVE_MARK, folder);
-			if ((file = fopen(mark, "rb")) != NULL)
-			{
-				fclose(file);
-				path[0] = 0;
-			}
-			else if ((file = fopen(path, "rb")) != NULL)
-				fclose(file);
-			else
-				path[0] = 0;
-			if (path[0])
-				entry = module_open(path);
-			if (entry)
-				host_logf(HOST_LOG_INFO, "vulkan: display.temporal_aa \"dlss\": the DLSS add-on's module, %s", path);
-		}
-	}
+	entry = module_open();
 	if (!entry)
 		return 0;
 	dlss.calls = entry();

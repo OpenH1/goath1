@@ -11354,7 +11354,8 @@ static void stream_initialize(void *context, struct xgpu_stream_capabilities *ca
 	where the device reads its colour attachments, the desktop's) */
 	capabilities->hdr = stream.capabilities.color_read != 0;
 	/* (display.ambient_occlusion "ray_traced": xgpu_vulkan_rt.c) */
-	capabilities->ray_queries = stream.capabilities.ray_queries != 0;
+	capabilities->ray_queries = (uint8_t)((stream.capabilities.ray_queries != 0) |
+		(stream.capabilities.pt_recommended ? 2 : 0));
 	/* (display.output_depth: RGBA16's 16-bit channels) */
 	capabilities->deep_sdr = stream.capabilities.deep_sdr != 0;
 	/* (display.soft_particles: the VR effects' soft fade in a draw of no
