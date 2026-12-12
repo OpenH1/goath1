@@ -403,14 +403,21 @@ vec3 eval_gas_giant(vec3 N, vec3 sun_dir, float band_angle, float z, float r, ve
 
     if (is_space)
     {
-        // Space/night sky: deep crisp night side with subtle ambient floor
-        float space_shadow = mix(0.06, 1.0, lit_soft);
-        surface *= mix(1.0, space_shadow, 0.55);
+        // Space/night sky: preserve subtle night-side cloud structure without double-crushing
+        // texels that are already shadowed in the stock bitmap (e.g. ui.map Threshold)
+        float space_shadow = mix(0.18, 1.0, lit_soft);
+        float darken_w = 0.45 * smoothstep(0.08, 0.35, orig_lum);
+        surface *= mix(1.0, space_shadow, darken_w);
+        vec3 night_base = mix(vec3(0.13, 0.10, 0.09), max(base_rgb, vec3(0.09, 0.075, 0.065)),
+                              smoothstep(0.02, 0.14, orig_lum));
+        vec3 night_floor = night_base * mix(0.76, 1.24, pat) * (0.34 + 0.36 * limb_dark);
+        surface = max(surface, night_floor * (1.0 - lit_soft) * 0.85);
     }
 
     // Physically smooth Rayleigh atmospheric scatter strictly matching the planet's sunlit side
     // (clean pale sky-blue to warm pale haze; never introduces magenta/purple fringe!)
     vec3 rayleigh_tint = mix(vec3(0.58, 0.78, 0.98), vec3(0.94, 0.85, 0.72), warmth * 0.65);
+    vec3 night_limb_tint = vec3(0.48, 0.56, 0.82);
 
     vec3 col = surface;
     float alpha = orig_smooth.a;
@@ -420,22 +427,28 @@ vec3 eval_gas_giant(vec3 N, vec3 sun_dir, float band_angle, float z, float r, ve
         float aa = clamp(fwidth(r), 0.001, 0.04);
         float disc_mask = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, r);
         float sun_rim_w = smoothstep(-0.18, 0.55, ndl);
+        float night_rim_w = is_space ? (1.0 - sun_rim_w) * 0.16 : 0.0;
         float rim_base = max(1.0 - clamp(z, 0.0, 1.0), 1.0e-5);
-        float inner_rim = pow(rim_base, 3.8) * sun_rim_w * (is_space ? 0.32 : 0.20);
+        vec3 inner_limb = rayleigh_tint * (sun_rim_w * (is_space ? 0.32 : 0.20)) +
+                          night_limb_tint * night_rim_w;
+        float inner_rim_p = pow(rim_base, 3.8);
 
         // Tight Rayleigh horizon scatter hugging r <= 1.015 and fading strictly to 0 at r = 1.02
         // (eliminates detached bright halo rings while keeping a natural atmospheric limb)
         vec2 limb_dir = (r > 1.0e-4) ? (p_disc / r) : vec2(1.0, 0.0);
         float outer_sun_w = smoothstep(-0.20, 0.55, dot(vec3(limb_dir, 0.0), sun_dir));
+        float outer_night_w = is_space ? (1.0 - outer_sun_w) * 0.12 : 0.0;
         float outer_t = clamp((r - 1.0) / 0.020, 0.0, 1.0);
-        float outer_scatter = (1.0 - outer_t) * (1.0 - outer_t) *
+        float outer_falloff = (1.0 - outer_t) * (1.0 - outer_t) *
                               (1.0 - smoothstep(1.012, 1.020, r)) *
-                              (1.0 - disc_mask) * outer_sun_w * edge_fade *
-                              (is_space ? 0.22 : 0.13);
+                              (1.0 - disc_mask) * edge_fade;
+        vec3 outer_scatter = (rayleigh_tint * (outer_sun_w * (is_space ? 0.22 : 0.13)) +
+                              night_limb_tint * outer_night_w) * outer_falloff;
+        float outer_alpha = (outer_sun_w * (is_space ? 0.22 : 0.13) + outer_night_w) * outer_falloff;
 
-        col = (surface + rayleigh_tint * inner_rim) * disc_mask + rayleigh_tint * outer_scatter;
+        col = (surface + inner_limb * inner_rim_p) * disc_mask + outer_scatter;
         float disc_alpha = mix(orig_smooth.a, 1.0, smoothstep(0.75, 0.92, orig_smooth.a)) * disc_mask;
-        alpha = max(disc_alpha, outer_scatter * 0.65);
+        alpha = max(disc_alpha, outer_alpha * 0.65);
     }
 
     out_alpha = clamp(alpha, 0.0, 1.0);

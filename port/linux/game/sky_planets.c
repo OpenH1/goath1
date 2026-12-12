@@ -13,8 +13,9 @@ paths and sky model region names, and runs a one-time CPU bitmap analysis
   - Ring strip orientation (horizontal vs vertical), band bounds, aspect, and seed
   - Space/night vs daytime atmospheric sky veil
 
-Skips ui.map's threshold space while the main menu's galaxy_sky / sky_layers
-is active so the menu planet stays untouched.
+Also enhances ui.map's Threshold planet on the main menu alongside the
+Vulkan particle galaxy / procedural starfield layers (sky_layers.c skips
+its legacy CPU planet bake whenever sky_planets is enabled).
 */
 
 #include "cseries.h"
@@ -32,7 +33,6 @@ is active so the menu planet stays untouched.
 #include "tag_files/tag_files.h"
 #include "tag_files/tag_groups.h"
 
-#include "galaxy_sky.h"
 #include "sky_planets.h"
 
 #include <xtl.h>
@@ -98,9 +98,6 @@ enum
 	   (0 = default 1.0, 41 = exact 1.0). Keeps kind_code < 2^22 so float32 + 0.5f is exact. */
 	SKY_PLANET_ASPECT_SHIFT = 15,
 	SKY_PLANET_ASPECT_MASK = 127,
-
-	/* galaxy_sky.c / sky_layers.h SKY_LAYER_PLANET */
-	SKY_PLANET_MENU_LAYER_INDEX = 3,
 };
 
 #define SKY_PLANET_PI 3.14159265358979323846f
@@ -244,7 +241,6 @@ struct sky_planet_entry
 {
 	const void *shader;
 	float params[8];
-	int is_menu_threshold;
 };
 
 static struct sky_planet_entry sky_planet_entries[SKY_PLANETS_MAX];
@@ -1479,7 +1475,6 @@ void sky_planets_tags_loaded(void)
 	struct scenario const *scenario = NULL;
 	long tag_i;
 	long sky_i;
-	int has_menu_galaxy = 0;
 	char summary[512];
 	size_t summary_len = 0;
 
@@ -1502,7 +1497,6 @@ void sky_planets_tags_loaded(void)
 	if (!scenario || scenario->sky_references.count <= 0 || !scenario->sky_references.address)
 		return;
 
-	has_menu_galaxy = (tag_loaded(BITMAP_GROUP_TAG, "sky\\sky_x10\\bitmaps\\galaxy") != NONE);
 	summary[0] = '\0';
 
 	for (sky_i = 0; sky_i < scenario->sky_references.count; sky_i++)
@@ -1684,7 +1678,6 @@ void sky_planets_tags_loaded(void)
 				entry->params[5] = ring_has_alpha_edge;
 				entry->params[6] = ring_mean_lum;
 				entry->params[7] = ring_seed;
-				entry->is_menu_threshold = 0;
 			}
 			else
 			{
@@ -1746,8 +1739,6 @@ void sky_planets_tags_loaded(void)
 				entry->params[5] = sun_dir[1];
 				entry->params[6] = sun_dir[2];
 				entry->params[7] = band_angle;
-				entry->is_menu_threshold = (has_menu_galaxy &&
-					strcmp(bitmap_path, "sky/planets/threshold space") == 0) ? 1 : 0;
 			}
 
 			if (summary_len < sizeof(summary) - 1)
@@ -1805,9 +1796,6 @@ int sky_planets_shader_params(const void *shader, float out_params[8])
 	{
 		if (sky_planet_entries[i].shader == shader)
 		{
-			if (sky_planet_entries[i].is_menu_threshold &&
-				(sky_layer_data(SKY_PLANET_MENU_LAYER_INDEX) != 0 || galaxy_sky_data() != 0))
-				return 0;
 			memcpy(out_params, sky_planet_entries[i].params, sizeof(sky_planet_entries[i].params));
 			return 1;
 		}

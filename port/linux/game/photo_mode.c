@@ -102,6 +102,7 @@ static struct
 	boolean capturing;
 	boolean fov_seeded;
 	boolean gamepad_used;
+	boolean unbiased;
 
 	real_point3d position;
 	float yaw;
@@ -137,18 +138,19 @@ static struct
 	int prev_hide_hud;
 	int prev_reset_view;
 	int prev_cycle_bounces;
+	int prev_toggle_mode;
 
 	/* wall-clock timing & capture toast */
 	unsigned long long last_ns;
 	unsigned long long toast_until_ns;
 	char toast_text[160];
 } photo = {
-	FALSE, FALSE, FALSE, FALSE, FALSE, FALSE,
+	FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE,
 	{ 0.0f, 0.0f, 0.0f }, 0.0f, 0.0f, 0.0f, PHOTO_FOV_DEFAULT, PHOTO_FOV_DEFAULT, 1.0f,
 	{ 0.0f, 0.0f, 0.0f }, 0.0f, 0.0f, 0.0f, 0.0f,
 	{ 0.0f, 0.0f, 0.0f }, 0.0f, 0.0f, 0.0f, PHOTO_FOV_DEFAULT, PHOTO_BOUNCES_DEFAULT,
 	PHOTO_BOUNCES_DEFAULT, 0u,
-	0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0,
 	0ULL, 0ULL, { 0 }
 };
 
@@ -296,7 +298,7 @@ int photo_mode_active(void)
 
 int photo_mode_pt_native(void)
 {
-	return photo.active && lt_lights_pass_on() ? 1 : 0;
+	return photo.active && photo.unbiased && lt_lights_pass_on() ? 1 : 0;
 }
 
 void photo_mode_enter(void)
@@ -313,6 +315,7 @@ void photo_mode_enter(void)
 	photo.active = TRUE;
 	photo.hud_hidden = FALSE;
 	photo.capturing = FALSE;
+	photo.unbiased = FALSE;
 	photo.speed_mult = 1.0f;
 	photo.vel_pos.i = photo.vel_pos.j = photo.vel_pos.k = 0.0f;
 	photo.vel_yaw = 0.0f;
@@ -336,9 +339,10 @@ void photo_mode_enter(void)
 	photo.prev_hide_hud = in.hide_hud;
 	photo.prev_reset_view = in.reset_view;
 	photo.prev_cycle_bounces = in.cycle_bounces;
+	photo.prev_toggle_mode = in.toggle_mode;
 	photo.gamepad_used = in.gamepad_used ? TRUE : FALSE;
 
-	platform_log("photo_mode: entered (bounces=%u)", photo.bounces);
+	platform_log("photo_mode: entered (mode=fast, bounces=%u)", photo.bounces);
 }
 
 void photo_mode_exit(void)
@@ -348,6 +352,7 @@ void photo_mode_exit(void)
 	photo.active = FALSE;
 	photo.capturing = FALSE;
 	photo.hud_hidden = FALSE;
+	photo.unbiased = FALSE;
 	photo.sample_index = 0u;
 	photo.toast_until_ns = 0ULL;
 	photo.toast_text[0] = '\0';
@@ -437,8 +442,16 @@ void photo_mode_update(void)
 		photo.vel_fov = 0.0f;
 	}
 
-	/* Cycle PT bounce depth 1 -> 2 -> 3 -> 4 -> 1. */
-	if (in.cycle_bounces && !photo.prev_cycle_bounces)
+	/* Toggle Fast (denoised) vs Unbiased progressive PT accumulation. */
+	if (lt_lights_pass_on() && in.toggle_mode && !photo.prev_toggle_mode)
+	{
+		photo.unbiased = !photo.unbiased;
+		photo.sample_index = 0u;
+		platform_log("photo_mode: switched to %s", photo.unbiased ? "unbiased" : "fast");
+	}
+
+	/* Cycle PT bounce depth 1 -> 2 -> 3 -> 4 -> 1 (in Unbiased mode). */
+	if (photo.unbiased && in.cycle_bounces && !photo.prev_cycle_bounces)
 		photo.bounces = (photo.bounces % PHOTO_BOUNCES_MAX) + PHOTO_BOUNCES_MIN;
 
 	/* Clean 1-frame HUD-hidden PNG capture (without resetting accumulation). */
@@ -459,6 +472,7 @@ void photo_mode_update(void)
 	photo.prev_hide_hud = in.hide_hud;
 	photo.prev_reset_view = in.reset_view;
 	photo.prev_cycle_bounces = in.cycle_bounces;
+	photo.prev_toggle_mode = in.toggle_mode;
 
 	/* Speed modifier: Shift fast 3x, Alt precision 0.2x. */
 	photo.speed_mult = in.fast ? PHOTO_FAST_MULT : in.slow ? PHOTO_SLOW_MULT : 1.0f;
@@ -542,7 +556,7 @@ void photo_mode_update(void)
 		photo.fov_deg != photo.prev_fov_deg;
 	bounces_changed = photo.bounces != photo.prev_bounces;
 
-	if (!lt_lights_pass_on())
+	if (!photo.unbiased || !lt_lights_pass_on())
 		photo.sample_index = 0u;
 	else if (camera_moved)
 		photo.sample_index = 0u;
@@ -594,7 +608,7 @@ void photo_mode_apply_camera(struct render_window *window)
 
 void photo_mode_emit_stream(void)
 {
-	if (photo.active)
+	if (photo.active && photo.unbiased)
 		xgpu_backend_photo_mode(1u, photo.sample_index, photo.bounces, 0u);
 	else
 		xgpu_backend_photo_mode(0u, 0u, 0u, 0u);
@@ -675,15 +689,20 @@ void photo_mode_draw_overlay(void)
 
 		if (lt_lights_pass_on())
 		{
-			if (photo.sample_index > 0u)
+			if (!photo.unbiased)
 			{
-				snprintf(status_line, sizeof(status_line), "PT ACCUMULATING  -  %u SPP  -  %u %s",
+				snprintf(status_line, sizeof(status_line), "PHOTO MODE  -  FAST (DENOISED)");
+				status_color = &color_toast;
+			}
+			else if (photo.sample_index > 0u)
+			{
+				snprintf(status_line, sizeof(status_line), "UNBIASED PT  -  %u SPP  -  %u %s",
 					photo.sample_index, photo.bounces, photo.bounces == 1u ? "BOUNCE" : "BOUNCES");
 				status_color = &color_accum;
 			}
 			else
 			{
-				snprintf(status_line, sizeof(status_line), "PT PREVIEW  -  %u %s",
+				snprintf(status_line, sizeof(status_line), "UNBIASED PT PREVIEW  -  %u %s",
 					photo.bounces, photo.bounces == 1u ? "BOUNCE" : "BOUNCES");
 				status_color = &color_preview;
 			}
@@ -698,9 +717,15 @@ void photo_mode_draw_overlay(void)
 			photo.fov_deg, roll_deg, speed_text);
 
 		hints_line = photo.gamepad_used ?
-			"[LS] Move  [RT/LT] Up/Dn  [RS] Look  [LB/RB] Roll  [D-Up/Dn] FOV  [X] Reset  [Y] HUD  [A] Snap  [B] Exit" :
+			(lt_lights_pass_on() ?
+				(photo.unbiased ?
+					"[LS] Move  [RT/LT] Up/Dn  [RS] Look  [LB/RB] Roll  [D-Up/Dn] FOV  [D-Right] Fast  [X] Reset  [Y] HUD  [A] Snap  [B] Exit" :
+					"[LS] Move  [RT/LT] Up/Dn  [RS] Look  [LB/RB] Roll  [D-Up/Dn] FOV  [D-Right] Unbiased  [X] Reset  [Y] HUD  [A] Snap  [B] Exit") :
+				"[LS] Move  [RT/LT] Up/Dn  [RS] Look  [LB/RB] Roll  [D-Up/Dn] FOV  [X] Reset  [Y] HUD  [A] Snap  [B] Exit") :
 			lt_lights_pass_on() ?
-				"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [R] Reset  [B] Bounces  [H] HUD  [Enter/F10] Snap  [Esc] Exit" :
+				(photo.unbiased ?
+					"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [R] Reset  [M] Fast Mode  [B] Bounces  [H] HUD  [Enter/F10] Snap  [Esc] Exit" :
+					"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [R] Reset  [M] Unbiased PT  [H] HUD  [Enter/F10] Snap  [Esc] Exit") :
 				"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [R] Reset  [H] HUD  [Enter/F10] Snap  [Esc] Exit";
 
 		panel.x0 = (short)(screen->x0 + strip_margin_x);

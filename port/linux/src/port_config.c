@@ -664,11 +664,11 @@ static const struct config_setting config_settings[] =
 		"the HUD keep inside, for a TV that cuts off its picture's edges\n"
 		"(overscan). 100 (the default) is the whole screen; 90 a TV's usual\n"
 		"safe area." },
-	{ "display.menu_galaxy", _config_string, "\"off\"", "HALO_MENU_GALAXY", _environment_value, _platform_all,
+	{ "display.menu_galaxy", _config_string, "\"auto\"", "HALO_MENU_GALAXY", _environment_value, _platform_all,
 		"The menus' galaxy sky (a screen's sky=\"galaxy\", docs/menu_screens.md),\n"
 		"Vulkan only: \"auto\" or \"stored\" draws it again over a second's frames\n"
 		"as the camera turns; \"live\" draws it whole each time; \"off\" keeps\n"
-		"ui.map's original bitmap. Other renderers keep it." },
+		"ui.map's original bitmap. Other renderers keep it." GRAPHICS_CHOOSES },
 	{ "display.menu_stars_brightness", _config_real, "1.0", "HALO_MENU_STARS_BRIGHTNESS", _environment_value,
 		_platform_all,
 		"With display.menu_galaxy: the menu sky's baked stars and the galaxy's\n"
@@ -5431,6 +5431,7 @@ static const struct
 	{ "display.soft_particles", "false" },
 	{ "display.alpha_coverage", "false" },
 	{ "display.smooth_lightmaps", "false" },
+	{ "display.menu_galaxy", "\"off\"" },
 	{ "game.enhanced_animations", "false", 1 },
 	{ "display.menu_fade", "true", 1 },
 };

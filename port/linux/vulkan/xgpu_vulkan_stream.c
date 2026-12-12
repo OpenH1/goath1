@@ -473,7 +473,7 @@ static struct
 	uint32_t back_buffer;
 	/* display.hdr: the frames are HDR (stream_hdr) */
 	int hdr_active;
-	int preparing, prepared;
+	int preparing, prepared, lt_prepared;
 	uint64_t prepare_pipelines;
 	/* the dynamic lights' glows' shaders for 1, 2 and 4 layers
 	(halo_shaders) */
@@ -1926,8 +1926,15 @@ static void stream_lt_prepare(void)
 {
 	struct stream_target *color = target_get(stream.color);
 
-	xgpu_vulkan_lt_prepare();
-	xgpu_vulkan_lt2_primary_prepare();
+	/* Launch the async LT2/RT/sky kernel batch once per preparation so later
+	 * stream_set_targets() calls during the same enumeration do not re-enter
+	 * xgpu_vulkan_lt2_prepare() and synchronously block on lt2_prepare_batch_finish(1). */
+	if (!stream.lt_prepared)
+	{
+		stream.lt_prepared = 1;
+		xgpu_vulkan_lt_prepare();
+		xgpu_vulkan_lt2_primary_prepare();
+	}
 	if (color && color->image && !(stream.samples > 1 && color->multisampled))
 	{
 		/* (and into each other colour a window's view is drawn into, which
@@ -11418,6 +11425,7 @@ static void stream_prepare(void *context)
 	kernels: the render thread idle, its picture at its own pace) */
 	xgpu_vulkan_preparation_service(host_render_stream_loading_service_waiting);
 	stream.preparing = 1;
+	stream.lt_prepared = 0;
 	prepass.prev_world_camera_valid = 0;
 	material.replaces = material_replacing();
 	rt_shadows.preparing = 0;

@@ -1424,7 +1424,11 @@ static void tall_build_search(struct screen_tall *tall, struct menu_screen const
 					!strcmp(button->action, "search next") && menu_screen_when(button->when))
 				{
 					search->key_name = button->key;
-					search->key = tall_add(tall, search->list, tall_tag("header_detail_left"),
+					/* Parent to screen (like tall->detail_key), not search->list:
+					 * header_detail_left is 300px wide, so placing it in a column_list
+					 * turned it into a mouse item that swallowed clicks on SEARCH and
+					 * its magnifying glass. */
+					search->key = tall_add(tall, tall->body->parent, tall_tag("header_detail_left"),
 						(short)(right - 16 - TALL_SEARCH_GAP - TALL_BAND_SEARCH_WORD), y, 106, 0, 0, 0);
 					tall_text_set(search->key, tall_key_picture(button->key));
 				}
