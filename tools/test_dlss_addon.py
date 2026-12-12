@@ -89,13 +89,20 @@ def test_committed_pin_pins_nothing():
     assert dlss_addon.PIN.read_text() == dlss_addon.pin_text([], "none")
 
 
-def test_package_without_nvidia_files(build, tmp_path):
-    """the Linux release's tree from a --dlss build's folder: none of NVIDIA's files in it"""
+def test_package_bundles_dlss_files(build, tmp_path):
+    """the Linux release's tree from a --dlss build bundles the DLSS module, runtimes and licences"""
     for name in ("halo", "libSDL3.so.0", "openh1.assets"):
         (build / name).write_bytes(name.encode())
     tree = tmp_path / "tree"
     linux_package.stage_tree(tree, build / "halo", build / "libSDL3.so.0", linux_package.notices("linux"))
-    assert dlss_addon.check_package(tree) == []
+    assert (tree / "lib/openh1/libopenh1_dlss.so").is_file()
+    assert (tree / "lib/openh1" / RUNTIME).is_file()
+    assert (tree / "share/licenses/openh1/NVIDIA-DLSS-LICENSE.txt").is_file()
+    assert (tree / "share/licenses/openh1/OPENH1-DLSS-LICENSE.txt").is_file()
+    vr_tree = tmp_path / "vr_tree"
+    linux_package.stage_tree(vr_tree, build / "halo", build / "libSDL3.so.0", linux_package.notices("linux"), vr=True)
+    assert not (vr_tree / "lib/openh1/libopenh1_dlss.so").exists()
+    assert not (vr_tree / "lib/openh1" / RUNTIME).exists()
 
 
 def test_package_check_finds_nvidia_files(tmp_path):

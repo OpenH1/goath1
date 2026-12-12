@@ -185,7 +185,10 @@ int xgpu_vulkan_dlss_load(void)
 		return 1;
 	if (getenv("HALO_VULKAN_NO_DLSS"))
 		return 0;
-	/* (the add-on's, unless it is to be removed: dlss_addon_folder.h) */
+	/* (a build's bundled module beside the executable or in ../lib/openh1) */
+	entry = module_open(NULL);
+	/* (legacy fallback: a previously downloaded add-on, unless marked for removal) */
+	if (!entry)
 	{
 		char folder[1024], path[1200], mark[1200];
 		FILE *file;
@@ -211,9 +214,6 @@ int xgpu_vulkan_dlss_load(void)
 				host_logf(HOST_LOG_INFO, "vulkan: display.temporal_aa \"dlss\": the DLSS add-on's module, %s", path);
 		}
 	}
-	/* (a build's, beside the executable) */
-	if (!entry)
-		entry = module_open(NULL);
 	if (!entry)
 		return 0;
 	dlss.calls = entry();

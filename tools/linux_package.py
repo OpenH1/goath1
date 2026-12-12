@@ -184,6 +184,22 @@ def stage_tree(dist: Path, executable: Path, library: Optional[Path], notices: I
     _copy(COMMAND, dist / "bin" / COMMAND.name)
     if library:
         _copy(library, dist / "lib" / NAME / library.name)
+    # (NVIDIA DLSS: the MIT module and NVIDIA's redistributable runtimes, where
+    # the build has them beside the executable: xgpu_vulkan_dlss.c loads
+    # libopenh1_dlss.so via $ORIGIN/../lib/openh1 and openh1_dlss.c locates the
+    # runtimes beside itself)
+    dlss_mod = executable.parent / "libopenh1_dlss.so"
+    if not vr and dlss_mod.is_file():
+        _copy(dlss_mod, dist / "lib" / NAME / dlss_mod.name)
+        for runtime in sorted(executable.parent.glob("libnvidia-ngx-dlss*.so.*")):
+            if runtime.is_file():
+                _copy(runtime, dist / "lib" / NAME / runtime.name)
+        dlss_license = executable.parent / "NVIDIA-DLSS-LICENSE.txt"
+        if dlss_license.is_file():
+            _copy(dlss_license, dist / "share/licenses" / NAME / dlss_license.name)
+        mit_license = dist / "share/licenses" / NAME / dlss_addon.MODULE_LICENSE
+        mit_license.parent.mkdir(parents=True, exist_ok=True)
+        mit_license.write_text(dlss_addon.MODULE_LICENSE_TEXT, encoding="utf-8")
     # (AMD FSR 4: ffx-vk-linux and AMD's DLLs, where the build has them beside
     # the executable: xgpu_vulkan_fsr4.c finds them in lib/openh1)
     bridge = executable.parent / "libffx_vk_linux.so"
@@ -218,10 +234,6 @@ def stage_tree(dist: Path, executable: Path, library: Optional[Path], notices: I
     _copy(PROJECT_LICENSE, dist / "share/licenses" / NAME / PROJECT_LICENSE.name)
     for source, name in notices:
         _copy(source, dist / "share/licenses" / NAME / name)
-    # (none of NVIDIA's files, nor the DLSS module: the add-on's, downloaded apart, tools/dlss_addon.py)
-    found = dlss_addon.check_package(dist)
-    if found:
-        raise RuntimeError(f"the package would hold NVIDIA's or the DLSS add-on's files: {found}")
 
 
 def mode(name: str) -> int:
