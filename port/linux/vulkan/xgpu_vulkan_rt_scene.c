@@ -9,6 +9,7 @@ Render thread alone, as the core.
 */
 
 #include "xgpu_vulkan_rt_internal.h"
+#include "xgpu_vulkan_surface_synth.h"
 
 /* ---------- the scenes */
 
@@ -2849,13 +2850,11 @@ static uint64_t rt_settle_left(void)
 /* the scene made whole while the loading screen is still up (the game's
 first picture of a map, its meshes and maps given: xgpu_vulkan_rt_loading):
 every material's alpha map found (the other slots as in play), BSP geometry
-finalized (terrain subdivision/displacement & ground base textures) before
-the first OMM/BLAS build, every micromap whose maps are found made, every
-mesh built and compacted, each round submitted and waited for, until a
-round leaves nothing or changes nothing. In play the same work came over
-the first frames (16 slots found a frame, a mesh's micromap once its maps
-were, then its structure built again and compacted), hundreds of ms of
-GPU time in the frames after the load */
+finalized (terrain subdivision/displacement, grounded rock contact planes &
+ground base textures) before the first OMM/BLAS build, every micromap whose
+maps are found made, every mesh built and compacted, and map-load surface-synth
+PBR/Toksvig LUTs baked in chunked batches so Frame 1 renders with final
+materials and zero present stall */
 static void rt_settle(void)
 {
 	uint64_t left, now;
@@ -2889,6 +2888,8 @@ static void rt_settle(void)
 		if (now >= left && !rt.compacted_count)
 			break;
 	}
+	if (xgpu_vulkan_lt_mode() != XGPU_VULKAN_LT_OFF)
+		xgpu_vulkan_surface_synth_frame(xgpu_vulkan_frame_number());
 	rt_settling_set(0);
 	if (rounds)
 		host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene settled under the loading screen in %u rounds, %.0f ms "

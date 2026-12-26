@@ -2026,6 +2026,7 @@ int xgpu_vulkan_rt_store_still_entries(uint64_t *signatures, float (*boxes)[2][3
 frame's others (0: no room) */
 
 #include "xgpu_vulkan_rt_clutter.inc"
+#include "xgpu_vulkan_rt_bsp.inc"
 
 int xgpu_vulkan_rt_build(void)
 {

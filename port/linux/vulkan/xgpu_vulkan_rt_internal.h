@@ -228,8 +228,9 @@ _Static_assert(XGPU_VULKAN_RT_GELS == XGPU_WORLD_RT_TEXTURES,
 _Static_assert(XGPU_VULKAN_RT_FOG_SCREEN_SLOT == XGPU_WORLD_RT_TEXTURES, "the fog screen's slots past the scene's");
 /* a mesh of so many triangles has a buffer of its own, and is compacted */
 #define RT_OWN_TRIANGLES 1024u
-/* the most meshes compacted at once (the compacted sizes' queries) */
-#define RT_COMPACTED 64u
+/* the most meshes compacted at once (the compacted sizes' queries: 256 fits
+every campaign map's large meshes in a single rt_settle compaction round) */
+#define RT_COMPACTED 256u
 /* a build logged has a mesh of so many triangles */
 #define RT_LOGGED_TRIANGLES 2048u
 /* an acceleration structure's offset in its buffer (the specification's) */
