@@ -2042,18 +2042,9 @@ int xgpu_vulkan_rt_build(void)
 	rt_textures_find_run();
 	if (rt.compacted_count && xgpu_vulkan_completed() >= rt.compacted_serial)
 		rt_meshes_compact(xgpu_vulkan_early_commands());
-	/* Detect BSP switch BEFORE terrain subdivision and RT scene build so the new BSP
-	 * subdivides on Frame 1 (eliminating the 1-frame stale store_mesh lag that caused
-	 * double scenery scans, double BLAS builds, double glow/lamp/volume rebuilds, and
-	 * a 1-frame unsubdivided terrain pop). */
-	{
-		uint32_t live_bsp = rt_store_structure();
-
-		if (live_bsp && rt.store_mesh && live_bsp != rt.store_mesh)
-			rt_store_forget_bsp_switch();
-	}
-	/* Layer 1 & Layer 3: subdivide/displace walkable BSP & refresh instanced clutter (>1.60 wu anchor shift) */
-	rt_terrain_apply_if_needed();
+	/* Single-pass pre-BLAS BSP finalization (O(1) cache hit after rt_settle();
+	 * also handles mid-level BSP switches before OMM/BLAS build) + clutter refresh. */
+	rt_bsp_finalize_before_build();
 	rt_terrain_update_clutter();
 	/* (the objects' opacity as the light-transport pass is on or off: the
 	scene built again where it changed) */

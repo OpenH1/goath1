@@ -906,6 +906,7 @@ void rt_store_forget(void);
 uint32_t rt_store_structure(void);
 void rt_store_hash_words(uint64_t hash[2], const uint32_t *words, uint32_t count);
 void rt_store_unfold(uint32_t packed, float n[3]);
+void rt_bsp_finalize_before_build(void);
 
 /* xgpu_vulkan_rt_blas.c (BLAS storage, build, compaction, opacity micromaps) */
 void rt_memory_log(const char *when);

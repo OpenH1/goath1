@@ -1541,7 +1541,7 @@ static void rt_terrain_update_clutter(void)
 	}
 }
 
-static void rt_terrain_apply_if_needed(void)
+static int rt_terrain_apply_if_needed(void)
 {
 	static struct xgpu_scenery_rock_footprint rocks_tmp[XGPU_TERRAIN_MAX_ROCKS];
 	uint32_t bsp_id, rock_count, mat_gen, biome = XGPU_SCENERY_ROCK_BEACH;
@@ -1552,15 +1552,15 @@ static void rt_terrain_apply_if_needed(void)
 	float centre_err, radius_ceil;
 
 	if (!rt.ready || !rt.hit_words || !xgpu_vulkan_terrain_enabled())
-		return;
+		return 0;
 	bsp_id = rt_store_structure();
 	if (!bsp_id)
 		bsp_id = rt.store_mesh;
 	if (!bsp_id || bsp_id >= XGPU_STREAM_WORLD_AO_MESHES)
-		return;
+		return 0;
 	mesh = rt.meshes[bsp_id];
 	if (!mesh || !mesh->indexed || mesh->skinned || !mesh->count)
-		return;
+		return 0;
 
 	mat_gen = xgpu_vulkan_lt2_materials_terrain_gen();
 	/* O(1) fast-path when revisiting a BSP already subdivided in this map: restores its
@@ -1580,7 +1580,7 @@ static void rt_terrain_apply_if_needed(void)
 			rt_terrain_release_clutter_meshes();
 		}
 		rt.terrain_scenery_seen_bsp = bsp_id;
-		return;
+		return 0;
 	}
 
 	/* Snapshot pristine BSP once (no-op on subsequent calls for the same BSP) */
@@ -1593,7 +1593,7 @@ static void rt_terrain_apply_if_needed(void)
 	if (rt.terrain_scenery_seen_bsp != bsp_id)
 	{
 		if (!rt.given_count || !rt.facts_known || !rt.facts)
-			return;
+			return 0;
 		xgpu_vulkan_scenery_scene_begin(rt.hit_words, rt.hit_used, RT_HIT_MESH,
 			bsp_id, mesh->count, mat_gen);
 		for (i = 0u; i < rt.given_count && i < rt.facts_capacity &&
@@ -1616,13 +1616,13 @@ static void rt_terrain_apply_if_needed(void)
 
 	rock_count = xgpu_vulkan_scenery_get_rocks(rocks_tmp, XGPU_TERRAIN_MAX_ROCKS);
 	if (!xgpu_vulkan_terrain_needs_build(bsp_id, rock_count, mat_gen))
-		return;
+		return 0;
 
 	memset(&bsp_out, 0, sizeof(bsp_out));
 	if (!xgpu_vulkan_terrain_build(bsp_id, mat_gen, &bsp_out, NULL, &biome))
 	{
 		xgpu_terrain_mesh_output_free(&bsp_out);
-		return;
+		return 0;
 	}
 
 	mat_words = (bsp_out.tri_count + 1u) / 2u;
@@ -1631,7 +1631,7 @@ static void rt_terrain_apply_if_needed(void)
 	if (!corners_at)
 	{
 		xgpu_terrain_mesh_output_free(&bsp_out);
-		return;
+		return 0;
 	}
 	attrs_at = corners_at + bsp_out.tri_count * 3u;
 	mats_at = attrs_at + bsp_out.vertex_count * 6u;
@@ -1698,6 +1698,7 @@ static void rt_terrain_apply_if_needed(void)
 	mesh->count = bsp_out.tri_count;
 	mesh->vertex_count = bsp_out.vertex_count;
 	mesh->opaque_count = bsp_out.opaque_count;
+	mesh->content_hash_valid = 0;
 	/* (the rocks are fitted again to the subdivided ground, once, by rt_scene_build():
 	 * the triangle count it sees changes; the boulders' bases and the beach's mask are
 	 * made from that fit) */
@@ -1811,5 +1812,26 @@ static void rt_terrain_apply_if_needed(void)
 	rt_instances_lost();
 
 	xgpu_terrain_mesh_output_free(&bsp_out);
+	return 1;
+}
+
+/* Canonical single-pass pre-BLAS BSP finalization stage: detect BSP switches,
+ * run terrain subdivision/displacement and decode ground base bitmaps BEFORE
+ * solid-alpha promotion, OMM build, BLAS build, and compaction so neither map
+ * load (rt_settle) nor a mid-level BSP switch builds and discards a throwaway
+ * pristine BSP BLAS/glass-split/OMM. */
+void rt_bsp_finalize_before_build(void)
+{
+	uint32_t live_bsp;
+	int rebuilt;
+
+	if (!rt.ready || !rt.hit_words)
+		return;
+	live_bsp = rt_store_structure();
+	if (live_bsp && rt.store_mesh && live_bsp != rt.store_mesh)
+		rt_store_forget_bsp_switch();
+	rebuilt = rt_terrain_apply_if_needed();
+	if (rebuilt || rt_settling_get())
+		rt_terrain_decode_base_textures();
 }
 

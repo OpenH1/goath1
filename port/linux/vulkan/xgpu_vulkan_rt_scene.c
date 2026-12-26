@@ -2848,7 +2848,9 @@ static uint64_t rt_settle_left(void)
 
 /* the scene made whole while the loading screen is still up (the game's
 first picture of a map, its meshes and maps given: xgpu_vulkan_rt_loading):
-every material's alpha map found (the other slots as in play), every micromap whose maps are found made, every
+every material's alpha map found (the other slots as in play), BSP geometry
+finalized (terrain subdivision/displacement & ground base textures) before
+the first OMM/BLAS build, every micromap whose maps are found made, every
 mesh built and compacted, each round submitted and waited for, until a
 round leaves nothing or changes nothing. In play the same work came over
 the first frames (16 slots found a frame, a mesh's micromap once its maps
@@ -2856,7 +2858,7 @@ were, then its structure built again and compacted), hundreds of ms of
 GPU time in the frames after the load */
 static void rt_settle(void)
 {
-	uint64_t left = rt_settle_left(), now;
+	uint64_t left, now;
 	double started = host_load_trace_clock(CLOCK_MONOTONIC);
 	uint32_t rounds = 0;
 
@@ -2869,6 +2871,8 @@ static void rt_settle(void)
 
 		rt.textures_serial = 0;
 		rt_textures_find_run();
+		if (rounds == 0)
+			rt_bsp_finalize_before_build();
 		left = rt_settle_left();
 		if (!left)
 			break;
